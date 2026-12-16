@@ -270,18 +270,20 @@ check(type(cancelled) == "table" and cancelled.cancelled ~= false,
 check(lines_of(marker) == 2, "each adopted command appended exactly ONE line (got "
   .. tostring(lines_of(marker)) .. ")")
 
--- 6. Item 3: the relay-deadline note is no longer the whole story. A model that reads only "the call
--- stopped waiting" re-issues the same long call for ever, so the sentence now names the pending answer
--- and the two calls that route back to the peer. Pinned here as well as in
+-- 6. Item 3, re-based by mission peer-is-local P4: a call that outlives the transport's hold is a handle, so the
+-- relay-deadline answer says whether it ran is NOT KNOWN, names no relay number and no adoption, and its fix is the
+-- handle's own sentence with the node. Pinned here as well as in
 -- scripts/test-remote-call-shape.lua, which needs the selfloop component this node does not have
 -- (measured: it aborts at its line 158 on the BASE worktree too - a pre-existing refusal, not this
 -- change, and the report says so).
 local nodes_lib = dofile("lua/core/nodes.lua")
 local note = nodes_lib.relay_deadline_note({ name = "rp-scratch-peer" }, "relay_timeout")
 local function has(text, needle) return tostring(text):find(needle, 1, true) ~= nil end
-check(has(note, "ADOPTED"), "the note says a long relayed bash is adopted, not killed")
-check(has(note, 'state:"pending", op, node'), "and names the handle shape it answers")
-check(has(note, "wait(op)") and has(note, "cancel(op)"), "and the calls that route back to that node")
+check(has(note, "NOT KNOWN") and not has(note, "ADOPTED") and not note:find("%d"),
+  "the note says whether it ran is not known, with no adoption and no relay number: " .. note)
+local fix = nodes_lib.handle_fix({ name = "rp-scratch-peer" })
+check(has(fix, 'state:"pending", op') and has(fix, "wait(op)") and has(fix, "cancel(op)"),
+  "and the fix names the handle shape and the calls that route back to that node: " .. fix)
 check(nodes_lib.RELAY_PEER_BUDGET_MS > 0
   and nodes_lib.RELAY_PEER_BUDGET_MS < nodes_lib.RELAY_DEADLINE_SECONDS * 1000,
   "the budget a peer adopts by is inside the relay hold")
@@ -353,8 +355,8 @@ check(bogus.cancelled == false or bogus.error == "unknown_op",
 -- call's own timeout and the session's own operation share, exactly as a local script's bash.
 
 -- 13, 14 and 14b (the remote executor's cancel observation, its pause/backoff and its overdue stop) were deleted with
--- that executor (mission peer-is-local P2): a peer op is polled by the bash executor's own poll, in PEER_SLICE_MS
--- slices, through the handle owner, exactly as a local op is.
+-- that executor (mission peer-is-local P2): a peer op is polled by the bash executor's own poll, on the one slice
+-- schedule (codemode_pending M.slice_ms, P4/P5), through the handle owner, exactly as a local op is.
 
 -- 15. VERIFICATION r2, SHOULD: a FAILING TRANSPORT never marks the record final.
 --

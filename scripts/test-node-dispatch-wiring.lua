@@ -68,15 +68,32 @@ local function dispatchRegion(text)
 end
 
 -- One audit: the violations of the wiring rule in `text`.
+-- The node-protocol routes (mission peer-is-local P5): update, session_start/watch, stt and set_role are served by
+-- serve_protocol, one `route == "<name>"` branch each, not by node_capability. Same audit, its own region.
+local function protocolRegion(text)
+  local start = text:find('local function serve_protocol(route, args, caller)', 1, true)
+  if not start then return nil end
+  local finish = text:find('\nend\n', start, true)
+  if not finish then return nil end
+  return text:sub(start, finish)
+end
+
 local function audit(text, toolNames)
   local names = allowlist(text)
   if not names then return {'no managed allow-list (local MANAGED_CAPABILITIES = { ... }) in server.lua'} end
-  local region = dispatchRegion(text)
-  if not region then return {'no node_capability dispatch region, or no `return toolslib.dispatch(...)` fallthrough'} end
+  local capability_region = dispatchRegion(text)
+  if not capability_region then return {'no node_capability dispatch region, or no `return toolslib.dispatch(...)` fallthrough'} end
+  local protocol_region = protocolRegion(text) or ''
   local violations = {}
   for _, name in ipairs(names) do
+    local region, word = capability_region, 'capability'
     local marker = 'capability == "' .. name .. '"'
     local at = region:find(marker, 1, true)
+    if not at and protocol_region:find('route == "' .. name .. '"', 1, true) then
+      region, word = protocol_region, 'route'
+      marker = 'route == "' .. name .. '"'
+      at = region:find(marker, 1, true)
+    end
     if not at then
       -- No branch: the fallthrough dispatch must really have this tool. A name that is neither a
       -- branch nor a tool is answered `unknown_tool` on every peer call.
@@ -86,7 +103,7 @@ local function audit(text, toolNames)
     else
       -- The branch body runs from its `then` to the next branch or to the fallthrough.
       local body_start = region:find('\n', at, true) or #region
-      local next_branch = region:find('capability == "', body_start, true)
+      local next_branch = region:find(word .. ' == "', body_start, true)
       local body = region:sub(body_start, (next_branch or #region) - 1)
       -- A top-level `return` is one at the body's own indentation. Inside an `if` it is deeper, and
       -- a branch that only returns on one path is exactly the bug this looks for.
@@ -159,7 +176,7 @@ ok(named, 'the guard catches a branch whose `return` was removed (the 2026-11-10
 ok(#broken == #violations + 1, 'and only that branch is reported', table.concat(broken, '\n  '))
 
 -- A missing branch for a name the gate admits is caught too: drop the `update` branch entirely.
-local without_branch = source:gsub('\n  elseif capability == "update" then', '\n  elseif capability == "update_gone" then', 1)
+local without_branch = source:gsub('\n  elseif route == "update" then', '\n  elseif route == "update_gone" then', 1)
 local caught = false
 for _, violation in ipairs(audit(without_branch, toolNames)) do
   if violation:find('', 1, true) and violation:find('update:', 1, true) and violation:find('no dispatch branch', 1, true) then caught = true end

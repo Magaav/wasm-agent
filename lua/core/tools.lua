@@ -96,10 +96,6 @@ end
 -- A refusal says what arrived (keys, never values), where a misplaced key was found, which nodes
 -- are online, and a minimal correct call, so the retry differs from the failed call.
 
--- The fields THIS node added to a capability, per capability: a peer whose own catalogue does not declare
--- one of them would ignore it (mission tool-args-honest-and-same-on-peers, mixed-fleet follow-up). Only
--- what this node learned to send in that mission is named; a capability absent from this table sends
--- everything, exactly as before.
 -- ONE LOAD, NOT ONE PER CALL: dofile re-executes the file, and asking it inside the bash branch (a 2 000-line
 -- module) is a cost paid on every command - including the one a stop is interrupting.
 local pending_native = dofile('lua/core/codemode_pending.lua')
@@ -109,7 +105,6 @@ local codemode_lib = dofile('lua/core/codemode.lua')
 local tool_policy = dofile('lua/core/tool_policy.lua')
 -- The one handle owner (mission peer-is-local, P2): where an op lives, and the peer answer's op ids named by node.
 local handle_lib = dofile('lua/core/handle.lua')
-local PEER_FIELD_SUPPORT = { bash = { 'stdin' }, grep = { 'context' } }
 -- THE NODE ARM'S INTERNAL NAME (mission peer-is-local, P3). A call addressed to a node is the tool's own call with one
 -- argument more - M.dispatch(memory, name, args, role, ctx, nil, nil, {node}) - and travels through this arm. It is
 -- no identifier, so no catalogue, provider or script can name it: the model's spelling is tools.at(node).<tool>(args).
@@ -145,18 +140,6 @@ local function online_nodes()
   return names
 end
 
--- What a peer may be asked for where no effect is allowed: inside code mode and in a `calls` batch
--- (29/10). Reads, history and discovery on the peer; bash only when the orchestration classifier
--- calls the whole command read-only. Anything else names its route instead of running.
-local REMOTE_READ = { read = true, ls = true, grep = true, graph = true,
-  tool_result = true, diagnose = true, capabilities = true, nodes = true,
-  sessions = true, session = true, search_messages = true,
-  recall = true, memories = true, spell_list = true, spell_get = true, skill = true,
-  -- The turn feed's peer half (lua/core/turnfeed.lua): a peer answers its own `<turn>` notes, already
-  -- redacted. A read by construction - the handler opens the ledger for SELECT and writes nothing -
-  -- so it may travel inside a code-mode read set and a `calls` batch like any other read.
-  turns = true }
-M.REMOTE_READ = REMOTE_READ
 -- ONE INSTANCE OF THE ORCHESTRATION MODE MODULE, NOT ONE COMPILE PER CALL (23/11). `dofile` re-reads and
 -- re-compiles the file on every call, and this module's own header loads json, memory, users and NODES
 -- (1,969 lines): measured 9 ms for every tool dispatch on this node, paid whether the dispatch had
@@ -181,20 +164,6 @@ local function spawn_permission(ctx, args)
   return mode.subagent_permission(args or { action = 'start' }, ctx)
 end
 
-function M.remote_read_refusal(capability, args)
-  local retired = M.retired(capability)
-  if retired then return { error = retired, capability = tostring(capability), effect = "none" } end
-  if REMOTE_READ[capability] then return nil end
-  if capability == "bash" then
-    local command = type(args) == "table" and args.command or nil
-    if orchestration().read_only_command(command) then return nil end
-    return { error = "remote_effect_outside_codemode", capability = "bash", effect = "none",
-      note = "A `calls` batch carries reads only (1-8 in one signed round trip): read-only bash is ls/cat/grep/rg/git status|log|diff|show..., no redirection or substitution; use cwd instead of cd or git -C. Send an effectful command as its own remote call - a script may, a batch may not." }
-  end
-  return { error = "remote_effect_outside_codemode", capability = tostring(capability), effect = "none",
-    note = "A `calls` batch carries reads only, so remote " .. tostring(capability) .. " travels as its own call, not inside one. Batches accept: "
-      .. "read, ls, grep, graph, sessions, session, search_messages, recall, memories, tool_result, read-only bash." }
-end
 
 
 
@@ -3105,28 +3074,6 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- served there, and that it wants the before/after text of a change back. Both travel in the signed
     -- body (nodes.lua M.remote_call options) and never in `args`, which is the model's own text.
     local target = node.name or node.node_id
-    -- MIXED FLEET (mission tool-args-honest-and-same-on-peers, follow-up): a peer that predates a field
-    -- IGNORES it - the silent drop this mission closed on this node, one hop out. Before the call leaves,
-    -- a field this node added is confirmed against the peer's OWN catalogue; unconfirmed is refused HERE,
-    -- with nothing sent. `node` is not in the list: it is a routing word for this call and never travels.
-    if not node.local_node then
-      for _, field in ipairs(PEER_FIELD_SUPPORT[call.capability] or {}) do
-        if type(call.args) == 'table' and call.args[field] ~= nil then
-          local federation = dofile('lua/core/federation.lua')
-          local declared, version = federation.declares(target, call.capability, field)
-          if declared ~= true then
-            local version_text = (type(version) == 'string' and version ~= '' and version ~= 'unknown')
-              and (' (version ' .. version .. ')') or ' (version unknown)'
-            return { error = 'peer_field_unsupported', effect = 'none', capability = tostring(call.capability),
-              field = field, peer = tostring(target), peer_version = version,
-              message = 'peer ' .. tostring(target) .. ' runs a build without ' .. field .. version_text
-                .. ', so nothing was sent.',
-              fix = 'send the call without ' .. field .. ', or update that peer to a build whose catalogue'
-                .. ' declares it; a field a peer does not declare is never sent to be dropped.' }
-          end
-        end
-      end
-    end
     local options
     if not node.local_node and (call.capability == "edit" or call.capability == "write") then
       options = { record_change = (ctx and ctx.changes) ~= nil }

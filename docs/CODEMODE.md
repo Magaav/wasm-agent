@@ -439,8 +439,8 @@ day book and its bound, and the command itself read from another process on the 
 
 Where that policy lives - keep these four in step, and `scripts/test-codemode-boundary.lua` asserts both the
 behaviour and the wording: the refused-name list and the multi-action seam are `lua/core/codemode.lua`
-(`forbidden`, `action_refusal`); the peer fence for the `calls` batch is `tools.remote_read_refusal` with
-`REMOTE_READ` in `lua/core/tools.lua`; the model-facing copy of the rule is the guidance text in
+(`forbidden`, `action_refusal`); a peer call has no fence of its own since mission peer-is-local P5 (the `calls`
+batch, `tools.remote_read_refusal` and `REMOTE_READ` are gone: it meets the rules a local call meets); the model-facing copy of the rule is the guidance text in
 `lua/core/codemode_policy.lua`; and the behaviour is exercised by `scripts/test-codemode-boundary.lua`
 (callable/refused sets, the peer path, both suites' routing hint) and `scripts/test-federation.lua`
 (a nested remote effect runs, a batch still refuses one). A change that touches one of them and not the

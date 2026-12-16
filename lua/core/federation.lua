@@ -649,31 +649,6 @@ local function peer_parameters(tool)
 end
 
 
--- Does PEER declare FIELD on TOOL, from the cached peer catalogue? (mission
--- tool-args-honest-and-same-on-peers, mixed-fleet follow-up)
---
--- A peer that predates a field IGNORES it: sending `stdin` or `context` to a v0.1.1 peer would be the
--- silent drop this mission closed on this node, one hop out. So the caller confirms the field against the
--- peer's OWN catalogue before the call leaves (`tools.remote`, lua/core/tools.lua), and refuses locally
--- when it cannot. Answers (declared, version): declared is true, false, or nil when the cache says nothing
--- about that peer or that tool - and nil is NOT yes.
-function M.declares(peer_name, tool_name, field)
-  if type(peer_name) ~= 'string' or type(tool_name) ~= 'string' or type(field) ~= 'string' then return nil, 'unknown' end
-  for _, peer in pairs(load_cache().peers or {}) do
-    if peer.name == peer_name or peer.node_id == peer_name then
-      local version = tostring(peer.version or peer.build or peer.version_string or 'unstated')
-      for _, tool in ipairs(peer.tools or {}) do
-        if tool.name == tool_name then
-          local parameters = peer_parameters(tool) or {}
-          local properties = type(parameters.properties) == 'table' and parameters.properties or {}
-          return properties[field] ~= nil, version
-        end
-      end
-      return nil, version
-    end
-  end
-  return nil, 'unknown'
-end
 function M.schemas()
   local cache = M.catalog()
   -- ONE ENTRY PER TOOL, WITH THE NODES THAT SERVE IT (mission peer-is-local, P3). A connector exported by two

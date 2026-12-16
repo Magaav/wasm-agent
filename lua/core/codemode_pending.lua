@@ -134,11 +134,19 @@ M.STDERR_PAGE_BYTES = bash_result.VIEW.stderr.page
 -- Records kept per scope once they are closed: a settled handle is kept so `results.get(op)` can
 -- re-read it, but the index cannot grow without bound in a long session.
 M.KEEP_CLOSED = 256
--- The longest single blocking slice. The node does the blocking natively, so this is not a relay
--- limit; it is what keeps a wait interruptible by a stop/steer without a long call to unwind.
+-- ONE PACE FOR EVERY HANDLE (mission peer-is-local P4/P5; laws 7 and 17). A wait is spent in slices, and the slice
+-- schedule is this file's alone, the same for an op of this node and an op on a peer: the first slice is SLICE_MS, each
+-- next one doubles, up to SLICE_MAX_MS. The node blocks natively inside a slice and answers the moment the op settles
+-- (or the run is stopped, `interrupted`), so a longer slice delays no answer; what it saves is the asking - on a peer
+-- every slice is one signed round trip. Until P4 a peer op was asked in flat 10 s slices of its own (PEER_SLICE_MS):
+-- a second pace, and a stop that waited up to 10 s for the slice in flight. SLICE_MAX_MS stays under the supervisor's
+-- own wait_ms ceiling (10 s), so a slice is never clamped into a different one.
 M.SLICE_MS = 1000
--- A peer's op: the supervisor's own wait_ms ceiling (10 s), one signed round trip per slice (lua/core/handle.lua).
-M.PEER_SLICE_MS = 10000
+M.SLICE_MAX_MS = 8000
+function M.slice_ms(n)
+  n = math.max(1, math.floor(tonumber(n) or 1))
+  return math.floor(math.min(M.SLICE_MAX_MS, M.SLICE_MS * 2 ^ math.min(n - 1, 16)))
+end
 -- How many times ONE script may be told the same op is still pending WITHOUT PROGRESS before the
 -- script ends by name (18/11 round 2, finding 7; narrowed 18/11 round 3, item 2).
 --
@@ -527,10 +535,12 @@ local function operation_poll(dispatch, opts, record, ms)
   local state, reason = snapshot(opts, op)
   if not state then return nil, reason end
   if state.settled == true then return state, nil end
+  local asked = 0
   while left > 0 do
     if cancelled() then return stop_work(dispatch, opts, record, state) end
-    -- An op on a peer is asked in the supervisor's own longest slice: each slice is one signed round trip.
-    local slice = math.min(left, record.node ~= nil and M.PEER_SLICE_MS or M.SLICE_MS)
+    -- The one pace (M.slice_ms): a local op and a peer op are asked on the same schedule.
+    asked = asked + 1
+    local slice = math.min(left, M.slice_ms(asked))
     local waited, wait_reason = operation_call(opts, "wait",
       { action = "wait", id = op, wait_ms = slice, tool = record.tool })
     if not waited then return state, wait_reason end
@@ -695,13 +705,19 @@ for _, name in ipairs({ "bash" }) do
     if record.node ~= nil and type(result) == "table" then result.node = record.node end
     return result
   end
-  -- One step below the node, after the fact (18/11 round 3, item 5): the supervisor's action
-  -- "background" re-nices a running operation in its own process group and answers the record with
-  -- the priority it now runs at. Best effort by design - a node that cannot renice keeps running the
-  -- work at the node's priority and the wait still works - so a refusal is recorded, never thrown.
+  -- One step below the node, after the fact (18/11 round 3, item 5): the handle owner's demote (the supervisor's
+  -- re-nice) puts a running operation of THIS node in its own process group a step down and answers the record with
+  -- the priority it now runs at. Best effort by design - a node that cannot renice keeps running the work at the
+  -- node's priority and the wait still works - so a refusal is recorded, never thrown. An op on a peer is that node's
+  -- process: nothing is sent for it (lua/core/handle.lua M.demote), and the refusal is recorded the same way.
   M.EXECUTORS[name].demote = function(opts, record)
-    local answer, why = operation_call(opts, "background", { action = "background", id = record.op })
-    if not answer then record.demote_error = tostring(why) return nil, why end
+    local ok, answer = pcall(handle_lib.demote, type(opts) == "table" and opts.ctx or nil, record.op)
+    if not ok then record.demote_error = tostring(answer) return nil, answer end
+    if type(answer) ~= "table" then record.demote_error = "handle_demote_malformed" return nil, record.demote_error end
+    if answer.error and not answer.operation_id then
+      record.demote_error = tostring(answer.error)
+      return nil, record.demote_error
+    end
     if type(answer) == "table" and answer.cpu_priority ~= nil then
       record.cpu_priority = tostring(answer.cpu_priority)
     end
@@ -1317,6 +1333,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
   end
   local started_at = now_seconds()
   local budget = M.effective_ms(wait_s, remaining_of(opts))
+  local clock = host.monotonic_ms and host.monotonic_ms() or nil
   -- The call starts at the node's own priority, whatever wait it named (18/11 round 3, item 5). The
   -- priority of work nobody waits for is applied at the ONE boundary where that becomes a fact - the end
   -- of the script that left the handle behind (M.background, called by lua/core/codemode.lua): at spawn
@@ -1354,6 +1371,14 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
     -- instead of throwing it, as the direct call would have (M.thrown, lua/core/bash_fails.lua).
     nothrow = nothrow == true or nil }
   index.ops[record.op] = record
+  -- ONE DEADLINE (mission peer-is-local P4): the call's wait is spent once, from the moment it started. A peer start
+  -- already waited on that node (it carries wait_s and answers its handle when the transport's hold ends - the
+  -- peer's own RELAY_PEER_BUDGET_MS); what is left of the caller's wait is polled here, so a peer bash and a local one
+  -- answer a handle after the same wait_s. Before P4 the poll spent the whole budget again after a peer start.
+  local asked_ms = budget
+  if clock and host.monotonic_ms then
+    budget = math.max(0, budget - math.max(0, math.floor(host.monotonic_ms() - clock)))
+  end
   local state, reason = executor_poll(executor, dispatch, opts, record, budget)
   if not state then
     record.state = "unknown"
@@ -1376,7 +1401,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
   -- The script is being told "not yet": that is the fact the script_cut_at_cap counter counts, once
   -- per script (opts is this script's own table), never once per call (lua/core/counters.lua).
   opts.cut_at_cap = true
-  return handle(record, math.floor(budget / 1000), state)
+  return handle(record, math.floor(asked_ms / 1000), state)
 end
 
 -- ---------------------------------------------------------------------------- background(scope)
@@ -1398,11 +1423,13 @@ function M.background(scope, dispatch, opts)
     local executor = executor_of(record)
     if open_record(record) and record.state == "running" and executor
       and type(executor.demote) == "function" then
-      local ok, why = pcall(executor.demote, opts, record)
-      if ok then
+      local ok, answer, why = pcall(executor.demote, opts, record)
+      -- Lowered only when the node said so: a demote that answered nil (a refusal, a peer's op) is a failure on the
+      -- record (demote_error), never counted as done.
+      if ok and answer ~= nil then
         lowered[#lowered + 1] = tostring(id)
       else
-        record.demote_error = tostring(why)
+        record.demote_error = record.demote_error or tostring(ok and why or answer)
         failed[#failed + 1] = tostring(id)
       end
     end

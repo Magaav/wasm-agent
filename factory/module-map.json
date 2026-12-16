@@ -604,7 +604,6 @@
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
-        "scripts/test-remote-field-support.lua",
         "scripts/test-remote-follow.lua",
         "scripts/test-remote-image.lua",
         "scripts/test-remote-pending-header.lua",
@@ -1432,7 +1431,6 @@
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
-        "scripts/test-remote-field-support.lua",
         "scripts/test-remote-follow.lua",
         "scripts/test-remote-image.lua",
         "scripts/test-remote-pending-header.lua",
@@ -2259,7 +2257,6 @@
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
-        "scripts/test-remote-field-support.lua",
         "scripts/test-remote-follow.lua",
         "scripts/test-remote-image.lua",
         "scripts/test-remote-pending-header.lua",
@@ -8945,17 +8942,6 @@
       ],
       "checks": [
         "scripts/test-remote-exit-in-summary.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-remote-field-support",
-      "kind": "test",
-      "paths": [
-        "scripts/test-remote-field-support.lua"
-      ],
-      "checks": [
-        "scripts/test-remote-field-support.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -64165,7 +64151,6 @@
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
-        "scripts/test-remote-field-support.lua",
         "scripts/test-remote-follow.lua",
         "scripts/test-remote-image.lua",
         "scripts/test-remote-pending-header.lua",
@@ -64598,7 +64583,6 @@
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
-        "scripts/test-remote-field-support.lua",
         "scripts/test-remote-follow.lua",
         "scripts/test-remote-image.lua",
         "scripts/test-remote-pending-header.lua",

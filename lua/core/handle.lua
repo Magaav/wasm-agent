@@ -16,8 +16,11 @@
 -- executors of the pending layer, and the remote capability "operation" a caller relayed for a peer handle.
 local M = {}
 
--- The supervisor actions a handle has. `start` is not one: work is started by bash, never through a handle.
-M.ACTIONS = { status = true, wait = true, await = true, read = true, cancel = true, list = true, background = true }
+-- The supervisor actions a handle has, one verb each (law 18): the retired operation tool's `await` (the same bounded
+-- wait as `wait`) and `background` (the re-nice below, M.demote - the pending layer's own step, never a caller's)
+-- are not handle actions. `start` is not one either: work is started by bash, never through a handle.
+M.ACTIONS = { status = true, wait = true, read = true, cancel = true, list = true }
+M.ACTIONS_NOTE = "a handle answers status, wait, read, cancel and list; work starts with bash"
 
 -- The tools module this owner answers local ids through. lua/core/tools.lua binds itself when it loads (so a node
 -- process uses ONE instance); a caller that never loaded it gets it on first use.
@@ -74,7 +77,7 @@ function M.call(ctx, args)
   local action = tostring(args.action or "status")
   if not M.ACTIONS[action] then
     return { error = "handle_action_unknown", action = action, effect = "none",
-      note = "a handle answers status, wait, await, read, cancel, list and background; work starts with bash" }
+      note = M.ACTIONS_NOTE }
   end
   local node, op = M.parse(args.id)
   local copy = {}
@@ -90,6 +93,19 @@ function M.call(ctx, args)
     return answer
   end
   return tools().supervise(nil, copy, ctx.role or "guest", ctx)
+end
+
+-- Put a running op of THIS node one step below the node's priority (the supervisor's `background` re-nice): the
+-- pending layer's step at the end of a script that left the op behind (lua/core/codemode_pending.lua M.background).
+-- An op on a peer is that node's process, at that node's priority: nothing is sent for it, and the answer says so -
+-- the peer's own pending layer is the one that runs the op and the one that decides its priority.
+function M.demote(ctx, id)
+  ctx = type(ctx) == "table" and ctx or {}
+  local node, op = M.parse(id)
+  if node ~= nil and node ~= this_node() then
+    return { error = "handle_demote_on_its_node", node = node, effect = "none" }
+  end
+  return tools().supervise(nil, { action = "background", id = op }, ctx.role or "guest", ctx)
 end
 
 return M

@@ -94,19 +94,19 @@ check(progressive:find(agent.PREAMBLE_GUIDELINE,1,true),'preamble guideline in t
 -- sends; what is gone is only the sentence that showed it.
 check(not agent.system_prompt('master',nil,nil,{},'full'):find(agent.PREAMBLE_GUIDELINE,1,true),'no tools, no preamble rule')
 
--- The relay's deadline (item E, 19/11): before this, a relayed call that ran out of time answered
--- "relay_timeout" and nothing else, so the model's next step was the same long call again. The sentence
--- now names the cap the loop enforces and the exact call that starts the work ON that node.
+-- The relay's deadline (item E, 19/11; mission peer-is-local P4). A relayed call that ran out of time used to answer
+-- "relay_timeout" and nothing else, so the model's next step was the same long call again; 19/11 then put the relay's
+-- numbers in the sentence. P4 retired those: a call that outlives the transport's hold is a handle (a peer bash answers
+-- one before the hold ends), so a transport deadline means the peer answered NOTHING - and the sentence says that
+-- whether it ran is not known, and the fix is the handle's own words, with the node.
 local function has(text,needle) return tostring(text):find(needle,1,true)~=nil end
-check(nodes.RELAY_DEADLINE_SECONDS==60 and nodes.RELAY_ATTEMPTS==3 and nodes.RELAY_ATTEMPT_HOLD_SECONDS==20,
-  'the cap the sentence names is the one the relay loop enforces')
 local deadline_note=nodes.relay_deadline_note({name='work'},'relay_timeout')
-check(has(deadline_note,'within 60 s'),'the note names the real cap: '..deadline_note:sub(1,120))
-check(has(deadline_note,'3 attempts'),'the note names the attempt count')
--- Bash contract step 6: the route it names is the one handle a model has - a peer bash with wait_s:0 - never
--- the operation tool on that node (operation left the model's list in step 5).
-check(has(deadline_note,'tools.at("work").bash({command:"<the command>", wait_s:0})'),
-  'the note carries the exact handle-starting call on that node')
+check(has(deadline_note,'NOT KNOWN') and has(deadline_note,'last reason: relay_timeout'),
+  'the note says whether it ran is not known, and the reason: '..deadline_note:sub(1,160))
+check(not deadline_note:find('%d') and not has(deadline_note,'ADOPTED') and not has(deadline_note,'attempt'),
+  'and names no relay number, no attempt count and no adoption (P4): '..deadline_note)
+check(nodes.handle_fix({name='work'})=='Long work: tools.at("work").bash({command, wait_s:0}) answers {state:"pending", op}, then wait(op), read(op) or cancel(op).',
+  'the fix is the bash schema long-work sentence, with the node: '..nodes.handle_fix({name='work'}))
 check(not has(deadline_note,'capability:"operation"') and not has(deadline_note,'wait_ms'),
   'and no remote operation spelling')
 -- Through the caller: a relayed call that timed out answers with that sentence, not a bare code. Neither
@@ -120,30 +120,21 @@ local timed_out=nodes.remote_call('work','bash',{command='cargo test'})
 nodes.find, nodes.request, nodes.mesh_enabled = real_find, real_request, real_mesh
 check(type(timed_out)=='table' and timed_out.error=='remote_error' and timed_out.detail=='relay_timeout',
   'the caller reports the relay timeout: '..tostring(timed_out and timed_out.error))
-check(has(timed_out.message,'within 60 s') and has(timed_out.fix,'wait_s:0'),
-  'and the model gets the cap and the start call in message and fix')
-check(timed_out.deadline_seconds==60 and timed_out.attempts==3,'the numbers travel with the answer')
-check(timed_out.retryable==true,'it is still marked retryable: the action may not have run')
--- Round 3, item 5 (the node's own slicing): codemode_pending asks a peer handle in slices of PEER_SLICE_MS, one
--- signed round trip each, which must fit inside the hold a serving node keeps (mission peer-is-local P2: there is
--- no `operation` schema to read the bound from any more). The model-facing note and fix name neither (step 6).
+check(has(timed_out.message,'NOT KNOWN YET') and timed_out.fix==nodes.handle_fix({name='work'}),
+  'and the model gets what is known in message and the handle in fix')
+check(timed_out.deadline_seconds==nil and timed_out.attempts==nil,'the relay numbers do not travel with the answer (P4)')
+check(timed_out.retryable==true and timed_out.not_known_yet==true,'it is still marked retryable and not known: the action may not have run')
+-- ONE PACE (mission peer-is-local P4/P5): a peer op is asked on the same slice schedule as a local op - there is no
+-- peer slice of its own - and the longest slice stays under the supervisor's wait_ms ceiling (10 s).
 local pending_lib=dofile('lua/core/codemode_pending.lua')
-check(pending_lib.PEER_SLICE_MS>0 and pending_lib.PEER_SLICE_MS<nodes.RELAY_PEER_BUDGET_MS,
-  'a peer slice fits the serving hold ('..tostring(pending_lib.PEER_SLICE_MS)..' < '..tostring(nodes.RELAY_PEER_BUDGET_MS)..' ms)')
+check(pending_lib.PEER_SLICE_MS==nil and pending_lib.SLICE_MAX_MS<10000 and pending_lib.slice_ms(1)==pending_lib.SLICE_MS,
+  'one slice schedule, under the supervisor ceiling ('..tostring(pending_lib.SLICE_MAX_MS)..' ms)')
 check(not has(timed_out.fix,'capability:"operation"') and not has(timed_out.fix,'wait_ms'),
   'the fix names no remote operation either')
-
--- Item 3 (change/remote-pending): the relay-deadline note is no longer the whole story - a relayed bash
--- that outlives the hold is ADOPTED on the peer and answers a handle. The note and the fix must say so,
--- because a model that reads only "the call stopped waiting" re-issues the same long call for ever.
-check(has(deadline_note,'ADOPTED'),'the note says a long relayed bash is adopted, not killed')
-check(has(deadline_note,'{state:"pending", op, node}'),'and names the handle shape it answers')
-check(has(deadline_note,'wait(op)') and has(deadline_note,'cancel(op)'),
-  'and the two calls that route back to that node')
-check(has(timed_out.fix,'wait(op)') and has(timed_out.fix,'cancel(op)'),
-  'the fix names them too, so the next step is not a re-issue')
+check(has(timed_out.fix,'wait(op)') and has(timed_out.fix,'cancel(op)') and has(timed_out.fix,'{state:"pending", op}'),
+  'and the fix names the handle shape and the calls that follow it')
 check(nodes.RELAY_PEER_BUDGET_MS>0 and nodes.RELAY_PEER_BUDGET_MS<nodes.RELAY_DEADLINE_SECONDS*1000,
-  'the budget a peer adopts by is inside the relay hold ('..nodes.RELAY_PEER_BUDGET_MS..' ms)')
+  'the hold a serving peer answers its handle by is inside the relay deadline ('..nodes.RELAY_PEER_BUDGET_MS..' ms)')
 
 -- The DEFAULT surface, through a real run (review of 18/11, row 2's CodeAct variant): CodeAct declares
 -- nothing and the run block is the only way to act, so the step-preamble rule is exactly what a run of

@@ -23,6 +23,11 @@
 -- P3 (one spelling) rows: the same script table through the real code-mode loop as tools.X(...) and as
 -- tools.at(<scratch peer>).X(...), equal except node; remote and peer_<node>__<tool> refused by name (section 8).
 --
+-- P4 (one deadline) and P5 (one rule set) rows, section 9: one verb per handle action; one slice schedule for a local
+-- and a peer op; a peer start spends the call's own wait once; the relay deadline says the handle's way, with no
+-- relay number; stdin reaches a real peer (its federation catalogue lists connectors only); no peer-only read fence
+-- or batch; and the node-protocol actions travel as signed routes, with the MIGRATION both ways until P6.
+--
 -- Hermetic: one process, a scratch home, no network. The peer half is the real wa_peer_dispatch; the caller's
 -- transport is not exercised here (scripts/test-remote-call-shape.lua owns the wire shape).
 local guard = dofile('scripts/lib/test-home-guard.lua')
@@ -181,7 +186,7 @@ do
   local function settled(ctx, op)
     local state
     for _ = 1, 20 do
-      state = handle.call(ctx, { action = 'await', id = op, wait_ms = 1000, output = true })
+      state = handle.call(ctx, { action = 'wait', id = op, wait_ms = 1000, output = true })
       if type(state) == 'table' and state.settled == true then break end
     end
     return state
@@ -428,13 +433,10 @@ do
     sent[#sent + 1] = { node = node, capability = capability, args = args }
     return wa_peer_dispatch(capability, args, caller, 'master', options)
   end
-  -- The scratch peer IS this build, so its catalogue declares every field this build's tools declare (the mixed-fleet
-  -- guard, tools.lua PEER_FIELD_SUPPORT, asks the peer's kept catalogue; a scratch peer has none to keep).
-  local real_declares = shared_federation.declares
-  shared_federation.declares = function(peer, capability, field)
-    if peer == PEER then return true, 'this build' end
-    return real_declares(peer, capability, field)
-  end
+  -- NO STAND-IN FOR THE PEER'S CATALOGUE (P4/P5, leftover d): the caller used to confirm `stdin`/`context` against the
+  -- peer's kept FEDERATION catalogue, which lists connectors only (federation.exported), so a real peer's bash stdin was
+  -- refused peer_field_unsupported before it left. This section stubbed that check to true and hid the bug; the check is
+  -- deleted (the peer's own dispatch validates its own schema), and the stub with it - so `bash stdin` below is the row.
   pending.handle_owner.peer = function(node, args)
     local answer = wa_peer_handle(args, caller)
     if type(answer) == 'table' then answer.node = node end
@@ -536,7 +538,147 @@ do
     'P3 tools.at needs a node name: ' .. canonical(bad_node):sub(1, 200))
   nodes.find, nodes.remote_call, nodes.operator_status, nodes.mesh_enabled = real.find, real.remote_call, real.operator_status, real.mesh
   pending.handle_owner.peer = real.peer
-  shared_federation.declares = real_declares
+end
+
+-- 9. P4 ONE DEADLINE, P5 ONE RULE SET.
+do
+  local handle = pending.handle_owner
+  local PEER = caller.node_id
+  -- (a) One verb per handle action (law 18): `await` and `background` were the retired operation tool's words.
+  local actions = {}
+  for name in pairs(handle.ACTIONS) do actions[#actions + 1] = name end
+  table.sort(actions)
+  check(table.concat(actions, ',') == 'cancel,list,read,status,wait',
+    'P4 a handle has one verb per action: ' .. table.concat(actions, ','))
+  for _, word in ipairs({ 'await', 'background' }) do
+    local answer = wa_peer_handle({ action = word, id = 'op-1-2-3' }, caller)
+    check(type(answer) == 'table' and answer.error == 'handle_action_unknown' and answer.effect == 'none',
+      'P4 the handle route refuses ' .. word .. ' by name: ' .. canonical(answer):sub(1, 200))
+    local here_answer = handle.call({ session_id = sid, user_id = 'master', role = 'master' }, { action = word, id = 'op-1-2-3' })
+    check(type(here_answer) == 'table' and here_answer.error == 'handle_action_unknown',
+      'P4 and so does the handle owner here: ' .. canonical(here_answer):sub(1, 200))
+  end
+  -- MIGRATION until P6: a caller older than P2 still waits with `await` through its operation capability.
+  local source = host.read_file('lua/core/server.lua') or ''
+  check(source:find('if type(args) == "table" and args.action == "await" then', 1, true) ~= nil
+      and source:find('copy.action = "wait"', 1, true) ~= nil,
+    'MIGRATION: an older caller\'s operation await is served as the route\'s wait')
+  -- A peer op is not re-niced from here: it is that node's process (handle.demote sends nothing).
+  local demoted = handle.demote({ role = 'master' }, PEER .. ':op-1-2-3')
+  check(type(demoted) == 'table' and demoted.error == 'handle_demote_on_its_node' and demoted.effect == 'none',
+    'P4 a peer op is not demoted from the caller: ' .. canonical(demoted):sub(1, 200))
+
+  -- (b) ONE PACE: the same slice schedule for an op of this node and an op on a peer, asked through the one owner.
+  local real_call = handle.call
+  local asked = { ['local'] = {}, peer = {} }
+  handle.call = function(_ctx, args)
+    local side = (tostring(args.id or ''):find(':', 1, true) or args.node) and 'peer' or 'local'
+    if args.action == 'wait' then asked[side][#asked[side] + 1] = tostring(args.wait_ms) end
+    return { state = 'running', operation_id = 'op-9-9-9', settled = false }
+  end
+  local real_monotonic = host.monotonic_ms
+  local executor = pending.EXECUTORS['bash']
+  executor.poll(local_dispatch, local_opts, { op = 'op-9-9-9', tool = 'bash' }, 7000)
+  executor.poll(local_dispatch, local_opts, { op = 'pil-pace:op-9-9-9', tool = 'bash', node = 'pil-pace' }, 7000)
+  handle.call = real_call
+  check(table.concat(asked['local'], ',') == table.concat(asked.peer, ',') and #asked.peer > 0,
+    'P4 a peer op is asked on the local op\'s slice schedule: local ' .. table.concat(asked['local'], ',')
+      .. ' / peer ' .. table.concat(asked.peer, ','))
+  check(table.concat(asked.peer, ',') == '1000,2000,4000',
+    'P4 the schedule backs off (1 s, doubling, capped at ' .. tostring(pending.SLICE_MAX_MS) .. ' ms): '
+      .. table.concat(asked.peer, ','))
+  check(pending.PEER_SLICE_MS == nil, 'P4 there is no peer slice of its own')
+
+  -- (c) ONE DEADLINE: a peer start that already waited on its node spends the call's wait once - what is left of it
+  -- is polled here, never the whole wait again.
+  local spent = 0
+  handle.call = function(_ctx, args)
+    if args.action == 'wait' then spent = spent + (tonumber(args.wait_ms) or 0) end
+    return { state = 'running', operation_id = 'op-8-8-8', settled = false }
+  end
+  local function slow_peer(name, params, raw, node)
+    local until_ms = host.monotonic_ms() + 1500
+    while host.monotonic_ms() < until_ms do end
+    return { state = 'pending', op = 'op-8-8-8', node = node }
+  end
+  local pace_opts = { ctx = { session_id = sid, user_id = 'master', role = 'master' },
+    scope = host.sha256('pil-deadline:' .. sid), dispatch = slow_peer }
+  local answer = pending.invoke(slow_peer, pace_opts, 'bash', { command = 'sleep 30' }, '{"command":"sleep 30"}', 2, nil, 'pil-pace')
+  handle.call = real_call
+  host.monotonic_ms = real_monotonic
+  check(type(answer) == 'table' and answer.state == 'pending', 'P4 the slow peer start answers a handle: ' .. canonical(answer):sub(1, 200))
+  check(spent <= 600, 'P4 a peer start that waited 1.5 s of a 2 s wait leaves at most the rest to poll (asked '
+    .. spent .. ' ms)')
+
+  -- (d) The relay deadline, the handle's way: no relay number, no adoption, the handle's own fix.
+  local note = nodes.relay_deadline_note({ name = PEER }, 'relay_timeout')
+  check(note:find('NOT KNOWN', 1, true) ~= nil and not note:find('%d') and note:find('ADOPTED', 1, true) == nil,
+    'P4 the deadline note says not known and no relay number: ' .. note)
+  check(nodes.handle_fix({ name = PEER }):find('tools.at("' .. PEER .. '").bash({command, wait_s:0})', 1, true) ~= nil,
+    'P4 and its fix starts the work as a handle on that node')
+
+  -- (e) Leftover d, the premise: this build's federation catalogue (what a peer answers for `catalog`) lists its
+  -- connectors only - no bash, no grep - so a caller that confirmed bash's stdin against it refused every real peer.
+  -- Section 8's `bash stdin` row is the fix's proof; this pins why the check was deleted rather than repaired.
+  local exported = shared_federation.exported()
+  local lists_bash = false
+  for _, tool in ipairs(exported) do if tool.name == 'bash' or tool.name == 'grep' then lists_bash = true end end
+  check(not lists_bash, 'P4 a peer\'s federation catalogue names no built-in tool (' .. #exported .. ' exported)')
+  check(shared_federation.declares == nil, 'P4 and the field check that read it is gone')
+
+  -- (f) P5: no peer-only read fence and no batch: a peer call meets the rules a local call meets.
+  check(tools.REMOTE_READ == nil and tools.remote_read_refusal == nil, 'P5 no peer-only read set on the tools module')
+  local batch = wa_peer_dispatch('batch', { calls = { { capability = 'read', path = '/x' } } }, caller, 'master')
+  local batch_here = tools.dispatch(memory, 'batch', { calls = {} }, 'master', { session_id = sid, user_id = 'master' })
+  check(type(batch) == 'table' and type(batch_here) == 'table' and batch.error ~= nil and batch.error == batch_here.error,
+    'P5 a peer `batch` is the unknown tool it is here: ' .. canonical(batch):sub(1, 160) .. ' / ' .. canonical(batch_here):sub(1, 160))
+
+  -- (g) P5: the node-protocol actions travel as signed routes, out of the tool namespace.
+  local bodies = {}
+  local real_request, real_find, real_headers, real_mesh = nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled
+  nodes.find = function() return { node_id = 'pil-route', name = 'pil-route', online = true } end
+  nodes.signed_headers = function() return { ['X-WA-Ts'] = '1', ['X-WA-Sig'] = 'x' } end
+  nodes.mesh_enabled = function() return false end
+  local old_peer = true
+  nodes.request = function(_node, _path, body)
+    bodies[#bodies + 1] = json.decode(body)
+    if old_peer and #bodies == 1 then return { status = 200, body = '{"error":"bad_request"}' } end
+    return { error = 'remote_unreachable' }
+  end
+  nodes.remote_call('pil-route', 'update', { action = 'status', id = 'r-1' })
+  local new_first = #bodies
+  old_peer = false
+  nodes.remote_call('pil-route', 'set_role', { role = 'worker' })
+  nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled = real_request, real_find, real_headers, real_mesh
+  local first = bodies[1]
+  check(type(first) == 'table' and first.route == 'update' and first.capability == nil and type(first.args) == 'table'
+      and first.args.id == 'r-1',
+    'P5 update travels as a signed route, with no capability: ' .. canonical(first):sub(1, 200))
+  check(new_first == 2 and type(bodies[2]) == 'table' and bodies[2].capability == 'update' and bodies[2].route == nil
+      and bodies[2].args.id == 'r-1',
+    'MIGRATION: a peer older than P5 is asked again on its capability, once: ' .. canonical(bodies[2]):sub(1, 200))
+  check(#bodies == 3 and bodies[3].route == 'set_role' and bodies[3].capability == nil,
+    'P5 and a peer that answers the route is asked once: ' .. #bodies .. ' bodies')
+  local routes = {}
+  for name in pairs(nodes.PROTOCOL_ROUTES) do routes[#routes + 1] = name end
+  table.sort(routes)
+  check(table.concat(routes, ',') == 'session_start,session_watch,set_role,stt,update',
+    'P5 the five protocol routes: ' .. table.concat(routes, ','))
+  for _, name in ipairs(routes) do
+    local as_tool = tools.dispatch(memory, name, {}, 'master', { session_id = sid, user_id = 'master' })
+    local said_error = type(as_tool) == 'table' and tostring(as_tool.error or '') or ''
+    check((said_error == 'unknown_tool:' .. name or said_error == 'plugin_not_found:' .. name),
+      'P5 ' .. name .. ' is no tool: ' .. canonical(as_tool):sub(1, 160))
+  end
+  -- The serving side: a route body is served by serve_protocol, and (MIGRATION until P6) an older caller's capability
+  -- of the same name reaches the same owner. wa_node_call needs a signed request, so its two arms are read here.
+  check(source:find('elseif route_protocol then ran, result = pcall(serve_protocol, route_protocol, request.args, caller)', 1, true) ~= nil
+      and source:find('if route_protocol then return answer(serve_protocol(route_protocol, request.args, caller)) end', 1, true) ~= nil,
+    'P5 a route body is served by serve_protocol, managed or not')
+  check(source:find('if nodeslib.PROTOCOL_ROUTES[capability] then', 1, true) ~= nil
+      and source:find('return serve_protocol(capability, args, caller)', 1, true) ~= nil,
+    'MIGRATION: an older caller\'s protocol capability reaches the same owner')
+  check(source:find('capability == "batch"', 1, true) == nil, 'P5 the peer batch capability is gone')
 end
 
 print(string.format('peer is local: %d checks, %d failed', checks, failed))

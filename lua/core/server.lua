@@ -1145,20 +1145,21 @@ local function node_agent(caller)
   return agentlib.new(nil, emit, "master", author, nodeslib.node_name())
 end
 
--- Capabilities a peer may invoke, in addition to the normal tools. `caller` is the peer that
--- asked: its master is the author of whatever this does.
-
--- `request` is the decoded signed body of a peer call, so the capability can see the two fields the
--- caller's own process stamped there (read_pages, record_change, M.remote_call) without any of them
--- reaching `args`, which is what the model wrote.
-local function node_capability(capability, args, caller, request)
-  args = args or {}
+-- THE NODE-PROTOCOL ROUTES (mission peer-is-local, P5). Updating this node, starting or watching a session here, the
+-- speech queue's worker call and the speech role are actions OF THE NODE, not tools: no catalogue lists them and no
+-- script can call them. They used to share the capability namespace with the tools (node_capability below), so a
+-- name in it was either a tool or a protocol action depending on which branch it met first. A caller on this release
+-- names them as a signed route (lua/core/nodes.lua M.remote_call: `route = <name>`, no capability - the form P2 gave
+-- the handle route), and they are served HERE, by the verified caller's authority. The list of names is the
+-- transport's (nodes.PROTOCOL_ROUTES), so the two sides cannot disagree about what is a route.
+local function serve_protocol(route, args, caller)
+  args = type(args) == "table" and args or {}
   local author = nodeslib.author_of(caller)
   if not author then return { error = "forbidden_role" } end
-  if capability == "set_role" then
+  if route == "set_role" then
     if not enrollment.managed() then return { error = "not_managed" } end
     return enrollment.set_role(args.role)
-  elseif capability == "stt" then
+  elseif route == "stt" then
     -- Queue phase 2 on `stt.requests` (docs/QUEUE.md "Phase 2"): the worker node's call on the
     -- producer's queue. The handler is Rust (`rust/wa-kernel-runtime/src/stt_node.rs`); it re-checks
     -- the envelope's target, caller, timestamp and rid before it touches the queue, and answers with
@@ -1170,15 +1171,15 @@ local function node_capability(capability, args, caller, request)
     local decoded, answer = pcall(json.decode, raw or "")
     if not decoded or type(answer) ~= "table" then return { error = "stt_answer_unreadable" } end
     return answer
-  elseif capability == "session_start" or capability == "session_watch" then
+  elseif route == "session_start" or route == "session_watch" then
     -- Start a session here for a master on another node, and follow it read-only
     -- (lua/core/session_watch.lua, docs/SESSION-WATCH.md). The module decides the authority as well as
     -- the work: both actions refuse a caller whose role is not master, so this branch adds no
     -- reach of its own to the gate above it. `start` returns the session id before the run begins;
     -- `watch` is a projection over the ledger and is the reason this pair has two names.
     return dofile("lua/core/session_watch.lua").serve(
-      capability == "session_start" and "start" or "watch", args, caller)
-  elseif capability == "update" then
+      route == "session_start" and "start" or "watch", args, caller)
+  elseif route == "update" then
     -- A master asks this node to update itself (lua/core/remote_update.lua, docs/REMOTE-UPDATE.md).
     -- Measured 2026-11-10: no install could cross a node boundary, because every remote door was a
     -- shell and a relayed shell carries `WASM_AGENT_PROVENANCE=child`, which the sentinel refuses. This
@@ -1187,6 +1188,25 @@ local function node_capability(capability, args, caller, request)
     -- name as a master. It still installs nothing itself - it writes the request this node's own
     -- `/update` writes, and this node's Sentinel performs it under its existing rules.
     return dofile("lua/core/remote_update.lua").serve(args, caller)
+  end
+  return { error = "protocol_route_unknown", route = tostring(route), effect = "none" }
+end
+
+-- Capabilities a peer may invoke, in addition to the normal tools. `caller` is the peer that
+-- asked: its master is the author of whatever this does.
+
+-- `request` is the decoded signed body of a peer call, so the capability can see the two fields the
+-- caller's own process stamped there (read_pages, record_change, M.remote_call) without any of them
+-- reaching `args`, which is what the model wrote.
+local function node_capability(capability, args, caller, request)
+  args = args or {}
+  local author = nodeslib.author_of(caller)
+  if not author then return { error = "forbidden_role" } end
+  if nodeslib.PROTOCOL_ROUTES[capability] then
+    -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older
+    -- than P5 names a node-protocol action as a capability. It is served by the protocol route, the one owner of these
+    -- actions (serve_protocol above); a caller on this release sends `route` and never reaches this line.
+    return serve_protocol(capability, args, caller)
   elseif capability == "services" then
     -- This node's service components, from a master that is not sitting at it (11/11). The verbs are
     -- the ones `wa services` runs locally (`lua/core/services_cli.lua` is only the printing), so a
@@ -1202,24 +1222,6 @@ local function node_capability(capability, args, caller, request)
       return toolslib.dispatch(memory, name, tool_args, users.normalize(caller.role),
         { user_id = author, node_id = nodeslib.node_name(), peer_call = true })
     end)
-  elseif capability == "batch" then
-    -- Up to eight reads in one signed round trip (29/10, tools.lua remote calls). Read-only here too,
-    -- whatever the caller checked: each entry is the same node_capability call a single one would be.
-    local calls = type(args.calls) == "table" and args.calls or {}
-    if #calls < 1 or #calls > 8 then return { error = "remote_calls_1_to_8" } end
-    for index, entry in ipairs(calls) do
-      local name = type(entry) == "table" and entry.capability
-      if type(name) ~= "string" or name == "batch" or name == "remote" then return { error = "remote_calls_entry_invalid", index = index } end
-      local fenced = toolslib.remote_read_refusal(name, entry.args)
-      if fenced then fenced.index = index; return fenced end
-    end
-    local results = {}
-    for index, entry in ipairs(calls) do
-      -- The signed body travels with each entry (its project, read_pages), as it would with the call alone.
-      local ran, value = pcall(node_capability, entry.capability, type(entry.args) == "table" and entry.args or {}, caller, request)
-      results[index] = ran and value or { error = tostring(value) }
-    end
-    return { batch = 1, results = results }
   elseif capability == "access" then
     -- Same-rank access handoff (see lua/core/access.lua). Definitions and approved tiers travel;
     -- credential values never do, and a guest is refused on both ends.
@@ -1299,7 +1301,15 @@ local function node_capability(capability, args, caller, request)
   elseif capability == "operation" then
     -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older
     -- than P2 asks about a handle it holds on this node as the capability `operation` ({action, id, ...}). It is
-    -- answered by the handle route, which admits the handle actions only - a `start` from it is refused there.
+    -- answered by the handle route, which admits the handle actions only - a `start` from it is refused there. Such a
+    -- caller waits with the operation tool's word `await` (its remote executor's bounded slice): it is the route's
+    -- `wait`, said once here so the handle owner keeps one verb per action (mission peer-is-local P4/P5).
+    if type(args) == "table" and args.action == "await" then
+      local copy = {}
+      for key, value in pairs(args) do copy[key] = value end
+      copy.action = "wait"
+      args = copy
+    end
     return wa_peer_handle(args, caller)
   end
   return wa_peer_dispatch(capability, args, caller, author, request)
@@ -1319,7 +1329,7 @@ function wa_peer_handle(args, caller)
   local handle = dofile("lua/core/handle.lua")
   if not handle.ACTIONS[action] then
     return { error = "handle_action_unknown", action = action, effect = "none",
-      note = "a handle answers status, wait, await, read, cancel, list and background; work starts with bash" }
+      note = handle.ACTIONS_NOTE }
   end
   if args.scope == "node" then
     return { error = "peer_node_scope_not_granted", effect = "none", caller = tostring(caller.node_id or ""),
@@ -1681,7 +1691,11 @@ function wa_node_call(payload, from, public_key, ts, signature, mesh)
   -- It is admitted as what it follows - a bash this caller started here - so a managed node's list and the mesh grade
   -- it as `bash`, and it is answered by wa_peer_handle, never by a tool.
   local route_handle = request.route == "handle" and request.capability == nil
-  local capability = route_handle and "bash" or (request.capability or "")
+  -- A node-protocol route (serve_protocol, mission peer-is-local P5): a body that names `route = <action>` and no
+  -- capability. It is admitted under its own name - the managed list and the mesh grade it as that action.
+  local route_protocol = request.capability == nil and type(request.route) == "string"
+    and nodeslib.PROTOCOL_ROUTES[request.route] and request.route or nil
+  local capability = route_handle and "bash" or route_protocol or (request.capability or "")
   if capability == "" then return json.encode({ error = "bad_request" }) end
   if capability == "remote" then return json.encode({ error = "remote_cannot_recurse" }) end
   -- The roster's basis for this call. Resolved before the caller's own signature is verified only
@@ -1717,12 +1731,14 @@ function wa_node_call(payload, from, public_key, ts, signature, mesh)
     enrollment.audit(caller, route_handle and "handle" or capability, "started")
     local ran, result
     if route_handle then ran, result = pcall(wa_peer_handle, request.handle, caller)
+    elseif route_protocol then ran, result = pcall(serve_protocol, route_protocol, request.args, caller)
     else ran, result = pcall(node_capability, capability, request.args, caller, request) end
     enrollment.audit(caller, route_handle and "handle" or capability, ran and not result.error and "completed" or "failed")
     if not ran then return answer({ error = tostring(result) }) end
     return answer(result)
   end
   if route_handle then return answer(wa_peer_handle(request.handle, caller)) end
+  if route_protocol then return answer(serve_protocol(route_protocol, request.args, caller)) end
   return answer(node_capability(capability, request.args, caller, request))
 end
 

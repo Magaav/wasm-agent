@@ -55,9 +55,11 @@ check(not listed_outside.shell and not listed_outside.spell_run and not listed_o
 -- P3 (mission peer-is-local): a call on a peer is the tool's own call with the node. An effect on a peer from a
 -- script is not fenced inside; it reaches the ordinary node lookup.
 local eff=run('return await tools.at("nowhere").write({path:"/x",content:"y"});')
-check(not json.encode(eff):find('remote_effect_outside_codemode',1,true) and json.encode(eff):find('unknown_node',1,true),'a peer write is not fenced inside; it reaches the ordinary unknown-node answer: '..json.encode(eff):sub(1,300))
+-- P5: there is no peer-only fence left to meet (the `calls` batch and remote_read_refusal are gone), so both calls
+-- reach the node lookup and nothing else: unknown_node is the answer for a read and for an effect alike.
+check(json.encode(eff):find('unknown_node',1,true),'a peer write is not fenced inside; it reaches the ordinary unknown-node answer: '..json.encode(eff):sub(1,300))
 local rb=run('return await tools.at("nowhere").bash({command:"git status --short"});')
-check(not json.encode(rb):find('remote_effect_outside_codemode',1,true),'a peer read-only bash passes the fence (then meets the network)')
+check(json.encode(rb):find('unknown_node',1,true),'a peer read-only bash reaches the same node lookup: '..json.encode(rb):sub(1,300))
 
 -- Multi-action tools: every action is admitted with its ordinary checks (31/10); the tool refuses what it
 -- refuses anywhere else, not a code-mode-only rule.

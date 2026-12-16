@@ -159,13 +159,13 @@ check(at('read',{path='/a'}).ran=='read','a nested peer read runs')
 check(at('bash',{command='git status --short',cwd='/r'}).ran=='bash','a nested read-only bash runs')
 check(at('edit',{path='/a',edits={{old_text='a',new_text='b'}}}).ran=='edit','a nested peer edit runs with its ordinary checks')
 check(at('bash',{command='git status > /tmp/x'}).ran=='bash','a nested effectful bash runs too')
-check(ptools.remote_read_refusal('bash',{command='git status > /tmp/x'})~=nil,'the batch form still refuses an effectful command')
 check(at('bash',{command='touch /x'},{user_id='master'}).ran=='bash','outside a script a peer call keeps its effects')
 
--- Peer side: `batch` reruns the fence under the peer's own rules.
-check(ptools.remote_read_refusal('search_messages',{})==nil and ptools.remote_read_refusal('client',{})~=nil,'the read set is explicit')
--- A retired batch name is not a read any more: it is its own one sentence, from the same door.
-check(ptools.remote_read_refusal('read_many',{}).error=='retired: batch in code mode - Promise.all(items.map(x => tools.read(x)))',
+-- ONE RULE SET (mission peer-is-local P5): there is no peer-only read set any more. The `calls` batch and its fence
+-- (REMOTE_READ, remote_read_refusal) went with the remote tool - batching to one node is the transport's business -
+-- so a peer call meets exactly the rules a local call meets, and a retired batch name is refused by the one door.
+check(ptools.remote_read_refusal==nil and ptools.REMOTE_READ==nil,'no peer-only read fence is left on the tools module')
+check(at('read_many',{}).error=='retired: batch in code mode - Promise.all(items.map(x => tools.read(x)))',
   'a retired batch name is refused by name on the peer route too')
 
 -- "Last agent session on that repo": bound worktree or recorded file changes under the path.
