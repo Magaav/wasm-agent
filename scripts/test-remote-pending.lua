@@ -190,7 +190,13 @@ check(type(resumed.stdout) == "string" and resumed.stdout:find("rp-resumed", 1, 
 -- the sentence alone.
 local stop_pids = data .. "/peer-stop-pid.txt"
 local real_cancel = host.run_cancelled
-host.run_cancelled = function() return json.encode({ cancelled = not in_peer }) end
+-- The stop lands once the command RUNS on the peer (it has written its pid) and only on the caller's side: a stop
+-- that is already set when the wait begins can beat the shell's first line under load (proof of 15bf3da07, red
+-- twice: no pid file), and the peer's own process must not read the caller's stop as its own (in_peer).
+host.run_cancelled = function()
+  local written = tostring(host.read_file(stop_pids) or ""):match("%d+") ~= nil
+  return json.encode({ cancelled = (not in_peer) and written })
+end
 local stop_command = "echo $$ > '" .. stop_pids .. "'; sleep 300"
 local stop_raw = json.encode({ node = "rp-scratch-peer", capability = "bash", command = stop_command })
 local stopped_call = pending.invoke(relay, { scope = scope }, "remote",
