@@ -529,8 +529,12 @@ end
 -- THE STOP (defined below, after the executors: it needs their own cancel/relay paths).
 local stop_work
 
+local function supervisor_id(record)
+  return handle_lib.qualify(record.node, record.op)
+end
+
 local function operation_poll(dispatch, opts, record, ms)
-  local op = record.op
+  local op = supervisor_id(record)
   local left = math.max(0, math.floor(tonumber(ms) or 0))
   local state, reason = snapshot(opts, op)
   if not state then return nil, reason end
@@ -594,7 +598,7 @@ local function operation_progress(dispatch, opts, record, state)
       entry.blocked_note = state.blocked_note
     end
   end
-  local line = tail(opts, record.op, state)
+  local line = tail(opts, supervisor_id(record), state)
   if line then entry.tail = line end
   return entry
 end
@@ -713,7 +717,7 @@ for _, name in ipairs({ "bash" }) do
   M.EXECUTORS[name].poll = operation_poll
   M.EXECUTORS[name].progress = operation_progress
   M.EXECUTORS[name].settle = function(dispatch, opts, record, state)
-    local result = operation_result(opts, record.op, state)
+    local result = operation_result(opts, supervisor_id(record), state)
     if record.node ~= nil and type(result) == "table" then result.node = record.node end
     return result
   end
@@ -723,7 +727,7 @@ for _, name in ipairs({ "bash" }) do
   -- node's priority and the wait still works - so a refusal is recorded, never thrown. An op on a peer is that node's
   -- process: nothing is sent for it (lua/core/handle.lua M.demote), and the refusal is recorded the same way.
   M.EXECUTORS[name].demote = function(opts, record)
-    local ok, answer = pcall(handle_lib.demote, type(opts) == "table" and opts.ctx or nil, record.op)
+    local ok, answer = pcall(handle_lib.demote, type(opts) == "table" and opts.ctx or nil, supervisor_id(record))
     if not ok then record.demote_error = tostring(answer) return nil, answer end
     if type(answer) ~= "table" then record.demote_error = "handle_demote_malformed" return nil, record.demote_error end
     if answer.error and not answer.operation_id then
@@ -980,9 +984,9 @@ local STOPPERS = {
   operation = {
     -- One stopper for a command on any node: the handle owner routes the cancel to the node the op lives on.
     request = function(opts, record)
-      return operation_call(opts, "cancel", { action = "cancel", id = record.op })
+      return operation_call(opts, "cancel", { action = "cancel", id = supervisor_id(record) })
     end,
-    read = function(opts, record) return snapshot(opts, record.op) end,
+    read = function(opts, record) return snapshot(opts, supervisor_id(record)) end,
   },
 }
 
@@ -1074,7 +1078,7 @@ end
 
 local function executor_of(record)
   -- A peer's bash is a bash record with its node; a record saved before P3 still says "remote" (same executor).
-  return M.EXECUTORS[record.tool] or (record.node ~= nil and M.EXECUTORS["bash"]) or nil
+  return M.EXECUTORS[record.tool] or ((record.tool == "operation" or record.node ~= nil) and M.EXECUTORS["bash"]) or nil
 end
 
 local function executor_poll(executor, dispatch, opts, record, ms)
@@ -1778,13 +1782,13 @@ function M.cancel(dispatch, opts, asked)
       out[#out + 1] = { op = id, tool = record.tool, cancelled = false, state = "cancelled", error = "already_cancelled",
         note = "this handle was stopped already; nothing new was stopped" }
     else
-      local state = snapshot(opts, id)
+      local state = snapshot(opts, supervisor_id(record))
       if type(state) == "table" and state.settled == true then
         out[#out + 1] = { op = id, tool = record.tool, cancelled = false, state = record.state,
           error = "finished",
           note = "the call had finished first; the outcome is retained and wait(op) re-reads it" }
       else
-        local stopped, reason = operation_call(opts, "cancel", { action = "cancel", id = id })
+        local stopped, reason = operation_call(opts, "cancel", { action = "cancel", id = supervisor_id(record) })
         if not stopped then
           out[#out + 1] = { op = id, tool = record.tool, cancelled = false,
             error = "not_cancellable", why = tostring(reason) }
@@ -1875,7 +1879,7 @@ function M.close_open_native(scope, env, note, tool)
       local named = nil
       if type(record.command) == "string" and record.command ~= "" then named = M.identity_command(record.command)
       elseif env ~= nil and type(record.op) == "string" then
-        local ok_read, observed = pcall(snapshot, env, record.op)
+        local ok_read, observed = pcall(snapshot, env, supervisor_id(record))
         if ok_read and type(observed) == "table" and type(observed.command) == "string"
             and observed.command ~= "" then named = M.identity_command(observed.command) end
       end

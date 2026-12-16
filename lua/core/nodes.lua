@@ -1907,6 +1907,13 @@ end
 -- serve_protocol (lua/core/server.lua), never by its tool dispatch. The one list, read by both sides.
 M.PROTOCOL_ROUTES = { update = true, session_start = true, session_watch = true, stt = true, set_role = true }
 
+local function send_route(node, route, args, body, headers)
+  local mesh = M.mesh_enabled() and M.mesh_attempt(node, route, args, body, headers) or nil
+  if mesh and mesh.refused then return mesh.refused end
+  local response = (mesh and mesh.response) or M.request(node, "/node/call", body, headers)
+  return delivered(node, route, headers, response)
+end
+
 local function protocol_call(selector, route, args)
   local node, refused = resolve_peer(selector)
   if not node then return refused end
@@ -1919,7 +1926,7 @@ local function protocol_call(selector, route, args)
   })
   local headers, problem = M.signed_headers("call", body)
   if not headers then return { error = problem } end
-  return delivered(node, route, headers, M.request(node, "/node/call", body, headers))
+  return send_route(node, route, args, body, headers)
 end
 
 function M.remote_call(selector, capability, args, options)
@@ -1995,7 +2002,7 @@ function M.handle_call(selector, args)
   })
   local headers, problem = M.signed_headers("call", body)
   if not headers then return { error = problem } end
-  local answer = delivered(node, "handle", headers, M.request(node, "/node/call", body, headers))
+  local answer = send_route(node, "handle", args, body, headers)
   -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
   -- P2 has no handle route - its door answers a body with no capability with an unsigned `bad_request`, read here as
   -- remote_refused/bad_request (M.verified_reply) - and still answers a handle through its `operation` capability. Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs

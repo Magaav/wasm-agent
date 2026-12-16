@@ -640,6 +640,20 @@ do
   nodes.signed_headers = function() return { ['X-WA-Ts'] = '1', ['X-WA-Sig'] = 'x' } end
   nodes.mesh_enabled = function() return false end
   local old_peer = true
+  local saved_attempt = nodes.mesh_attempt
+  local mesh_routes = {}
+  nodes.mesh_enabled = function() return true end
+  nodes.mesh_attempt = function(_, route, _, body)
+    mesh_routes[route] = json.decode(body).route
+    return { refused = { error = 'mesh_denied' } }
+  end
+  nodes.request = function() return {error='unexpected_http'} end
+  local h = nodes.handle_call('pil-route', {action='status', id='op-1-2-3'})
+  local p = nodes.remote_call('pil-route', 'update', {action='status'})
+  nodes.mesh_attempt = saved_attempt
+  nodes.mesh_enabled = function() return false end
+  check(mesh_routes.handle == 'handle' and h.error == 'mesh_denied', 'handle respects mesh refusal')
+  check(mesh_routes.update == 'update' and p.error == 'mesh_denied', 'protocol respects mesh refusal')
   nodes.request = function(_node, _path, body)
     bodies[#bodies + 1] = json.decode(body)
     if old_peer and #bodies == 1 then return { status = 200, body = '{"error":"bad_request"}' } end

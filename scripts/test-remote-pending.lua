@@ -140,6 +140,30 @@ check(after.settled == true, "and it is settled afterwards")
 -- the node, lua/core/handle.lua qualify_answer) - since P3 as bash with its node (tools.at(node).bash); every later question goes through the ONE handle owner to the
 -- peer's real handle route (wa_peer_handle), with the wire in process.
 local handle_owner = pending.handle_owner
+-- Records persisted before node-qualified handles keep their original lookup keys.
+do
+  local saved = handle_owner.call
+  local seen = {}
+  handle_owner.call = function(_, args)
+    seen[args.id] = args.action
+    return { operation_id = args.id, state = 'running', settled = false }
+  end
+  local key = host.sha256(scope .. '-legacy')
+  local index = { ops = {} }
+  for _, tool in ipairs({'operation', 'remote'}) do
+    local id = 'op-legacy-' .. tool
+    index.ops[id] = {op=id, tool=tool, kind='operation', state='running', scope=key,
+      started_at=host.now(), node=tool == 'remote' and 'rp-scratch-peer' or nil}
+  end
+  assert(pending.save(key, index))
+  local restored = pending.begin(function() error('unexpected dispatch') end, {scope=key})
+  check(seen['op-legacy-operation'] == 'status', 'legacy local operation resumes')
+  check(seen['rp-scratch-peer:op-legacy-remote'] == 'status' and not seen['op-legacy-remote'], 'legacy remote status uses peer')
+  check(restored.ops['op-legacy-remote'].op == 'op-legacy-remote', 'legacy lookup key preserved')
+  pending.cancel(nil, {scope=key}, 'op-legacy-remote')
+  check(seen['rp-scratch-peer:op-legacy-remote'] == 'cancel' and not seen['op-legacy-remote'], 'legacy cancellation uses peer')
+  handle_owner.call = saved
+end
 -- The two "nodes" share one process, and so one run-cancelled flag: `in_peer` says which half is running, so a stop
 -- of the CALLER's run (4b) is not also read as a stop by the peer half serving it.
 local in_peer = false
