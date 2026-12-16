@@ -275,6 +275,13 @@ export function requeueOf(db, req) {
   if (!last || last.state !== 'queued' || !String(last.cause || '').startsWith(REQUEUED)) return null;
   try { return {cause: last.cause, ...JSON.parse(last.evidence || '{}')}; } catch { return {cause: last.cause}; }
 }
+/// The newest re-queue of a request, whatever happened after it (requeueOf answers only while it is still queued): the
+/// land cap reads the cap the previous attempt hit from it (land-cap.mjs). Null when it was never re-queued.
+export function lastRequeueOf(db, req) {
+  const last = db.prepare(`SELECT cause, evidence FROM transitions WHERE req = ? AND state = 'queued' AND cause LIKE '${REQUEUED}%' ORDER BY id DESC LIMIT 1`).get(req);
+  if (!last) return null;
+  try { return {cause: last.cause, ...JSON.parse(last.evidence || '{}')}; } catch { return {cause: last.cause}; }
+}
 export function backingOff(db, req, now = Date.now() / 1000) {
   const again = requeueOf(db, req);
   return Boolean(again && Number(again.not_before) > now);

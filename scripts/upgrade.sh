@@ -1675,6 +1675,15 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
     record_install || { say "node upgraded, but final installed.txt could not be recorded"; exit 3; }
     phase upgrading verifying
     say "upgraded and recorded: $(health)"
+    # THE VAULT SHIPS WITH wa (15/12, lua/core/vault_install.lua): the NEW binary installs the vault it carries,
+    # here - after the swap, the node idle - and proves it or puts the old one back. One line; it never fails the
+    # update (the node is already proven above), and a node with no hand-installed vault is left alone.
+    vault_tmp="$(mktemp -d "${TMPDIR:-/tmp}/wa-vault-install.XXXXXX" 2>/dev/null)" && {
+      printf 'dofile("lua/core/vault_install.lua").main()\n' > "$vault_tmp/run.lua"
+      # env -u: the vault's installer and its files come from these signed bytes only, never a Lua tree on disk.
+      say "$(env -u WASM_AGENT_LUA_ROOT -u WA_LUA_TREE WA_SCRIPT="$vault_tmp/run.lua" timeout 180 "$INSTALLED" --db "$vault_tmp/vi.db" 2>&1 | grep '^vault: ' | tail -n 1 || true)"
+      rm -rf "$vault_tmp"
+    }
     # The node's own loop, named: GREEN, or every RED it can name (scripts/lib/health-wakes.sh).
     if [ "$HAVE_WAKE_RULE" = "1" ]; then
       say "self-wake loop: $(health | wa_health_wakes_verdict 2>&1 | tr '\n' ' ' | sed 's/ *$//')"

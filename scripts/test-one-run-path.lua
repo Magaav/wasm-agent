@@ -139,7 +139,7 @@ check(report.removed_mode == 'only', 'the report carries the mode the thread was
 local delivered = prompt_cache.notes(ctx, frozen, report, {})
 check(#delivered == 1, 'exactly one note is appended, not one per reason')
 local note = delivered[1]
-check(type(note) == 'string' and note:find('[session update]', 1, true) == 1, 'it is the session-update note')
+check(type(note) == 'string' and note:match('^%s*%[session update%]') ~= nil, 'it is the session-update note')
 check(note:find('"only"', 1, true) ~= nil, 'it names the mode the thread was started in')
 check(note:find('run(code=...) is the only way to act', 1, true) ~= nil, 'and names the one path it moves to')
 check(note:find('run tool', 1, true) ~= nil, 'telling the model to call the run tool')

@@ -62,6 +62,7 @@ The 18/11-03/12 entries above are history; this is the live queue.
 | 2b | change/console-stream-2 | **done on the branch, waiting for review and landing** (14/12), brief `~/Work/missions/console-stream-2/brief.md`, report `~/Work/missions/console-stream-2/REPORT.md` | A: pair rehearsal - `fleet-install.sh` refused a mismatched `wa`/`wa-term` (`term_protocol=` in `--build-info`), a mismatch is said once with what to do; B: `wa:terminal` removed (one `wa-term` per console); C: protocol 3, the two-way wire behind `term-wire.reply` (idle wire calls 20.8/s -> 1.6/s), reviewed by an independent worker; D declined with numbers; a followed node run draws its user line (switch `follow-user-line.off`). Phase 4 (turn events as a WIT stream) out of scope until it has a consumer |
 | 3 | vault-one-owner | queued, brief `~/Work/missions/vault-one-owner/brief.md` | Victor's vision: one vault, shared across the fabric, values referenced by pointer and masked before any model; later post-quantum. After 1 and 2 |
 | 4 | land-free | running | Victor 15/12 go: every top-level session lands its own proven branch, in parallel, with no operator and no lease; brief `docs/missions/land-free.md` |
+| 5 | land-free-fleet | running | Victor 15/12: landings scale past one laptop - the land cap from the ledger, ordinary branches ride full trains, a peer proves with a signed record; brief `docs/missions/land-free-fleet.md` |
 
 Landed 13/12: change/turns-keeps-newest (harness-polish phase 1); change/mission-presence-other-uid (a reused pid no
 longer blocks `mission.sh start`).

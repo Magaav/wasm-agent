@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {openJournal, nextRunnable, openRequests, transition, verdict, lastState, isOpen, backingOff, attemptsOf, nextWakeIn} from './lib/queue/journal.mjs';
-import {TRAIN_MAX, touchesTrainAlone, classOf, resolveCommit} from './lib/landing-queue.mjs';
+import {TRAIN_MAX, TRAIN_ALONE_WHY, touchesTrainAlone, classOf, resolveCommit} from './lib/landing-queue.mjs';
 import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
 import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane, rejectionClass, ENVIRONMENT_ATTEMPTS, ENVIRONMENT_BACKOFF_S} from './lib/lane-lease.mjs';
 import {spawnSync} from 'node:child_process';
@@ -183,7 +183,7 @@ export async function runTrain(db, opts = {}) {
   }
   const upstream = canonical ? resolveCommit(canonical, 'origin/main') : '';
   const aloneWhy = (row) => (!upstream ? 'no canonical origin/main to read its paths against'
-    : touchesTrainAlone(canonical, upstream, row.branch) ? 'it touches the landing path or the sentinel' : '');
+    : touchesTrainAlone(canonical, upstream, row.branch) ? TRAIN_ALONE_WHY : '');
   const klass = (row) => classOf({branch: row.branch});
   const riders = [];
   const headAlone = trainMax > 1 ? aloneWhy(head) : `TRAIN_MAX is ${trainMax}`;

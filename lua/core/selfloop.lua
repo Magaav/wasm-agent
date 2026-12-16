@@ -737,22 +737,15 @@ function M.schedule(args, ctx)
 end
 
 -- The pending wake facts for a session (the footer's and the window's one read).
--- A settled pending handle wakes its session (21/11; lua/core/handle_wake.lua). The row is a one-shot
--- wake exactly like the model's own, with two differences that make it safe to ask for twice: the caller
--- supplies the reason and the words, and the id is DERIVED from the handle - so a second sweep, in this
--- process or after a restart, cannot schedule the same wake again (INSERT OR IGNORE), and the handle
--- record is only marked woken after this answered.
---
--- It is NOT a second scheduling mechanism: the claim, the dispatch (a completion on the node, the idle
--- prompt in a terminal), the pause, the hooks and the durable turn are the ones every self-wake takes.
-function M.schedule_settled(op, owner, session_id, reason, prompt, opts)
+-- A ONE-SHOT WAKE WITH A DERIVED ID, safe to ask for twice: the caller names the id (an inbox batch,
+-- lua/core/session_inbox.lua; an operator request, lua/core/approve.lua), so a second ask - in this process or
+-- after a restart - is a no-op (INSERT OR IGNORE). It is NOT a second scheduling mechanism: the claim, the
+-- dispatch, the pause, the hooks and the durable turn are the ones every self-wake takes.
+function M.schedule_once(id, owner, session_id, reason, prompt, opts)
   M.setup()
-  session_id, owner = tostring(session_id or ""), tostring(owner or "")
-  -- A refusal, but not a model-facing one: nothing renders it through lua/core/refusal.lua, so it is a
-  -- reason rather than a refusal code (a code here would enter the shipped inventory and promise a
-  -- message and a fix that no reader ever sees).
-  if session_id == "" or owner == "" then return { ok = false, reason = "handle_wake_requires_a_session" } end
-  local id = "handle:" .. tostring(op)
+  id, session_id, owner = tostring(id or ""), tostring(session_id or ""), tostring(owner or "")
+  -- A refusal, but not a model-facing one: nothing renders it through lua/core/refusal.lua.
+  if id == "" or session_id == "" or owner == "" then return { ok = false, reason = "wake_once_requires_an_id_and_a_session" } end
   local now = clock(opts)
   local changed = exec([[INSERT OR IGNORE INTO self_wakes
     (id, owner, session_id, status, reason, prompt, due_at, on_topics, probe, probe_result, event_json,
@@ -760,6 +753,24 @@ function M.schedule_settled(op, owner, session_id, reason, prompt, opts)
     VALUES (?,?,?,'pending',?,?,?,'[]','','','',0,?,?,0,'','')]],
     { id, owner, session_id, tostring(reason or ""), tostring(prompt or ""), now, now, now })
   return { ok = true, id = id, created = (tonumber(changed.changes) or 0) == 1 }
+end
+
+-- Door (b) of the inbox: the ONE turn an idle session gets for its unread loud items. The words are only the
+-- reason; the items themselves are carried by the turn's own boundary (session_inbox.carry), so a result read
+-- between this row and its turn is not repeated, and a row whose items were all read spends no turn.
+M.INBOX_REASON = "results waiting"
+M.INBOX_PROMPT = "A call you left running finished while no script was waiting for it; its result follows."
+function M.schedule_inbox_turn(session_id, owner, id, opts)
+  return M.schedule_once(id, owner, session_id, M.INBOX_REASON, M.INBOX_PROMPT, opts)
+end
+
+-- Close a claimed inbox wake whose items are all read: a named exit, no turn. Answers true when it closed it.
+function M.close_spent(row, now)
+  local ok, spent = pcall(function() return dep("session_inbox").wake_is_spent(row) end)
+  if not (ok and spent) then return false end
+  exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, last_error='inbox already read', updated_at=?
+    WHERE id=? AND status IN ('pending','dispatching')]], { tonumber(now) or clock({}), tostring(row.id) })
+  return true
 end
 
 function M.summary(session_id, opts)
@@ -773,6 +784,7 @@ function M.summary(session_id, opts)
     -- the component's own shape: only a report gains the two fields.
     if type(seam_answer) == "table" and seam_answer.error == nil then
       seam_answer.fired = M.fired_count(session_id)
+      seam_answer.inbox = dep("session_inbox").waiting(session_id)
       local held = M.paused(session_id)
       seam_answer.paused = held ~= nil
       seam_answer.paused_since = held and tonumber(held.paused_at) or nil
@@ -798,6 +810,8 @@ function M.summary(session_id, opts)
   }
   out.total = out.pending + out.dispatching
   out.fired = M.fired_count(session_id)
+  -- Unread results beside the pending wakes (R1 ruling 6): one read model, so the footer and /wakes agree.
+  out.inbox = dep("session_inbox").waiting(session_id)
   if out.next_at then out.next_in_seconds = math.max(0, math.floor(out.next_at - now + 0.999)) end
   local held = M.paused(session_id)
   out.paused = held ~= nil
@@ -833,6 +847,8 @@ function M.count_text(summary, opts)
     parts[#parts + 1] = opts.empty
   end
   if fired > 0 then parts[#parts + 1] = tostring(fired) .. " delivered" end
+  local inbox = tonumber(summary.inbox) or 0
+  if inbox > 0 then parts[#parts + 1] = tostring(inbox) .. (inbox == 1 and " result waiting" or " results waiting") end
   return table.concat(parts, " \194\183 ")
 end
 
@@ -842,7 +858,7 @@ end
 -- paused, and the count is what it is holding. Every branch is `count_text`.
 function M.footer_text(session_id, opts)
   local ok, summary = pcall(M.summary, session_id, opts)
-  if not ok or not summary or (summary.total or 0) == 0 then return "" end
+  if not ok or not summary or ((summary.total or 0) == 0 and (summary.inbox or 0) == 0) then return "" end
   -- A park is not an interruption: it is the operator stopping the session, and the footer names it so
   -- a reader does not go looking for the interrupt that paused it.
   if summary.parked then return "\226\143\176 " .. M.count_text(summary, { state = "held (session parked)" }) end
@@ -1839,53 +1855,6 @@ function M.resource_refused(text)
   return false
 end
 
--- THE STATUS OF A WAKE ROW, NAMED ONCE (review 24/11). Two modules act on this vocabulary: selfloop writes it
--- (claim_due -> dispatching, finish -> delivered/failed, a withdrawal -> cancelled) and
--- lua/core/codemode_pending.lua reads it to decide whether the wake or a script has already told the model. It
--- was spelled as string literals in both places once, and they drifted on the first try: the reader tested a
--- status ("claimed") that does not exist, so a wake that was IN FLIGHT - 'dispatching', its own turn holding it
--- and running right now - was not recognised as the notice, and that turn's first script said the same news a
--- second time. One name, one reader, no drift.
-M.STATUS_PENDING = "pending"
-M.STATUS_DISPATCHING = "dispatching"   -- claimed by a turn that is running right now
-M.STATUS_DELIVERED = "delivered"
-
--- Is a wake in this status ALREADY the notice to the model? 'dispatching' means a turn holds it and is telling
--- the model at this moment; 'delivered' means it has told it. In both, a script must say nothing.
-function M.wake_is_notice(status)
-  status = tostring(status or "")
-  return status == M.STATUS_DISPATCHING or status == M.STATUS_DELIVERED
-end
-
--- Is a wake in this status still OWED - i.e. withdrawable by a script that has just told the model itself?
-function M.wake_is_owed(status)
-  return tostring(status or "") == M.STATUS_PENDING
-end
-
--- THE WAKE THAT CARRIED THIS HANDLE'S NEWS IS NOT OWED ANY MORE (G blocker, Fable 24/11).
---
--- A script that has just been told (lua/core/codemode_pending.lua, M.announce) means the model already knows
--- the call settled, so the durable wake for that handle must deliver NOTHING NEW - otherwise the same news
--- arrives twice, once in the turn and once in a turn of its own. Only a PENDING row is withdrawn: a row that
--- was already claimed or delivered keeps its record, because that turn really happened.
-function M.withdraw_handle_wake(op)
-  M.setup()
-  local id = "handle:" .. tostring(op or "")
-  if id == "handle:" then return false end
-  local write = exec("UPDATE self_wakes SET status='cancelled', last_error='announced in turn', updated_at=? "
-    .. "WHERE id=? AND status='pending'", { clock({}), id })
-  return (tonumber(write and write.changes) or 0) == 1
-end
-
--- What became of the wake that carried this handle's news: "pending", "claimed", "delivered", "cancelled",
--- "failed", or nil when no wake was ever scheduled for it. Read-only, one row by its own id.
-function M.handle_wake_state(op)
-  M.setup()
-  local rows = query("SELECT status FROM self_wakes WHERE id=?", { "handle:" .. tostring(op or "") })
-  local status = rows[1] and rows[1].status
-  return type(status) == "string" and status or nil
-end
-
 function M.defer_refused(row, refusal, opts)
   opts = opts or {}
   local now = tonumber(opts.now) or os.time()
@@ -1994,9 +1963,9 @@ function M.run_wake(args)
   if tostring(row.reason or "") == tostring(dep("deploy_pause").RESUME_REASON) then
     M.withdraw_siblings(row, now)
   end
--- A wake whose only input is a settled handle IS the wake-only round (21/11): counted here, where
-  -- the step is about to run, so the number is turns and not sweeps (lua/core/counters.lua).
-  if tostring(row.id or ""):match("^handle:") then
+-- A wake whose only input is unread news IS the wake-only round (21/11): counted here, where the step is
+  -- about to run, so the number is turns and not sweeps (lua/core/counters.lua).
+  if tostring(row.id or ""):match("^inbox:") then
     pcall(function() dofile("lua/core/counters.lua").bump("wake_only_round") end)
   end
   local content, trace = M.turn_content(row, { now = now })
@@ -2005,7 +1974,7 @@ function M.run_wake(args)
   -- it was (one list, never two); a timer, an event or a probe wake says it here, from the session's own
   -- handles, so a model whose context was compacted learns what it left running from the turn itself
   -- instead of having to remember it. A read, and a failure to read is never in the way of the wake.
-  if not tostring(row.id or ""):match("^handle:") then
+  if not tostring(row.id or ""):match("^inbox:") then
     local ok_pending, block = pcall(function() return dep("handle_wake").pending_text(row.session_id) end)
     if ok_pending and type(block) == "string" and block ~= "" then content = content .. "\n" .. block end
   end
@@ -2043,6 +2012,9 @@ function M.run_wake(args)
   if waiting_now then
     return M.defer_refused(row, waiting_now, { now = now })
   end
+  -- AN INBOX WAKE ABOUT NOTHING IS CLOSED, NOT RUN (R1): its results were carried by a turn that started for
+  -- another reason, or read by a script, between the row and now.
+  if M.close_spent(row, now) then return { skipped = true, wake_id = row.id, reason = "inbox already read" } end
   local agentlib = dep("agent")
   -- `self_wake`: a wake's own turn does not open the session again (R3) - only a process a person or a mission
   -- started does - so a session whose only life is its own wakes still reaches the bound.

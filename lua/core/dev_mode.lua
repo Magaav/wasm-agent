@@ -230,7 +230,7 @@ end
 -- on this node - proving its own branch.
 function M.block(state)
   return table.concat({
-    M.NOTE_PREFIX .. " Automated node state, not a message from the reader and not a new task.",
+    "\n\n" .. M.NOTE_PREFIX .. " Automated node state, not a message from the reader and not a new task.",
     "Dev mode is ON for this session (" .. M.describe(state) .. "): this node is evolving its own harness, "
       .. "and the checkout you are in is the repo that builds `wa`.",
     "Land work through `wa factory land <branch>`; `wa factory --help` is the whole surface.",
@@ -240,7 +240,7 @@ end
 
 function M.off_note(state)
   return table.concat({
-    M.NOTE_PREFIX .. " Automated node state: dev mode is OFF for this session (" .. M.describe(state)
+    "\n\n" .. M.NOTE_PREFIX .. " Automated node state: dev mode is OFF for this session (" .. M.describe(state)
       .. "), and this node's default was written back to off.",
     "Work here is ordinary work again: prove it the usual way, and `wa factory --help` still names the door.",
   }, "\n")
