@@ -1825,6 +1825,15 @@ function M.remote_call(selector, capability, args, options)
   -- them, and the peer runs them through the same dispatch a local call meets. What only this process can
   -- state about the call rides beside them in the signed body (options below).
   local inner = args or {}
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
+  -- P1 adopts a long bash only when args carry `budget_ms`, and times out at the relay without it. A peer on this
+  -- release takes it out before dispatch (lua/core/server.lua wa_peer_dispatch), so sending it costs nothing there.
+  if capability == "bash" and type(inner) == "table" and inner.budget_ms == nil then
+    local copy = {}
+    for key, value in pairs(inner) do copy[key] = value end
+    copy.budget_ms = M.RELAY_PEER_BUDGET_MS
+    inner = copy
+  end
   local fields = {
     from_node_id = (M.identity() or {}).node_id,
     to_node_id = node.node_id,

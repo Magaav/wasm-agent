@@ -1315,6 +1315,20 @@ end
 function wa_peer_dispatch(capability, args, caller, author, request)
   args = args or {}
   caller = caller or {}
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older than
+  -- P1 still puts its own words into args - `budget_ms` (the relay hold it asked an adopter to keep), `cwd_project` (its
+  -- session directory) and `cwd_source`. None is an argument of the tool, and this node's dispatch refuses an undeclared
+  -- name, so they are taken out here, once, and `cwd_project` is read as the project the signed body names today.
+  -- Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs the release that removes this.
+  local legacy_project
+  if type(args) == "table" and (args.budget_ms ~= nil or args.cwd_project ~= nil or args.cwd_source ~= nil) then
+    local copy = {}
+    for key, value in pairs(args) do
+      if key ~= "budget_ms" and key ~= "cwd_project" and key ~= "cwd_source" then copy[key] = value end
+    end
+    if type(args.cwd_project) == "string" and args.cwd_project ~= "" then legacy_project = args.cwd_project end
+    args = copy
+  end
   local peer_session = "peer:" .. tostring(caller.node_id or "unknown")
   -- Node scope over the mesh is not ours to give: it is this node's policy's (a grant that names the peer),
   -- and no such grant surface exists yet - so a peer asking for one is refused by name rather than served,
@@ -1341,8 +1355,8 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     -- resolver a local call meets, so a peer call and a local call cannot choose a directory two ways.
     read_pages = type(request) == "table" and request.read_pages or nil,
     record_change = type(request) == "table" and request.record_change == true or nil,
-    project = type(request) == "table" and type(request.project) == "string" and request.project ~= ""
-      and request.project or nil,
+    project = (type(request) == "table" and type(request.project) == "string" and request.project ~= ""
+      and request.project) or legacy_project or nil,
   }
   -- ONE DISPATCH (mission peer-is-local, P1). Every capability runs through toolslib.dispatch exactly as
   -- a local call does. A bash is the one call whose work can outlive the transport's hold, so it takes the

@@ -216,9 +216,14 @@ do
   check(type(explicit) == 'table' and explicit.effective_cwd == mapped_to and explicit.cwd_source == 'explicit',
     'an explicit cwd wins as given: ' .. canonical(explicit):sub(1, 400))
 
-  local in_args = wa_peer_dispatch('bash', { command = 'pwd', cwd_project = here }, caller, 'master')
-  check(type(in_args) == 'table' and in_args.cwd_source ~= 'project_path',
-    'a project in ARGS is not a transport field: only the signed body carries it')
+  -- MIGRATION until P6 (mission peer-is-local, decision 2): a caller older than P1 sends its project as args.cwd_project
+  -- and its hold as args.budget_ms. This node takes both out of args (no undeclared-argument refusal for an old caller)
+  -- and reads cwd_project as the project the signed body names today. P6 deletes the shim and this check with it.
+  local in_args = wa_peer_dispatch('bash', { command = 'pwd', cwd_project = here, budget_ms = 35000, cwd_source = 'caller_session' },
+    caller, 'master')
+  check(type(in_args) == 'table' and in_args.error == nil and in_args.effective_cwd == here,
+    'MIGRATION: an older caller\'s cwd_project/budget_ms/cwd_source are taken out of args and its project is honoured: '
+      .. canonical(in_args):sub(1, 300))
 end
 
 -- 4. THE TRANSPORT ADDS NOTHING TO ARGS.
@@ -235,8 +240,21 @@ do
   local answered = nodes.remote_call('pil-target', 'bash', args, { project = here })
   nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled = real_request, real_find, real_headers, real_mesh
   check(sent ~= nil, 'the stub transport was reached: ' .. canonical(answered):sub(1, 200))
-  check(type(sent) == 'table' and canonical(sent.args) == canonical(args),
-    'the signed body carries the args exactly as written: ' .. canonical(sent and sent.args):sub(1, 200))
+  -- MIGRATION until P6: a bash still carries budget_ms so a peer older than P1 adopts a long command; it is the ONE
+  -- word the transport adds, and a peer on this release takes it out before dispatch. Nothing else is added.
+  local expected = { command = 'printf ok', budget_ms = nodes.RELAY_PEER_BUDGET_MS }
+  check(type(sent) == 'table' and canonical(sent.args) == canonical(expected),
+    'the signed body carries the args as written, plus (MIGRATION until P6) budget_ms for an older peer: '
+      .. canonical(sent and sent.args):sub(1, 200))
+  local read_sent
+  nodes.request = function(_node, _path, body) read_sent = json.decode(body); return { error = 'remote_unreachable' } end
+  nodes.find = function() return { node_id = 'pil-target', name = 'pil-target', online = true } end
+  nodes.signed_headers = function() return { ['x-test'] = '1' } end
+  nodes.mesh_enabled = function() return false end
+  nodes.remote_call('pil-target', 'read', { path = 'x' }, {})
+  nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled = real_request, real_find, real_headers, real_mesh
+  check(type(read_sent) == 'table' and canonical(read_sent.args) == canonical({ path = 'x' }),
+    'any other tool travels exactly as written: ' .. canonical(read_sent and read_sent.args):sub(1, 200))
   check(type(sent) == 'table' and sent.project == here, 'and the project beside them, not inside')
 end
 
