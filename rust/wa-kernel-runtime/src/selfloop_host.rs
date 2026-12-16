@@ -405,6 +405,7 @@ fn wake_json(wake: &wa::selfloop::types::Wake) -> Value {
         "reason": wake.reason,
         "prompt": wake.prompt,
         "prompt_bytes": wake.prompt_bytes,
+        "key": wake.key,
         "due_at": wake.due_at,
         "every_seconds": wake.every_seconds,
         "on": wake.on,
@@ -427,6 +428,17 @@ fn wake_json(wake: &wa::selfloop::types::Wake) -> Value {
     }
     if out["every_seconds"].is_null() {
         out.as_object_mut().map(|object| object.remove("every_seconds"));
+    }
+    // The native `view` says these only when they are true: a short prompt and a row that is not the
+    // caller's own carry no flag.
+    if wake.prompt_cut {
+        out["prompt_cut"] = json!(true);
+    }
+    if wake.current {
+        out["current"] = json!(true);
+    }
+    if let Some(note) = &wake.note {
+        out["note"] = json!(note);
     }
     out
 }
@@ -461,6 +473,7 @@ fn refusal_json(error: &SeamError) -> Value {
         SeamError::ReasonTooLong => none("wake_reason_too_long"),
         SeamError::PromptTooLong => none("wake_prompt_too_long"),
         SeamError::ProbeTooLong => none("wake_probe_too_long"),
+        SeamError::KeyTooLong => none("wake_key_too_long"),
         SeamError::TimeAndEventExclusive => none("wake_time_and_event_are_exclusive"),
         SeamError::NeedsWakeTarget => none("wake_needs_in_seconds_at_or_on"),
         SeamError::InSecondsAndAtExclusive => none("wake_in_seconds_and_at_are_exclusive"),
@@ -538,17 +551,25 @@ fn invoke(store: &mut Store<State>, bindings: &SelfloopComponent, op: &str, requ
                 every_seconds: number(request, "every_seconds"),
                 on: topics(request, "on"),
                 probe: text_field(request, "probe"),
+                key: optional(request, "key"),
                 now,
             };
             match seam.call_schedule(store, &schedule).map_err(|trap| trap_error("schedule", &trap))? {
-                Ok(wake) => Ok(json!({"ok": true, "op": op, "result": {"ok": true, "wake": wake_json(&wake)}})),
+                Ok(report) => {
+                    let mut out = json!({"ok": true, "wake": wake_json(&report.wake)});
+                    if let Some(replaced) = &report.replaced {
+                        out["replaced"] = json!(replaced);
+                        out["same_id"] = json!(*replaced == report.wake.id);
+                    }
+                    Ok(json!({"ok": true, "op": op, "result": out}))
+                }
                 Err(error) => refused_or_failed(op, error),
             }
         }
         "list" => {
             let who = caller(request);
             match seam
-                .call_list(store, &who, flag(request, "all"), now)
+                .call_list(store, &who, flag(request, "all"), optional(request, "current").filter(|id| !id.is_empty()).as_deref(), now)
                 .map_err(|trap| trap_error("list", &trap))?
             {
                 Ok(page) => {
@@ -720,10 +741,13 @@ fn invoke(store: &mut Store<State>, bindings: &SelfloopComponent, op: &str, requ
             .call_finish(store, &text_field(request, "id"), flag(request, "ok"), &text_field(request, "detail"), now)
             .map_err(|trap| trap_error("finish", &trap))?
         {
-            Ok(report) => Ok(json!({"ok": true, "op": op, "result": {
-                "status": report.status,
-                "due_at": report.due_at,
-            }})),
+            Ok(report) => {
+                let mut out = json!({"status": report.status, "due_at": report.due_at});
+                if let Some(id) = &report.superseded_by {
+                    out["superseded_by"] = json!(id);
+                }
+                Ok(json!({"ok": true, "op": op, "result": out}))
+            }
             Err(error) => refused_or_failed(op, error),
         },
         "turn" => match seam

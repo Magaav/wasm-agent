@@ -82,7 +82,7 @@ end
 -- component's RandomState+clock mix), so a comparison that kept them would only prove that two calls
 -- happen to agree on a random value. Everything else - statuses, refusals, counts, times, the stored
 -- text - is compared as it is.
-local ID_KEYS = { id = true, cancelled = true, version = true, archived = true }
+local ID_KEYS = { id = true, cancelled = true, version = true, archived = true, replaced = true, superseded_by = true }
 local function normalize(value)
   if type(value) ~= 'table' then return value end
   local out = {}
@@ -387,6 +387,71 @@ if seam then
       .. json.encode(reconciled) .. ' after ' .. json.encode(handed))
   end
   settle_both()
+end
+
+------------------------------------------------------------------ wake-core: the key, the current row, the cut view
+-- (mission wake-core 16/12, W1 and W4): every new shape the seam answers, through both paths, in two fresh sessions.
+do
+  local kn = memory.start_session('local', 'chat', { id = 'parity-key-native', user_id = 'master', node_id = 'test-node', title = 'kn' })
+  local ks = memory.start_session('local', 'chat', { id = 'parity-key-seam', user_id = 'master', node_id = 'test-node', title = 'ks' })
+  local cn = { user_id = 'master', role = 'master', session_id = kn }
+  local cs = { user_id = 'master', role = 'master', session_id = ks }
+  local function own(c, id)
+    return { user_id = 'master', role = 'master', session_id = c.session_id, self_wake = { { kind = 'self_wake', id = id } } }
+  end
+  local function row(id) return decode(host.sql_query('SELECT * FROM self_wakes WHERE id=?', json.encode({ id })))[1] end
+  local function exec_sql(sql, params) host.sql_exec(sql, json.encode(params)) end
+
+  local a1 = native.schedule({ in_seconds = 60, reason = 'poll', now = T0 }, cn)
+  local b1 = seam and seam.schedule({ in_seconds = 60, reason = 'poll', now = T0 }, cs)
+  same('the first wake of a key', a1, b1)
+  local a2 = native.schedule({ in_seconds = 90, reason = 'poll', prompt = 'again', now = T0 + 1 }, cn)
+  local b2 = seam and seam.schedule({ in_seconds = 90, reason = 'poll', prompt = 'again', now = T0 + 1 }, cs)
+  check(a2.replaced == a1.wake.id and a2.same_id == true, 'native: the same key replaces the pending row: ' .. json.encode(a2))
+  check(not seam or (b2.replaced == b1.wake.id and b2.same_id == true), 'component: the same key replaces it: ' .. json.encode(b2))
+  same('a second wake with the same key replaces the pending one', a2, b2)
+  local a3 = native.schedule({ in_seconds = 30, every_seconds = 60, reason = 'other words', key = 'poll', now = T0 + 1 }, cn)
+  local b3 = seam and seam.schedule({ in_seconds = 30, every_seconds = 60, reason = 'other words', key = 'poll', now = T0 + 1 }, cs)
+  same('an explicit key replaces across reasons', a3, b3)
+  same('a key over 200 bytes is refused',
+    native.schedule({ in_seconds = 30, reason = 'x', key = string.rep('k', 201), now = T0 }, cn),
+    seam and seam.schedule({ in_seconds = 30, reason = 'x', key = string.rep('k', 201), now = T0 }, cs))
+
+  local whole = string.rep('p', 999) .. 'END'
+  local al = native.schedule({ in_seconds = 120, reason = 'long', prompt = whole, now = T0 }, cn)
+  local bl = seam and seam.schedule({ in_seconds = 120, reason = 'long', prompt = whole, now = T0 }, cs)
+  check(al.wake.prompt_cut == true and al.wake.prompt_bytes == 1002 and #al.wake.prompt == 400,
+    'a long prompt is cut in the view and says so: ' .. json.encode(al.wake))
+  same('a long prompt is cut in the view only', al, bl)
+  local native_text = native.turn_content(row(al.wake.id), { now = T0 })
+  check(native_text:find(whole, 1, true) ~= nil, 'native: the wake turn carries the whole prompt')
+  if seam then
+    local seam_text = seam.turn_content(row(bl.wake.id), { now = T0 })
+    check(seam_text:find(whole, 1, true) ~= nil, 'component: the wake turn carries the whole prompt')
+    same('the wake turn of a long prompt', native_text, seam_text)
+  end
+
+  exec_sql("UPDATE self_wakes SET status='dispatching', attempts=1 WHERE id=?", { a1.wake.id })
+  if seam then exec_sql("UPDATE self_wakes SET status='dispatching', attempts=1 WHERE id=?", { b1.wake.id }) end
+  local la = native.list({ now = T0 + 2 }, own(cn, a1.wake.id))
+  local lb = seam and seam.list({ now = T0 + 2 }, own(cs, b1.wake.id))
+  local marked
+  for _, wake in ipairs(la.wakes) do if wake.current then marked = wake end end
+  check(marked ~= nil and marked.id == a1.wake.id and marked.note == 'ends with this turn',
+    'native: the wake whose own turn lists is current: ' .. json.encode(la))
+  check(la.pending == 1, 'native: pending does not count the current wake: ' .. json.encode(la))
+  same('wake_list from a wake own turn', la, lb)
+
+  local ad = native.schedule({ in_seconds = 30, reason = 'poll', now = T0 + 3 }, cn)
+  local bd = seam and seam.schedule({ in_seconds = 30, reason = 'poll', now = T0 + 3 }, cs)
+  check(ad.replaced == nil and ad.wake.id ~= a1.wake.id, 'native: a dispatching row is not replaced: ' .. json.encode(ad))
+  same('a same-key wake beside a dispatching row', ad, bd)
+  local fa = native.finish(row(a1.wake.id), true, nil, { now = T0 + 4 })
+  local fb = seam and seam.finish(row(b1.wake.id), true, nil, { now = T0 + 4 })
+  check(fa.status == 'delivered' and fa.superseded_by == ad.wake.id, 'native: the running row does not re-arm: ' .. json.encode(fa))
+  check(not seam or (fb.status == 'delivered' and fb.superseded_by == bd.wake.id), 'component: the running row does not re-arm: ' .. json.encode(fb))
+  same('the running row settles beside its successor', fa, fb)
+  same('list after the supersede', native.list({ all = true, now = T0 + 5 }, cn), seam and seam.list({ all = true, now = T0 + 5 }, cs))
 end
 
 ------------------------------------------------------------------ a restart, on the component path

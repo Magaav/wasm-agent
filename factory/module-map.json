@@ -93,6 +93,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -228,6 +229,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-whatsapp-cancel.lua",
@@ -312,6 +314,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -563,7 +566,6 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -737,6 +739,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -758,7 +761,8 @@
         "scripts/test-whatsapp-send.lua",
         "scripts/test-worker-integrate-refusals.lua",
         "scripts/test-write-body-bytes.lua",
-        "scripts/test-write-node-receipt.lua"
+        "scripts/test-write-node-receipt.lua",
+        "scripts/test-peer-is-local.lua"
       ]
     },
     {
@@ -914,6 +918,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -1004,6 +1009,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -1309,7 +1315,6 @@
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
         "scripts/test-peer-deploy-wait.lua",
-        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-policy-merge-shape.lua",
@@ -1504,6 +1509,7 @@
         "scripts/test-wa-script-child.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-closure-reporting.lua",
@@ -1537,7 +1543,8 @@
         "tui-chrome-pty",
         "undo-pty",
         "undo-remote-pty",
-        "wheel-lines-pty"
+        "wheel-lines-pty",
+        "scripts/test-peer-is-local.lua"
       ]
     },
     {
@@ -1631,6 +1638,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -1875,6 +1883,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-closure-reporting.lua"
@@ -2145,7 +2154,6 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -2319,6 +2327,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -2340,7 +2349,8 @@
         "scripts/test-whatsapp-send.lua",
         "scripts/test-worker-integrate-refusals.lua",
         "scripts/test-write-body-bytes.lua",
-        "scripts/test-write-node-receipt.lua"
+        "scripts/test-write-node-receipt.lua",
+        "scripts/test-peer-is-local.lua"
       ]
     },
     {
@@ -2438,6 +2448,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -2616,6 +2627,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -2816,6 +2828,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -2912,6 +2925,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -3020,10 +3034,12 @@
         "scripts/test-update-rollback.lua",
         "scripts/test-update-tracked-branch.lua",
         "scripts/test-upgrade-recorded-pid.lua",
+        "scripts/test-vault-install.lua",
         "scripts/test-view-counts-what-it-drew.lua",
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "sessions-midrun-pty",
@@ -3035,8 +3051,7 @@
         "undo-pty",
         "undo-remote-pty",
         "vault-proxy",
-        "wheel-lines-pty",
-        "scripts/test-vault-install.lua"
+        "wheel-lines-pty"
       ]
     },
     {
@@ -3114,6 +3129,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -3575,6 +3591,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "sessions-midrun-pty",
@@ -3747,6 +3764,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "sessions-midrun-pty",
@@ -64075,7 +64093,6 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -64249,6 +64266,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -64270,7 +64288,8 @@
         "scripts/test-whatsapp-send.lua",
         "scripts/test-worker-integrate-refusals.lua",
         "scripts/test-write-body-bytes.lua",
-        "scripts/test-write-node-receipt.lua"
+        "scripts/test-write-node-receipt.lua",
+        "scripts/test-peer-is-local.lua"
       ],
       "id": "wit-agent-control",
       "paths": [
@@ -64510,7 +64529,6 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -64684,6 +64702,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -64705,7 +64724,8 @@
         "scripts/test-whatsapp-send.lua",
         "scripts/test-worker-integrate-refusals.lua",
         "scripts/test-write-body-bytes.lua",
-        "scripts/test-write-node-receipt.lua"
+        "scripts/test-write-node-receipt.lua",
+        "scripts/test-peer-is-local.lua"
       ],
       "id": "wit-landing-queue",
       "paths": [
@@ -64754,6 +64774,17 @@
       ],
       "checks": [
         "scripts/test-session-park-stop.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-wake-core",
+      "kind": "test",
+      "paths": [
+        "scripts/test-wake-core.lua"
+      ],
+      "checks": [
+        "scripts/test-wake-core.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     }

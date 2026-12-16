@@ -42,6 +42,25 @@ wake { in_seconds: 30, every_seconds: 300, reason: "poll the gate",
 * **Repeating**: `every_seconds` re-arms the same wake after each delivered turn. `WA_SELF_WAKE_MIN_SECONDS`
   (default 5) is the floor for a cadence: a faster repeat is a busy loop with a model attached.
 * **Reason** is required and labels the transcript turn. **Prompt** defaults to `scheduled wake: <reason>`.
+* **Replace by key** (mission wake-core, 16/12): `key` (a string, at most 200 bytes after trimming; absent or empty
+  means the trimmed `reason`) names the promise. A `wake` whose key matches a **pending** row of the same session
+  UPDATES that row - prompt, probe, time or subscription, cadence - instead of adding one, and keeps its id; the
+  answer says so: `{ok, wake, replaced: <id>, same_id: true}`. A row that is **dispatching** (its turn is running)
+  is never touched: the new row is inserted beside it, and when the running row's turn ends it does **not** re-arm
+  its `every_seconds` - `M.finish` answers `superseded_by: <new id>` and settles it `delivered`/`failed`. Measured
+  before: stale and stacked wakes of one promise fired one after another (29 turn notes, T-f69146/T-a711c5/T-0581cd).
+  The deploy resume keeps its own collapse (r6/r6b: the oldest `created_at`, the resume chain) and answers
+  `replaced` the same way. `wake_key_too_long` refuses a longer key; `key` crosses the WIT seam
+  (`schedule-request.key`, `schedule-report.replaced`, `wake.key`, `finish-report.superseded-by`).
+* **Closing the loop**: `wake { done: true, reason: "the goal is met" }` takes no time, event, probe, prompt or key
+  (`wake_done_takes_no_schedule` otherwise); only `done: true` closes, and a `done` that is not a boolean is refused
+  (`wake_done_must_be_a_boolean`). It cancels every **pending wake the model scheduled** and answers
+  `{ok, closed: true, reason, cancelled: [ids], still_dispatching: [ids], still_owed: [ids]}`. The node's own
+  promises to the session - a derived id (`handle:`, `inbox:`, an operator request) or a deploy resume - are never
+  cancelled by it: they are listed in `still_owed` (a derived id cancelled once could never be re-armed by
+  `schedule_once`, so an operator's decision would never wake the session). A running row is reported, never
+  claimed cancelled; the calling turn's own row is asked to stop when the turn ends (the same request
+  `wake_cancel` records), and no repeating row re-arms while the loop is closed. See "The node's re-arm" below.
 * No cap on how many wakes a session may hold. Concurrency is bounded by the run scheduler's existing
   background lane and per-session queue, and the model chooses the cadence above the floor.
 
@@ -63,6 +82,38 @@ Your probe ran before this wake and reported:
 
 The stored turn trace carries `{kind:"self_wake", id, reason, at, probe, event}`. Notes and probe/event
 facts are only added on a self-wake turn; they are not injected into ordinary turns.
+
+## The node's re-arm, and how a session closes its loop
+
+A loop of one-shot wakes exists only because each turn arms the next. When a turn of a session that owns notes and
+had a wake delivered ends with nothing armed, the placement tick re-arms it once per gap
+(`M.rearm_stopped_loops`, reason `the loop stopped after a turn that armed no next wake`, at most `REARM_LIMIT`
+times in `REARM_WINDOW`), in words that say what happened and how to stop it. It holds back, by name, for:
+
+| hold | reason line |
+| --- | --- |
+| the session closed its loop: `wake({done:true, reason})`, or notes that start with `done:` | `the loop was closed: <reason>` |
+| a pending or dispatching wake | `a wake is armed` |
+| an interrupt or a park | `the session is held` |
+| an ended session, a subagent | `the session has ended`, `a subagent has no loop of its own` |
+| a run of the session is in flight (the run claim, `deploy_pause.claim_state`; a live presence row when the claim store cannot say) | `a run is in flight` |
+| a message written in the last `REARM_IDLE_SECONDS` | `a turn is writing` |
+| the bound | `re-armed <n> times already` |
+| notes that start with `waiting-on-operator:` | `the session waits on the operator` |
+
+* **Closed is undone by working again**: a new `wake`, or a `notes_write` whose text does not start with `done:`,
+  reopens the loop (`self_loop_closed` loses its row, and `self_loop_reopened` records when). Notes that start with
+  `done:` close the loop only when they were written **after** that reopen, so a new wake reopens a loop whose notes
+  still say done, and a repeating wake armed then keeps its cadence. `notes_append` and `notes_compact` do not
+  reopen it. Re-arm rows withdrawn at dispatch (`superseded`) do not count toward `REARM_LIMIT`.
+* **A run in flight is not idle** (amendment 16/12 13:47Z, session b47565fd): a run that spent 50 minutes in one
+  blocking wait wrote no message, and message recency alone read it as idle - the re-arm was armed under it.
+* **A re-arm that is no longer true spends no turn**: when its dispatch reaches `run_wake` and the session now has
+  another pending/dispatching wake, or a run in flight, the row is settled `superseded` with the reason and no turn
+  (`M.withdraw_stale_rearm`). Measured before: the same re-arm failed `session_busy` 52 times and was then
+  delivered after the run had armed its own wake, saying "nothing ran for 950s".
+* The re-arm prompt names `wake({done:true, reason})` (or `done:` notes) as the way to stop it; `wa session end`
+  ends the whole session.
 
 ## Notes
 
@@ -304,6 +355,12 @@ What the node does while either is live:
   composer footer shows the same count + next due.
 * Tool surface: `wake_list {all?}` shows history, including `unknown` and `failed` rows, and says
   `paused` when the session's schedule is held.
+* **From a wake's own turn** (W4, 16/12), `wake_list` marks that wake `current: true, note: "ends with this
+  turn"` and never counts it in `pending` (T-1437d1: it read as a wake still to come). Both paths: the component
+  takes the id as `list`'s `current`.
+* **A view's prompt is a slice, the turn's is not**: a listed or scheduled wake's `prompt` is its first 400 bytes,
+  with `prompt_bytes` (the whole length) and `prompt_cut: true` when it was cut. The stored row and the wake turn
+  (`M.turn_content`) carry the whole prompt (T-12a916 read the slice as the prompt).
 
 ## Advice, not enforcement
 
@@ -347,6 +404,18 @@ The injected guidance (`AGENTS.md`, and the generic prompt's "Long missions" lin
   watching - the run in flight - is always observed, because it polls the flag itself.
 
 ## Tests
+
+`scripts/test-wake-core.lua` (self-contained, native path pinned): two same-key wakes leave one pending row and the
+answer names `replaced`; a same-key wake beside a dispatching row is a new row and the running row does not re-arm;
+`wake({done:true})` cancels the pending rows, reports the running one, and the re-arm says `the loop was closed`;
+`done:` notes hold the re-arm and notes without it resume it; a new wake reopens a loop whose notes still start with
+`done:` (and its repeating row re-arms); `done:true` leaves `handle:`/`inbox:`/operator and deploy-resume rows owed
+(`still_owed`); a non-boolean `done` is refused; withdrawn re-arms do not use up the limit; wake_list from a wake's own turn marks it `current`
+and `pending` excludes it; a prompt over 400 bytes is cut in the view only and reaches the wake turn whole; a run in
+flight with no message gets no re-arm; and a re-arm whose session armed its own wake (or has a run in flight) is
+superseded at dispatch with no turn. `scripts/test-selfloop-component.lua` compares the same new shapes (key,
+`replaced`, `prompt_cut`, `current`, `superseded_by`, the whole prompt in the turn) between the two paths;
+`scripts/test-selfloop-component.sh` gives that run its own ledger.
 
 `scripts/test-selfloop.lua` (self-contained; runs in `scripts/fast.sh`): time wake due/not-early/
 claimed-once, cancel, refusals, event wake via `publish` (identity stored, payload text never),

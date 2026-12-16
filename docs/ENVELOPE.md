@@ -131,7 +131,7 @@ runs on the client too, while `bash` runs on this node.
 | `remember` | `content` `id?` `scope?` `tags?` | Store a fact the user asked you to keep |
 | `recall` | `limit?` `query?` `scope?` | Look up stored facts before answering about the user |
 | `memories` | `limit?` `scope?` | List stored facts, with their ids |
-| `wake` | `reason` `at?` `every_seconds?` `in_seconds?` `on?` `probe?` `prompt?` | Schedule your own next turn (time, event or repeating) |
+| `wake` | `reason` `at?` `done?` `every_seconds?` `in_seconds?` `key?` `on?` `probe?` `prompt?` | Schedule your own next turn (time, event or repeating) |
 | `wake_list` | `all?` | List your pending self-wakes |
 | `wake_cancel` | `id` | Cancel a pending self-wake by id |
 | `notes_read` | `version?` `versions?` | Read the plan/notes document you own for this session |
