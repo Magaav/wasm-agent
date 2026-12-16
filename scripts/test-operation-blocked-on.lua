@@ -20,11 +20,13 @@ assert(data:find('scratch', 1, true) or data:find('/tmp/', 1, true) or data:find
 local checks = 0
 local function check(value, label) assert(value, label); checks = checks + 1 end
 
-local executor = pending.EXECUTORS.operation
-check(type(executor) == 'table', 'the operation executor exists')
+-- Since peer-is-local P2 there is ONE executor for every command handle (local and peer): bash. The parked-lock
+-- progress this row pins is that executor's.
+local executor = pending.EXECUTORS.bash
+check(type(executor) == 'table', 'the command executor exists')
 check(type(executor.progress) == 'function', 'it answers a bounded progress')
 local dispatch = function() return nil end
-local record = { op = 'op-blocked-fixture-1', kind = 'operation' }
+local record = { op = 'op-blocked-fixture-1', kind = 'bash' }
 
 -- A parked operation: the facts and the sentence both travel.
 local parked = {
