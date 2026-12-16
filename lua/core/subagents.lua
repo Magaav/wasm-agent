@@ -927,6 +927,68 @@ local function running_children(ctx, sid)
   return ids
 end
 
+-- WHO A CALL MAY REACH (session-control B, Victor 16/12: "a top-level session should have complete control of any
+-- subagent from other sessions ... it can freely send message to it, read its doings. if it wants to own it, it can").
+-- A TOP-LEVEL caller - a session of a master user on the master node, not a child run and not a peer - reads, awaits,
+-- messages and steers ANY child of its user on this node; the runtime is told so with `scope:"node"`
+-- (rust/wa-capabilities/src/subagents.rs `reach`, which never widens a child's own thread). A child keeps its
+-- descendants-only scope, and a caller that names no session keeps the user scope it always had. Reports, the one
+-- delivery and `cancel` stay with the child's own tree (`owns`); `adopt` is how another session takes them.
+local function top_level(ctx)
+  return type(ctx) == 'table' and not ctx.subagent and not ctx.remote and tostring(ctx.session_id or '') ~= ''
+    and users.is_master(ctx.role) and nodes.is_master()
+end
+-- The caller a session-row read is scoped to: '' (every child of the user) for a top-level caller.
+local function reach(ctx) if top_level(ctx) then return '' end return ctx.session_id end
+-- One runtime call's identity: the owner, the session asking and, for a top-level caller, its node-wide reach.
+local function native(ctx, fields)
+  local call = { owner_user = ctx.user_id, session = ctx.session_id }
+  if top_level(ctx) then call.scope = 'node' end
+  for key, value in pairs(fields or {}) do call[key] = value end
+  return call
+end
+-- WHO THE PARENT IS has one owner: the child's session row (child_state.reparent is its one compare-and-set). A
+-- runtime that did not make the adoption - `wa subagent adopt` runs in the CLI, the child in `wa serve` - still names the
+-- old parent; the first read of the child here brings it in step, so its next turn, its watch and its await follow
+-- the row. Answers the row (nil for a child that has none: a placed or peer task, or a fixture).
+local function follow_row(view, ctx)
+  if type(view) ~= 'table' or not view.subagent_id or tostring(view.session_id or '') == '' then return nil end
+  local ok, row = pcall(function() return child_state().row_by_session(tostring(view.session_id)) end)
+  if not ok or type(row) ~= 'table' then return nil end
+  local parent = tostring(row.parent_session_id or '')
+  if parent ~= '' and parent ~= tostring(view.parent_session_id or '') then
+    pcall(host.subagent, 'reparent', json.encode({ owner_user = ctx.user_id, id = view.subagent_id, parent_session_id = parent }))
+    view.parent_session_id = parent
+  end
+  return row
+end
+-- Is the caller this child's parent, or an ancestor of it - the tree its report, its delivery and its cancel belong to?
+local function owns(view, ctx)
+  local sid = tostring(ctx.session_id or '')
+  if sid == '' or type(view) ~= 'table' then return true end
+  if tostring(view.parent_session_id or '') == sid then return true end
+  local ok, row = pcall(function() return child_state().row_by_session(tostring(view.session_id or '')) end)
+  return ok and row ~= nil and child_state().in_tree(row, ctx.user_id, sid) == true
+end
+-- A NOTE IN ANOTHER SESSION, without a turn (lua/core/session_inbox.lua `note`, branch change/session-note, A1 of this
+-- batch). Until A1 is on main the module has no `note`, and this is the one place that asks; it answers nil then.
+local function inbox_note(session_id, text, by, label)
+  if tostring(session_id or '') == '' then return nil end
+  local ok, inbox = pcall(dofile, 'lua/core/session_inbox.lua')
+  if not ok or type(inbox) ~= 'table' then return nil end
+  if inbox.note then
+    local wrote, receipt = pcall(inbox.note, session_id, text, { by = by, label = label })
+    if wrote then return receipt or true end
+  end
+  return nil
+end
+-- The ONE note a write by a session that is not the child's parent leaves that parent.
+local function note_parent(receipt, ctx, verb)
+  return inbox_note(receipt.parent_session_id, string.format('session %s %s your child %s', tostring(ctx.session_id),
+    verb, tostring(receipt.subagent_id)), ctx.session_id, 'Child')
+end
+local ADOPTED_NOTE = 'Another session adopted this child while you waited: its report goes to that session only. This is not a failure; nothing was cancelled or replayed.'
+
 -- WHAT THE ROW SAYS when this process's runtime does not hold the task (another process started it) or holds only a
 -- record another boot left (`unknown`, never a model-facing state). Status/result/await/cancel answer from the row;
 -- an await or a result that returns a SETTLED child claims its delivery (the one compare-and-set on
@@ -952,18 +1014,35 @@ end
 local function from_row(action, id, result, ctx, wait_ms)
   local foreign = type(result) ~= 'table' or result.error == 'unknown_subagent' or result.state == 'unknown'
   if not foreign then
-    if action == 'await' or action == 'result' then return claim(result, action) end
+    local sid = tostring(ctx.session_id or '')
+    local said_mine = sid ~= '' and tostring(result.parent_session_id or '') == sid
+    follow_row(result, ctx)
+    -- The runtime said "yours" and the row says another session adopted it: the wait answers adopted, nothing claimed.
+    if action == 'await' and said_mine and tostring(result.parent_session_id or '') ~= sid and result.state ~= 'adopted' then
+      result.state, result.by, result.note, result.result = 'adopted', result.parent_session_id, ADOPTED_NOTE, nil
+      return result
+    end
+    -- A reader outside the child's tree (free access) never claims the delivery: the report stays its parent's.
+    if (action == 'await' or action == 'result') and owns(result, ctx) then return claim(result, action) end
     return result
   end
   local cs = child_state()
   local ok, row = pcall(cs.row, tostring(id or ''))
-  if not ok or not row or not cs.in_tree(row, ctx.user_id, ctx.session_id) then return never_unknown(result) end
+  if not ok or not row or not cs.in_tree(row, ctx.user_id, reach(ctx)) then return never_unknown(result) end
   row = cs.reap(row)
   if action == 'events' then return result end
   if action == 'await' then
     local started = tonumber(host.now()) or 0
     local limit = math.min(tonumber(wait_ms) or 60000, 600000) / 1000
+    local sid = tostring(ctx.session_id or '')
+    local was_parent = sid ~= '' and tostring(row.parent_session_id or '') == sid
     while not cs.SETTLED[tostring(row.state or '')] and row.state ~= 'paused' do
+      -- An adoption while the parent waits answers now (the runtime's own await does the same).
+      if was_parent and tostring(row.parent_session_id or '') ~= sid then
+        local view = cs.view(row, false)
+        view.state, view.by, view.note = 'adopted', row.parent_session_id, ADOPTED_NOTE
+        return view
+      end
       local cancelled = false
       if host.run_cancelled then
         local cok, raw = pcall(host.run_cancelled)
@@ -993,7 +1072,7 @@ local function from_row(action, id, result, ctx, wait_ms)
       note = 'This child is executed by another process (pid ' .. tostring(row.host_pid) .. '); only that process can cancel it.' }
   end
   local view = cs.view(row, action ~= 'status' and action ~= 'cancel')
-  if action == 'await' or action == 'result' then claim(view, action) end
+  if (action == 'await' or action == 'result') and owns(view, ctx) then claim(view, action) end
   return view
 end
 M.from_row = from_row
@@ -1007,12 +1086,12 @@ local function merge_list(listed, ctx)
     local id = tostring(task.subagent_id or '')
     if task.state == 'unknown' then
       local ok, row = pcall(cs.row, id)
-      if ok and row and cs.in_tree(row, ctx.user_id, ctx.session_id) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
+      if ok and row and cs.in_tree(row, ctx.user_id, reach(ctx)) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
     end
     seen[id] = true
     out[#out + 1] = task
   end
-  local ok, rows = pcall(cs.list, ctx.user_id, ctx.session_id)
+  local ok, rows = pcall(cs.list, ctx.user_id, reach(ctx))
   if ok then
     for _, view in ipairs(rows) do
       if not seen[tostring(view.subagent_id)] then out[#out + 1] = view end
@@ -1505,6 +1584,98 @@ local function mark_unadmitted(result)
   return result
 end
 
+-- ADOPT (session-control B, Victor 16/12: "it can get other sessions' subagent and own it as its new parent so their
+-- reports move to it, and a note is left in the old session"). One owner for the model action and `wa subagent adopt`.
+-- The session row's compare-and-set decides who owns the child (child_state.reparent: two adopters racing, the first
+-- write wins and the second is told the owner); the runtime's copy, the completion outbox and the two notes follow it.
+-- The subtree moves with the child, because a grandchild names the child's session and that does not change.
+local ADOPT_KEY = 'subagent-adopt:'
+local function adopt(args, ctx)
+  local id = tostring(args.id or args.subagent_id or '')
+  if not top_level(ctx) then
+    return { error = 'adopt_requires_top_level_session', effect = 'none', subagent_id = id ~= '' and id or nil,
+      note = 'Only a top-level session (a master session on the master node, not a child) may adopt a child; nothing was moved.' }
+  end
+  if id == '' then return { error = 'subagent_id_required', effect = 'none' } end
+  local key = tostring(args.idempotency_key or '')
+  if key == '' then
+    return { error = 'idempotency_key_required', effect = 'none', subagent_id = id,
+      note = 'adopt requires a non-empty idempotency_key; nothing was moved.' }
+  end
+  local me = tostring(ctx.session_id)
+  local meta = ADOPT_KEY .. tostring(ctx.user_id) .. ':' .. key
+  local prior = memory.meta_get(meta)
+  if prior then
+    local decoded, receipt = pcall(json.decode, prior)
+    if decoded and type(receipt) == 'table' then
+      if receipt.subagent_id ~= id or receipt.parent_session_id ~= me then
+        return { error = 'idempotency_conflict', effect = 'none', subagent_id = id }
+      end
+      receipt.deduplicated = true
+      return receipt
+    end
+  end
+  local view = from_row('status', id, json.decode(host.subagent('status', json.encode(native(ctx, { id = id })))), ctx)
+  if type(view) ~= 'table' then return { error = 'subagent_runtime_error' } end
+  if not view.subagent_id then return view end
+  local cs = child_state()
+  local row = cs.row_by_session(tostring(view.session_id or '')) or cs.row(id)
+  if not row then
+    return { error = 'subagent_row_missing', effect = 'none', subagent_id = id,
+      note = 'This child has no session row to move (a placed or peer task); only a native child of this node can be adopted.' }
+  end
+  if tostring(row.id) == me then return { error = 'adopt_target_is_this_session', effect = 'none', subagent_id = id } end
+  local from = tostring(row.parent_session_id or '')
+  local function already()
+    return { adopted = false, noop = true, effect = 'none', subagent_id = id, session_id = row.id, parent_session_id = me,
+      note = 'This child is already yours; nothing changed.' }
+  end
+  if from == me then return already() end
+  local won, now = cs.reparent(row.id, from, me)
+  if not won then
+    local owner = type(now) == 'table' and tostring(now.parent_session_id or '') or ''
+    if owner == me then return already() end
+    return { error = 'subagent_adopted_by_another', effect = 'none', subagent_id = id, owner = owner,
+      note = 'Another session adopted this child first; its parent is now ' .. owner .. '. Nothing was moved.' }
+  end
+  -- The runtime's copy follows the row. `unknown_subagent` means another process executes the child: the row moved,
+  -- and that is what every reader of another process's child already reads.
+  local ran, raw = pcall(host.subagent, 'reparent', json.encode({ owner_user = ctx.user_id, id = id, parent_session_id = me }))
+  local runtime = ran and json.decode(raw) or { error = tostring(raw) }
+  local ids = { id }
+  for _, other in ipairs(type(runtime) == 'table' and type(runtime.reparented) == 'table' and runtime.reparented or {}) do
+    if other ~= id then ids[#ids + 1] = other end
+  end
+  -- A report not yet delivered now reaches the adopter only; a child nothing watched gets its watch here. A turn of
+  -- this session that another process's runtime holds (a continuation queued in `wa serve` while the CLI adopts) is
+  -- found by its durable record, which names its session.
+  local outbox = dofile('lua/core/completions.lua')
+  local listed = {}
+  for _, known in ipairs(ids) do listed[known] = true end
+  for _, pending in ipairs(outbox.pending(ctx.user_id, from)) do
+    if not listed[pending] then
+      local rok, record = pcall(cs.record, pending)
+      if rok and type(record) == 'table' and record.session_id == row.id then ids[#ids + 1] = pending; listed[pending] = true end
+    end
+  end
+  local repointed = outbox.repoint(ids, ctx.user_id, from, me)
+  if repointed == 0 then
+    local latest = tostring(row.child_id or '') ~= '' and tostring(row.child_id) or id
+    outbox.watch(latest, ctx)
+  end
+  local reason = tostring(args.reason or ''):gsub('%s+', ' '):sub(1, 400)
+  if reason == '' then reason = 'no reason given' end
+  local old_note = inbox_note(from, string.format('child %s by %s: %s', id, me, reason), me, 'Adopted')
+  local own_note = inbox_note(me, string.format('child %s from %s', id, from), me, 'Adopted')
+  local receipt = { adopted = true, subagent_id = id, session_id = row.id, from = from, parent_session_id = me,
+    completions_repointed = repointed, notes = { old_parent = old_note ~= nil, adopter = own_note ~= nil },
+    runtime = type(runtime) == 'table' and (runtime.error and ('not moved here: ' .. tostring(runtime.error))
+      or { reparented = runtime.reparented, record_errors = runtime.record_errors }) or nil,
+    note = 'Adopted: its reports, and any completion not yet delivered, now reach this session only; its subtree moved with it.' }
+  pcall(memory.meta_set, meta, json.encode(receipt))
+  return receipt
+end
+
 -- The single control facade. `ctx` is server-built for every caller.
 function M.control(args, ctx)
   args = args or {}
@@ -1541,6 +1712,7 @@ function M.control(args, ctx)
       return { error = "subagent_recursion_forbidden" }
     end
   end
+  if action == 'adopt' then return adopt(args, ctx) end
 
   if not ctx.remote then
     local fleet = dofile("lua/core/orchestrator.lua")
@@ -1549,13 +1721,13 @@ function M.control(args, ctx)
   end
 
   if action == 'lookup_session' then
-    local found = json.decode(host.subagent('lookup_session', json.encode({
-      owner_user=ctx.user_id, session=ctx.session_id, conversation_id=tostring(args.conversation_id or '') })))
+    local found = json.decode(host.subagent('lookup_session', json.encode(native(ctx, {
+      conversation_id=tostring(args.conversation_id or '') }))))
     -- Another process's child is found on its session row.
     if type(found) == 'table' and not found.error and (found.found ~= true or (type(found.task) == 'table' and found.task.state == 'unknown')) then
       local cs = child_state()
       local ok, row = pcall(cs.row_by_session, tostring(args.conversation_id or ''))
-      if ok and row and tostring(row.child_id or '') ~= '' and cs.in_tree(row, ctx.user_id, ctx.session_id) then
+      if ok and row and tostring(row.child_id or '') ~= '' and cs.in_tree(row, ctx.user_id, reach(ctx)) then
         return { found = true, task = cs.view((cs.reap(row)), false) }
       end
       if found.task then never_unknown(found.task) end
@@ -1565,7 +1737,8 @@ function M.control(args, ctx)
 
   if action=='steer_session' or (action=='steering_status' and not args.id and not args.subagent_id) then
     if ctx.remote then return {error='explicit_child_target_required'} end
-    if action=='steer_session' then
+    -- A top-level caller steers any session, a worker's included (session-control B); the steer grant is not asked.
+    if action=='steer_session' and not top_level(ctx) then
       local target=json.decode(host.subagent('lookup_session',json.encode({owner_user=ctx.user_id,session=ctx.session_id,conversation_id=tostring(args.session_id or '')})))
       if target.found and target.task and target.task.profile=='orchestration-worker' then
         return {error='worker_followup_requires_report',effect='none',next='Steer the worker by its id (action=steer; it needs the steer lock), or message it after its terminal report.'}
@@ -1574,20 +1747,37 @@ function M.control(args, ctx)
     return dofile('lua/core/steering.lua').control(args,ctx)
   end
   if action == "session" or action == "message" or action=='steer' or action=='steering_status' then
-    local receipt = from_row('status', tostring(args.id or args.subagent_id or ""), json.decode(host.subagent("status", json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or "") }))), ctx)
+    local target = tostring(args.id or args.subagent_id or "")
+    local receipt = from_row('status', target, json.decode(host.subagent("status", json.encode(native(ctx, { id = target })))), ctx)
+    -- A TOP-LEVEL SESSION ID is read by the same reader as the `session` tool (session-control B): a session is not a
+    -- task, so the runtime does not know it, and the answer says which kind it read.
+    if action == 'session' and top_level(ctx) and type(receipt) == 'table' and receipt.error == 'unknown_subagent' then
+      local found = memory.session(target)
+      if found and found.user_id == ctx.user_id and found.kind ~= 'child' and found.objective ~= 'subagent'
+          and tostring(found.parent_session_id or '') == '' then
+        local page = dofile('lua/core/session_view.lua').get(memory, target, args)
+        if type(page) == 'table' then page.kind = 'session' end
+        return page
+      end
+    end
     -- An owned task view carries its terminal failure in `error`. It is still
     -- inspectable/continuable; native lookup refusals have no task/session identity.
     if not receipt or (receipt.error and not (receipt.subagent_id and receipt.session_id)) then
       return receipt or { error = "subagent_runtime_error" }
     end
+    local top, mine = top_level(ctx), owns(receipt, ctx)
+    local live = receipt.settled ~= true and receipt.state ~= 'unknown'
     -- THE TASK OWNER'S REPORT CONTRACT: a running worker is not sent a NEXT TURN (message) before it reports. A requirement
     -- for the turn it is running is a steer (14/12: refusing that too forced three cancel+restart cycles); the steer
     -- grant below still decides whether this parent may steer it.
-    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and action=='message' then
+    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and action=='message' and not top then
       return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id,
         next='steer it now (action=steer, needs the steer lock), or message it after its report'}
     end
+    -- A TOP-LEVEL caller's message to a running child that is a worker, or that is not its own, is queued as a steer
+    -- for the child's next step boundary (session-control B): no next turn is queued behind a run it does not own.
+    local as_steer = action == 'message' and top and live and (receipt.profile == 'orchestration-worker' or not mine)
+    if as_steer then action = 'steer' end
     if action=='steer' or action=='steering_status' then
       -- THE STEER GRANT (docs/EVOLUTION-PLAN.md section 1): a child is steered mid-run only when the parent
       -- that started it granted steer, and the refusal keeps its name. The grant is read from the child's
@@ -1601,7 +1791,8 @@ function M.control(args, ctx)
             message = 'steer requires a non-empty idempotency_key; nothing was queued.',
             note = 'steer requires a non-empty idempotency_key; nothing was queued.' }
         end
-        local granted = receipt.steer == true
+        -- A top-level caller is not asked for the grant (session-control B: complete control of any child).
+        local granted = receipt.steer == true or top
         local cs_ok, cs = pcall(dofile, 'lua/core/child_state.lua')
         if cs_ok and type(cs) == 'table' then
           local row = cs.row(tostring(receipt.subagent_id or '')) or cs.row_by_session(tostring(receipt.session_id or ''))
@@ -1624,8 +1815,16 @@ function M.control(args, ctx)
       end
       local request={}
       for k,v in pairs(args) do request[k]=v end
-      request.session_id=receipt.session_id
-      return dofile('lua/core/steering.lua').control(request,ctx,receipt.subagent_id,receipt.settled or receipt.state=='unknown')
+      request.session_id, request.action = receipt.session_id, action
+      local answer = dofile('lua/core/steering.lua').control(request,ctx,receipt.subagent_id,receipt.settled or receipt.state=='unknown')
+      if action == 'steer' and type(answer) == 'table' and not answer.error then
+        if as_steer then
+          answer.queued_as = 'steer'
+          answer.note = 'The child is running, so this message was queued as a steer for its next step boundary.'
+        end
+        if not mine and not answer.deduplicated then note_parent(receipt, ctx, as_steer and 'messaged' or 'steered') end
+      end
+      return answer
     end
     if action == "session" then
       return dofile('lua/core/session_view.lua').get(memory,receipt.session_id,args,receipt)
@@ -1637,13 +1836,15 @@ function M.control(args, ctx)
       local blocked = memory.transaction(function()
         return dofile('lua/core/wave_autoflush.lua').admission_guard({session_id=receipt.parent_session_id,user_id=ctx.user_id,role=ctx.role})
       end)
-      local result = blocked or json.decode(host.subagent("continue", json.encode({
-          owner_user = ctx.user_id, session = ctx.session_id, id = receipt.subagent_id, run_origin=ctx.run_origin, text = tostring(args.text or ""),
-          new_id = host.uuid(), idempotency_key = tostring(args.idempotency_key) })))
+      local result = blocked or json.decode(host.subagent("continue", json.encode(native(ctx, {
+          id = receipt.subagent_id, run_origin=ctx.run_origin, text = tostring(args.text or ""),
+          new_id = host.uuid(), idempotency_key = tostring(args.idempotency_key) }))))
       if result.error ~= "session_tail_changed" then
         if result.subagent_id then
+          -- The next turn's report goes to the child's CURRENT parent, whoever sent the message.
           local parent_ctx={user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=receipt.parent_session_id}
           dofile('lua/core/completions.lua').watch(result.subagent_id,parent_ctx)
+          if not mine and not result.deduplicated then note_parent(receipt, ctx, 'messaged') end
         end
         return result
       end
@@ -1720,8 +1921,7 @@ function M.control(args, ctx)
   if action == 'reconcile' then
     local id = tostring(args.id or args.subagent_id or '')
     if id == '' then return { error = 'subagent_id_required', effect = 'none' } end
-    local view = from_row('status', id, json.decode(host.subagent('status', json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = id }))), ctx)
+    local view = from_row('status', id, json.decode(host.subagent('status', json.encode(native(ctx, { id = id })))), ctx)
     if type(view) ~= 'table' then return { error = 'subagent_runtime_error' } end
     if view.subagent_id then view.reconciled = 'native: state re-read from the runtime and the session row; nothing retried' end
     return view
@@ -1730,11 +1930,27 @@ function M.control(args, ctx)
   -- WHICH SESSION is asking. Every session on this node carries the operator's credential, so the user
   -- cannot tell one session's children from another's: the session tree decides who may read, message,
   -- steer or cancel a child (session isolation, finding 4).
-  local call = { owner_user = ctx.user_id, session = ctx.session_id }
+  -- A top-level caller reaches any child (session-control B), except to CANCEL one: that stays with the child's tree,
+  -- and the refusal names the way to take it over.
+  local call = native(ctx)
   -- `subagent_id`/`timeout_ms` are the agreed acceptance aliases for the same
   -- fields; a caller may use either name.
   local target = args.id or args.subagent_id
   if target then call.id = tostring(target) end
+  if action == 'cancel' then
+    call.scope = nil
+    if call.id and top_level(ctx) then
+      local seen = from_row('status', call.id, json.decode(host.subagent('status', json.encode(native(ctx, { id = call.id })))), ctx)
+      -- A child with NO parent (started by no session, e.g. the HTTP route) has no other owner to take it from: a
+      -- top-level caller cancels it as before. Only another session's child must be adopted first.
+      if type(seen) == 'table' and seen.subagent_id and tostring(seen.parent_session_id or '') ~= ''
+        and not owns(seen, ctx) then
+        return { error = 'cancel_requires_adopt', effect = 'none', subagent_id = seen.subagent_id,
+          parent_session_id = seen.parent_session_id,
+          note = 'Only its parent cancels a child. Adopt it first (action=adopt), then cancel; nothing was cancelled.' }
+      end
+    end
+  end
   if action=='events' then
     -- Preserve exact safe integer cursors across the JSON encoder's %.14g numbers.
     call.after=string.format('%.0f',native_after)
@@ -1743,7 +1959,7 @@ function M.control(args, ctx)
   end
   if action == "await" then call.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000 end
   if action == "list" then
-    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    local listed = merge_list(json.decode(host.subagent("list", json.encode(native(ctx)))), ctx)
     -- THIS SESSION'S SLOTS IN THE SAME ANSWER (14/12: reading them took a status per child): what the slot guard
     -- counts - running children and starts being admitted - against the limit, so "may I start one" is this read.
     local sid = tostring(ctx.session_id or '')

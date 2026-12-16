@@ -388,8 +388,9 @@ M.shared = {
     model = { type = "string", description = "Approved model override; inherits the caller's model when absent." },
     reasoning = { type = "string", description = "Approved reasoning level override; inherits the caller's when absent." },
   }, { "prompt" }),
-  schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
-    action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet" } },
+  schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn; `adopt` (keyed) makes another session's child yours, its reports then reach you only. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
+    action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet", "adopt" } },
+    reason = { type = "string", description = "adopt: why; noted in the old parent." },
     text = { type = "string", description = "message: queue a follow-up; steer: amend active child; steer_session: amend active main session. Steering fences calls not yet admitted, never undoes in-flight effects." },
     conversation_id = { type = "string", description = "lookup_session only: required, non-empty exact child session ID (including child: prefix). Read-only owner-scoped latest continuation summary; remote state is recorded, not refreshed. No global task array." },
     session_id = { type = "string", description = "steer_session / steering_status: owned main session." },
@@ -442,9 +443,9 @@ M.shared = {
     message_id = { type = "string", description = "Exact row, with ownership checked against this session." },
     byte_offset = { type = "integer", minimum = 1, description = "With message_id, page selected view JSON; full preserves the original, tool_calls avoids encrypted reasoning." },
     byte_limit = { type = "integer", minimum = 4, maximum = 20000 }, message_version = {type="string"},
-    view = { type = "string", enum = {"full", "compact", "tool_calls"}, description = "Full is default; tool_calls returns exact calls/arguments and tool outcomes without loading encrypted reasoning. Projections retain full-original references; compact omits diagnostics." },
+    view = { type = "string", enum = {"full", "compact", "tool_calls", "state"}, description = "Full is default; tool_calls returns exact calls/arguments and tool outcomes without loading encrypted reasoning. Projections retain full-original references; compact omits diagnostics. state: notes, pending wakes and ops, children, last run, hold, unread inbox and a next: line, no messages." },
     limit = { type = "integer", minimum = 1, maximum = 1000 } }, { "session_id" }),
-  schema("search_messages", "Search history: dialogue-first exact excerpts with original evidence references. Local by default; node=<peer> searches that peer's history (work done on another node lives there). Use scope=evidence for execution/tool results, all for unrestricted history including retrieval echoes. Filters apply before ranking. session around_seq reads neighbouring context.", {
+  schema("search_messages", "Search history: dialogue-first exact excerpts with original evidence references. Local by default; node=<peer> searches that peer's history (work done on another node lives there). Use scope=evidence for execution/tool results, all for unrestricted history including retrieval echoes. Filters apply before ranking. To read around a hit, call the session tool with its session_id and around_seq.", {
     query = { type = "string", maxLength = 4096 },
     node = { type = "string", description = "Peer name or node_id (from nodes): search that node's history instead of this one." },
     scope = { type = "string", enum = {"dialogue", "evidence", "all"} },
@@ -687,6 +688,15 @@ M.admin[#M.admin+1]=schema('capture_inspect','Inspect retained JSON model-reques
 
 M.admin[#M.admin+1]=schema('web_search','Search the public web; results keep their evidence behind a cache ref. Use it and web_read instead of curl for public pages; use curl in bash for authenticated APIs, POST or private hosts.',{query={type='string',maxLength=512},limit={type='integer',minimum=1,maximum=10},refresh={type='boolean'}},{'query'})
 M.admin[#M.admin+1]=schema('web_read','Read a public HTTPS page (static text/HTML/JSON/XML) or a cache ref, paged by bytes. A challenge returns a human handoff: do not retry it with curl. pending_ref reads one async result.',{url={type='string'},ref={type='string'},pending_ref={type='string'},offset={type='integer',minimum=0},limit={type='integer',minimum=4,maximum=16384},refresh={type='boolean'}})
+-- Session control (session-control A2, 16/12): one owner, lua/core/session_park.lua, the same verbs as `wa session`.
+M.admin[#M.admin+1]=schema('session_park','Park a session now: its run in flight stops like Esc, its wakes are held, and the reason waits as a note for its next turn. A user message, wa chat --resume or session_handover lifts it. Answers run cancelled|idle|unknown.',{
+  id={type='string'},reason={type='string',maxLength=400},
+  node={type='string',description='Peer name or node_id (from nodes): the session on that node.'}},{'id'})
+M.admin[#M.admin+1]=schema('session_release','Lift a session\'s park: its held wakes are due again, each fires once.',{
+  id={type='string'},node={type='string',description='Peer name or node_id (from nodes): the session on that node.'}},{'id'})
+M.admin[#M.admin+1]=schema('session_handover','Take over a session\'s work: parks from, copies its notes into to (default: this session) under a line naming the handover, moves its pending wakes and op wakes, and notes both. Refused when to has notes, unless force. Answers the run state and the counts moved.',{
+  from={type='string'},to={type='string'},reason={type='string',maxLength=400},force={type='boolean'},
+  node={type='string',description='Peer name or node_id (from nodes): the sessions on that node.'}},{'from'})
 M.admin[#M.admin+1]=schema('node_update','Ask another node of the fabric to update ITSELF from distance - the node runtime, or the rendezvous where that node runs one. The peer performs it with its own Sentinel under its own rules (prebuilt binary when the commit is covered, disk floor, deploy lock, one outcome record); this tool only asks and reads back, it installs nothing itself and cannot run on a guest. "Queued" is not installed: `action="status"` reads the peer\'s own records (installed.txt, the installer\'s deploy-result.json and the sentinel\'s done/failed and deploy-outcome files) and answers once per request; a request made from a turn also schedules one wake so the outcome comes back to this session. Restating the target commit: with no `commit` the node installs origin/main; with `commit` it installs that landed commit and refuses one that is not on main, or that would need a reset.',{
   node={type='string',description='Peer name or node id.'},
   action={type='string',enum={'request','status','check'},description='request (default) asks for an install; status reads one back; check is read-only.'},
@@ -712,6 +722,7 @@ M.tier_of = {
   sessions = "sessions", session = "sessions", search_messages = "sessions",
   resume_session = "sessions", session_debug = "sessions", session_fixture = "sessions",
   session_worktree = "sessions",
+  session_park = "sessions", session_release = "sessions", session_handover = "sessions",
   resource = "sessions", integrate = "sessions", wave_autoflush = "sessions",
   bash = "environment", read = "environment", write = "environment",
   diagnose = "environment",
@@ -799,6 +810,9 @@ local CUES = {
   session_debug = "Set a session's recording mode (debug or default)",
   session_fixture = "Export a session as a reproducible fixture",
   session_worktree = "Point this session's tools at their own checkout",
+  session_park = "Park a session: stop its run and hold its wakes",
+  session_release = "Lift a session's park",
+  session_handover = "Take over another session's notes, wakes and ops",
   resource = "Inspect resource ownership and reconcile interrupted effects",
   bash = "Run a shell command on this machine",
   read = "Read a file (text or image), paged",
@@ -1543,7 +1557,9 @@ local HISTORY_ON_NODE = { sessions = true, session = true, search_messages = tru
 -- meant for a peer used to land HERE without a word: one worker wrote a peer's file onto this node and the
 -- only evidence was the path it had typed. These five are routed through the SAME call `remote` makes - one
 -- code path, so a local call and a peer call cannot drift - and the answer names the node that ran it.
-local NODE_ON_TOOL = { read = true, ls = true, grep = true, write = true, edit = true }
+local NODE_ON_TOOL = { read = true, ls = true, grep = true, write = true, edit = true,
+  -- Session control acts on the node that holds the session, through the same call (session-control A2).
+  session_park = true, session_release = true, session_handover = true }
 
 -- `remote` with capability "batch" and calls:[...] (29/10): up to eight reads on one peer in ONE signed round trip (~350 ms
 -- each measured against openclaw), so a script or an outer turn pays one hop, not N. Read-only on both
@@ -2827,7 +2843,16 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local session = memory.session(args.session_id)
     if not session then return { error = "unknown_session" } end
     if session.user_id ~= user_id and not is_master(role) then return { error = "forbidden" } end
+    if args.view == "state" then
+      -- The state view (session-control A2): master, and the caller's own user's session; refused by name.
+      if not is_master(role) then return { error = "session_state_requires_master", role = tostring(role), effect = "none" } end
+      if session.user_id ~= user_id then return { error = "session_state_other_user", effect = "none" } end
+      return dofile('lua/core/session_view.lua').state(memory,args.session_id)
+    end
     return dofile('lua/core/session_view.lua').get(memory,args.session_id,args)
+  elseif name == "session_park" or name == "session_release" or name == "session_handover" then
+    -- Master only by construction: these are M.admin tools, so a guest is refused by the role gate above, by name.
+    return dofile('lua/core/session_park.lua').tool(name, args, ctx)
   elseif name == "search_messages" then
     local owner
     if not is_master(role) then owner=user_id end

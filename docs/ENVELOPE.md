@@ -111,6 +111,9 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `mcp`: List and manage MCP connectors; new or edited ones stay disabled until enabled
 - `services`: List and manage long-lived WASI service components: start, stop, logs
 - `capture_inspect`: Inspect retained model-request captures as bounded metadata before reading raw dumps
+- `session_park`: Park a session: stop its run and hold its wakes
+- `session_release`: Lift a session's park
+- `session_handover`: Take over another session's notes, wakes and ops
 - `node_update`: Ask another node to update itself, and read its outcome
 <!-- /generated -->
 
@@ -143,7 +146,7 @@ runs on the client too, while `bash` runs on this node.
 | `tool_search` | `limit?` `names?` `query?` | Discover and load a permitted tool definition |
 | `tool_call` | `arguments?` `calls?` `checked?` `cursor?` `name?` | Call a permitted tool by name without expanding permanent declarations |
 | `spawn` | `prompt` `context?` `idempotency_key?` `locks?` `model?` `profile?` `reasoning?` `title?` | Start a child session on a bounded task, with the locks you choose |
-| `subagent` | `action` `after_seq?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `continue_from?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `locks?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` `worktree?` | Start and collect a child agent on a bounded task |
+| `subagent` | `action` `after_seq?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `continue_from?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `locks?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reason?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` `worktree?` | Start and collect a child agent on a bounded task |
 | `sessions` | `all_owners?` `limit?` `node?` `path?` | List your past sessions |
 | `session` | `session_id` `after?` `around_seq?` `before?` `before_seq?` `byte_limit?` `byte_offset?` `limit?` `message_id?` `message_ids?` `message_version?` `node?` `view?` | Read a session, paging earlier evidence |
 | `search_messages` | `query` `after?` `before?` `byte_limit?` `group_by?` `limit?` `match?` `node?` `offset?` `roles?` `scope?` `session_id?` `sort?` `tool_name?` `view?` | Search your own past sessions for text |
@@ -195,6 +198,9 @@ runs on the client too, while `bash` runs on this node.
 | `capture_inspect` | `path` `item_index?` `limit?` `offset?` `request_index?` `snapshot?` `view?` | Inspect retained model-request captures as bounded metadata before reading raw dumps |
 | `web_search` | `query` `limit?` `refresh?` | Search public web sources with retained evidence |
 | `web_read` | `limit?` `offset?` `pending_ref?` `ref?` `refresh?` `url?` | Read a public source or page an immutable cache ref |
+| `session_park` | `id` `node?` `reason?` | Park a session: stop its run and hold its wakes |
+| `session_release` | `id` `node?` | Lift a session's park |
+| `session_handover` | `from` `force?` `node?` `reason?` `to?` | Take over another session's notes, wakes and ops |
 | `node_update` | `node` `action?` `commit?` `follow_up_seconds?` `id?` `reason?` `rendezvous?` | Ask another node to update itself, and read its outcome |
 
 A guest's catalogue is `time`, `remember`, `recall`, `memories`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `spawn`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.

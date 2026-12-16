@@ -712,7 +712,7 @@ elseif command == "watch" then
   local code = dofile("lua/core/session_watch.lua").cli(args)
   if code then os.exit(code) end
 elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status" or args[2] == "end"
-    or args[2] == "note") then
+    or args[2] == "note" or args[2] == "handover") then
   -- Park a session's schedule, release it, or read which sessions are parked (22/11: a session whose
   -- mission was stopped kept working, because nothing in this program knew the session was parked).
   -- The body is the module's; this is the dispatch only, beside `session start` because it is the same
@@ -734,6 +734,12 @@ elseif command == "steer" then
     for i = 2, #args do rest[#rest + 1] = args[i] end
     return rest
   end)())
+  if code and code ~= 0 then os.exit(code) end
+elseif command == "subagent" then
+  -- `wa subagent adopt <id>`: another session's child becomes this session's (lua/core/subagent.lua `cli`).
+  local rest = {}
+  for i = 2, #args do rest[#rest + 1] = args[i] end
+  local code = dofile("lua/core/subagent.lua").cli(rest)
   if code and code ~= 0 then os.exit(code) end
 elseif command == 'bind' or command == 'unbind' or command == 'accept' or command == 'promote' or command == 'demote' or command == 'revoke' then
   -- The whole remainder, not args[2]: `wa bind permanent renew <service>` is one intent, and keeping

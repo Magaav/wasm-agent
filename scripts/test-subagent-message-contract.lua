@@ -140,7 +140,12 @@ check(native_calls == before, 'recursion_refusal_precedes_native_lookup')
 receipt.profile = 'orchestration-worker'
 -- A running worker gets no NEXT TURN before its report, but a requirement for the turn it runs is a steer
 -- (factory-boring item 34: refusing it forced three cancel+restart cycles on 14/12).
-check(api.control({action = 'message', id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx).error == 'worker_followup_requires_report', 'active_worker_message_still_refused')
+-- A TOP-LEVEL caller's message to a running worker is queued as a steer for its next boundary (session-control B,
+-- Victor 16/12); a caller that is not a top-level session (the control route, no session) still gets no next turn.
+local as_steer = api.control({action = 'message', id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx)
+check(as_steer.error == nil and as_steer.queued_as == 'steer' and as_steer.state == 'queued', 'active_worker_message_queued_as_steer')
+check(api.control({action = 'message', id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker-route'},
+  {user_id = owner, role = 'master', session_id = ''}).error == 'worker_followup_requires_report', 'active_worker_message_still_refused_off_session')
 local appended = api.control({action = 'steer', id = receipt.subagent_id, text = 'also cover the cancel path', idempotency_key = 'active-worker-steer'}, ctx)
 check(appended.error == nil and appended.state == 'queued', 'active_worker_steer_appends_a_requirement')
 receipt.profile = 'explore'

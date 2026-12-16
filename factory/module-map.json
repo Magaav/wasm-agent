@@ -64752,6 +64752,50 @@
         "scripts/test-session-note.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-session-control-texts",
+      "kind": "test",
+      "paths": [
+        "scripts/test-session-control-texts.lua"
+      ],
+      "checks": [
+        "scripts/test-session-control-texts.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-session-handover",
+      "kind": "test",
+      "paths": [
+        "scripts/test-session-handover.lua"
+      ],
+      "checks": [
+        "scripts/test-session-handover.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-session-park-stop",
+      "kind": "test",
+      "paths": [
+        "scripts/test-session-park-stop.lua"
+      ],
+      "checks": [
+        "scripts/test-session-park-stop.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-subagent-control",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subagent-control.lua"
+      ],
+      "checks": [
+        "scripts/test-subagent-control.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

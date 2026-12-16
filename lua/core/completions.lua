@@ -61,6 +61,27 @@ function M.watch(id,ctx,occurrence)
   dofile('lua/core/wave_autoflush.lua').admitted(id,ctx)
   exec("INSERT OR IGNORE INTO child_completions(child_id,target_id,owner,parent_session,state) VALUES(?,?,?,?,'watching')",{occurrence or id,id,ctx.user_id,ctx.session_id})
 end
+-- ADOPTION RE-POINTS WHAT IS NOT DELIVERED YET (session-control B). A watched or ready completion of the adopted
+-- child's tasks now names the adopter, so the report reaches the new parent only: a row already claimed for delivery
+-- ('dispatching' or later) stays the old parent's, and `deliver` claims a row only under the parent it read, so a
+-- re-point between its read and its claim is retried on the next tick rather than sent to the old parent or dropped.
+function M.repoint(target_ids,owner,from,to)
+  local moved=0
+  for _,id in ipairs(target_ids or {}) do
+    local changed=exec("UPDATE child_completions SET parent_session=? WHERE target_id=? AND owner=? AND parent_session=? "..
+      "AND state IN ('watching','ready')",{to,tostring(id),owner,from})
+    moved=moved+(tonumber(changed.changes) or 0)
+  end
+  return moved
+end
+-- The tasks whose completion still waits to reach `parent` (watching or ready): what an adoption may have to re-point
+-- when the runtime that holds the child's other turns is another process's.
+function M.pending(owner,parent)
+  local out={}
+  for _,row in ipairs(query("SELECT DISTINCT target_id FROM child_completions WHERE owner=? AND parent_session=? "..
+      "AND state IN ('watching','ready') LIMIT 256",{owner,parent})) do out[#out+1]=tostring(row.target_id) end
+  return out
+end
 function M.status(id,owner)
   return query('SELECT child_id,state,run_id,detail,packet FROM child_completions WHERE target_id=? AND owner=? ORDER BY rowid DESC LIMIT 1',{id,owner})[1]
 end
@@ -245,7 +266,7 @@ local function deliver(row,boot)
   end
   -- Claimed before anything is handed over: the compare-and-set on the row's state is what makes a
   -- second tick (or a second interpreter) unable to dispatch one settlement twice.
-  local claimed=exec("UPDATE child_completions SET state='dispatching',boot=? WHERE child_id=? AND state='ready'",{boot,row.child_id})
+  local claimed=exec("UPDATE child_completions SET state='dispatching',boot=? WHERE child_id=? AND state='ready' AND parent_session=?",{boot,row.child_id,row.parent_session})
   if claimed.changes~=1 then return end
   -- ONE DELIVERY PER SETTLEMENT, across every path (subagent redesign phase 1): the notice claims the child's
   -- `delivered_at` with the same compare-and-set an await or a result uses. A settlement an await already handed back
@@ -529,6 +550,8 @@ function wa_completion_run(raw)
     deploy_line=loaded and verdicts.line(verdict) or 'cannot be computed (deploy_verdict_unavailable)'
   end
   local bot=dofile('lua/core/agent.lua').new(row.parent_session,function(event) host.stream(json.encode(event)) end,user.role,row.owner,'')
+  -- An automated notice, not the user coming back: it never lifts the parent's park (session-control A2).
+  bot.lift_park=false
   local prompt='[Child completion notice] Task '..row.target_id..' settled. Reported state: '..row.detail
     ..'. Evaluation packet, assembled from its receipt when it settled - state, session, model, duration, usage and cost, and the artifact facts of its own checkout. Measured values only: anything absent says so rather than reading as a clean zero: '..packet
     ..'. Deploy verdict (measured once at settlement against the shipped set, scripts/deploy-shipped.json): '..deploy_line

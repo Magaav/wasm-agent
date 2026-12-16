@@ -120,6 +120,44 @@ M.cancel = collect('cancel')
 M.resume = collect('resume')
 M.message = collect('message')
 M.steer = collect('steer')
+-- Another session's child becomes the caller's (session-control B): reports, completions and the subtree move.
+M.adopt = collect('adopt')
+
+-- `wa subagent adopt <id> [--reason <text>] [--session <id>] [--key <k>] [--json]`: the same `adopt`, from a shell. The
+-- adopter is a SESSION - the one named, else the wa session this shell runs inside (WASM_AGENT_SESSION_ID) - because
+-- a report needs a session to reach. The default key is derived from the child and the adopter, so a retried command
+-- answers the first receipt instead of moving anything twice.
+local CLI_USAGE = 'usage: wa subagent adopt <id> [--reason <text>] [--session <adopter>] [--key <k>] [--json]'
+function M.cli(argv)
+  argv = argv or {}
+  local verb, id, opts, index = argv[1], nil, {}, 2
+  while argv[index] do
+    local word = tostring(argv[index])
+    if word == '--json' then opts.json = true; index = index + 1
+    elseif word == '--reason' or word == '--session' or word == '--key' then opts[word:sub(3)] = argv[index + 1]; index = index + 2
+    elseif not id and word:sub(1, 2) ~= '--' then id = word; index = index + 1
+    else print('subagent: unknown argument ' .. word); print(CLI_USAGE); return 2 end
+  end
+  if verb ~= 'adopt' or not id then print(CLI_USAGE); return 2 end
+  local session = tostring(opts.session or host.getenv('WASM_AGENT_SESSION_ID') or '')
+  if session == '' then
+    print('subagent: adopter_session_required - name the session that adopts it (--session <id>), or run this inside a wa session')
+    return 2
+  end
+  local answer = M.adopt({ id = id, reason = opts.reason, idempotency_key = opts.key or ('cli:' .. id .. ':' .. session) },
+    { user_id = 'master', role = 'master', session_id = session })
+  if opts.json then print(json.encode(answer)) return (answer.error and 1 or 0) end
+  if answer.error then
+    print('subagent: ' .. tostring(answer.error) .. (answer.owner and (' (owner ' .. tostring(answer.owner) .. ')') or '')
+      .. (answer.note and (' - ' .. tostring(answer.note)) or ''))
+    return 1
+  end
+  if answer.noop then print('subagent: ' .. id .. ' is already a child of ' .. session .. '; nothing changed') return 0 end
+  print(string.format('adopted %s from %s; its reports now reach %s only (%d undelivered completion(s) re-pointed)%s',
+    id, tostring(answer.from), session, tonumber(answer.completions_repointed) or 0,
+    answer.deduplicated and ' [same key: first receipt]' or ''))
+  return 0
+end
 
 --------------------------------------------------------------------------- the completion event
 -- The outbox (lua/core/completions.lua) watches a child from the moment it is admitted, and a settled child

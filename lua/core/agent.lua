@@ -2639,7 +2639,10 @@ function M:run_body(text, images)
   pcall(function() dofile('lua/core/session_inbox.lua').carry(self.session_id, self.run_id) end)
   -- A real user message is what an `on:["message"]` wake waits for. A self-wake turn never publishes
   -- one, or the loop would wake itself for waking itself.
-  if not self.self_wake then pcall(selfloop.on_user_message, self.session_id) end
+  -- It also lifts a park (session-control A2): a user came back. `self.lift_park = false` is an automated turn that
+  -- carries no wake marker (a child's completion notice, lua/core/completions.lua) and must not unstop one.
+  if not self.self_wake then pcall(selfloop.on_user_message, self.session_id,
+    { lift_park = self.lift_park == nil and ("user:" .. tostring(self.user or "master")) or self.lift_park }) end
 
   -- A model-less node (docs/MODEL-LESS.md) refuses the turn *before* anything is sent, with a named
   -- reason. It must not fall through to `local_run`: an answer assembled from memory is shaped exactly
@@ -2810,7 +2813,35 @@ function M:run_body(text, images)
     return type(state) == "table" and state or nil
   end
 
-  local function foreground_cancelled()
+  -- A PARK STOPS THE RUN LIKE ESC (session-control A2, Victor 16/12). `wa session park` / session_park asks the
+  -- node's own cancel (POST /runs, lua/core/turn_tail.lua) - but a run another process holds (a `wa chat`
+  -- terminal) cannot be reached that way, so the run also reads the park itself, here, where it reads the
+  -- user's cancel: the same unwind, the same `run_cancelled`, the same hold. A park that was already there
+  -- when this run began is not this run's stop (the run was admitted past it). Read before EVERY model call (the
+  -- round boundary passes `at_boundary`), and at most once a second inside the waits that poll the cancel.
+  local park_at_start = true
+  if not self.subagent then
+    local read_ok, hold = pcall(selfloop.hold, self.session_id)
+    park_at_start = read_ok and type(hold) == "table" and hold.kind == "park"
+  end
+  local park_read_at, park_stop = -math.huge, nil
+  local function parked_during_run(at_boundary)
+    if park_at_start then return false end
+    if park_stop then return true end
+    local now = tonumber(host.now()) or 0
+    if not at_boundary and now - park_read_at < 1 then return false end
+    park_read_at = now
+    local read_ok, hold = pcall(selfloop.hold, self.session_id)
+    if read_ok and type(hold) == "table" and hold.kind == "park" then
+      park_stop = hold
+      self.emit({ type = "status", text = "parked" .. (hold.by ~= "" and (" by " .. hold.by) or "")
+        .. ": this run stops here" })
+      return true
+    end
+    return false
+  end
+  local function foreground_cancelled(at_boundary)
+    if parked_during_run(at_boundary) then note_interrupt(); return true end
     if not host.run_cancelled then return false end
     local checked, raw = pcall(host.run_cancelled)
     if not checked then return false end
@@ -3061,7 +3092,7 @@ function M:run_body(text, images)
     -- The sentence a stop produced travels WITH the code word, never instead of it: every matcher in this
     -- tree looks for `run_cancelled` (run_failure.lua, provider.lua, selfloop.lua), and the reader's line
     -- adds what came after it (lua/core/cli_view.lua).
-    if foreground_cancelled() then
+    if foreground_cancelled(true) then
       error(stop_notice and ("run_cancelled: " .. tostring(stop_notice)) or "run_cancelled")
     end
     local child_state = child_status()
