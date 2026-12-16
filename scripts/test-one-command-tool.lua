@@ -207,8 +207,10 @@ if part(5) then
   for _, name in ipairs(seen.listed or {}) do if name == 'operation' then in_listing = true end end
   local in_hits = false
   for _, name in ipairs(seen.hits or {}) do if name == 'operation' then in_hits = true end end
-  check(type(seen.listed) == 'table' and #seen.listed > 5 and not in_listing, '5: searchTools("*") does not offer operation: ' .. json.encode(seen):sub(1, 300))
-  check(not in_hits, '5: nor does a word search for it')
+  -- Discovery keeps it during the window, on both loops alike (the component's listing cannot hide an entry without
+  -- a WIT change; scripts/test-codemode-component.lua compares the two): the declared list above is what drops it.
+  check(type(seen.listed) == 'table' and #seen.listed > 5, '5: searchTools("*") answers a listing: ' .. json.encode(seen):sub(1, 300))
+  check(in_listing == in_hits, '5: the listing and a word search agree about operation')
   check(seen.ok == true and has(seen.retiring, 'wait(op)') and has(seen.retiring, 'read(op') and has(seen.retiring, 'bash({command, wait_s:0})'),
     '5: a script that still calls tools.operation is answered, with the one-line hint: ' .. json.encode(seen):sub(1, 400))
   check(not has(seen.retiring, '\n'), '5: and the hint is one line')

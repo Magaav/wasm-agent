@@ -500,11 +500,11 @@ local function tool_lookup(catalog,execution,dispatch)
  local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
  local function names()
   local list={}
-  -- A name in its window (lua/core/retired.lua) is callable and answers select:, but is not offered.
-  for _,schema in ipairs(catalog)do
-   local name=schema['function'].name
-   if not retired_lib.window_open(name) then list[#list+1]=name end
-  end
+  -- A name in its window (lua/core/retired.lua) stays DISCOVERABLE here, as it is in the codemode component's
+  -- listing (rust/components/codemode/src/logic.rs Catalogue::names): the component cannot be told to hide an
+  -- entry without a WIT change, and two answers to one listing is a parity break (scripts/test-codemode-component.lua,
+  -- 16/12). It is out of the DECLARED list (tools.all) and every call carries the retiring hint.
+  for _,schema in ipairs(catalog)do list[#list+1]=schema['function'].name end
   for _,builtin in ipairs(builtins)do list[#list+1]=builtin.name end
   table.sort(list)
   return list
