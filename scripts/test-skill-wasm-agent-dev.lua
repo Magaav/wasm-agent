@@ -112,16 +112,27 @@ end
 local classifier = host.read_file(repo .. '/scripts/lib/node-binaries.sh') or ''
 check(classifier:find('wa_compiled_input()', 1, true) ~= nil,
   'scripts/lib/node-binaries.sh still defines wa_compiled_input (the skill names it as the definition)')
-local not_compiled = ''
+-- The rule is one list, WA_COMPILED_INPUT_RULES ('+ glob' compiled, '- glob' not, first match wins; 15/12 one owner).
+local rules = {}
 for line in classifier:gmatch('[^\n]+') do
-  if line:find('lua/*|docs/*', 1, true) then not_compiled = line break end
+  local sign, glob = line:match('^([+-]) (%S+)$')
+  if sign then rules[#rules + 1] = { sign = sign, glob = glob } end
+end
+local function rule_for(path)
+  for _, r in ipairs(rules) do
+    local pat = '^' .. r.glob:gsub('[%.%-]', '%%%0'):gsub('%*', '.*') .. '$'
+    if path:match(pat) then return r end
+  end
 end
 for _, root in ipairs({ 'lua/', 'docs/', 'tests/', 'ui/', 'skills/', 'scripts/' }) do
-  check(not_compiled:find(root .. '*', 1, true) ~= nil,
-    'the classifier agrees with the skill: ' .. root .. ' is not a compiled input', not_compiled)
+  local r = rule_for(root .. 'x')
+  check(r ~= nil and r.sign == '-',
+    'the classifier agrees with the skill: ' .. root .. ' is not a compiled input', r and (r.sign .. ' ' .. r.glob) or 'no rule')
 end
-check(classifier:find('*/*)', 1, true) ~= nil,
-  'and everything else (rust/, wit/, the Cargo manifests) is compiled, which is the other half of the table')
+local last = rules[#rules]
+check(#rules > 0 and rule_for('rust/x/src/lib.rs') ~= nil and rule_for('rust/x/src/lib.rs').sign == '+',
+  'and everything else (rust/, wit/, the Cargo manifests) is compiled, which is the other half of the table',
+  last and (last.sign .. ' ' .. last.glob) or 'no rules')
 -- The claim the skill makes about a test without a Lua root is the binary's own wording.
 local main = host.read_file(repo .. '/rust/wa-host/src/main.rs') or ''
 check(main:find('lua root unset: using embedded modules', 1, true) ~= nil,

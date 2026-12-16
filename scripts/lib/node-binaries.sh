@@ -104,30 +104,85 @@ wa_node_sha256_stdin() {
 # them. A build script that cannot be read or understood is NOT "no roots" - the classification then fails
 # closed (every path is an input), because a rebuild costs an incremental link and a wrong reuse costs a
 # measurement of the wrong commit.
+#
+# THE RULES ARE DATA, AND THIS STRING IS THEIR ONE OWNER (law 17). The queue's classifier
+# (scripts/lib/landing-queue.mjs, compiledInput) does not restate them: it reads this very string out of
+# this file, so the deploy and the queue cannot disagree. Until 14/12 the queue carried a hand copy
+# "pinned by a parity test", and the rust/wa-engine/ change landed in this copy only: the deploy gate
+# refused the branch with "queue-only rust/wa-engine/..." (16 paths). One rule per line, read top to
+# bottom; the FIRST glob that matches the path decides: "+" is a compiled input, "-" is not. A glob is a
+# bash pattern in which only "*" is special (it matches "/" too, as in a case arm); the queue refuses any
+# other metacharacter rather than guess how bash would read it.
+#
+# Why each "-" is here:
+#   * lua/ docs/ tests/ ui/ modules/ skills/ jobs/ benchmarks/ review*/ fixtures/ vault/ scripts/ are not
+#     built into the binary - except the scripts that ARE build inputs (the "+ scripts/..." lines): the
+#     code-mode bundle and its provisioning decide what a release binary embeds (publish-node-binaries.sh
+#     sets WA_CODEMODE_BUILD_ASSETS).
+#   * releases/ is the release lane's own publication index (releases/index-linux.json, written by every
+#     compiled cut's linux step straight onto main): nothing builds it. As a compiled input it moved
+#     compiled_inputs= on every cut's own commit, so the commit after a release was never Lua-only and its
+#     deploy rebuilt the binary (measured 08/12).
+#   * factory/, measure/ and records/ are the factory's own data (the module map, the engine switch,
+#     measurements, row records): no build script and no include_str! reads them (rust/wa-engine reads the
+#     module map at run time). As compiled inputs they made 30 of the last 300 main commits rebuild the
+#     host for a data edit, and a proof on 10/12 rebuilt for factory/engine-selects alone (measured 10/12).
+#   * rust/wa-engine/ is the proof engine: its own binary, released by scripts/engine-release.sh under its
+#     own key, and no crate of the node names it (scripts/test-deploy-node-binaries.sh fails the day one
+#     does). As a node input it made every engine edit rebuild wa (golden-path handover 12/12: 226 + 426 s
+#     for a one-line engine change); the kept engine is judged by its own inputs (scripts/required-rows.sh,
+#     engine_inputs). rust/Cargo.lock stays a compiled input, so an engine dependency move still rebuilds.
+WA_COMPILED_INPUT_RULES='
++ scripts/codemode*
++ scripts/build-*
++ scripts/provision-codemode*
+- lua/*
+- docs/*
+- tests/*
+- ui/*
+- modules/*
+- skills/*
+- jobs/*
+- benchmarks/*
+- review/*
+- reviews/*
+- review-evidence/*
+- fixtures/*
+- vault/*
+- scripts/*
+- releases/*
+- factory/*
+- measure/*
+- records/*
+- rust/wa-engine/*
++ */*
+- *.md
++ *
+'
+# Parsed once, at source time, into two arrays (sign, glob); the classifier below is a loop of builtins,
+# because the digest calls it once per path of the tree (a fork per line measured 24 s).
+_WA_CI_SIGNS=()
+_WA_CI_GLOBS=()
+while IFS= read -r _wa_ci_line; do
+  case "$_wa_ci_line" in
+    '+ '*|'- '*) _WA_CI_SIGNS+=("${_wa_ci_line%% *}"); _WA_CI_GLOBS+=("${_wa_ci_line#? }") ;;
+  esac
+done <<EOF_WA_CI
+$WA_COMPILED_INPUT_RULES
+EOF_WA_CI
+unset _wa_ci_line
+
 wa_compiled_input() {
-  local path="${1:-}"
+  local path="${1:-}" i
   [ -n "$path" ] || return 1
-  case "$path" in
-    # releases/ is the release lane's own publication index (releases/index-linux.json, written by every compiled cut's
-    # linux step straight onto main): nothing builds it. As a compiled input it moved compiled_inputs= on every cut's
-    # own commit, so the commit after a release was never Lua-only and its deploy rebuilt the binary (measured 08/12).
-    # factory/, measure/ and records/ are the factory's own data (the module map, the engine switch, measurements,
-    # row records): no build script and no include_str! reads them (rust/wa-engine reads the module map at run
-    # time). As compiled inputs they made 30 of the last 300 main commits rebuild the host for a data edit, and a
-    # proof on 10/12 rebuilt for factory/engine-selects alone (measured 10/12).
-    lua/*|docs/*|tests/*|ui/*|modules/*|skills/*|jobs/*|benchmarks/*|review/*|reviews/*|review-evidence/*|fixtures/*|vault/*|scripts/*|releases/*|factory/*|measure/*|records/*)
-      # Not compiled - except the scripts that ARE build inputs: the code-mode bundle and its provisioning
-      # decide what a release binary embeds (publish-node-binaries.sh sets WA_CODEMODE_BUILD_ASSETS).
-      case "$path" in
-        scripts/codemode*|scripts/build-*|scripts/provision-codemode*) return 0 ;;
-      esac
-      return 1 ;;
-  esac
-  case "$path" in
-    */*) return 0 ;;
-    *.md) return 1 ;;
-    *) return 0 ;;
-  esac
+  for i in "${!_WA_CI_GLOBS[@]}"; do
+    # shellcheck disable=SC2053 # the right side is a pattern on purpose
+    if [[ $path == ${_WA_CI_GLOBS[$i]} ]]; then
+      [ "${_WA_CI_SIGNS[$i]}" = + ]
+      return
+    fi
+  done
+  return 1
 }
 
 # The digest's own identity, hashed as the first line: a future change to wa_compiled_input (a path
@@ -135,7 +190,8 @@ wa_compiled_input() {
 # string is how it does that.
 # /2 (08/12): releases/ is no longer a compiled input.
 # /3 (10/12): factory/, measure/ and records/ are no longer compiled inputs.
-WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/3'
+# /4 (14/12): rust/wa-engine/ is not a node input (the engine has its own release key).
+WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/4'
 
 # THE INPUTS THE BINARY EMBEDS, READ OUT OF THE BUILD THAT EMBEDS THEM.
 #

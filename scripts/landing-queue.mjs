@@ -421,7 +421,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   'scripts/lib/proof-forgive.mjs',
   // merge-drivers.mjs is imported here and by lib/landing-queue.mjs; module-map-merge.mjs is the driver git RUNS
   // from beside it (15/12), so the snapshot carries both or the snapshot's merges fall back to a text merge.
-  'scripts/lib/merge-drivers.mjs', 'scripts/lib/module-map-merge.mjs'];
+  'scripts/lib/merge-drivers.mjs', 'scripts/lib/module-map-merge.mjs',
+  // node-binaries.sh is READ by lib/landing-queue.mjs compiledInput (its WA_COMPILED_INPUT_RULES list is the one owner
+  // of the compiled-inputs rule, 15/12): a snapshot without it cannot classify, and test-landing-queue-lane's re-exec
+  // case went red with ENOENT on it.
+  'scripts/lib/node-binaries.sh'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

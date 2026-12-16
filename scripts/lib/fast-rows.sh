@@ -167,6 +167,16 @@ wa_fast_core_checks() {
     fast-result cli-help orphan-tests fast-pin module-map module-map-check-names import-shadow trap-guards
 }
 
+# -> every check scripts/fast.sh runs against the binary itself (its line starts `WA_BIN="$bin"`), one per line. READ
+# FROM THE RUNNER, like wa_fast_check_script: a check that starts to drive the binary is in this list the day its line
+# says so. A WHOLE-SUITE PROOF OF A COMPILED CHANGE RUNS THESE BEFORE LANDING (scripts/ship-check.sh): measured 13/12,
+# console-stream changed rust/wa-capabilities (a whole-suite path), its proof ran the 9 core checks only, piped-start
+# was first run by main-health after the landing, and health reverted console-stream for it twice that day.
+wa_fast_binary_checks() {
+  grep -E '^[[:space:]]*WA_BIN="\$bin"[^#]*[[:space:]]check(_alone)?[[:space:]]' scripts/fast.sh 2>/dev/null \
+    | grep -oE '[[:space:]]check(_alone)?[[:space:]]+[A-Za-z0-9_.-]+' | awk '{print $2}' | awk '!seen[$0]++'
+}
+
 # A NAME GOES HERE ONLY WHEN THE RUNNER HAS THE CHECK: scripts/test-fast-rows.sh fails, by name, on a ruled check
 # scripts/fast.sh does not have - that is the reminder, not a silent entry. WHEN change/lander-fast-forwards-behind
 # LANDS (amendment 02/12 09:52:51Z) its `lander-fast-forwards-behind` belongs on the line below: it tests
