@@ -305,4 +305,72 @@ function M.attach_streams(out, op, read)
   return out
 end
 
+-- THE WAKE'S VIEW OF A SETTLED CALL (Victor 15/12): what lua/core/session_inbox.lua delivers for one op. It leads
+-- with the facts a reader acts on - tool, node, op, exit code, elapsed - then the command's first line and the
+-- TAIL of stdout (the end of a build is where its verdict is), then stderr's tail on a failure. Nothing that only
+-- describes the call (cwd_note, env_withheld, timing) is shown: those stay on the operation record. The text is
+-- bounded at handle_wake.PROMPT_BYTES and never cut below it; a longer answer says how to read the rest.
+M.WAKE_STDERR_BYTES = 2 * 1024
+local function tail_chars(text, limit)
+  if #text <= limit then return text end
+  local start = #text - limit + 1
+  while start <= #text do
+    local byte = text:byte(start)
+    if byte < 0x80 or byte >= 0xC0 then break end
+    start = start + 1
+  end
+  return text:sub(start)
+end
+function M.wake_view(record, value)
+  record = type(record) == 'table' and record or {}
+  local limit = dofile('lua/core/handle_wake.lua').PROMPT_BYTES
+  local op = tostring(record.op or '?')
+  local facts = { tostring(record.tool or 'call') }
+  local node = (type(value) == 'table' and value.node) or record.node
+  if node ~= nil and tostring(node) ~= '' then facts[#facts + 1] = 'on ' .. tostring(node) end
+  facts[#facts + 1] = 'op ' .. op
+  local code = type(value) == 'table' and tonumber(value.code) or nil
+  facts[#facts + 1] = code and ('exit ' .. tostring(math.floor(code))) or tostring(record.state or 'settled')
+  local started, settled = tonumber(record.started_at), tonumber(record.settled_at)
+  if started and settled and settled >= started then
+    facts[#facts + 1] = string.format('%ds', math.floor(settled - started + 0.5))
+  end
+  local lines = { table.concat(facts, ' \194\183 ') }
+  local command = type(record.command) == 'string' and record.command:match('([^\n]*)') or nil
+  if command and command ~= '' then lines[#lines + 1] = '$ ' .. command end
+  local reason = record.state ~= 'done' and (record.error or record.reason) or nil
+  if type(value) ~= 'table' then
+    lines[#lines + 1] = value == nil
+      and string.format('its answer could not be read back (%s); results.get(%s) may still answer it',
+        tostring(record.result_error or reason or 'no_retained_result'), op)
+      or tostring(value)
+    return whole_chars(table.concat(lines, '\n'), limit)
+  end
+  if not envelope(value) then
+    -- Not a command: the call's own answer, as JSON, bounded at the same limit.
+    local okj, encoded = pcall(dofile('lua/vendor/json.lua').encode, value)
+    lines[#lines + 1] = okj and encoded or tostring(value)
+    local text = table.concat(lines, '\n')
+    if #text > limit then
+      text = whole_chars(text, limit) .. string.format('\n[%d of %d bytes shown; results.get(%s) reads it whole]', limit, #text, op)
+    end
+    return text
+  end
+  if reason then lines[#lines + 1] = 'reason: ' .. tostring(reason) end
+  local stderr = tostring(value.stderr or '')
+  local err_block = ''
+  if stderr ~= '' and (code or 0) ~= 0 then
+    err_block = '\nstderr (tail):\n' .. tail_chars(stderr, M.WAKE_STDERR_BYTES)
+  end
+  local stdout = tostring(value.stdout or '')
+  local head = table.concat(lines, '\n')
+  if stdout == '' then return head .. '\nstdout: (empty)' .. err_block end
+  local room = math.max(256, limit - #head - #err_block - 120)
+  local shown = tail_chars(stdout, room)
+  local label = #shown < #stdout
+    and string.format('\nstdout (last %d of %d bytes; results.get(%s) reads it whole):\n', #shown, #stdout, op)
+    or '\nstdout:\n'
+  return head .. label .. shown .. err_block
+end
+
 return M

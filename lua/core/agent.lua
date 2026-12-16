@@ -2635,6 +2635,10 @@ function M:run_body(text, images)
     id=self.run_id,role = "user", content = text, images = images or {}, debug = self.debug,
     trace = self.self_wake or nil,
   })
+  -- DOOR (a) OF THE INBOX (R1): a turn that starts for any reason carries every unread result of this session,
+  -- as its own row after the message, written in the same transaction that marks them carried
+  -- (lua/core/session_inbox.lua). Never mid-turn: this is the boundary. A ledger fault is not in the turn's way.
+  pcall(function() dofile('lua/core/session_inbox.lua').carry(self.session_id, self.run_id) end)
   -- A real user message is what an `on:["message"]` wake waits for. A self-wake turn never publishes
   -- one, or the loop would wake itself for waking itself.
   if not self.self_wake then pcall(selfloop.on_user_message, self.session_id) end

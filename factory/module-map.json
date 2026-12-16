@@ -461,9 +461,7 @@
         "scripts/test-graph-dormant.lua",
         "scripts/test-graph-workspace.lua",
         "scripts/test-grep-context.lua",
-        "scripts/test-handle-wake-busy.lua",
         "scripts/test-handle-wake-turn.lua",
-        "scripts/test-handle-wake.lua",
         "scripts/test-harness-evaluator-privacy.lua",
         "scripts/test-harness-evaluator-replay.lua",
         "scripts/test-harness-evaluator-reviewer.lua",
@@ -934,18 +932,6 @@
       "checks": []
     },
     {
-      "id": "interfaces",
-      "kind": "interface",
-      "paths": [],
-      "wit": [
-        "wit/agent-control/",
-        "wit/landing-queue/"
-      ],
-      "boundary": "none",
-      "note": "WIT worlds with no consumer today: wit/agent-control, wit/landing-queue",
-      "checks": []
-    },
-    {
       "id": "jobs",
       "kind": "data",
       "paths": [
@@ -1200,9 +1186,7 @@
         "scripts/test-graph-workspace.lua",
         "scripts/test-grep-context.lua",
         "scripts/test-guest.lua",
-        "scripts/test-handle-wake-busy.lua",
         "scripts/test-handle-wake-turn.lua",
-        "scripts/test-handle-wake.lua",
         "scripts/test-harness-evaluator-privacy.lua",
         "scripts/test-harness-evaluator-replay.lua",
         "scripts/test-harness-evaluator-reviewer.lua",
@@ -2064,9 +2048,7 @@
         "scripts/test-graph-dormant.lua",
         "scripts/test-graph-workspace.lua",
         "scripts/test-grep-context.lua",
-        "scripts/test-handle-wake-busy.lua",
         "scripts/test-handle-wake-turn.lua",
-        "scripts/test-handle-wake.lua",
         "scripts/test-harness-evaluator-privacy.lua",
         "scripts/test-harness-evaluator-replay.lua",
         "scripts/test-harness-evaluator-reviewer.lua",
@@ -6231,22 +6213,9 @@
       "id": "row-handle-wake",
       "kind": "test",
       "paths": [
-        "scripts/test-handle-wake.lua"
+        "scripts/test-wake-inbox.lua"
       ],
-      "checks": [
-        "scripts/test-handle-wake.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-handle-wake-busy",
-      "kind": "test",
-      "paths": [
-        "scripts/test-handle-wake-busy.lua"
-      ],
-      "checks": [
-        "scripts/test-handle-wake-busy.lua"
-      ],
+      "checks": [],
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
@@ -17651,7 +17620,8 @@
       "id": "lua-core-handle-wake",
       "kind": "lua",
       "paths": [
-        "lua/core/handle_wake.lua"
+        "lua/core/handle_wake.lua",
+        "lua/core/session_inbox.lua"
       ],
       "checks": [
         "anthropic-api-key",
@@ -63586,17 +63556,6 @@
       ],
       "checks": [
         "scripts/test-time-argument-names.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-timer-settle-no-wake",
-      "kind": "test",
-      "paths": [
-        "scripts/test-timer-settle-no-wake.lua"
-      ],
-      "checks": [
-        "scripts/test-timer-settle-no-wake.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },

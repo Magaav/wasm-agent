@@ -1136,6 +1136,8 @@ function M.run(argv)
   wake_if_due = function()
     local row = selfloop.claim_due(agent.session_id, agent.user or USER)
     if not row then return false end
+    -- An inbox wake whose results a turn already carried spends no turn (lua/core/session_inbox.lua).
+    if selfloop.close_spent(row) then return false end
     print(cli_view.paint("  \226\143\176 self-wake: " .. redact.text(tostring(row.reason or "")), "dim", view.live))
     wake_turn(row)
     return true
