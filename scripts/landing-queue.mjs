@@ -41,6 +41,7 @@
 // Exit codes: 0 the command's own success; 75 refused (named, terminal - a refusal is never retried
 // by itself); 76 the queue or the repository could not answer.
 import {MERGE_DRIVERS} from './lib/merge-drivers.mjs';
+import {QUEUE_ROOTS, codeClosure, treeReader, commitReader} from './lib/queue-code.mjs';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -395,40 +396,13 @@ async function commandAcquire(options) {
 // compares the blobs of the code it loaded with origin/main's, and when they differ it re-executes from a SNAPSHOT of
 // origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
 // its row (--resume-row: same id, same place).
-// parse-check.mjs is IMPORTED by prove (the worker's parse gate): a snapshot of the queue's code without it could not
-// start, and a change to it is a change to the queue's rules - the same reason door-slots.mjs is listed here.
-const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
-  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
-  // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
-  // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
-  'scripts/lib/door-slots.mjs',
-  // proof-records.mjs is IMPORTED by this file (the queue judges the proof record's windows and rows), so a snapshot
-  // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
-  // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
-  'scripts/lib/proof-records.mjs',
-  // prove-budget.mjs is IMPORTED by this file (the prove slots and each prove row jobs): a re-exec snapshot without
-  // it could not start. MEASURED 11/12: this file first imported it without listing it here, and the lane row went red
-  // exactly the way proof-records.mjs did on 02/12 - the re-exec died, the waiter re-enqueued, and the grant never
-  // came. A change to it is a change to the queue rules.
-  'scripts/lib/prove-budget.mjs',
-  // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
-  // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
-  // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
-  'scripts/lib/lane-guard.mjs',
-  // proof-forgive.mjs is IMPORTED by this file (prove's flaky-row judgement, land-free item 5). MEASURED 15/12: it was
-  // imported without being listed here and test-landing-queue-lane's re-exec case went red the same way as 02/12 and
-  // 11/12 - the snapshot could not start, so the waiter was never granted by the new code.
-  'scripts/lib/proof-forgive.mjs',
-  // merge-drivers.mjs is imported here and by lib/landing-queue.mjs; module-map-merge.mjs is the driver git RUNS
-  // from beside it (15/12), so the snapshot carries both or the snapshot's merges fall back to a text merge.
-  'scripts/lib/merge-drivers.mjs', 'scripts/lib/module-map-merge.mjs',
-  // node-binaries.sh is READ by lib/landing-queue.mjs compiledInput (its WA_COMPILED_INPUT_RULES list is the one owner
-  // of the compiled-inputs rule, 15/12): a snapshot without it cannot classify, and test-landing-queue-lane's re-exec
-  // case went red with ENOENT on it.
-  'scripts/lib/node-binaries.sh'];
-// sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
-const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
+// THE SNAPSHOT'S FILES ARE DERIVED, NOT LISTED (law 22, 15/12): QUEUE_CODE is the closure of every file the queue's
+// code imports or reads by a path anchored at its own location (scripts/lib/queue-code.mjs owns the rule), so a new
+// import or a new read joins the snapshot with no edit here. A hand list stood here and missed a new file four times
+// (02/12 proof-records.mjs, 11/12 prove-budget.mjs, 15/12 proof-forgive.mjs and node-binaries.sh): each time the
+// snapshot could not start and a 20+ minute proof found it. scripts/test-queue-code-closure.mjs is the row.
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const QUEUE_CODE = codeClosure(QUEUE_ROOTS, treeReader(SELF_ROOT));
 const blobOf = text => crypto.createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
 const LOADED_CODE = (() => {
   try { return QUEUE_CODE.map(p => blobOf(fs.readFileSync(path.join(SELF_ROOT, p)))).join(','); } catch { return null; }
@@ -452,7 +426,8 @@ function reexecFromMain({canonical, dir, db, id, tip, log}) {
   if (!fs.existsSync(path.join(snap, 'scripts', 'landing-queue.mjs'))) {
     const tmp = `${snap}.tmp-${process.pid}`;
     fs.rmSync(tmp, {recursive: true, force: true}); fs.mkdirSync(tmp, {recursive: true});
-    const present = [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].filter(p => git(canonical, ['cat-file', '-e', `${tip}:${p}`]).status === 0);
+    // main's OWN closure, read from main's commit: the files main's code imports and reads, not the ones this process has.
+    const present = codeClosure(QUEUE_ROOTS, commitReader(canonical, tip));
     const arc = spawnSync('bash', ['-c', 'git -C "$1" archive "$2" -- "${@:4}" | tar -x -C "$3"', 'x', canonical, tip, tmp, ...present], {encoding: 'utf8'});
     if (arc.status !== 0) { log(`#${id} could not snapshot origin/main ${tip.slice(0, 12)}'s queue code (${String(arc.stderr).trim()}); staying`); codeCheckedAt = tip; return null; }
     fs.rmSync(snap, {recursive: true, force: true}); fs.renameSync(tmp, snap);
@@ -2243,14 +2218,14 @@ async function commandProve(options) {
 // TRAIN_MAX, TRAIN_ALONE, LANDING_PATH, changedPaths and touchesTrainAlone live in scripts/lib/landing-queue.mjs: the lane runner
 // (scripts/q-runner.mjs) hands this queue every request that can ride by the SAME rule the holder takes riders by.
 // THE LANDING PATH, PRINTED FOR THE CHECK TABLE (amendment 02/12 10:04Z, mission contract-checks-are-rows): the
-// checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the code whose
-// change makes a waiter re-exec), QUEUE_CODE_EXTRA (what that code needs to start) and LANDING_PATH (what the
-// check table calls the landing path; not what rides alone, see lib/landing-queue.mjs) - so `wa_fast_check_map` (scripts/lib/fast-rows.sh) asks for them here instead of keeping a second,
+// checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the derived
+// closure of the code a snapshot starts with, whose change makes a waiter re-exec) and LANDING_PATH (what rides
+// alone, above) - so `wa_fast_check_map` (scripts/lib/fast-rows.sh) asks for them here instead of keeping a second,
 // hand-written copy of what the landing path is. LANDING_PATH is a rule over changed paths and not a list, so it is
 // matched against the files this tree HAS: a new file under a prefix the rule covers is printed the day it is
 // committed, and the rule itself still judges a changed path at landing time.
 function landingPaths(root = SELF_ROOT) {
-  const paths = new Set([...QUEUE_CODE, ...QUEUE_CODE_EXTRA]);
+  const paths = new Set(QUEUE_CODE);
   const listing = git(root, ['ls-files']);
   if (listing.status === 0) {
     for (const p of String(listing.stdout || '').split('\n')) if (p && LANDING_PATH.test(p)) paths.add(p);
@@ -3488,11 +3463,11 @@ async function commandSubmit(options) {
 // `landing-paths`: every path whose change is a change to the landing path, one per line, and nothing else - it
 // decides nothing, lands nothing and opens no database. Its one caller is the check table that has to answer to the
 // same paths (scripts/lib/fast-rows.sh, wa_fast_queue_paths).
-// `landing-paths --code` prints only the queue's OWN CODE (QUEUE_CODE + QUEUE_CODE_EXTRA): those are the files whose
+// `landing-paths --code` prints only the queue's OWN CODE (QUEUE_CODE, the derived closure): those are the files whose
 // imports and spawns the check table also follows, and the rule over changed paths (LANDING_PATH) is not a reason to
 // read every hub script it covers.
 function commandLandingPaths(options) {
-  const list = options.code ? [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].sort() : landingPaths(options.repo || SELF_ROOT);
+  const list = options.code ? [...QUEUE_CODE] : landingPaths(options.repo || SELF_ROOT);
   process.stdout.write(list.join('\n') + '\n');
   return {exit: 0};
 }
