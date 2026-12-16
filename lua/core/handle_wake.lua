@@ -182,6 +182,37 @@ function M.pending_for(session_id)
   return out
 end
 
+-- A HANDOVER MOVES THE WAKE SUBSCRIPTION (session-control A2): every open handle whose record names `from` names
+-- `to` instead, so its settlement is news for the session that took the work over. The record, its scope and
+-- the work itself are untouched. Answers how many handles were moved.
+function M.retarget(from, to)
+  from, to = tostring(from or ""), tostring(to or "")
+  if from == "" or to == "" then return 0 end
+  local pending = dep("codemode_pending")
+  local listing = host.list_dir and host.list_dir(pending.dir()) or nil
+  if type(listing) == "string" then
+    local decoded_ok, decoded = pcall(json.decode, listing)
+    listing = decoded_ok and decoded or nil
+  end
+  local moved = 0
+  for _, item in ipairs(type(listing) == "table" and (listing.entries or {}) or {}) do
+    local name = tostring(type(item) == "table" and item.name or "")
+    if name:match("%.json$") then
+      local scope = (name:gsub("%.json$", ""))
+      local index, here = pending.open(scope), 0
+      for _, handle in ipairs(pending.open_handles(nil, index)) do
+        local record = (index.ops or {})[handle.op]
+        if record and tostring(record.session or "") == from then
+          record.session = to
+          here = here + 1
+        end
+      end
+      if here > 0 and pending.save(scope, index) then moved = moved + here end
+    end
+  end
+  return moved
+end
+
 -- The block a wake that is NOT a settlement adds to its turn: what this session still has running.
 -- "" when nothing is open, so a session with no pending work reads exactly as it did before (parity:
 -- an empty block is no block).

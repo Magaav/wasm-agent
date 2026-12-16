@@ -170,13 +170,32 @@ file are outside this program, so nothing in it knew the session was parked, and
 
 `wa session park <id> [--reason <text>] [--mission <name>]` is that verb.
 
-* **Parked, a session runs no turn.** The park is a `self_wake_pauses` row of `kind = 'park'`, so every
-  reader already honours it: the placement tick dispatches none of that session's wakes and counts
-  them held, the CLI's idle claim takes none, and `wa chat --resume <id>` (also `--session`, and
-  `--continue` when that thread is the newest) is **refused by name**, exit 2, naming
-  `wa session release <id>`. Coming back to a parked session lifts nothing: `selfloop.resume` - the one
-  door a resume, a `wa resume --session` and a user message all go through - answers `parked` and
-  keeps the row.
+* **Parked, a session runs no turn of its own.** The park is a `self_wake_pauses` row of `kind = 'park'`
+  (with `by_entity`: who parked it - a session id or `cli:<user>@<node>`), so every reader already honours
+  it: the placement tick dispatches none of that session's wakes and counts them held, the CLI's idle
+  claim takes none, the re-arm keeper holds it back, and `wa chat --continue` on a parked newest thread is
+  **refused by name**, exit 2, naming `wa session release <id>`.
+* **A park stops now, like Esc** (session-control A2, 16/12). The park asks the node to cancel the
+  session's run through `POST /runs {action:"cancel"}` (`lua/core/turn_tail.lua`, the door Esc on an
+  attached turn uses), and a run another process holds reads the park before its next model call
+  (`lua/core/agent.lua`, `parked_during_run`): the run unwinds as `run_cancelled`, an in-flight call is
+  reported unknown and never replayed, a background operation keeps running. The verb answers what it
+  observed - `run: cancelled|idle|unknown` - and leaves a quiet `[Parked] <reason>` note (`session_inbox.note`,
+  by the parking entity) that the session's next turn carries, with no provider call of its own.
+* **Who lifts it.** A **user message** (`selfloop.on_user_message` passes `lift_park`), an explicit
+  `wa chat --resume <id>` / `--session <id>` (it prints `released park by <entity> (<reason>)`),
+  another session's `session_handover`, and `wa session release`. Never the session's own wakes, the node's
+  tick, the re-arm keeper, or an automated turn without a wake marker (a child's completion notice passes
+  `lift_park = false`): `selfloop.resume` without `lift_park` answers `parked` and keeps the row, which is
+  the 22/11 guarantee.
+* **Handover** (`session_handover({from, to?, reason?, force?})`, `wa session handover <from> [<to>]`,
+  one owner: `lua/core/session_park.lua`): `to` (default: the caller) takes `from` over - `from` is
+  parked as above, its notes are copied into `to` under `handed over from <from> at <time>: <reason>`
+  (from's are archived and left as they are), its pending wakes, its open op handles' wake subscription
+  and its unread results move to `to`, and each side gets a note (`[Handed-over]`, `[Took-over]`). It is
+  refused when `to` has notes unless `force`. `session({session_id, view:"state"})` and
+  `wa session status <id>` answer the facts to decide it on: notes, pending wakes and ops, children, the
+  last run, the hold, the unread inbox and one `next:` line.
 * **Nothing is dropped and nothing is rewritten.** A parked wake keeps its id, its `due_at`, its
   reason and its prompt, exactly like an interrupted one; the tick reports it `held`. `wa session
   status <id>` says `parked since <time>`, how many wakes are held, and the reason; with no id it
@@ -185,14 +204,13 @@ file are outside this program, so nothing in it knew the session was parked, and
   whose time passed while it was parked fires **once**, not once per missed interval. A release of a
   session that is not parked is a refusal (exit 1), not a claim of an effect.
 * **A park is not an interrupt.** An interrupt hold (Esc, a cancelled run) is lifted by coming back to
-  the session; a park only by the release verb. Parking a session an interrupt already holds
+  the session in any way; a park only by the doors named above. Parking a session an interrupt already holds
   *upgrades* that row to a park without moving the moment the schedule stopped, and `wa session
   release` refuses an interrupt hold by name (`session_held_by_interrupt`) instead of lifting it - a
   release must not re-arm a schedule the user stopped.
-* **What a park does not do**, said plainly: it does not kill a run already in flight (that run's
-  effects are unknown and nothing here may claim to have stopped it; a row already dispatching is
-  settled `unknown`, never replayed), it does not touch a subagent child's own schedule, and it does
-  not cancel a wake.
+* **What a park does not do**, said plainly: it does not claim a run stopped (a cancel is a request; a
+  row already dispatching is settled `unknown`, never replayed), it does not touch a subagent child's
+  own schedule, and it does not cancel a wake.
 * **The factory's stop recipe runs one line**, because `HOLD` is written by a shell script and cannot
   call into a running node by itself:
 

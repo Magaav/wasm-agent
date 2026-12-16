@@ -134,6 +134,8 @@ inbox.carry(sid, 'run-note-3')
 
 -- G. THE VERB.
 local park = dofile('lua/core/session_park.lua')
+-- A park asks the node to stop the run (session-control A2): never a live node's port from a row.
+park.stop_run = function() return { ok = false, error = 'cancel_unreachable' } end
 local unknown = park.note({ wanted = 'no-such-session-xyz', text = 'hello', by = 'factory' })
 check(unknown.ok == false and unknown.error == 'no_such_session' and unknown.lines[1] == 'no such session: no-such-session-xyz',
   'G: an unknown session is refused by name: ' .. enc(unknown))
@@ -152,13 +154,16 @@ code = park.cli('note', { parked_sid, 'parked', 'because', 'the', 'lane', 'is', 
 print = real_print
 check(code == 0 and printed[1]:match('^note #%d+ for ' .. parked_sid:gsub('%-', '%%-') .. ' %(by ' .. sid:gsub('%-', '%%-') .. '%)$')
   and printed[2] == '  carried at its next turn; no turn started', 'G: the verb prints the item, the session, and no turn: ' .. enc(printed))
-local stored = rows('SELECT * FROM session_inbox WHERE session_id=? AND kind=?', { parked_sid, 'note' })
+-- The park leaves its own [Parked] note first (session-control A2: the reason, by the parking entity), so the
+-- note this verb posted is the second item.
+local stored = rows('SELECT * FROM session_inbox WHERE session_id=? AND kind=? AND body<>?', { parked_sid, 'note', 'lane red' })
 check(#stored == 1 and stored[1].body == 'parked because the lane is red' and stored[1].author == sid and stored[1].label == 'Parked'
   and stored[1].read_at == nil, 'G: a parked session still stores it, by the session the shell runs inside: ' .. enc(stored))
 check(memory.message_count(parked_sid) == 0 and #rows('SELECT id FROM self_wakes WHERE session_id=?', { parked_sid }) == 0,
   'G: and nothing ran for it')
 local status = park.status({ wanted = parked_sid })
-check(status.lines[1]:find('parked since', 1, true) and status.lines[1]:find('1 note waiting', 1, true),
+-- Two: the park's own [Parked] note and this one (session-control A2).
+check(status.lines[1]:find('parked since', 1, true) and status.lines[1]:find('2 notes waiting', 1, true),
   'G: status explains the park with its note: ' .. tostring(status.lines[1]))
 fake_env.WASM_AGENT_SESSION_ID, fake_env.WA_SESSION_ID = false, false
 local outside = park.note({ session_id = parked_sid, text = 'from a shell' })
