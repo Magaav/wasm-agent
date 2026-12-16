@@ -64787,6 +64787,28 @@
         "scripts/test-wake-core.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "lua-core-openai-sub",
+      "kind": "lua",
+      "paths": [
+        "lua/core/openai_sub.lua"
+      ],
+      "checks": [
+        "scripts/test-openai-sub.lua",
+        "scripts/test-provider-management.lua",
+        "scripts/test-model-route-servability.lua"
+      ]
+    },
+    {
+      "id": "row-openai-sub",
+      "kind": "test",
+      "paths": [
+        "scripts/test-openai-sub.lua"
+      ],
+      "checks": [
+        "scripts/test-openai-sub.lua"
+      ]
     }
   ]
 }

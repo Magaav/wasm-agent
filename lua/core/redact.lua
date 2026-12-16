@@ -174,10 +174,10 @@ local function file_secret_values()
     for _, key in ipairs(dofile("lua/core/keys.lua").values()) do
       out[#out + 1] = { name = key.name, escape = escape_pattern(key.value), value = key.value }
     end
-    -- A ChatGPT login left on disk by an older build (the provider is gone; the file may not be),
-    -- and Pi's own auth file: still exact-value secrets while they exist.
+    -- The node's Codex CLI sign-in, legacy ChatGPT credentials and Pi auth are all exact-value secrets.
     local paths_ok, paths = pcall(dofile, "lua/core/paths.lua")
     if paths_ok and type(paths) == "table" then
+      json_secrets(paths.data() .. "/openai-sub/codex/auth.json", "OPENAI_SUB_CREDENTIAL", out)
       json_secrets(host.getenv("WASM_AGENT_OPENAI_SUB_STORE") or (paths.data() .. "/openai-sub/credentials.json"),
         "OPENAI_SUB_CREDENTIAL", out)
       json_secrets(host.getenv("WASM_AGENT_PI_AUTH")

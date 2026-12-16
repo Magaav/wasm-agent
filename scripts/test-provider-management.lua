@@ -25,7 +25,7 @@ local provider=dofile('lua/core/provider.lua')
 local manager=dofile('lua/core/provider_management.lua')
 check(manager.device==nil,'no device-login flow remains')
 local state=manager.state()
-check(#state.providers==3 and state.providers[1].id=='opencode-go' and state.providers[1].label=='OpenCode Go','OpenCode Go is the first management route')
+check(#state.providers==4 and state.providers[1].id=='opencode-go' and state.providers[1].label=='OpenCode Go','OpenCode Go is the first management route')
 -- The Claude subscription is the second, and it is reached only through the vault: this node vaults
 -- opencode-go by its own variable and has no global vault, so it says so instead of inventing a source.
 check(state.providers[2].id=='anthropic' and state.providers[2].label=='Anthropic (Claude subscription)'
@@ -61,5 +61,5 @@ provider.pin()
 local response=pcall(provider.complete_with,'deepseek-v4.1-flash',{{role='user',content='synthetic fixture'}},{},true,{})
 provider.unpin()
 check(not response and upstream_calls==1,'monthly 429 is visible with no fallback/retry')
-check(#manager.state().providers==3 and provider.active().id=='opencode-go','management remains usable after monthly429 without wrong-provider side effect')
+check(#manager.state().providers==4 and provider.active().id=='opencode-go','management remains usable after monthly429 without wrong-provider side effect')
 print(string.format('provider management: %d checks, 0 skips, 0 paid calls',checks))

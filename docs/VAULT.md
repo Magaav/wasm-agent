@@ -2,14 +2,28 @@
 
 ## Deterministic recovery: `/provider`
 
-Both `wa chat` and the window accept bare `/provider` (`/login` is an alias).
-No inference/classifier is used. One management route is listed:
+In `wa chat`, open `/login` for sign-in or `/provider` to switch the current chat.
+OpenCode Go, the Claude subscription and Anthropic API keys use their existing
+credential routes.
 
-- **OpenCode Go** (`opencode-go`): explicit selection, or operator vault key replacement.
+### OpenAI subscription on Linux
 
-(The ChatGPT-subscription route, `openai-sub`, and the plain `gpt` route were removed on
-2026-10-28: neither was used. A `vault.json` entry or `~/.wasm-agent/.../openai-sub/credentials.json`
-left by an older build is ignored, and the node still redacts that file's values while it exists.)
+Install the official Codex CLI on the node's PATH. In `/login`, choose
+**OpenAI (ChatGPT subscription)** and **Sign in with ChatGPT**. Enter the
+temporary code only on the displayed OpenAI page. Complete sign-in there,
+then choose **Check sign-in and use for this chat**. If the page was closed,
+use `/provider` to select OpenAI. Select the model in `/model` and its effort
+in `/reasoning`. Check the current model, sign-in and effort in `/status`.
+The CLI login check confirms local credentials. Account access and model
+availability are determined when a request runs. Quota windows are unavailable.
+
+The official CLI owns a separate CODEX_HOME under the node data directory
+at `openai-sub/codex`. This is a local file-backed sign-in accessible to the
+node's OS user. It does not get the process isolation of wa-vault. A normal
+Codex login elsewhere, a legacy credentials.json and API keys are ignored.
+The CLI runs one ephemeral, read-only structured decision per WA round.
+WA supplies the permitted tools and checks the returned name before dispatch.
+Only the completed response is delivered. No CLI conversation is resumed.
 
 Opening management changes neither account nor provider and never replays a failed turn.
 Selection uses the existing persisted settings revision; subsequent turns see the change.

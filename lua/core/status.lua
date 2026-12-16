@@ -542,6 +542,10 @@ function M.session_lines(session_id, opts)
     dim("Resume   ") .. "wa --resume " .. tostring(session_id or "<id>"),
     dim("Model    ") .. tostring(settings.model) .. dim("  \194\183  " .. tostring(settings.provider)),
   }
+  if settings.provider == "openai-sub" then
+    lines[#lines+1] = dim("ChatGPT  ") .. (provider.configured() and "signed in" or "sign in with /login")
+      .. dim("  ·  reasoning ") .. provider.reasoning(settings.model).selected
+  end
   local ok_snapshot, observed = pcall(function() return dofile("lua/core/telemetry.lua").snapshot(session_id) end)
   local total = ok_snapshot and type(observed) == "table" and observed.available and observed.total
   if total then
