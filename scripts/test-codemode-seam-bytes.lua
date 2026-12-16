@@ -13,6 +13,11 @@
 -- RE-RECORDED 15/12 for factory-boring item 29: `node_update` in a script now files one operator request instead
 -- of refusing (lua/core/approve.lua REQUESTABLE), so it is no longer a fenced tool; the `fenced` case asks
 -- `session_worktree` (still DIRECT_ONLY in lua/core/codemode.lua), and that case's line is the one that moved.
+-- RE-RECORDED 16/12 for change/bash-description (bash contract step 6, Victor's ruling: the descriptions change
+-- once): two lines moved. `discovery` (searchTools("capabilities")): 3224 -> 1612 bytes - remote's description no
+-- longer carries the stale sentence "Inside codemode tools.remote runs the read-only capabilities ...", so remote
+-- is no longer a keyword hit for "capabilities". `listing` (searchTools("*")): 17958 -> 17970 bytes - the first
+-- lines of bash's and remote's new descriptions. Recorded through scripts/fast.sh on this tree's own binary.
 -- RE-RECORDED 16/12 for change/one-command-tool (bash contract step 5): two lines moved, and only in the size and
 -- hash of the retained original. `tool` (capabilities()): 8237 -> 8117 bytes, operation left the list capabilities
 -- reports (it is out of the declared tools for code-mode sessions, lua/core/retired.lua WINDOW). `listing`
