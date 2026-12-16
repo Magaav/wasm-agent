@@ -396,7 +396,9 @@ function M.land(F, opts)
         return answer(door, "check worktree", facts, "git -C " .. q(tree) .. " status", "only commits are proved", 1)
       end
     end
-    local rc, result, err = sh(F, git .. " merge-tree --write-tree --name-only " .. tip .. " " .. sha)
+    -- Match scripts/lib/merge-drivers.mjs. Git invokes the driver through a second shell.
+    local driver = "merge.wa-module-map.driver=node " .. q(root .. "/scripts/lib/module-map-merge.mjs") .. " %O %A %B"
+    local rc, result, err = sh(F, git .. " -c " .. q(driver) .. " merge-tree --write-tree --name-only " .. tip .. " " .. sha)
     if rc == 1 then
       local paths = result:match("^[^\n]+\n(.-)\n\n") or result
       for _, line in ipairs(lines_of(paths, 8)) do facts[#facts + 1] = line end

@@ -135,7 +135,11 @@ do
   }) do
     local F, ran = world(case[1][1] and {case[1]} or {})
     local a = door.land(F, opts)
-    check(a.state == case[2] and not did(ran, "fetch") and not did(ran, "node ") and not did(ran, "setsid"), "offline preview: " .. case[2])
+    check(a.state == case[2] and not did(ran, "fetch") and not did(ran, "landing-queue.mjs") and not did(ran, "setsid"), "offline preview: " .. case[2])
+    if case[2] == "merges locally" then
+      local cmd = did(ran, "merge-tree --write-tree")
+      check(has(cmd, "merge.wa-module-map.driver=node ") and has(cmd, "/repo/scripts/lib/module-map-merge.mjs") and has(cmd, "%O %A %B"), "preview uses the landing module-map driver")
+    end
   end
   for _, rule in ipairs({ { "mktemp", 1 }, { "history --proves", 1 } }) do
     local F, ran = world({ rule })
