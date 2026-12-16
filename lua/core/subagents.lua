@@ -1941,7 +1941,10 @@ function M.control(args, ctx)
     call.scope = nil
     if call.id and top_level(ctx) then
       local seen = from_row('status', call.id, json.decode(host.subagent('status', json.encode(native(ctx, { id = call.id })))), ctx)
-      if type(seen) == 'table' and seen.subagent_id and not owns(seen, ctx) then
+      -- A child with NO parent (started by no session, e.g. the HTTP route) has no other owner to take it from: a
+      -- top-level caller cancels it as before. Only another session's child must be adopted first.
+      if type(seen) == 'table' and seen.subagent_id and tostring(seen.parent_session_id or '') ~= ''
+        and not owns(seen, ctx) then
         return { error = 'cancel_requires_adopt', effect = 'none', subagent_id = seen.subagent_id,
           parent_session_id = seen.parent_session_id,
           note = 'Only its parent cancels a child. Adopt it first (action=adopt), then cancel; nothing was cancelled.' }
