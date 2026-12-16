@@ -171,28 +171,6 @@ function M.slim_for(name, args, value)
     if out ~= value and out.node == nil then out.node = this_node() end
     return out
   end
-  if name ~= 'remote' or type(args) ~= 'table' then return value end
-  if args.capability == 'bash' then return M.slim(value, args) end
-  local calls, results = args.calls, value.results
-  if args.capability == 'batch' and type(calls) == 'table' and type(results) == 'table' then
-    local out, changed = nil, false
-    for index, entry in ipairs(calls) do
-      if type(entry) == 'table' and entry.capability == 'bash' then
-        local slimmed = M.slim(results[index])
-        if slimmed ~= results[index] then
-          if not out then
-            out = {}
-            for key, item in pairs(value) do out[key] = item end
-            out.results = {}
-            for position, item in ipairs(results) do out.results[position] = item end
-          end
-          out.results[index] = slimmed
-          changed = true
-        end
-      end
-    end
-    if changed then return out end
-  end
   return value
 end
 

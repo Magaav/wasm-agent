@@ -22,6 +22,13 @@
 -- operation id that started it.
 if not host then error("this row runs under the node (WA_SCRIPT), not plain Lua") end
 local json = dofile("lua/vendor/json.lua")
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 
 local real_getenv = host.getenv
 local rendezvous_url = nil
@@ -276,7 +283,7 @@ local function run()
   -- ---- 1. FETCH: the peer's file comes here, in pieces, checked --------------------------------
   local small_here = tostring(real_getenv("WASM_AGENT_HOME")) .. "/fetched-small.bin"
   local started_ms = host.monotonic_ms()
-  local small = tools.dispatch(memory, "remote", { node = id_b.node_id, capability = "fetch",
+  local small = at_dispatch(tools, memory, { node = id_b.node_id, capability = "fetch",
     path = small_b, to = small_here }, "master", ctx)
   local small_ms = math.floor(host.monotonic_ms() - started_ms)
   ok(type(small) == "table" and small.ok == true, "the 120 KB file arrives in ONE call: " .. json.encode(small):sub(1, 700))
@@ -288,7 +295,7 @@ local function run()
 
   local large_here = tostring(real_getenv("WASM_AGENT_HOME")) .. "/fetched-large.bin"
   started_ms = host.monotonic_ms()
-  local large = tools.dispatch(memory, "remote", { node = id_b.node_id, capability = "fetch",
+  local large = at_dispatch(tools, memory, { node = id_b.node_id, capability = "fetch",
     path = large_b, to = large_here }, "master", ctx)
   local large_ms = math.floor(host.monotonic_ms() - started_ms)
   ok(type(large) == "table" and large.ok == true, "the 5 MB file arrives in ONE call: " .. json.encode(large):sub(1, 700))
@@ -301,7 +308,7 @@ local function run()
   local local_source = tostring(real_getenv("WASM_AGENT_HOME")) .. "/to-send.bin"
   local local_digest = make_source(local_source, 2 * 1024 * 1024)
   local landed_b = home_b .. "/files/landed.bin"
-  local sent = tools.dispatch(memory, "remote", { node = id_b.node_id, capability = "put",
+  local sent = at_dispatch(tools, memory, { node = id_b.node_id, capability = "put",
     path = local_source, to = landed_b }, "master", ctx)
   ok(type(sent) == "table" and sent.ok == true, "the file is sent in one call: " .. json.encode(sent):sub(1, 700))
   eq(tostring(sent.sha256), local_digest, "with this node's digest of it")
@@ -343,17 +350,18 @@ local function run()
   end
   ok(admitted ~= nil, "the peer's mount admitted the calls from this node: " .. peer_stderr:sub(-400))
 
-  -- ---- 5. NOTHING THE MODEL READS CHANGED EXCEPT THE ONE LINE ---------------------------------
+  -- ---- 5. THE TWO DIRECTIONS ARE TOOLS OF THEIR OWN (mission peer-is-local, P3): remote is retired, and a transfer is
+  -- tools.at(node).fetch / tools.at(node).put, each described by its own schema.
   local catalog = tools.catalog("master")
-  local remote_tool = nil
+  local by_name = {}
   for _, tool in ipairs(catalog) do
-    if type(tool) == "table" and tool["function"] and tool["function"].name == "remote" then remote_tool = tool["function"] end
+    if type(tool) == "table" and tool["function"] then by_name[tool["function"].name] = tool["function"] end
   end
-  ok(remote_tool ~= nil, "the remote tool is in the catalogue")
-  local text = tostring(remote_tool and remote_tool.description or "")
-  ok(text:find("capability", 1, true) ~= nil, "its description still names the capability field")
-  ok(text:find("fetch", 1, true) ~= nil and text:find("put", 1, true) ~= nil,
-    "and it names the one new capability's two directions")
+  ok(by_name.remote == nil, "the remote tool is in no catalogue")
+  ok(by_name.fetch ~= nil and tostring(by_name.fetch.description):find("tools.at(node).fetch", 1, true) ~= nil,
+    "fetch is described as a call on a node")
+  ok(by_name.put ~= nil and tostring(by_name.put.description):find("tools.at(node).put", 1, true) ~= nil,
+    "and put too")
 end
 
 local ran, problem = pcall(run)

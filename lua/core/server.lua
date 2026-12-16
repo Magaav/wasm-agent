@@ -1409,8 +1409,15 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     local hold_s = math.floor(nodeslib.RELAY_PEER_BUDGET_MS / 1000)
     local wait_s = tonumber(args.wait_s)
     wait_s = (wait_s and wait_s >= 0) and math.min(wait_s, hold_s) or hold_s
+    -- The same closure a local script's call goes through (lua/core/tools.lua, the code-mode dispatch): the call's
+    -- own argument text is the context's, so a refusal quotes what was sent - never a cwd, never a rebuilt text.
     local function dispatch(name, call_args, raw)
-      return toolslib.dispatch(memory, name, call_args, role, ctx, raw)
+      local old = ctx.tool_arguments_json
+      ctx.tool_arguments_json = raw
+      local ok, value = pcall(toolslib.dispatch, memory, name, call_args, role, ctx)
+      ctx.tool_arguments_json = old
+      if not ok then error(value) end
+      return value
     end
     -- The peer session's own handle scope. No session is named on the records: a peer session has no
     -- conversation here to wake (lua/core/handle_wake.lua skips a record without one), and the caller owns

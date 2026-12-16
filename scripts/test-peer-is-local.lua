@@ -20,6 +20,9 @@
 -- the route admits the handle actions only; and the MIGRATION (until P6): a peer older than P2 answers the handle
 -- route with an unsigned bad_request, and the caller falls back to its old `operation` capability.
 --
+-- P3 (one spelling) rows: the same script table through the real code-mode loop as tools.X(...) and as
+-- tools.at(<scratch peer>).X(...), equal except node; remote and peer_<node>__<tool> refused by name (section 8).
+--
 -- Hermetic: one process, a scratch home, no network. The peer half is the real wa_peer_dispatch; the caller's
 -- transport is not exercised here (scripts/test-remote-call-shape.lua owns the wire shape).
 local guard = dofile('scripts/lib/test-home-guard.lua')
@@ -27,6 +30,16 @@ local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
   scratch = os.getenv('GATE_ROOT') or os.getenv('TMPDIR') or '' })
 if reason then error('this test refuses to run (' .. reason .. ')') end
 
+-- ONE nodes.lua for the whole process (the pattern scripts/test-remote-edit.lua uses): the dispatcher's node arm and
+-- the peer half read the same module, so section 8 stands in for the wire once, where both see it.
+local original_dofile = dofile
+local shared_nodes = original_dofile('lua/core/nodes.lua')
+local shared_federation = original_dofile('lua/core/federation.lua')
+dofile = function(path)
+  if path == 'lua/core/nodes.lua' then return shared_nodes end
+  if path == 'lua/core/federation.lua' then return shared_federation end
+  return original_dofile(path)
+end
 local json = dofile('lua/vendor/json.lua')
 local memory = dofile('lua/core/memory.lua'); memory.setup()
 local tools = dofile('lua/core/tools.lua')
@@ -75,8 +88,14 @@ assert(os.execute('mkdir -p ' .. string.format('%q', here)))
 local caller = { node_id = 'pil-scratch-peer', role = 'master' }
 local sid = memory.start_session('', 'peer is local', { user_id = 'master' })
 local local_ctx = { session_id = sid, user_id = 'master' }
+-- The code-mode loop's own closure (lua/core/tools.lua): the call's argument text is the context's.
 local function local_dispatch(name, args, raw)
-  return tools.dispatch(memory, name, args, 'master', local_ctx, raw)
+  local old = local_ctx.tool_arguments_json
+  local_ctx.tool_arguments_json = raw
+  local ok, value = pcall(tools.dispatch, memory, name, args, 'master', local_ctx)
+  local_ctx.tool_arguments_json = old
+  if not ok then error(value) end
+  return value
 end
 local local_opts = { ctx = local_ctx, scope = host.sha256('pil-local:' .. sid), dispatch = local_dispatch }
 local HOLD_S = math.floor(nodes.RELAY_PEER_BUDGET_MS / 1000)
@@ -283,8 +302,8 @@ do
     .. canonical(started):sub(1, 200))
 end
 
--- 6. A PEER HANDLE IS THE LOCAL HANDLE. The caller half is the real pending layer: the call goes out as `remote`
--- (stood in for by the peer's real wa_peer_dispatch plus the remote arm's one step, qualify_answer), and every later
+-- 6. A PEER HANDLE IS THE LOCAL HANDLE. The caller half is the real pending layer: the call goes out as bash with its
+-- node (P3; stood in for by the peer's real wa_peer_dispatch plus the node arm's one step, qualify_answer), and every later
 -- question goes through the real handle owner to the peer's real handle route (wa_peer_handle); only the wire is
 -- in process. The same script runs against a local bash; the answers must match except `node` and the op ids.
 do
@@ -297,21 +316,21 @@ do
     if type(answer) == 'table' then answer.node = node end
     return answer
   end
-  local function stand_in(name, params, raw)
-    if name ~= 'remote' then return local_dispatch(name, params, raw) end
+  local function stand_in(name, params, raw, node)
+    if node == nil then return local_dispatch(name, params, raw) end
     local args = {}
-    for key, value in pairs(params) do if key ~= 'node' and key ~= 'capability' then args[key] = value end end
-    local answer = wa_peer_dispatch('bash', args, caller, 'master')
-    if type(answer) == 'table' then answer.node = params.node end
-    return handle.qualify_answer(answer, params.node)
+    for key, value in pairs(params) do args[key] = value end
+    local answer = wa_peer_dispatch(name, args, caller, 'master')
+    if type(answer) == 'table' then answer.node = node end
+    return handle.qualify_answer(answer, node)
   end
   local peer_opts = { ctx = { session_id = sid, user_id = 'master', role = 'master' },
     scope = host.sha256('pil-caller:' .. sid), dispatch = stand_in }
   local command = 'printf one; sleep 2; printf two'
   local mine = pending.invoke(local_dispatch, local_opts, 'bash', { command = command }, json.encode({ command = command }), 0, nil)
   -- wait_s:0 travels to the peer, which answers its handle at once (the peer honours the caller's wait, P1).
-  local remote_params = { node = caller.node_id, capability = 'bash', command = command, wait_s = 0 }
-  local theirs = pending.invoke(stand_in, peer_opts, 'remote', remote_params, json.encode(remote_params), 0, nil)
+  local theirs = pending.invoke(stand_in, peer_opts, 'bash', { command = command }, json.encode({ command = command }), 0, nil,
+    caller.node_id)
   check(type(mine) == 'table' and mine.state == 'pending', 'the local call is a handle: ' .. canonical(mine):sub(1, 200))
   check(type(theirs) == 'table' and theirs.state == 'pending' and type(theirs.op) == 'string'
     and theirs.op:find(caller.node_id .. ':op-', 1, true) == 1,
@@ -339,8 +358,8 @@ do
       .. '\n  peer  ' .. canonical(page_theirs):sub(1, 300))
   -- cancel: a long command on each side, stopped by its handle.
   local long_mine = pending.invoke(local_dispatch, local_opts, 'bash', { command = 'sleep 60' }, '{"command":"sleep 60"}', 0, nil)
-  local long_params = { node = caller.node_id, capability = 'bash', command = 'sleep 60', wait_s = 0 }
-  local long_theirs = pending.invoke(stand_in, peer_opts, 'remote', long_params, json.encode(long_params), 0, nil)
+  local long_theirs = pending.invoke(stand_in, peer_opts, 'bash', { command = 'sleep 60' }, '{"command":"sleep 60"}', 0, nil,
+    caller.node_id)
   local stop_mine = pending.cancel(local_dispatch, local_opts, long_mine.op)
   local stop_theirs = pending.cancel(stand_in, peer_opts, long_theirs.op)
   check(type(stop_theirs) == 'table' and stop_theirs.cancelled == true and stop_theirs.state == 'cancelled',
@@ -385,6 +404,139 @@ do
   check(source:find('elseif capability == "operation" then', 1, true) ~= nil
       and source:find('return wa_peer_handle(args, caller)', 1, true) ~= nil,
     'MIGRATION: an older caller\'s operation capability is served by the handle route')
+end
+
+-- 8. P3 ONE SPELLING. The same script table, run as tools.X(...) and as tools.at(<scratch peer>).X(...) through the
+-- real code-mode loop (lua/core/codemode.lua settle_call, the harness's tools.at, the dispatcher's node arm): the
+-- answers a script reads are the same bytes except `node` (and the volatile values masked above). Only the wire is
+-- in process: nodes.remote_call carries the call to this process's real wa_peer_dispatch, and the handle owner's
+-- peer route to its real wa_peer_handle.
+do
+  local policy = dofile('lua/core/codemode_policy.lua')
+  local retired = dofile('lua/core/retired.lua')
+  local PEER = caller.node_id
+  local real = { find = nodes.find, remote_call = nodes.remote_call, operator_status = nodes.operator_status,
+    mesh = nodes.mesh_enabled, peer = pending.handle_owner.peer }
+  local sent = {}
+  nodes.find = function(name)
+    if name == PEER then return { node_id = PEER, name = PEER, online = true } end
+    return real.find(name)
+  end
+  nodes.operator_status = function() return { operator_of_peer = true } end
+  nodes.mesh_enabled = function() return false end
+  nodes.remote_call = function(node, capability, args, options)
+    sent[#sent + 1] = { node = node, capability = capability, args = args }
+    return wa_peer_dispatch(capability, args, caller, 'master', options)
+  end
+  -- The scratch peer IS this build, so its catalogue declares every field this build's tools declare (the mixed-fleet
+  -- guard, tools.lua PEER_FIELD_SUPPORT, asks the peer's kept catalogue; a scratch peer has none to keep).
+  local real_declares = shared_federation.declares
+  shared_federation.declares = function(peer, capability, field)
+    if peer == PEER then return true, 'this build' end
+    return real_declares(peer, capability, field)
+  end
+  pending.handle_owner.peer = function(node, args)
+    local answer = wa_peer_handle(args, caller)
+    if type(answer) == 'table' then answer.node = node end
+    return answer
+  end
+  local sid3 = memory.start_session('', 'peer is local P3', { user_id = 'master' })
+  local ctx3 = { session_id = sid3, user_id = 'master', role = 'master' }
+  policy.pin(memory, 'master', ctx3)
+  local function run(code) return tools.dispatch(memory, 'codemode', { code = code }, 'master', ctx3) end
+  local function said(result)
+    local item = type(result) == 'table' and result.items and result.items[1]
+    local ok, value = pcall(json.decode, type(item) == 'table' and item.text or '')
+    return ok and value or { unreadable = json.encode(result):sub(1, 600) }
+  end
+  local file = here .. '/pil-file.txt'
+  assert(host.write_file(file, 'alpha\nbeta\n'))
+  local function scrub(value)
+    if type(value) == 'string' and value:sub(1, 1) == '{' then
+      local ok, decoded = pcall(json.decode, value)
+      if ok and type(decoded) == 'table' then return canonical(scrub(decoded)) end
+    end
+    if type(value) == 'string' then
+      -- An op id inside a thrown error's text is as volatile as the op field itself; a peer's carries its node.
+      local text = value:gsub(' on ' .. PEER:gsub('%p', '%%%0'), ''):gsub(PEER:gsub('%p', '%%%0') .. ':op%-', 'op-')
+      return (text:gsub('op%-[%d%-]+', '<op>'))
+    end
+    if type(value) ~= 'table' then return value end
+    local out = {}
+    for key, item in pairs(value) do if key ~= 'node' then out[key] = scrub(item) end end
+    return out
+  end
+  local SCRIPTS = {
+    { name = 'bash fields', call = "T.bash({command: 'printf ok'})" },
+    { name = 'bash stderr', call = "T.bash({command: 'printf out; printf err >&2'})" },
+    { name = 'bash exit, nothrow', call = "T.bash({command: 'printf partial; exit 3', nothrow: true})" },
+    { name = 'bash exit throws', call = "T.bash({command: 'printf half; exit 2'})" },
+    { name = 'bash stdin', call = "T.bash({command: 'cat', stdin: 'hello'})" },
+    { name = 'bash cwd', call = "T.bash({command: 'pwd', cwd: " .. json.encode(here) .. "})" },
+    { name = 'bash timeout', call = "T.bash({command: 'sleep 5; printf never', timeout_seconds: 1})" },
+    { name = 'bash refusal', call = "T.bash({command: ''})" },
+    { name = 'bash undeclared field', call = "T.bash({command: 'printf x', no_such_field: 1})" },
+    { name = 'read', call = "T.read({path: " .. json.encode(file) .. "})" },
+    { name = 'grep', call = "T.grep({pattern: 'beta', path: " .. json.encode(here) .. "})" },
+    { name = 'long call is a handle, wait settles it',
+      body = "const h = await T.bash({command: 'sleep 2; printf late', wait_s: 0}); const done = await wait(h.op); return {state: h.state, op_named: typeof h.op, done};" },
+  }
+  for _, case in ipairs(SCRIPTS) do
+    local function script(T)
+      local body = case.body or ('return await (' .. case.call .. ');')
+      body = body:gsub('T%.', T .. '.')
+      return 'try { const value = await (async () => { ' .. body .. ' })(); text(JSON.stringify({value})); }'
+        .. ' catch (e) { text(JSON.stringify({threw: String(e && e.message || e), code: e && e.code, stdout: e && e.stdout, stderr: e && e.stderr})); }'
+    end
+    local mine = said(run(script('tools')))
+    local before = #sent
+    local theirs = said(run(script('tools.at(' .. json.encode(PEER) .. ')')))
+    local a, b = canonical(scrub(mine)), canonical(scrub(theirs))
+    check(a == b, 'P3 ' .. case.name .. ': tools.at(peer) answers what tools answers, except node\n  local '
+      .. a:sub(1, 700) .. '\n  peer  ' .. b:sub(1, 700))
+    local travelled = #sent > before
+    for index = before + 1, #sent do if sent[index].node ~= PEER then travelled = false end end
+    check(travelled or (case.name == 'bash refusal') or (case.name == 'bash undeclared field'),
+      'P3 ' .. case.name .. ': the peer call travelled to the peer (' .. (#sent - before) .. ' calls)')
+  end
+  -- A refusal of the call's own arguments is the local schema's, made HERE: nothing travels for it.
+  do
+    local before = #sent
+    run("try { await tools.at(" .. json.encode(PEER) .. ").bash({command: 'printf x', no_such_field: 1}); } catch (e) {}")
+    check(#sent == before, 'P3 an argument the tool does not declare is refused before anything is sent')
+  end
+  -- The node is no argument of the tool: what travels is the tool's own arguments, as written.
+  do
+    local before = #sent
+    run("await tools.at(" .. json.encode(PEER) .. ").read({path: " .. json.encode(file) .. "});")
+    local call = sent[before + 1]
+    -- One transport word rides beside a read's own arguments: image_bytes, the peer-picture protocol
+    -- (lua/core/remote_image.lua request) - a peer that does not know it answers as before. Named here so a
+    -- second word cannot join it unseen; deleting it is the deadline/rule steps' (P4/P5) to decide.
+    check(type(call) == 'table' and call.capability == 'read'
+        and canonical(call.args) == canonical({ path = file, image_bytes = true }),
+      'P3 the wire carries the tool and its own arguments (plus image_bytes for a read): ' .. canonical(call):sub(1, 300))
+  end
+  -- RETIRED BY NAME: remote and the federated spelling, from every reader.
+  local direct = tools.dispatch(memory, 'remote', { node = PEER, capability = 'bash', command = 'printf no' }, 'master', ctx3)
+  check(type(direct) == 'table' and direct.error == retired.text('remote') and direct.effect == 'none',
+    'P3 remote is refused by name, pointing at tools.at: ' .. canonical(direct):sub(1, 300))
+  local federated = tools.dispatch(memory, 'peer_work__mcp_x_search', {}, 'master', ctx3)
+  check(type(federated) == 'table' and federated.error == retired.text('peer_work__mcp_x_search')
+      and tostring(federated.error):find('tools.at("work").mcp_x_search', 1, true) ~= nil,
+    'P3 a peer_<node>__<tool> name is refused by name, with the tools.at spelling: ' .. canonical(federated):sub(1, 300))
+  local in_script = said(run("try { tools.remote({node: 'x', capability: 'bash', command: 'ls'}); text(JSON.stringify({ran: true})); } catch (e) { text(JSON.stringify({threw: String(e.message)})); }"))
+  check(type(in_script) == 'table' and in_script.threw == retired.text('remote'),
+    'P3 tools.remote in a script throws the retired sentence: ' .. canonical(in_script):sub(1, 300))
+  local listed = {}
+  for _, item in ipairs(tools.catalog('master')) do listed[item['function'].name] = true end
+  check(not listed.remote, 'P3 remote is in no catalogue')
+  local bad_node = said(run("try { tools.at(''); text(JSON.stringify({ran: true})); } catch (e) { text(JSON.stringify({threw: String(e.message)})); }"))
+  check(type(bad_node) == 'table' and tostring(bad_node.threw):find('tools.at(node) takes a node name', 1, true) ~= nil,
+    'P3 tools.at needs a node name: ' .. canonical(bad_node):sub(1, 200))
+  nodes.find, nodes.remote_call, nodes.operator_status, nodes.mesh_enabled = real.find, real.remote_call, real.operator_status, real.mesh
+  pending.handle_owner.peer = real.peer
+  shared_federation.declares = real_declares
 end
 
 print(string.format('peer is local: %d checks, %d failed', checks, failed))

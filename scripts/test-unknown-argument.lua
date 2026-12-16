@@ -84,15 +84,12 @@ check(tostring(outer.fix):find('content', 1, true) ~= nil,
 check(outer.effect == 'none', 'with no effect: ' .. json.encode(outer):sub(1, 300))
 check(host.read_file(target) == nil, 'and still nothing ran')
 
--- 3. AN OPEN SCHEMA: a tool that forwards its arguments is judged by the schema it forwards to.
-local declared_open = (tools.parameters('remote', 'master') or {}).additionalProperties
-check(declared_open == true, 'remote declares its arguments open, which is how it forwards them: ' .. tostring(declared_open))
-local forwarded = tools.dispatch(memory, 'remote',
-  { node = 'no-such-peer-here', capability = 'operation', output = true, max_bytes = 64 }, 'master', ctx)
-check(tostring(forwarded.error) ~= 'unknown_argument:output' and tostring(forwarded.error) ~= 'unknown_argument:max_bytes',
-  'a field the host does not declare is NOT refused on a forwarding tool: ' .. json.encode(forwarded):sub(1, 400))
-check(tostring(forwarded.error):find('unknown_node', 1, true) ~= nil,
-  'the answer is the node\'s own answer about the call: ' .. json.encode(forwarded):sub(1, 300))
+-- 3. RETIRED with the remote tool (mission peer-is-local, P3): it was the one tool whose schema was open because it
+-- forwarded another tool's arguments. A call on a peer is the tool's own call now - tools.at(node).<tool>(args) - so
+-- its own (closed) schema judges it, HERE, before anything travels: an undeclared field is refused by name.
+local on_peer = tools.dispatch(memory, 'capabilities', { stats = true }, 'master', ctx, nil, nil, { node = 'no-such-peer-here' })
+check(tostring(on_peer.error):find('unknown_argument:stats', 1, true) ~= nil or tostring(on_peer.error):find('unknown_node', 1, true) ~= nil,
+  'a call on a peer answers as the tool itself or as the node lookup, never as an open schema: ' .. json.encode(on_peer):sub(1, 300))
 
 -- 4. A CLOSED SCHEMA, where the handler used to ignore the key.
 local closed = tools.dispatch(memory, 'capabilities', { stats = true }, 'master', ctx)

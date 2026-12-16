@@ -1304,10 +1304,10 @@ M.NODE_REFUSALS = {
   forbidden_role = "%s sees this node as a guest; only masters may call a peer. An administrator must /promote this node (docs/BINDING.md).",
   bad_signature = "%s could not verify this node's call signature (body altered in transit, or a peer on an older signing protocol). Retry once; if it repeats, compare versions.",
   stale_request = "%s judged the call older than 120 s: the clocks differ or the call was delayed. Compare `date -u` on both nodes.",
-  replayed_request = "%s already answered this exact signed request. A new `remote` call is signed afresh; if this repeats, something on the path is replaying.",
+  replayed_request = "%s already answered this exact signed request. A new call is signed afresh; if this repeats, something on the path is replaying.",
   wrong_target = "the call reached a node other than %s, the one it was signed for (stale node list or a redirecting relay). Re-run `nodes` and address the peer by node_id.",
   bad_request = "%s could not read the call (missing caller header or an unreadable body). Nothing ran.",
-  remote_cannot_recurse = "`remote` cannot be relayed through %s; call the final node directly.",
+  remote_cannot_recurse = "a peer call cannot be relayed through %s; call the final node directly.",
   binding_route_not_granted = "%s's bound runtime only serves /node/call over the relay.",
   relay_route_forbidden = "%s refuses that route over the relay; only /node/call, /node/chat and /sync/push are served.",
   not_found = "%s has no such route (an older node?).",
@@ -1758,8 +1758,8 @@ function M.relay_deadline_note(node, reason)
       .. "and wait(op) or cancel(op) route back to that node. This answer is a different case: the relay "
       .. "never delivered the call's answer, and the peer may still have adopted it late - check on that "
       .. "node whether it ran before re-issuing it, because nothing here says the action did not run. "
-      .. 'Start work that needs longer as a handle: tools.remote({node:"%s", capability:"bash", '
-      .. 'command:"<the command>", wait_s:0}) answers {state:"pending", op, node} at once, then wait(op).',
+      .. 'Start work that needs longer as a handle: tools.at("%s").bash({command:"<the command>", '
+      .. 'wait_s:0}) answers {state:"pending", op, node} at once, then wait(op).',
     name, M.RELAY_DEADLINE_SECONDS, M.RELAY_ATTEMPTS, M.RELAY_ATTEMPT_HOLD_SECONDS, why, name)
 end
 
@@ -1849,8 +1849,8 @@ local function delivered(node, capability, headers, response)
         deadline_seconds = response.deadline_seconds or M.RELAY_DEADLINE_SECONDS,
         attempts = response.attempts or M.RELAY_ATTEMPTS,
         message = "NOT KNOWN YET - " .. M.relay_deadline_note(node, detail),
-        fix = string.format('Start the work as a handle: tools.remote({node:"%s", capability:"bash", '
-          .. 'command:"<the command>", wait_s:0}) answers {state:"pending", op, node} at once; '
+        fix = string.format('Start the work as a handle: tools.at("%s").bash({command:"<the command>", '
+          .. 'wait_s:0}) answers {state:"pending", op, node} at once; '
           .. 'wait(op), read(op) or cancel(op) it. A bash that outlives the hold is adopted on its own and '
           .. 'answers the same handle.', name),
         input = tostring(capability or "the remote call") }
@@ -1883,10 +1883,10 @@ local function delivered(node, capability, headers, response)
           .. "(%d s) and the answer was %s, which says nothing about whether it ran - it was NOT refused. "
           .. "Read the request back by its id on that node before asking again: a second request with the "
           .. "same id starts nothing new.", name, M.RELAY_DEADLINE_SECONDS, tostring(code)),
-        fix = string.format("ask that node what became of it: tools.remote({node:%s, capability:%s, "
-          .. "args:{action:status, id:<id>}}) - the id is in the request you sent, and the node "
-          .. "answers accepted/running/installed/failed from its own records.",
-          string.format("%q", name), string.format("%q", tostring(capability or "the capability"))),
+        fix = string.format("ask that node what became of it: tools.at(%s).%s({action:\"status\", id:<id>}) - "
+          .. "the id is in the request you sent, and the node answers accepted/running/installed/failed from its "
+          .. "own records.",
+          string.format("%q", name), tostring(capability or "<tool>")),
         input = tostring(capability or "the remote call") }
     end
     if code then

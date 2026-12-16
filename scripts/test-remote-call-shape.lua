@@ -29,65 +29,10 @@ local sid=memory.start_session('','remote shape',{user_id='master'})
 local ctx={session_id=sid,user_id='master'}
 local function call(name,args,raw)ctx.tool_arguments_json=raw;local r=tools.dispatch(memory,name,args,'master',ctx);ctx.tool_arguments_json=nil;return r end
 
--- 1. The remote surface: flat, nested (legacy) and the evidence's mis-nested shape.
-local remote_schema
-for _,s in ipairs(tools.all('master'))do if s['function'].name=='remote' then remote_schema=s['function'] end end
-check(remote_schema.parameters.properties.command and remote_schema.parameters.properties.path,'remote schema advertises capability params at the top level')
-check(remote_schema.description:find('flat',1,true),'remote description shows the flat form')
-local a=assert(tools.remote_arguments({node='n1',capability='bash',command='ls'}))
-check(a.node=='n1' and a.capability=='bash' and a.args.command=='ls' and not a.hoisted,'flat form')
-a=assert(tools.remote_arguments({node='n1',capability='bash',args={command='ls'}}))
-check(a.args.command=='ls' and not a.hoisted,'legacy nested form unchanged')
-a=assert(tools.remote_arguments({args={command='select a, b from t',capability='bash',node='openclaw'}},{}))
-check(a.node=='openclaw' and a.capability=='bash' and a.args.command=='select a, b from t' and a.args.node==nil and a.args.capability==nil,'evidence mis-nesting hoisted')
-check(a.hoisted and #a.hoisted==2,'hoist is reported')
-a=assert(tools.remote_arguments({node='n1',args={args={command='ls'},capability='bash'}},{}))
-check(a.capability=='bash' and a.args.command=='ls','emptied args.args collapses one level')
-a=assert(tools.remote_arguments({node='n1',capability='bash',args='{"command":"ls"}'}))
-check(a.args.command=='ls','args sent as a JSON string is parsed')
-
--- 2. Never guess: ambiguity and conflicts refuse, with the reason.
-local _,r=tools.remote_arguments({capability='bash',args={node='a',args={node='b',command='ls'}}},{})
-check(r and r.error=='remote_node_ambiguous' and #r.found_in==2,'node found in two places refuses')
-local catalog={{type='function',['function']={name='probe',parameters={type='object',properties={node={type='string'}}}}}}
-_,r=tools.remote_arguments({capability='probe',args={node='x'}},catalog)
-check(r and r.error=='remote_node_ambiguous' and r.found_in=='args','key the capability owns is never hoisted')
-_,r=tools.remote_arguments({capability='bash',args={node='x'}},function() error('catalog down') end)
-check(r and r.error=='remote_node_ambiguous','unreadable catalogue cannot prove the hoist safe')
-_,r=tools.remote_arguments({node='n1',capability='bash',command='ls',args={command='rm -rf /'}})
-check(r and r.error=='remote_argument_conflict' and r.key=='command','conflicting duplicate refuses')
-check(not json.encode(r):find('rm -rf',1,true),'refusal does not echo the payload')
-
--- 3. Errors that teach.
-r=call('remote',{args={command='ls'}})
-check(r.error=='remote_node_required','precise missing-node error, not unknown_node:nil')
-check(r.received.top_level_keys[1]=='args' and r.received.args_keys[1]=='command','received keys named, not values')
-check(r.example:find('"node"',1,true) and r.note:find('top level',1,true),'minimal correct example given')
-local listed=false;for _,n in ipairs(r.online_nodes)do if n==me then listed=true end end
-check(listed,'online nodes listed')
-r=call('remote',{node='no-such-node',capability='bash',command='true'})
-check(r.error=='unknown_node:no-such-node' and type(r.online_nodes)=='table' and r.note,'unknown node keeps its code and lists the online nodes')
-r=call('remote',{node=me})
-check(r.error=='remote_capability_required','missing capability named')
-
--- 4. End to end through tool_call, with the evidence's exact mis-nested shape (local node).
--- A mis-nested call whose capability declares its OWN `node` is now REFUSED AS AMBIGUOUS instead of being
--- guessed at: `read`/`grep`/`write`/`edit`/`ls` took a `node` argument of their own (mission
--- tool-args-honest-and-same-on-peers, item 7), so `{args:{node,capability,path}}` can mean the remote node or
--- the file tool's node, and the refusal names both readings and where to put the remote one. The hoist itself
--- is unchanged for a capability that has no `node` of its own - the case below, and the one the evidence in
--- this file's header came from.
-local raw='{"arguments":{"args":{"path":'..json.encode(file)..',"capability":"read","node":'..json.encode(me)..'}},"name":"remote"}'
-r=call('tool_call',json.decode(raw),raw)
-check(r.error=='remote_node_ambiguous','a mis-nested call whose capability has its own node is refused as ambiguous: '..json.encode(r):sub(1,240))
-check(type(r.note)=='string' and r.note:find('put the remote',1,true),'and the refusal says where to put it: '..tostring(r.note))
-raw='{"arguments":{"args":{"capability":"bash","node":'..json.encode(me)..',"command":"printf hoisted"}},"name":"remote"}'
-r=call('tool_call',json.decode(raw),raw)
-check(json.encode(r):find('hoisted',1,true)~=nil,'a mis-nested call with no ambiguity still hoists and runs: '..json.encode(r):sub(1,240))
-check(type(r.normalized)=='string' and r.normalized:find('node from args',1,true),'the repair is reported to the model')
-raw='{"name":"remote","arguments":{"node":'..json.encode(me)..',"capability":"read","path":'..json.encode(file)..'}}'
-r=call('tool_call',json.decode(raw),raw)
-check(r.content=='remote-ok\n' and r.normalized==nil,'flat remote through tool_call, nothing to report')
+-- 1-4 RETIRED with the remote tool (mission peer-is-local, P3; Victor 16/12): its flat/nested/mis-nested argument
+-- shapes, their hoist and their teaching refusals were the remote tool's own contract. A call on a peer is now the
+-- tool's own call with one argument more - tools.at(node).<tool>(args) - so it has the tool's schema and no shape
+-- of its own to get wrong (scripts/test-peer-is-local.lua section 8 holds the parity; `remote` is refused by name).
 
 -- 5. tool_call wrapper normalization.
 local readargs=json.encode({path=file})
@@ -95,8 +40,6 @@ r=call('tool_call',{name='read',arguments=readargs})
 check(r.content=='remote-ok\n' and r.normalized:find('JSON string',1,true),'arguments as a JSON string parsed')
 r=call('tool_call',{name='read',path=file})
 check(r.content=='remote-ok\n' and r.normalized:find('moved path',1,true),'params beside name moved into arguments')
-r=call('tool_call',{name='remote',arguments={capability='read',path=file},node=me})
-check(r.content=='remote-ok\n','remote node beside name merged')
 r=call('tool_call',{arguments={name='read',arguments={path=file}}})
 check(r.content=='remote-ok\n' and r.normalized:find('unwrapped',1,true),'doubled wrapper unwrapped')
 r=call('tool_call',{name='tool_call',arguments={name='read',arguments={path=file}}})
@@ -122,17 +65,17 @@ for _,bad in ipairs({'{"command":"ls','{"a":1,','{"a":','{"a":{','{"a":[}','{"a"
   check(not contract.close_truncated(bad),'refused: '..bad)
 end
 local list=tools.all('master')
-local args,err,completed,note=agent.parse_tool_arguments('tool_call','{"name":"remote","arguments":{"node":"n1","capability":"bash","command":"ls"}',list,'master')
+local args,err,completed,note=agent.parse_tool_arguments('tool_call','{"name":"bash","arguments":{"command":"ls"}',list,'master')
 check(args and args.arguments.command=='ls' and completed:sub(-2)=='}}' and note:find('}',1,true),'truncated tool_call repaired when target schema validates')
 args,err=agent.parse_tool_arguments('tool_call','{"name":"no_such_tool","arguments":{"x":1}',list,'master')
 check(not args and err.error=='invalid_tool_arguments_json','unknown target: no repair')
-args,err=agent.parse_tool_arguments('tool_call','{"name":"remote","arguments":{"command":"ls"}',list,'master')
+args,err=agent.parse_tool_arguments('tool_call','{"name":"bash","arguments":{"command":7}',list,'master')
 check(not args and err.error=='invalid_tool_arguments_json','repaired object failing the target schema is refused')
 args=agent.parse_tool_arguments('read','{"path":"x"',list,'master')
 check(args and args.path=='x','direct tool repaired')
 args,err=agent.parse_tool_arguments('read','{"path":7',list,'master')
 check(not args,'schema mismatch after completion refused')
-args,err=agent.parse_tool_arguments('tool_call','{"name":"remote","arguments":{"node":"n1"',list,'master')
+args,err=agent.parse_tool_arguments('tool_call','{"name":"bash","arguments":{"timeout_seconds":5',list,'master')
 check(not args and err.unclosed_braces==2 and err.example:find('"arguments"',1,true) and err.problem,'teaching refusal: problem, unclosed count, example')
 overrides.WASM_AGENT_ARGUMENT_REPAIR='0'
 args=agent.parse_tool_arguments('read','{"path":"x"',list,'master')
@@ -162,7 +105,7 @@ check(has(deadline_note,'within 60 s'),'the note names the real cap: '..deadline
 check(has(deadline_note,'3 attempts'),'the note names the attempt count')
 -- Bash contract step 6: the route it names is the one handle a model has - a peer bash with wait_s:0 - never
 -- the operation tool on that node (operation left the model's list in step 5).
-check(has(deadline_note,'tools.remote({node:"work", capability:"bash", command:"<the command>", wait_s:0})'),
+check(has(deadline_note,'tools.at("work").bash({command:"<the command>", wait_s:0})'),
   'the note carries the exact handle-starting call on that node')
 check(not has(deadline_note,'capability:"operation"') and not has(deadline_note,'wait_ms'),
   'and no remote operation spelling')

@@ -3,22 +3,23 @@
 -- A connector belongs to the machine that holds it - the WhatsApp linked device, a mail credential file,
 -- a loopback service - so copying its definition to another node (lua/core/access.lua) gives that node a
 -- definition it cannot run. Federation leaves each connector where it is and makes its tools reachable:
--- each peer's enabled connector tools are listed here as `peer_<peer>__<tool>`, and a call runs ON that
--- peer, through the signed node call, under that peer's own guards (its write gates, its approvals, its
+-- each peer's enabled connector tools are listed here by their OWN names with the nodes that serve them, and
+-- `tools.at("<peer>").<tool>(args)` runs one ON that peer (mission peer-is-local P3; the `peer_<peer>__<tool>`
+-- spelling is retired by name in lua/core/retired.lua), through the signed node call, under that peer's own guards (its write gates, its approvals, its
 -- refusals). Nothing secret moves, no node is configured by hand, and a node that has just been bound or
 -- promoted to master sees everything the cluster offers on its next turn.
 --
 -- Peer side: `catalog` (what this node exports, and the connectors that export it), `call` (run one
 -- exported tool for a verified master) and `control` (turn one of this node's connectors on or off, decided
 -- by this node's own registry).
--- Local side: `schemas` (cached, never waits on the network), `resolve`, `call`, `refresh`, `control`.
+-- Local side: `schemas` (cached, never waits on the network), `tool_on`, `serving`, `call_at`, `refresh`, `control`.
 --
 -- `/mcp` (`lua/core/mcp_command.lua`) is the reader of both halves: the catalog carries `connectors` so a
 -- master lists a peer's connectors as connectors - state, transport and tool count - instead of inferring
 -- them from a flat list of tool names.
 local json = dofile('lua/vendor/json.lua')
 
-local M = { SCHEMA = 2, TTL = 600, RETRY = 60, PREFIX = 'peer_', KEEP = 7 * 86400, RECHECK_S = 1 }
+local M = { SCHEMA = 2, TTL = 600, RETRY = 60, KEEP = 7 * 86400, RECHECK_S = 1 }
 
 -- Is this name a spelling of the ONE WhatsApp surface (`lua/core/whatsapp.lua`)?
 --
@@ -400,33 +401,12 @@ end
 
 -- ---------------------------------------------------------------- local side
 
--- A NAME THE SANDBOX CAN BIND (mission peer-tools-say-where-they-live, item 3). Both halves map every
--- character that is not a word character to `_`, exactly as the guest's own identifier rule does
--- (`codemode_policy.js_name`, `rust/components/codemode` js_name). It kept `-` before, so a connector id
--- with a hyphen - `mcp_colmeio-cloud_search`, on work, 30/11 - produced `peer_work__mcp_colmeio-cloud_search`:
--- the name the index advertised, a model copied, and `tools.<that name>` is not JavaScript at all (it parses
--- as a subtraction), while `tools["..."]` only reached it through the proxy's key table. One spelling,
--- produced the same way on both sides of the seam, so the name the index prints is the member the sandbox binds.
-local function sanitize(text) return (tostring(text or ''):gsub('[^%w]', '_')) end
-
--- `peer_<peer>__<tool>`, inside the 64-character function-name limit (a hash keeps a long one unique).
-function M.local_name(peer_name, tool_name)
-  local name = M.PREFIX .. sanitize(peer_name) .. '__' .. sanitize(tool_name)
-  if #name <= 64 then return name end
-  return name:sub(1, 55) .. '_' .. host.sha256(name):sub(1, 8)
-end
-
--- THE SPELLING THIS NODE USED BEFORE THE RULE CHANGED (Fable's read of 49f75388a, change 1). It kept `-`,
--- so work's colmeio-cloud tool was advertised as `peer_work__mcp_colmeio-cloud_search`. A saved spell or an
--- old transcript still says that, and a name copied from one keeps working: `M.resolve` falls back to this
--- spelling and the answer names the spelling to use from now on, once (`M.call`'s `renamed_to`). It is
--- never ADVERTISED - the index prints `M.local_name` only - so nothing new is learned in a stale spelling.
-local function sanitize_old(text) return (tostring(text or ''):gsub('[^%w_-]', '_')) end
-
-function M.old_name(peer_name, tool_name)
-  local name = M.PREFIX .. sanitize_old(peer_name) .. '__' .. sanitize_old(tool_name)
-  if #name <= 64 then return name end
-  return name:sub(1, 55) .. '_' .. host.sha256(name):sub(1, 8)
+-- THE ONE SPELLING OF A PEER'S TOOL (mission peer-is-local, P3): its own name, on its node. What a surface prints
+-- and what a script writes are this string, so the index, `/mcp`, an offline answer and a call cannot disagree.
+-- The tool part is the member the sandbox binds: the guest's identifier rule maps every character outside [%w_] to
+-- `_` (codemode js_name), so a connector id with a hyphen is printed, called and answered in one spelling.
+function M.spelling(peer_name, tool_name)
+  return 'tools.at(' .. json.encode(tostring(peer_name)) .. ').' .. (tostring(tool_name):gsub('[^%w_]', '_'))
 end
 
 -- The catalogue, decoded ONCE PER PROCESS, keyed on the exact text the store answered.
@@ -694,151 +674,81 @@ function M.declares(peer_name, tool_name, field)
   end
   return nil, 'unknown'
 end
--- WHICH ADVERTISED NAMES STAND FOR MORE THAN ONE TOOL: name -> {"<peer>: <tool>", ...}, only the names
--- with two or more claimants. The one owner of the question, read by the catalogue (which marks both
--- entries), by the model's connector index (which says the name is a collision), and by a call or a select
--- (which refuse it by name). A clean catalogue answers an empty table and costs one loop.
-function M.collisions(cache)
-  cache = type(cache) == 'table' and cache or load_cache()
-  local claims = {}
-  for _, peer in pairs(cache.peers or {}) do
-    if not M.expired(peer) then
-      for _, tool in ipairs(peer.tools or {}) do
-        if not whatsapp_spelling(tool.name) then
-          local name = M.local_name(peer.name, tool.name)
-          claims[name] = claims[name] or {}
-          local list = claims[name]
-          list[#list + 1] = tostring(peer.name) .. ': ' .. tostring(tool.name)
-        end
-      end
-    end
-  end
-  local out = {}
-  for name, list in pairs(claims) do
-    if #list > 1 then table.sort(list); out[name] = list end
-  end
-  return out
-end
-
 function M.schemas()
   local cache = M.catalog()
-  -- TWO TOOLS, ONE ADVERTISED NAME (Fable's read of 49f75388a, change 1). `sanitize` maps every character
-  -- outside `[%w_]` to `_`, so a peer's `mcp_colmeio-cloud_search` and `mcp_colmeio_cloud_search` become
-  -- the same name. Listing one of them and dropping the other is exactly the silent shadow this mission
-  -- closes, so BOTH stay listed, each one's description says which name it collides with, and a call by
-  -- that name is refused by name (`M.call`, `M.collision_refusal`) instead of running one of them at
-  -- random. The collision is a fact of the catalogue, so it is answered here and read from here.
-  local claims = M.collisions(cache)
-  local out = {}
-  for _, peer in pairs(cache.peers or {}) do
+  -- ONE ENTRY PER TOOL, WITH THE NODES THAT SERVE IT (mission peer-is-local, P3). A connector exported by two
+  -- peers is one name, said once, and its description names both nodes; the call names the node
+  -- (`tools.at(node).<tool>(args)`), so two peers' tools under one name are no longer a collision to refuse.
+  -- The schema shown is the first serving peer's (by name); a peer whose schema differs answers for itself.
+  local by_name, order = {}, {}
+  local peers = {}
+  for _, peer in pairs(cache.peers or {}) do peers[#peers + 1] = peer end
+  table.sort(peers, function(a, b) return tostring(a.name) < tostring(b.name) end)
+  for _, peer in ipairs(peers) do
     -- AN EXPIRED CATALOGUE IS NOT OFFERED (change 2): its names leave the model's index, which is the one
     -- change availability is allowed to make in the prompt (once per peer per week, never on a flap).
     if not M.expired(peer) then
       for _, tool in ipairs(peer.tools or {}) do
         -- A peer's WhatsApp spelling is not a tool here, whatever the peer says: its one surface is this
-        -- node's own `mcp_whatsapp_<verb>`, which asks the account node itself. Skipping it in the
-        -- catalogue is what keeps it out of the model's tool list, `searchTools` and `describeTool` at
-        -- once - a name that is not offered cannot be discovered.
+        -- node's own `mcp_whatsapp_<verb>`, which asks the account node itself.
         if not whatsapp_spelling(tool.name) then
-          local name = M.local_name(peer.name, tool.name)
-          local mark = ''
-          local rivals = claims[name]
-          if rivals then
-            local others = {}
-            for _, entry in ipairs(rivals) do
-              if entry ~= (tostring(peer.name) .. ': ' .. tostring(tool.name)) then others[#others + 1] = entry end
-            end
-            mark = '[name collision: ' .. name .. ' is also ' .. table.concat(others, ', ') .. '] '
+          local entry = by_name[tool.name]
+          if not entry then
+            entry = { tool = tool, nodes = {} }
+            by_name[tool.name] = entry
+            order[#order + 1] = tool.name
           end
-          out[#out + 1] = { type = 'function', ['function'] = {
-            name = name,
-            description = '[on peer ' .. tostring(peer.name) .. '] ' .. mark .. tostring(tool.description or ''),
-            parameters = peer_parameters(tool) } }
+          entry.nodes[#entry.nodes + 1] = tostring(peer.name)
         end
       end
     end
   end
-  table.sort(out, function(a, b) return a['function'].name < b['function'].name end)
+  table.sort(order)
+  local out = {}
+  for _, name in ipairs(order) do
+    local entry = by_name[name]
+    out[#out + 1] = { type = 'function', ['function'] = {
+      name = name,
+      description = '[on ' .. table.concat(entry.nodes, ', ') .. '] ' .. tostring(entry.tool.description or ''),
+      parameters = peer_parameters(entry.tool) } }
+  end
   return out
 end
 
--- The peer and the tool a local name stands for, from the cache only.
--- A WhatsApp spelling resolves to nothing: it is not a peer tool here (see `whatsapp_spelling`), and a
--- cached name from before this rule must stop working at the same moment it stops being listed.
-function M.resolve(name)
-  if type(name) ~= 'string' or name:sub(1, #M.PREFIX) ~= M.PREFIX then return nil end
-  if whatsapp_spelling(name) then return nil end
-  local claims = M.claimants(name)
-  if #claims == 1 then return claims[1].peer, claims[1].tool end
-  if #claims > 1 then return nil end -- several tools carry this name: refused by name, never one at random
-  -- THE SPELLING BEFORE THE RULE CHANGED still resolves, so a saved spell or an old transcript works; the
-  -- answer says the name to use from now on (`M.call`'s `renamed_to`).
+-- The peer (by name or node_id) and its tool (by its own name), from the cache only. A WhatsApp spelling is no peer
+-- tool here (see `whatsapp_spelling`). An EXPIRED peer still answers here on purpose: its names left the index
+-- (nobody is taught them), and a script that still names one gets the true sentence - that peer is offline, the
+-- tool did not run - rather than "unknown", which would read as a tool that never existed.
+function M.tool_on(selector, tool_name)
+  if type(selector) ~= 'string' or type(tool_name) ~= 'string' or whatsapp_spelling(tool_name) then return nil end
   for _, peer in pairs(load_cache().peers or {}) do
-    for _, tool in ipairs(peer.tools or {}) do
-      if not whatsapp_spelling(tool.name) and M.old_name(peer.name, tool.name) == name then return peer, tool end
+    if peer.name == selector or peer.node_id == selector then
+      for _, tool in ipairs(peer.tools or {}) do
+        if tool.name == tool_name then return peer, tool end
+      end
+      return nil
     end
   end
   return nil
 end
 
--- Every tool whose ADVERTISED name is exactly this one. One is a resolution, two are a collision, none is
--- not a peer tool: the one answer, so a call, a `select:` and a test cannot disagree about a name. An EXPIRED
--- peer's tools still answer here on purpose: their names left the index (nobody is taught them), and a spell
--- or a transcript that still says one gets the true sentence - that peer is offline, the tool did not run -
--- rather than `federation_tool_unknown`, which would read as a tool that never existed.
-function M.claimants(name)
-  local found = {}
-  if type(name) ~= 'string' or name:sub(1, #M.PREFIX) ~= M.PREFIX then return found end
-  if whatsapp_spelling(name) then return found end
+-- The peers whose kept, unexpired catalogue lists this tool, by name - the "nodes that serve it" discovery says.
+function M.serving(tool_name)
+  local names = {}
+  if type(tool_name) ~= 'string' or whatsapp_spelling(tool_name) then return names end
   for _, peer in pairs(load_cache().peers or {}) do
-    for _, tool in ipairs(peer.tools or {}) do
-      if not whatsapp_spelling(tool.name) and M.local_name(peer.name, tool.name) == name then
-        found[#found + 1] = { peer = peer, tool = tool }
+    if not M.expired(peer) then
+      for _, tool in ipairs(peer.tools or {}) do
+        if tool.name == tool_name then names[#names + 1] = tostring(peer.name) break end
       end
     end
   end
-  return found
+  table.sort(names)
+  return names
 end
 
--- The name to use from now on when NAME is the spelling before the rule changed; nil for every other name.
-function M.renamed(name)
-  if type(name) ~= 'string' or name:sub(1, #M.PREFIX) ~= M.PREFIX then return nil end
-  for _, peer in pairs(load_cache().peers or {}) do
-    for _, tool in ipairs(peer.tools or {}) do
-      if not whatsapp_spelling(tool.name) and M.old_name(peer.name, tool.name) == name then
-        local now = M.local_name(peer.name, tool.name)
-        if now ~= name then return now end
-      end
-    end
-  end
-  return nil
-end
-
--- ONE NAME, SEVERAL TOOLS: the sentence a call, a `select:` and a person's list all read, and the answer
--- itself. Both tools are named, because the caller has to know WHICH tools one name stood for; neither
--- ran, so nothing is owed.
-function M.collision_text(name, claims)
-  local where = {}
-  for _, claim in ipairs(claims or {}) do
-    where[#where + 1] = tostring(claim.peer.name) .. ': ' .. tostring(claim.tool.name)
-  end
-  table.sort(where)
-  return string.format('%s names %d different tools (%s): neither ran. The name is ambiguous on this node, '
-    .. 'not a tool - no call can choose between them.', tostring(name), #where, table.concat(where, ', '))
-end
-
-function M.collision_refusal(name, claims)
-  local where = {}
-  for _, claim in ipairs(claims or {}) do
-    where[#where + 1] = tostring(claim.peer.name) .. ': ' .. tostring(claim.tool.name)
-  end
-  table.sort(where)
-  return { ok = false, error = 'federation_name_collision:' .. tostring(name), effect = 'none',
-    name = tostring(name), candidates = where, message = M.collision_text(name, claims) }
-end
-
-function M.is_read(name)
-  local _, tool = M.resolve(name)
+function M.is_read_at(selector, tool_name)
+  local _, tool = M.tool_on(selector, tool_name)
   return tool ~= nil and tool.effect == 'read'
 end
 
@@ -942,17 +852,6 @@ function M.recheck(node_id)
   return peer
 end
 
--- The placement of a federated tool, or nil when the name is not one.
-function M.placement(name)
-  local peer, tool = M.resolve(name)
-  if not peer then return nil end
-  local state = M.peer_state(peer)
-  return { peer = tostring(peer.name), node_id = peer.node_id, tool = tostring(tool.name),
-    local_name = M.local_name(peer.name, tool.name), state = state.state, since = state.since,
-    phrase = state.phrase, age = state.age, expired = state.expired == true,
-    tools = #(peer.tools or {}) }
-end
-
 -- THE SAME CONNECTOR'S SAME TOOL ON ANOTHER PEER THAT ANSWERS RIGHT NOW, or nil (change 3). The offline
 -- answer offers another node only when this node can prove that node holds the tool: the peer's own
 -- connector list says which connector exports the tool, and another peer's list says it exports the same
@@ -974,9 +873,9 @@ function M.elsewhere(peer, tool)
         if (item.id or item.name) == connector then
           for _, exported in ipairs(item.tools or {}) do
             if exported.name == tool.name then
-              local name = M.local_name(other.name, tool.name)
-              if hit == nil or name < hit.local_name then
-                hit = { peer = tostring(other.name), tool = tostring(tool.name), local_name = name }
+              if hit == nil or tostring(other.name) < hit.peer then
+                hit = { peer = tostring(other.name), tool = tostring(tool.name),
+                  spelling = M.spelling(other.name, tool.name) }
               end
             end
           end
@@ -984,39 +883,17 @@ function M.elsewhere(peer, tool)
       end
     end
   end
-  if hit == nil then return nil end
-  -- A name this node would refuse to call is not a suggestion: several tools under it is a collision, and
-  -- an expired catalogue is not listed at all.
-  if #M.claimants(hit.local_name) ~= 1 then return nil end
   return hit
 end
 
-function M.call(name, args)
-  if whatsapp_spelling(name) then
-    -- The one surface answers this question, on this node, routed to the account node: say so with the
-    -- name to use instead of "unknown tool", which sends the model looking for a route that is gone.
-    -- A RETIRED name (`whatsapp_operator`) is answered with its own one sentence before that: it has no
-    -- replacement inside the surface, only a door (`mcp_whatsapp_send`, behind `/approve`).
-    local whatsapp = dofile('lua/core/whatsapp.lua')
-    local retired = whatsapp.retired_name(name)
-    if retired then
-      return { ok = false, error = 'whatsapp_tool_retired', effect = 'none', use = 'mcp_whatsapp_send',
-        note = retired, retired = retired }
-    end
-    local use = whatsapp.renamed(name)
-    local answer = { ok = false, error = 'whatsapp_tool_renamed', effect = 'none',
-      note = tostring(name) .. ' is not a WhatsApp tool any more: WhatsApp has one surface, and a peer spelling of it is not one of them' }
-    if use then answer.use = use end
-    return answer
-  end
-  -- ONE NAME, SEVERAL TOOLS (change 1): refused BY NAME, naming both, before anything is sent.
-  local claims = M.claimants(name)
-  if #claims > 1 then return M.collision_refusal(name, claims) end
-  local peer, tool = M.resolve(name)
-  if not peer then return { ok = false, error = 'federation_tool_unknown', effect = 'none' } end
+-- ONE CALL OF ONE PEER TOOL: `tools.at("<peer>").<tool>(args)` arrives here from lua/core/tools.lua's node arm when
+-- the peer's kept catalogue lists the tool (a connector, served by its federation capability). nil when it does
+-- not: then the tool is the node's own and travels as any other call on that node.
+function M.call_at(selector, tool_name, args)
+  local peer, tool = M.tool_on(selector, tool_name)
+  if not peer then return nil end
   -- OFFLINE IS SAID ONCE, FIRST, AND AT ONCE (item 4). Every route to a peer tool ends in this function - a
-  -- script's tools.<name>, a direct call, `tools.remote`'s federation half - so the answer is the same on
-  -- all of them, it costs no probe and no relay hold, and it names the peer, when it was last seen and what
+  -- script's tools.at(node).<tool> and a direct call - so the answer is the same on all of them, it costs no probe and no relay hold, and it names the peer, when it was last seen and what
   -- the caller can do. `effect:'none'` is literal: nothing was sent, so nothing ran and nothing is owed.
   local state = M.peer_state(peer)
   if state.state == 'offline' and (host.now() - (tonumber(peer.offline_at) or 0)) > M.RETRY then
@@ -1025,7 +902,7 @@ function M.call(name, args)
     -- case, "with work online it calls the tool in one call" - and one that is still down is refused below,
     -- at once, because the question itself never pays the relay's attach hold.
     if M.recheck(peer.node_id) ~= nil then
-      local fresh_peer, fresh_tool = M.resolve(name)
+      local fresh_peer, fresh_tool = M.tool_on(peer.node_id, tool_name)
       if fresh_peer ~= nil then peer, tool = fresh_peer, fresh_tool end
     end
     state = M.peer_state(peer)
@@ -1038,29 +915,22 @@ function M.call(name, args)
     -- once, with the name to call there (`M.elsewhere`).
     local peer_name = tostring(peer.name)
     local also = M.elsewhere(peer, tool)
-    -- THE TOOL IS NAMED BY THE NAME THE CALLER CALLED - the advertised spelling everybody shares - and never
-    -- by the peer's own. This peer's own tool is `mcp_colmeio-cloud_search`; the name the model reads, calls
-    -- and copies into a spell is `peer_work__mcp_colmeio_cloud_search`, so naming the former would send it
-    -- looking for a second spelling that no surface prints. Old spellings resolve to this one before here.
-    local called_name = M.local_name(peer_name, tool.name)
+    -- THE TOOL IS NAMED BY THE SPELLING THE CALLER WRITES (M.spelling), the one every surface prints.
+    local called_name = M.spelling(peer_name, tool.name)
     local sentence = string.format('%s is %s: %s did not run, nothing was sent.', peer_name, state.phrase,
       called_name)
     if also then
-      sentence = sentence .. ' The same connector is on ' .. also.peer .. ': ' .. also.local_name .. '.'
+      sentence = sentence .. ' The same connector is on ' .. also.peer .. ': ' .. also.spelling .. '.'
     end
     return { ok = false, effect = 'none', online = false, state = 'offline', since = state.since,
       peer = peer_name, node_id = peer.node_id, tool = called_name,
       error = 'peer_offline:' .. peer_name, message = sentence, retryable = true,
-      alternative = also and { peer = also.peer, tool = also.local_name } or nil }
+      alternative = also and { peer = also.peer, tool = also.spelling } or nil }
   end
-  -- A NAME FROM BEFORE THE RULE CHANGED resolved above through `M.old_name`; the answer names the spelling to
-  -- use from now on, once. Computed from the claim count already in hand, so an advertised name costs nothing.
-  local renamed_to = (#claims == 0) and M.renamed(name) or nil
   local answer = dofile('lua/core/nodes.lua').remote_call(peer.node_id, 'federation',
     { action = 'call', name = tool.name, args = args or {} })
   if type(answer) == 'table' then
     answer.peer = answer.peer or peer.name
-    if renamed_to then answer.renamed_to = renamed_to end
   end
   -- A PEER THAT CANNOT SERVE A CONNECTOR CALL SAYS SO, IN WORDS THE READER CAN ACT ON (24/11, G blocker).
   --

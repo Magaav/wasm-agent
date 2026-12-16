@@ -86,9 +86,10 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `spell_get`: Read one saved spell in full
 - `spell_forget`: Delete a saved spell
 - `spell_export`: Export a spell for the sentinel to run
-- `remote`: Run a capability on another node
 - `build`: What this node is running against the tree: binary path, sha256 and build commit, and the verdict between them (fresh, stale, edited, unknown)
 - `nodes`: List this node and its peers
+- `fetch`: Bring a file from another node here
+- `put`: Send a file to another node
 - `session_debug`: Set a session's recording mode (debug or default)
 - `session_fixture`: Export a session as a reproducible fixture
 - `wave_autoflush`: Control coordinator acceptance and durable wave-end installation obligation
@@ -166,9 +167,10 @@ runs on the client too, while `bash` runs on this node.
 | `spell_get` | `name` | Read one saved spell in full |
 | `spell_forget` | `name` | Delete a saved spell |
 | `spell_export` | `name` `binary?` `params?` `path?` | Export a spell for the sentinel to run |
-| `remote` | `capability` `node` `args?` `calls?` `command?` `path?` | Run a capability on another node |
 | `build` | - | What this node is running against the tree: binary path, sha256 and build commit, and the verdict between them (fresh, stale, edited, unknown) |
 | `nodes` | - | List this node and its peers |
+| `fetch` | `path` `overwrite?` `to?` | Bring a file from another node here |
+| `put` | `path` `to` `overwrite?` | Send a file to another node |
 | `session_debug` | `mode` `session_id?` | Set a session's recording mode (debug or default) |
 | `session_fixture` | `session_id?` | Export a session as a reproducible fixture |
 | `session_worktree` | `action` `path?` `session_id?` | Point this session's tools at their own checkout |

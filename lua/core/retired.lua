@@ -23,6 +23,8 @@ M.NAMES = {
 -- The refusal, exactly (docs/BATCH-TOOLS.md quotes this string; scripts/test-retire-many.lua asserts it).
 function M.text(name)
   if M.TOOLS[name] then return M.TOOLS[name] end
+  local peer_text = M.peer_text(name)
+  if peer_text then return peer_text end
   local base = M.NAMES[name]
   if not base then return nil end
   return 'retired: batch in code mode - Promise.all(items.map(x => tools.' .. base .. '(x)))'
@@ -62,6 +64,20 @@ end
 -- supervisor's own host function is still called `operation`).
 M.TOOLS = {
   operation = 'retired: operation - bash({command, wait_s:0}) starts work; wait(op) waits for it, read(op, {offset}) pages its output, cancel(op) stops it, pending() lists it',
+  -- P3 (Victor 16/12: "tools.at yes, retire remote yes"): a call on a peer is the local call with one argument more.
+  remote = 'retired: remote - tools.at(node).<tool>(args) runs that tool on that node, with its own arguments and answer: tools.at("openclaw").bash({command: "uname -a"})',
 }
+
+-- THE FEDERATED SPELLING, retired with remote (P3): a peer's connector was `peer_<node>__<tool>`; it is the tool's own
+-- name on its node now. One sentence, built from the name it refuses; the template is also what the code-mode harness
+-- says for `tools.peer_<node>__<tool>` (lua/core/codemode_harness.lua reads M.PEER_TEMPLATE, never a copy of it).
+M.PEER_TEMPLATE = "retired: {name} - a peer's tool keeps its own name on its node: tools.at(\"{node}\").{tool}(args)"
+function M.peer_text(name)
+  if type(name) ~= 'string' then return nil end
+  local node, tool = name:match('^peer_(.-)__(.+)$')
+  if not node then return nil end
+  return (M.PEER_TEMPLATE:gsub('{name}', function() return name end):gsub('{node}', function() return node end)
+    :gsub('{tool}', function() return tool end))
+end
 
 return M

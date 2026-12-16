@@ -41,7 +41,7 @@
 -- cannot be moved off it, so a call becomes pending only where the node has a detached executor
 -- (`M.EXECUTORS`). A tool with no executor answers exactly as it did before this file existed; it is
 -- never turned into a handle that cannot settle. A `remote`/peer call has an executor for a bash
--- command (M.EXECUTORS["remote"], below - the bash executor): a command that outlives the peer's hold answers
+-- command (peer_bash, below - the bash executor): a command that outlives the peer's hold answers
 -- the peer's own handle, named by node ("<node>:op-..."), and is resumed with wait(op). Any other remote capability is answered synchronously and cannot be resumed
 -- (named in docs/CODEMODE.md).
 local json = dofile("lua/vendor/json.lua")
@@ -240,7 +240,7 @@ end
 M.read_mark = read_mark
 
 local function read_only_call(name, command)
-  if name ~= "bash" and name ~= "remote" then return false end
+  if name ~= "bash" then return false end
   if type(command) ~= "string" or command == "" then return false end
   local ok, answer = pcall(function() return dofile("lua/core/orchestration_mode.lua").read_only_command(command) end)
   return ok and answer == true
@@ -875,33 +875,31 @@ do
   end
 end
 
--- A PEER'S BASH IS THE SAME HANDLE (mission peer-is-local, P2). `remote({node, capability:"bash", ...})` is the same
--- call as bash, run by the peer's own dispatch (lua/core/server.lua wa_peer_dispatch): it answers the command's result,
--- or the peer's {state:"pending", op} handle, whose op the remote arm has already named by node ("<node>:op-...",
--- lua/core/handle.lua qualify_answer). From there the record is a bash record: the SAME poll, progress, settle, read
--- and cancel, every one of them asked through the handle owner, which routes the op to the node it lives on. Only the
--- start differs - it dispatches the call that was written - so this is the bash executor with that one function.
--- The effect ran once, on the peer, and nothing here dispatches it again.
-M.EXECUTORS["remote"] = setmetatable({
-  applies = function(params)
-    if type(params) ~= "table" then return false end
-    if params.capability ~= "bash" then return false end
-    return params.node ~= nil and params.node ~= ""
-  end,
-  start = function(dispatch, opts, params, raw)
-    local ok, result = pcall(dispatch, "remote", params, raw)
-    if not ok then
-      return { result = { error = tostring(result), effect = "unknown", replay_allowed = false } }
-    end
-    if type(result) == "table" and result.state == "pending" and type(result.op) == "string" and result.op ~= "" then
-      local node = tostring(result.node or params.node)
-      return { op = handle_lib.qualify(node, result.op), node = node,
-        command = type(params.command) == "string" and params.command ~= "" and params.command or nil }
-    end
-    -- A refusal, a settled command, an unreachable peer: an answer, never a second attempt.
-    return { result = result }
-  end,
-}, { __index = M.EXECUTORS["bash"] })
+-- A PEER'S BASH IS THE SAME HANDLE (mission peer-is-local, P2-P3). `tools.at(node).bash(args)` is the same call as
+-- bash, dispatched with the node (lua/core/tools.lua M.dispatch's `where`) and run by the peer's own dispatch
+-- (lua/core/server.lua wa_peer_dispatch): it answers the command's result, or the peer's {state:"pending", op}
+-- handle, whose op the node arm has already named by node ("<node>:op-...", lua/core/handle.lua qualify_answer).
+-- From there the record is a bash record - tool "bash", plus its node: the SAME poll, progress, settle, read and
+-- cancel, every one of them asked through the handle owner, which routes the op to the node it lives on. Only the
+-- start differs - it dispatches the call that was written, to its node - so this is the bash executor with that
+-- one function. The effect ran once, on the peer, and nothing here dispatches it again.
+local function peer_bash(node)
+  return setmetatable({
+    start = function(dispatch, opts, params, raw)
+      local ok, result = pcall(dispatch, "bash", params, raw, node)
+      if not ok then
+        return { result = { error = tostring(result), effect = "unknown", replay_allowed = false } }
+      end
+      if type(result) == "table" and result.state == "pending" and type(result.op) == "string" and result.op ~= "" then
+        local where = tostring(result.node or node)
+        return { op = handle_lib.qualify(where, result.op), node = where,
+          command = type(params.command) == "string" and params.command ~= "" and params.command or nil }
+      end
+      -- A refusal, a settled command, an unreachable peer: an answer, never a second attempt.
+      return { result = result }
+    end,
+  }, { __index = M.EXECUTORS["bash"] })
+end
 
 -- ---------------------------------------------------------------------------- the stop
 -- A STOP STOPS WHAT THE RUN STARTED (week 1, "Esc stops what it started"). Esc, /stop, a steer that
@@ -1047,7 +1045,8 @@ stop_work = function(dispatch, opts, record, state)
 end
 
 local function executor_of(record)
-  return M.EXECUTORS[record.tool]
+  -- A peer's bash is a bash record with its node; a record saved before P3 still says "remote" (same executor).
+  return M.EXECUTORS[record.tool] or (record.node ~= nil and M.EXECUTORS["bash"]) or nil
 end
 
 local function executor_poll(executor, dispatch, opts, record, ms)
@@ -1251,8 +1250,8 @@ end
 local function script_result(record, result)
   if type(result) ~= "table" or type(record) ~= "table" then return result end
   local tool = tostring(record.tool or "")
-  if tool ~= "bash" and tool ~= "remote" then return result end
-  return bash_result.slim_for(tool, { command = record.command, capability = tool == "remote" and "bash" or nil }, result)
+  if tool ~= "bash" then return result end
+  return bash_result.slim_for(tool, { command = record.command }, result)
 end
 
 -- ONE RESULT SHAPE (21/11). A call that settles inside its wait answers the tool's own result - stdout,
@@ -1292,9 +1291,21 @@ end
 
 -- ---------------------------------------------------------------------------- the call itself
 -- Where the loop dispatches a tool, it calls this instead. No executor, or a tool whose executor does
--- not apply to these arguments, takes exactly the old path: `dispatch(name, params, raw)`.
-function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow)
-  local executor = M.EXECUTORS[name]
+-- not apply to these arguments, takes exactly the old path: `dispatch(name, params, raw)`. `node` is the one
+-- argument more of a call on a peer (`tools.at(node).<tool>(args)`, mission peer-is-local P3): a bash there is the
+-- bash handle with a peer start; every other tool is its own call, dispatched to that node.
+function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
+  if node ~= nil and node ~= "" then
+    if name ~= "bash" then return dispatch(name, params, raw, node) end
+    -- The caller's own wait travels as the call's own argument: the peer answers within it, or its handle.
+    if type(wait_s) == "number" then
+      local sent = {}
+      for key, value in pairs(params) do sent[key] = value end
+      sent.wait_s = wait_s
+      params = sent
+    end
+  end
+  local executor = (node ~= nil and node ~= "") and peer_bash(node) or M.EXECUTORS[name]
   if not executor then return dispatch(name, params, raw) end
   if executor.applies and not executor.applies(params) then return dispatch(name, params, raw) end
   local scope = opts.scope
@@ -1330,7 +1341,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow)
     detached = (type(wait_s) == "number" and wait_s <= 0) or nil,
     session = tostring(opts.session or ""), args = tostring(host.sha256(raw or "{}")),
     node = started.node,
-    -- ONE WRITER OF THE COMMAND (items 2+3): the executor names the command it started (bash and remote both
+    -- ONE WRITER OF THE COMMAND (items 2+3): the executor names the command it started (a local and a peer bash both
     -- do, from the call's own text). This constructor sets it here and nowhere else; it used to be set twice.
     command = started.command,
     -- QUIET NEWS (Victor 15/12): a command that only reads is judged ONCE, here, by the one classifier
@@ -1642,7 +1653,7 @@ function M.thrown(opts, value, nothrow)
     local record = type(entry) == "table" and index.ops[tostring(entry.op)] or nil
     if type(record) == "table" and record.nothrow ~= true and (entry.state == "done" or entry.state == "failed") then
       local tool = tostring(record.tool or "")
-      local params = { command = record.command, capability = tool == "remote" and "bash" or nil, node = record.node }
+      local params = { command = record.command, node = record.node }
       local thrown = bash_fails.thrown(tool, params, entry, false)
       if thrown then return thrown end
     end

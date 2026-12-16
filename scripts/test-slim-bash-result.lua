@@ -109,19 +109,13 @@ check(bash_result.slim(handle) == handle, 'a pending handle passes through untou
 -- 3. WHICH answer is a command's, decided by the call, never by the answer's text.
 check(bash_result.slim_for('bash', {}, old_local) ~= old_local, 'a bash call is slimmed')
 check(#outside(bash_result.slim_for('bash', {}, old_local)) == 0, 'and it has nothing outside the kept set')
-check(#outside(bash_result.slim_for('remote', { capability = 'bash' }, old_remote)) == 0,
-  'an OLD PEER answer over remote{capability:"bash"} is slimmed by the CALLER')
+-- P3 (mission peer-is-local): a peer's bash is the bash tool with its node, so an OLD PEER answer is slimmed as
+-- `bash` by the CALLER; the retired remote tool and its caller-side batch have no shape of their own any more.
+check(#outside(bash_result.slim_for('bash', {}, old_remote)) == 0 and bash_result.slim_for('bash', {}, old_remote).node == 'nextcloud',
+  'an OLD PEER answer is slimmed by the CALLER, and keeps its node')
 local page = { content = 'text', path = '/etc/hostname', bytes = 4, status = 200 }
-check(bash_result.slim_for('remote', { capability = 'read' }, page) == page,
+check(bash_result.slim_for('read', { path = '/etc/hostname' }, page) == page,
   'a peer READ is not a command: its answer keeps every field it had')
-local batch = { ok = true, node = 'nextcloud', failed = 0, round_trips = 1,
-  results = { old_remote, page } }
-local slim_batch = bash_result.slim_for('remote', { capability = 'batch', calls = {
-  { capability = 'bash', command = 'echo hi' }, { capability = 'read', path = '/etc/hostname' } } }, batch)
-check(slim_batch ~= batch and #outside(slim_batch.results[1]) == 0, 'the batch entry that ran a command is slimmed')
-check(slim_batch.results[2] == page, 'the batch entry that was a read is byte-identical')
-check(slim_batch.ok == true and slim_batch.node == 'nextcloud' and slim_batch.round_trips == 1,
-  'the batch answer itself keeps its own fields')
 
 -- 4. THE REAL PATH: one run block, the route a model's script takes.
 local sid = memory.start_session('', 'slim bash result', { user_id = 'master' })
@@ -206,8 +200,8 @@ check(record.timing ~= nil and type(record.timing.total_ms) == 'number', 'the ti
 -- real; an OLD peer is covered by the recorded answer above, which the caller slims.
 local here = tostring(nodes.node_name() or '')
 local remote_ok = here ~= ''
-local remote = remote_ok and tools.dispatch(memory, 'remote',
-  { node = here, capability = 'bash', command = 'echo hi' }, 'master', ctx) or nil
+local remote = remote_ok and tools.dispatch(memory, 'bash', { command = 'echo hi' }, 'master', ctx, nil, nil,
+  { node = here }) or nil
 if remote_ok and type(remote) == 'table' and remote.error == nil then
   check(#outside(remote) == 0, 'a remote bash call has nothing outside the kept set')
   check(remote.stdout == 'hi\n' and remote.code == 0, 'and the peer-produced output is the output the command printed')

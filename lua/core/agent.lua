@@ -938,10 +938,6 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
       lines[#lines+1]='Connector tools (MCP servers, peers) are found with tool_search.'
       if #deferred>0 then lines[#lines+1]='On demand:\n'..table.concat(deferred,'\n') end
     end
-    if available.remote then
-      lines[#lines+1]='A peer call is one flat object: tool_call(name="remote", arguments={"node":"<name>","capability":"bash","command":"..."})'
-        ..(session_options.codemode and ', or tools.remote(...) inside a script.' or '.')
-    end
     tools_text=table.concat(lines,'\n')
   elseif tool_list and #tool_list>0 then
     tools_text=tool_index(tool_list,'Available tools:')..'\n\nIn addition to the tools above, you may have access to other tools depending on the project.'
@@ -1424,7 +1420,7 @@ local function take_tool_images(name,output)
     for _, reference in ipairs(value._images or {}) do images[#images + 1] = reference end
     value._images = nil
   end
-  if name == "read" or name == "run" or name == "codemode" or name == "remote" then
+  if name == "read" or name == "run" or name == "codemode" then
     take(output)
   end
   return images

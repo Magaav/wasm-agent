@@ -274,7 +274,7 @@ local repo_path=root..'repo-scope'
 save('repo-scope/.git/HEAD','ref: refs/heads/fixture\n');save('repo-scope/source.lua','needle\n')
 r=tools.dispatch(memory,'diagnose',{steps={{tool='grep',args={path=repo_path,pattern='needle'}},{tool='read',args={path=path}}}},'master')
 check(not r.ok and r.not_run==1 and r.results[1].result.skipped.excluded_name==1,'declared exclusions remain incomplete; repo diagnostics do not silently continue')
-check(tools.dispatch(memory,'remote',{node='local-fixture',capability='session',args={session_id='operator'}},'guest',{user_id='other'}).error=='forbidden_for_role:guest','guest remote refused before local recursion or network lookup')
+check(tools.dispatch(memory,'session',{session_id='operator'},'guest',{user_id='other'},nil,nil,{node='local-fixture'}).error=='forbidden_for_role:guest','a guest call on a node is refused before local recursion or network lookup')
 local sid=memory.ensure_session('efficiency-owner','efficiency-node')
 local mid=memory.append_turn(sid,{role='assistant',content='EXACT CONTENT',ok=false,tool_calls={{id='c',type='function',['function']={name='read',arguments='{"path":"SECRET_ARGUMENT"}'}}},trace={{kind='tool',name='read',ok=false,error='visible failure'}}})
 local rows=memory.session_messages(sid);mid=rows[#rows].id

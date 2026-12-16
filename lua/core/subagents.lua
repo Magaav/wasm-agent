@@ -46,7 +46,7 @@ M.RETRYABLE_ADMISSION = { node_full = true, queue_full = true, subagent_runtime_
 -- Tools that reach outside a sandbox conversation. Any profile that names one
 -- must be explicitly operator-authorized; a built-in read-only profile never is.
 local BROAD = {
-  bash = true, shell = true, client = true, remote = true,
+  bash = true, shell = true, client = true,
   write = true, edit = true, spell_save = true, spell_run = true, spell_export = true,
   resource = true, integrate = true, codemode = true,
   -- `run` is the code-mode door since 19c773a03 (27/11) and reaches every tool a script may call.

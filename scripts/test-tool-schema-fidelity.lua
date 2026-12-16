@@ -155,11 +155,11 @@ check(named(mcp.inventory().schema_faults or {}, mcp.namespace('ghost', 'broken_
   'the inventory carries the fault, so /mcp can say which connector to re-probe')
 
 local peers = federation.schemas()
-local peer_search = named(peers, federation.local_name('openclaw', 'peer_search'))
+local peer_search = named(peers, 'peer_search')
 eq(keyset(peer_search and peer_search.parameters), 'q,since', 'peer tool: the catalogue shape arrives')
-local peer_text = named(peers, federation.local_name('openclaw', 'peer_text_only'))
+local peer_text = named(peers, 'peer_text_only')
 eq(keyset(peer_text and peer_text.parameters), 'limit,mailbox,unread_only', 'peer tool: a schema published as JSON text arrives')
-local peer_noargs = named(peers, federation.local_name('openclaw', 'peer_noargs'))
+local peer_noargs = named(peers, 'peer_noargs')
 check(peer_noargs ~= nil and not properties(peer_noargs.parameters), 'peer tool: no declaration means no properties, and says so honestly')
 
 -- ---------------------------------------------------------------- 2. the catalogue the model is offered

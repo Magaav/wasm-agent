@@ -155,8 +155,8 @@ from the row in the shared `run_script` (`lua/core/codemode.lua`, `session_vars`
 
 ## What a command's answer carries (22/11)
 
-`tools.bash` - and a peer's `bash` through `tools.remote`, as one call or as an entry of a read-only
-batch - answers what a caller ACTS on, and nothing else:
+`tools.bash` - and a peer's `bash`, `tools.at(node).bash` (the same call with one argument more, mission
+peer-is-local P3) - answers what a caller ACTS on, and nothing else:
 
 `stdout`, `stderr`, `code`, `ok`, `node` (the machine that ran it: a peer's answer names the peer,
 and a LOCAL one names this node since 23/11 - measured at 12 bytes on a 261-byte direct answer in a
@@ -327,7 +327,7 @@ A missing global that is NOT a typo - the script is running in the wrong runtime
 own name instead of "Change line N". The allow-list is `GLOBAL_FIX` in `lua/core/codemode.lua`, and the
 measured reach it was written from is: `setTimeout` 40, `Buffer` 17, `HOME` 16, `location` 12,
 `require` 6. `Buffer` answers with the way a body travels here (a string to `tools.write`, the flat
-`tools.remote` write for a peer, the run call's `raw` argument for bytes that must not pass through
+`tools.at(node).write` for a peer, the run call's `raw` argument for bytes that must not pass through
 JavaScript, and `btoa`/`atob`), a timer with `sleep`, `require`/`fs`/`process` with "this is not Node",
 `location`/`window`/`document` with "there is no browser in a script", `HOME` with the `printenv`
 command, and `fetch` with `curl`. A name outside the list keeps the generic sentence, because nothing
@@ -352,7 +352,7 @@ through the same path a local script's `bash` takes (`lua/core/server.lua` `wa_p
 `codemode_pending.invoke`, mission peer-is-local P1): a managed operation on itself, waited for at most the
 transport's hold (`nodes.lua RELAY_PEER_BUDGET_MS`, the receiving node's own constant - nothing is added to
 the call's args), then the same `{state:"pending", op, ...}` handle a local long call answers. The caller's
-remote executor names the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node
+bash executor (with a peer start, `tools.at(node).bash`) names the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node
 through short relayed `operation await` calls - the relay never carries a long wait, so no call depends on
 holding a connection open. A command that fits the hold answers its own result. The call is either still
 running (a handle), finished (a result) or cancelled by name; a resume never re-runs it, so a command that

@@ -187,8 +187,8 @@ local memory = dofile('lua/core/memory.lua')
 memory.setup()
 local tools = dofile('lua/core/tools.lua')
 local sid = memory.start_session('', 'replay nested sink probe', { user_id = 'master' })
-local code = 'let out; try { const r = await tools.remote({node: "fixture-peer-nested", capability: "read", '
-  .. 'args: {path: "/etc/hostname"}}); out = "REACHED:" + JSON.stringify(r).slice(0, 200); } '
+local code = 'let out; try { const r = await tools.at("fixture-peer-nested").read('
+  .. '{path: "/etc/hostname"}); out = "REACHED:" + JSON.stringify(r).slice(0, 200); } '
   .. 'catch (e) { out = "REFUSED:" + String((e && e.message) || e); } text(out);'
 local r = tools.dispatch(memory, 'codemode', { code = code }, 'master',
   { session_id = sid, user_id = 'master', role = 'master', cwd = '/' })

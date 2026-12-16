@@ -95,7 +95,6 @@ end
 --  * a key given both at the top level and inside `args` with different values is refused.
 -- A refusal says what arrived (keys, never values), where a misplaced key was found, which nodes
 -- are online, and a minimal correct call, so the retry differs from the failed call.
-local REMOTE_OWN = { node = true, capability = true, args = true }
 
 -- The fields THIS node added to a capability, per capability: a peer whose own catalogue does not declare
 -- one of them would ignore it (mission tool-args-honest-and-same-on-peers, mixed-fleet follow-up). Only
@@ -111,7 +110,12 @@ local tool_policy = dofile('lua/core/tool_policy.lua')
 -- The one handle owner (mission peer-is-local, P2): where an op lives, and the peer answer's op ids named by node.
 local handle_lib = dofile('lua/core/handle.lua')
 local PEER_FIELD_SUPPORT = { bash = { 'stdin' }, grep = { 'context' } }
-local REMOTE_EXAMPLE = '{"node":"<name>","capability":"bash","command":"ls -la"}'
+-- THE NODE ARM'S INTERNAL NAME (mission peer-is-local, P3). A call addressed to a node is the tool's own call with one
+-- argument more - M.dispatch(memory, name, args, role, ctx, nil, nil, {node}) - and travels through this arm. It is
+-- no identifier, so no catalogue, provider or script can name it: the model's spelling is tools.at(node).<tool>(args).
+local AT = '@at'
+M.AT = AT
+local AT_ONLY = {}
 
 local function sorted_keys(value)
   local keys = {}
@@ -192,120 +196,7 @@ function M.remote_read_refusal(capability, args)
       .. "read, ls, grep, graph, sessions, session, search_messages, recall, memories, tool_result, read-only bash." }
 end
 
-local function declares_param(catalog, capability, key)
-  if type(capability) ~= "string" then return false end
-  if type(catalog) == "function" then
-    -- An unreadable catalogue cannot prove the key is not the capability's own: refuse the hoist.
-    local ok, list = pcall(catalog)
-    if not ok or type(list) ~= "table" then return true end
-    catalog = list
-  end
-  for _, item in ipairs(catalog or {}) do
-    local fn = item["function"] or {}
-    if fn.name == capability then
-      local properties = (fn.parameters or {}).properties
-      return type(properties) == "table" and properties[key] ~= nil
-    end
-  end
-  return false
-end
 
-function M.remote_arguments(args, catalog)
-  if type(args) ~= "table" then args = {} end
-  local inner = args.args
-  if type(inner) == "string" then
-    local ok, decoded = pcall(json.decode, inner)
-    if ok and type(decoded) == "table" then inner = decoded
-    else return nil, { error = "remote_args_object_required", received_type = "string",
-      note = "`args` must be an object; or leave it out and pass the capability's parameters at the top level.",
-      example = REMOTE_EXAMPLE } end
-  elseif inner ~= nil and type(inner) ~= "table" then
-    return nil, { error = "remote_args_object_required", received_type = type(inner), example = REMOTE_EXAMPLE }
-  end
-  local params = {}
-  for key, value in pairs(inner or {}) do params[key] = value end
-  local node, capability = args.node, args.capability
-  local hoisted = {}
-  for _, key in ipairs({ "capability", "node" }) do
-    if args[key] == nil then
-      local places = {}
-      if params[key] ~= nil then places[#places + 1] = { "args", params } end
-      if type(params.args) == "table" and params.args[key] ~= nil then places[#places + 1] = { "args.args", params.args } end
-      if #places > 1 then
-        return nil, { error = "remote_" .. key .. "_ambiguous", found_in = { places[1][1], places[2][1] },
-          note = "`" .. key .. "` is missing at the top level and appears more than once inside args; nothing was run. Put it at the top level, once.",
-          example = REMOTE_EXAMPLE }
-      end
-      if #places == 1 then
-        local where, holder = places[1][1], places[1][2]
-        local value = holder[key]
-        if type(value) ~= "string" or value == "" then
-          return nil, { error = "remote_" .. key .. "_required", found_in = where, found_type = type(value),
-            note = "`" .. key .. "` must be a non-empty string at the top level.", example = REMOTE_EXAMPLE }
-        end
-        local target = key == "node" and capability or value
-        -- BOTH MISSING, BOTH INSIDE: the pair is the remote call's own routing words, not a capability's
-        -- parameter. A call that names no capability at the top level cannot be addressing a capability's own
-        -- `node` argument, so hoisting the pair is the only reading that can be acted on - the mis-nested
-        -- shape weaker models produce (38 of 114 routed calls in the evidence behind this repair). The
-        -- ambiguity refusal below stays for the case where the top level DID name the capability: then the
-        -- inner `node` really could be either (mission tool-args-honest-and-same-on-peers: `read`/`grep`/
-        -- `write`/`edit`/`ls` now declare their own `node`, which is what made this pair ambiguous).
-        local pair_inside = function(want)
-          if params[want] ~= nil then return true end
-          return type(params.args) == "table" and params.args[want] ~= nil
-        end
-        local both_misnested = args.node == nil and args.capability == nil and pair_inside("node") and pair_inside("capability")
-        if declares_param(catalog, target, key) and not both_misnested then
-          return nil, { error = "remote_" .. key .. "_ambiguous", found_in = where,
-            note = "`" .. key .. "` is missing at the top level, and " .. tostring(target)
-              .. " has its own `" .. key .. "` parameter, so the key inside " .. where
-              .. " could mean either. Nothing was run; put the remote " .. key .. " at the top level.",
-            example = REMOTE_EXAMPLE }
-        end
-        if holder ~= params then
-          local copy = {}
-          for k, v in pairs(holder) do copy[k] = v end
-          params.args, holder = copy, copy
-        end
-        holder[key] = nil
-        if key == "node" then node = value else capability = value end
-        hoisted[#hoisted + 1] = key .. " from " .. where
-      end
-    end
-  end
-  -- What is left of an args.args emptied by a hoist is the same misplaced object one level down.
-  if #hoisted > 0 and type(params.args) == "table" and next(params) == "args" and next(params, "args") == nil then
-    params = params.args
-  end
-  if node == nil or node == "" then
-    return nil, { error = "remote_node_required",
-      received = { top_level_keys = sorted_keys(args), args_keys = sorted_keys(args.args) },
-      online_nodes = online_nodes(),
-      note = "Name the peer in `node`, at the top level next to `capability`; the capability's own parameters go at that same level.",
-      example = REMOTE_EXAMPLE }
-  end
-  if type(node) ~= "string" then
-    return nil, { error = "remote_node_required", received_type = type(node), online_nodes = online_nodes(), example = REMOTE_EXAMPLE }
-  end
-  if type(capability) ~= "string" or capability == "" then
-    return nil, { error = "remote_capability_required",
-      received = { top_level_keys = sorted_keys(args), args_keys = sorted_keys(args.args) },
-      note = "Name the tool to run on " .. node .. " in `capability` (for example bash or read), at the top level.",
-      example = REMOTE_EXAMPLE }
-  end
-  for key, value in pairs(args) do
-    if not REMOTE_OWN[key] then
-      if params[key] ~= nil and json.encode(params[key]) ~= json.encode(value) then
-        return nil, { error = "remote_argument_conflict", key = tostring(key),
-          note = "`" .. tostring(key) .. "` was given at the top level and inside args with different values; nothing was run. Give it once, at the top level.",
-          example = REMOTE_EXAMPLE }
-      end
-      params[key] = value
-    end
-  end
-  return { node = node, capability = capability, args = params, hoisted = #hoisted > 0 and hoisted or nil }
-end
 
 local function schema(name, description, properties, required, extra)
   -- An empty Lua table encodes as `[]`, which providers reject as a schema, so
@@ -736,28 +627,21 @@ M.admin = {
     params = { type = "object", description = "Values for the spell's declared parameters." },
     binary = { type = "string", description = "For an `upgrade` step: the wa binary to install. Defaults to the step's own value." },
     path = { type = "string", description = "Where to write the plan. Defaults to <state>/spell-plans/<name>.json." } }, { "name" }),
-  schema("remote", "Run a capability on another wasm-agent node (peer), named by its name or node_id. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work. A picture read (png, jpeg, gif, webp, up to 1000000 bytes) returns the picture with this call's result; not inside a calls batch. A whole file moves in one call: capability \"fetch\" brings {path} on that node to {to} here, and \"put\" sends a local {path} to {to} there, answered with the path, bytes and sha256; not inside a calls batch. capability \"bash\" is bash there with the same arguments and rules: cwd as given, else that node's copy of this project or its own directory (effective_cwd and cwd_source say which); wait_s:0 answers a handle you wait(op), read(op) or cancel(op) as a local one. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
-    node = { type = "string", description = "Peer name or node_id (the nodes tool lists them)." },
-    capability = { type = "string", description = "Tool to run on that node, e.g. bash, read, client, shell." },
-    command = { type = "string", description = "For bash/shell: the command." },
-    path = { type = "string", description = "For read/ls/write/edit: the path on that node." },
-    args = { type = "object", description = "Optional older form: the capability's parameters nested here. Prefer the flat form." },
-    calls = { type = "array", minItems = 1, maxItems = 8, description = "With capability \"batch\": 1-8 read-only entries {capability, <its params>} run on the peer in ONE signed round trip, ordered results. Reads, history and read-only bash only.",
-      -- Each entry carries the CAPABILITY's own parameters beside `capability` (the description above), so
-      -- the entry is open by declaration for the same reason the tool is: a closed item would refuse the
-      -- `path` it exists to forward (25/11, measured on scripts/test-codemode-model-boundary.lua).
-      items = { type = "object", properties = { capability = { type = "string" } }, required = { "capability" },
-        additionalProperties = true } }
-    -- This schema does NOT declare the capability's own parameters and cannot: they are the other tool's
-    -- (a bash `cwd`, an edit's `edits`, a read's `offset`). Saying so keeps the one argument validator from
-    -- refusing a field `remote` is meant to forward - the open declaration is the honest one here, not a
-    -- list that silently falls behind every capability it carries.
-  }, { "node", "capability" }, { additionalProperties = true }),
   -- Item 4 of the node-ops round (#45): a build is graded against the bytes it embeds. A binary built
   -- from another commit, or from this commit with uncommitted edits under lua/ or rust/, is not this
   -- tree, and the answer says WHICH (fresh, stale, edited, unknown) instead of a bare yes.
   schema("build", "What this node is running against what the tree says: the binary path, sha256 and build commit; the tree HEAD, branch and whether the embedded paths are unmodified; and the relation between them (fresh, stale, edited or unknown). Call it before trusting a build or a test result, and after a rebuild. Unknown is never fresh.", {}),
   schema("nodes", "List this node and every peer known to the rendezvous.", {}),
+  -- A WHOLE FILE BETWEEN NODES, IN ONE CALL (mission files-move-between-nodes): the two transfer verbs the retired
+  -- `remote` carried as capabilities, now tools of their own that only make sense on a node (P3).
+  schema("fetch", "Bring a file from another node here: tools.at(node).fetch({path, to}) - path on that node, to here (default: its own name in this session's directory); answered with the path, bytes and sha256.", {
+    path = { type = "string", description = "The file on that node." },
+    to = { type = "string", description = "Where it lands on THIS node." },
+    overwrite = { type = "boolean", description = "Replace an existing file at to." } }, { "path" }),
+  schema("put", "Send a file from here to another node: tools.at(node).put({path, to}) - path here, to an absolute path there; answered with the path, bytes and sha256.", {
+    path = { type = "string", description = "The file on THIS node." },
+    to = { type = "string", description = "The absolute path on that node." },
+    overwrite = { type = "boolean", description = "Replace an existing file at to." } }, { "path", "to" }),
   schema("session_debug", "Set a session's recording mode. debug keeps every turn verbatim and forever, so a failing task can be reproduced and exported as a fixture.", {
     session_id = { type = "string", description = "Defaults to the current session." },
     mode = { type = "string", enum = { "default", "debug" } } }, { "mode" }),
@@ -868,7 +752,7 @@ M.tier_of = {
   spell_save = "spells", spell_run = "spells", spell_list = "spells",
   spell_get = "spells", spell_forget = "spells", spell_export = "spells", spell_compose = "spells",
   lessons = "memory", fleetview = "nodes",
-  nodes = "nodes", remote = "nodes",
+  nodes = "nodes", fetch = "nodes", put = "nodes",
   node_update = "nodes",
 }
 
@@ -882,7 +766,7 @@ function M.tiers(role)
   local groups = {}
   for _, item in ipairs(M.all(role)) do
     local name = item["function"].name
-    local tier = (name:sub(1,4)=='mcp_' or name:sub(1,5)=='peer_') and 'mcp' or M.tier_of[name] or "plugins"
+    local tier = name:sub(1,4)=='mcp_' and 'mcp' or M.tier_of[name] or "plugins"
     groups[tier] = groups[tier] or {}
     table.insert(groups[tier], {
       name = name,
@@ -983,9 +867,10 @@ local CUES = {
   spell_get = "Read one saved spell in full",
   spell_forget = "Delete a saved spell",
   spell_export = "Export a spell for the sentinel to run",
-  remote = "Run a capability on another node",
   build = "What this node is running against the tree: binary path, sha256 and build commit, and the verdict between them (fresh, stale, edited, unknown)",
   nodes = "List this node and its peers",
+  fetch = "Bring a file from another node here",
+  put = "Send a file to another node",
   fleetview = "One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents",
   lessons = "Recall or add what this fleet learned the hard way (symptom, cause, fix, rule)",
   tool_result = "Read an exact byte range of a truncated tool result",
@@ -1040,8 +925,15 @@ function M.catalog(role)
     for _, item in ipairs(mcp.schemas()) do list[#list+1]=item end
     -- Every online peer's connectors, run on that peer (lua/core/federation.lua). Masters only.
     if is_master(role) then
+      -- ONE NAME, ONCE (mission peer-is-local, P3): a peer's tool is listed by its own name with the nodes that
+      -- serve it, and only when this node has no tool of that name - a tool both serve is the local entry, called
+      -- on the peer with tools.at(node).<tool>(args).
       local fok, federated = pcall(function() return dofile('lua/core/federation.lua').schemas() end)
-      for _, item in ipairs(fok and federated or {}) do list[#list+1]=item end
+      local here = {}
+      for _, item in ipairs(list) do here[(item['function'] or {}).name or ''] = true end
+      for _, item in ipairs(fok and federated or {}) do
+        if not here[item['function'].name] then list[#list+1]=item; AT_ONLY[item['function'].name]=true end
+      end
     end
     local plugins=wasm_plugins()
     table.sort(plugins,function(a,b)return tostring(a.name)<tostring(b.name) end)
@@ -1436,7 +1328,7 @@ local function target_identity(path)
   return platform.os()=='windows' and path:lower() or path
 end
 
-local WORKSPACE_UNSUPPORTED={shell=true,client=true,remote=true,spell_run=true}
+local WORKSPACE_UNSUPPORTED={shell=true,client=true,[AT]=true,spell_run=true}
 local WORKSPACE_FIXED={write=true,edit=true,bash=true,codemode=true}
 local function workspace_effectful(name,args)
   return WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name]
@@ -1444,8 +1336,18 @@ local function workspace_effectful(name,args)
     -- does and answers to the same workspace gate (security-lane read 03/12: put passed where probe was refused).
     or name=='mcp' and (args.action=='probe' or args.action=='put' or args.action=='add')
     or name:sub(1,4)=='mcp_' and not mcp.is_read(name)
-    or name:sub(1,5)=='peer_' and not dofile('lua/core/federation.lua').is_read(name)
 end
+
+-- The nodes that serve a tool this node does not have (federation's kept catalogue), or nil.
+-- AT_ONLY (declared with AT, above) is filled where the catalogue adds a peer's tool this node lacks (M.catalog),
+-- so the answer is the catalogue's own: a name both serve is local, a name only peers serve is theirs.
+local function peer_only(name)
+  if type(name)~='string' or not AT_ONLY[name] then return nil end
+  local ok,served=pcall(function() return dofile('lua/core/federation.lua').serving(name) end)
+  if ok and type(served)=='table' and served[1]~=nil then return served end
+  return nil
+end
+M.peer_only = peer_only
 
 -- Pure, caller-scoped discovery: read one workspace snapshot, never probe a client,
 -- app or executor. The scope is workspace policy only, not complete executability.
@@ -1460,7 +1362,15 @@ function M.discovery_execution(memory,ctx)
     state=unreadable and 'unknown' or required and (workspace.state or 'unknown') or 'not_required'}
   if unreadable then summary.required=nil end
   local function describe(name)
-    local conditional=name=='mcp' or name:sub(1,4)=='mcp_' or name:sub(1,5)=='peer_'
+    -- A tool only a peer serves (its kept catalogue lists it, this node has no such tool): discovery lists it once,
+    -- with the nodes that serve it, and says the one spelling that runs it (mission peer-is-local, P3).
+    local served=peer_only(name)
+    if served then
+      return {scope='workspace_policy_only',workspace_binding='not_applicable',status='blocked',available=false,
+        reason='served by '..table.concat(served,', ')..', not this node',
+        next='Call it there: '..dofile('lua/core/federation.lua').spelling(served[1],name)..'(args).'}
+    end
+    local conditional=name=='mcp' or name:sub(1,4)=='mcp_'
     local affected=WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name] or conditional
     local binding=WORKSPACE_UNSUPPORTED[name] and 'unsupported'
       or conditional and 'action_dependent' or WORKSPACE_FIXED[name] and 'supported' or 'not_applicable'
@@ -1500,7 +1410,7 @@ local function required_workspace_error(memory, ctx, name, args)
     return {error="session_workspace_unavailable",state=workspace.state or "unknown",
       detail=workspace.error or "required workspace has no durable binding"}
   end
-  if WORKSPACE_UNSUPPORTED[name] or name=='mcp' or name:sub(1,4)=='mcp_' or name:sub(1,5)=='peer_' then
+  if WORKSPACE_UNSUPPORTED[name] or name=='mcp' or name:sub(1,4)=='mcp_' then
     return {error="workspace_execution_context_unsupported",tool=name,
       detail="this capability does not yet accept an enforced session worktree binding"}
   end
@@ -1670,100 +1580,6 @@ local NODE_ON_TOOL = { read = true, ls = true, grep = true, write = true, edit =
 -- each measured against openclaw), so a script or an outer turn pays one hop, not N. Read-only on both
 -- ends: this side fences every entry, the peer's `batch` capability fences again under its own
 -- authorization. A peer that predates `batch` gets the same entries one call each, said in the answer.
-local REMOTE_TRANSPORT = { remote_unreachable = true, remote_error = true, bad_reply = true, not_peer_operator = true,
-  unsigned_reply = true, remote_reply_unverified = true, relay_refused = true, remote_refused = true }
-local function remote_batch(memory, args, role, ctx)
-  local calls = args.calls
-  if type(calls) ~= "table" or #calls < 1 or #calls > 8 then
-    return { error = "remote_calls_1_to_8", effect = "none", example = '{"node":"<name>","capability":"batch","calls":[{"capability":"read","path":"/etc/hostname"},{"capability":"bash","command":"git status --short","cwd":"/repo"}]}' }
-  end
-  if args.capability ~= nil and args.capability ~= "batch" then return { error = "remote_calls_or_capability", effect = "none", note = "calls goes with capability \"batch\"; a single call names its capability and no calls." } end
-  if type(args.node) ~= "string" or args.node == "" then return { error = "remote_node_required", online_nodes = online_nodes(), effect = "none" } end
-  local entries = {}
-  for index, entry in ipairs(calls) do
-    if type(entry) ~= "table" or type(entry.capability) ~= "string" or entry.capability == "" then
-      return { error = "remote_calls_entry_invalid", index = index, effect = "none" }
-    end
-    local params = {}
-    if type(entry.args) == "table" then for key, value in pairs(entry.args) do params[key] = value end end
-    for key, value in pairs(entry) do if key ~= "capability" and key ~= "args" then params[key] = value end end
-    -- THE PROJECT TRAVELS IN A BATCH TOO (mission remote-bash-runs-in-the-project, point 3): the batch's signed
-    -- body carries this session's project once (peer_options below) and the peer hands it to every entry
-    -- (lua/core/server.lua, the batch capability), so eight reads stay ONE hop and meet one resolver.
-    if entry.capability == "remote" or entry.capability == "batch" then return { error = "remote_cannot_recurse", index = index, effect = "none" } end
-    local fenced = M.remote_read_refusal(entry.capability, params)
-    if fenced then fenced.index = index; return fenced end
-    entries[#entries + 1] = { capability = entry.capability, args = params }
-  end
-  local node = nodeslib.find(args.node)
-  if not node then return { error = "unknown_node:" .. tostring(args.node), online_nodes = online_nodes(), effect = "none" } end
-  local function one(entry)
-    if node.local_node then return M.dispatch(memory, entry.capability, entry.args, role, ctx) end
-    return nodeslib.remote_call(node.node_id or args.node, entry.capability, entry.args, peer_options(memory, ctx))
-  end
-  local results, round_trips, fallback = {}, 0, nil
-  if node.local_node then
-    for index, entry in ipairs(entries) do results[index] = one(entry) end
-  else
-    local ok, status = pcall(nodeslib.operator_status, node)
-    -- The pins are the door for the legacy path; a node whose mesh is on has a second door, and the
-    -- target is the one that decides (docs/MESH.md §2, "The roster decides what executes"). Refusing on
-    -- the pins alone made that second door unreachable from this CLI: measured 16/11 on `avell` (roster
-    -- level 0, mesh mount up) which refused its own outbound call with `not_peer_operator` before
-    -- anything was sent, so the roster's hierarchy could never be exercised.
-    if ok and type(status) == "table" and status.operator_of_peer == false and not nodeslib.mesh_enabled() then
-      return { error = "not_peer_operator", node = node.name, online_nodes = online_nodes(), next = REMOTE_REFUSALS.not_peer_operator, effect = "none" }
-    end
-    local answer = nodeslib.remote_call(node.node_id or args.node, "batch", { calls = entries }, peer_options(memory, ctx))
-    round_trips = 1
-    if type(answer) == "table" and answer.batch == 1 and type(answer.results) == "table" then
-      results = answer.results
-    elseif type(answer) == "table" and answer.error and (REMOTE_TRANSPORT[answer.error] or tostring(answer.error):match("^remote_http_")) then
-      if REMOTE_REFUSALS[answer.error] then answer.online_nodes = online_nodes(); answer.next = REMOTE_REFUSALS[answer.error] end
-      return answer
-    else
-      fallback = "peer_has_no_batch: " .. tostring(type(answer) == "table" and answer.error or "unrecognized_answer")
-      for index, entry in ipairs(entries) do results[index] = one(entry); round_trips = round_trips + 1 end
-    end
-  end
-  local failed = 0
-  for index, entry in ipairs(entries) do
-    local value = results[index]
-    -- A picture that a peer sent as BYTES (image_data) is refused here too: a batch never asked for
-    -- bytes (`image_bytes` is a single call's field), and adopting one into an entry with no image
-    -- message to ride on would put a megabyte of base64 in the script's JSON. A peer that answers it
-    -- anyway gets the same named refusal rather than a leak.
-    local sent_bytes = type(value) == "table" and type(value.image_data) == "table"
-    if carries_local_images(value) or sent_bytes then
-      -- A PICTURE DOES NOT TRAVEL IN A BATCH (mission run-images-two-node, item 2). One call carries one
-      -- picture because the picture rides out with THAT call's own result (lua/core/remote_image.lua: the
-      -- caller verifies the digest the peer named, stores the bytes here, and hands the pipeline this
-      -- node's own reference). Eight ordered text entries have no such place, and the answer must never
-      -- be a path on the other machine - so the entry is refused BY NAME and the refusal says the one
-      -- form that works, with this node and this path in it, instead of leaving the model to guess.
-      local path = tostring(entry.args and entry.args.path or "")
-      local name = tostring((value._images or {})[1] and (value._images[1].name or value._images[1].sha256) or "image")
-      value = { error = "remote_image_batch_unsupported", capability = entry.capability, node = node.name,
-        path = path, image = name,
-        note = "The picture " .. name .. " on " .. tostring(node.name) .. " was not sent: a calls batch "
-          .. "carries text only (1-8 reads in one signed round trip). Read it as its own call - "
-          .. "tools.remote({node:\"" .. tostring(node.name) .. "\",capability:\"read\",path:\"" .. path
-          .. "\"}) - and the picture arrives with that call result, up to 1000000 bytes.",
-        fix = 'send {"node":"' .. tostring(node.name) .. '","capability":"read","path":"' .. path
-          .. '"} as its own remote call, not as an entry of calls' }
-      results[index] = value
-    end
-    if type(value) ~= "table" or value.error or value.ok == false then failed = failed + 1 end
-    -- A page read in a BATCH was still served to this session (mission remote-edit-first-class). Without
-    -- this, the cheapest read left no record here, a later edit of that file on that node would state
-    -- "this session was served nothing", and the fence would have a hole exactly where the batch is.
-    if entry.capability == "read" and not node.local_node and type(value) == "table" then
-      file_tools.record_peer_page(ctx and ctx.session_id, node.name or node.node_id, entry.args.path, value)
-    end
-  end
-  return { ok = failed == 0, node = node.name, results = results, failed = failed, round_trips = round_trips, fallback = fallback,
-    note = "Ordered per-entry results; every entry was a read." }
-end
 
 -- The change a write/edit made, for the READER only.
 --
@@ -2086,6 +1902,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- `tool_call`, a peer capability and a script's `tools.<name>` - gets the same one sentence, with no
   -- effect and no uncertainty record: nothing ran, so nothing is unknown.
   local retired = M.retired(name)
+  -- A peer spelling of the ONE WhatsApp surface keeps that surface's own answer below (the name to use is
+  -- mcp_whatsapp_<verb> HERE, not a tool on that peer).
+  if retired and name:sub(1, 5) == 'peer_' and (whatsapp_lib.renamed(name) or whatsapp_lib.retired_name(name)) then retired = nil end
   if retired then return { error = retired, tool = tostring(name), effect = "none" } end
   -- Credentials are never an agent tool's to read (lua/core/secret_guard.lua, 15/11).
   local secret = dofile("lua/core/secret_guard.lua").check(name, args)
@@ -2099,6 +1918,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local withheld = tool_policy.fence(name, ctx)
     if withheld then return { error = "not_granted_to_workers: " .. withheld, tool = tostring(name), effect = "none" } end
     local allowed = ctx.subagent.allowed or {}
+    -- A call on another node was the retired `remote` tool, which no built-in profile names: a child still makes
+    -- none (P3 changes the spelling, not the authority).
+    if name == AT then
+      return { error = "capability_not_in_profile:at", tool = tostring(args.capability), node = tostring(args.node),
+        effect = "none", note = "a call on another node (tools.at) is not in this session's profile; nothing was sent." }
+    end
     if not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
     if name == "subagent" then return { error = "subagent_recursion_forbidden" } end
     -- A child spawns only when its own locks hold may_spawn: the tool travels with the permission
@@ -2191,7 +2016,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if not target or not target.local_node then
       -- The same logical call, one hop away: the hook that saw `sessions {node=…}` is the one that
       -- decides it, so the forwarded `remote` does not ask again.
-      local result=M.dispatch(memory,'remote',{node=args.node,capability=name,args=forwarded},role,ctx,nil,true)
+      local result=M.dispatch(memory,name,forwarded,role,ctx,nil,true,{node=args.node})
       -- An older peer ignores the filters it does not know and answers with only the caller's own rows.
       if name=='sessions' and type(result)=='table' and not result.error and result.filter==nil and (forwarded.path or forwarded.all_owners) then
         result.filter_ignored=true
@@ -2373,10 +2198,6 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if type(decoded)~='table' then return {error=name..'_answer_unreadable',effect='none'} end
     return decoded
   end
-  if name:sub(1,5)=='peer_' then
-    if not is_master(role) then return {error='forbidden_for_role:'..role} end
-    return dofile('lua/core/federation.lua').call(name,args)
-  end
   if name:sub(1,4)=='mcp_' then
     if not is_master(role) then return {error='forbidden_for_role:'..role} end
     local id,row,tool=mcp.resolve_tool(name)
@@ -2519,9 +2340,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local execution=M.discovery_execution(memory,ctx)
     return dofile('lua/core/codemode.lua').run(memory,args,role,ctx,catalog,function()
       return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.all(role,ctx,memory)
-    end,function(target,parameters,fragment)
+    end,function(target,parameters,fragment,node)
       local old,nested=ctx.tool_arguments_json,ctx.codemode_nested;ctx.tool_arguments_json=fragment;ctx.codemode_nested=true
-      local ok,value=pcall(M.dispatch,memory,target,parameters,role,ctx);ctx.tool_arguments_json=old;ctx.codemode_nested=nested
+      local where=(type(node)=='string' and node~='') and {node=node} or nil
+      local ok,value=pcall(M.dispatch,memory,target,parameters,role,ctx,nil,nil,where);ctx.tool_arguments_json=old;ctx.codemode_nested=nested
       if not ok then error(value) end;return value
     end,execution)
   elseif name == "capabilities" then
@@ -3192,11 +3014,24 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     return { nodes = list, relay = nodeslib.relay_note(drawn),
       note = "operator_of_peer: true = this node is pinned in the peer's accepted binding; false = the peer will refuse it (unknown_caller); unknown = no binding on record or the lookup failed. Registry view, cached 60 s. "
         .. "capabilities_age_s: how old the peer's capabilities answer is (capabilities_at is when it was produced); capabilities_reason probe_pending means a probe is running and had not answered when this list was drawn - ask again in a second and it is there." }
-  elseif name == "remote" then
-    if type(args) == "table" and (args.capability == "batch" or args.calls ~= nil) then return remote_batch(memory, args, role, ctx) end
-    local call, refusal = M.remote_arguments(args, function() return M.catalog(role) end)
-    if not call then return refusal end
-    if call.capability == "remote" then return { error = "remote_cannot_recurse" } end
+  elseif name == "fetch" or name == "put" then
+    return { error = "at_node_required", tool = name, effect = "none",
+      note = name .. " moves a file between nodes, so it is called on one: tools.at(\"<node>\")." .. name .. "({path, to})." }
+  elseif name == AT then
+    -- ONE DISPATCH, ONE MORE ARGUMENT (mission peer-is-local, P3): a call addressed to a node arrives here from
+    -- M.dispatch(..., {node}) as {node, capability = the tool's own name, args = its own arguments}. It is never a
+    -- tool a model can name (AT is no identifier); the model's spelling is tools.at(node).<tool>(args).
+    -- A call on another node is a master's, as the retired remote tool was (an admin schema).
+    if not is_master(role) then return { error = "forbidden_for_role:" .. role } end
+    local call = { node = args.node, capability = args.capability, args = type(args.args) == "table" and args.args or {} }
+    -- A tool the peer EXPORTS (its kept federation catalogue lists it: a connector) runs through its federation
+    -- capability, with the offline answer and the mixed-fleet refusals that path owns; any other tool is the
+    -- node's own, and travels below as itself.
+    -- A built-in tool (it has a tier here) is never an export: a peer exports its connectors only (federation.exported).
+    if type(call.capability) == "string" and not M.tier_of[call.capability] then
+      local served = dofile('lua/core/federation.lua').call_at(call.node, call.capability, call.args)
+      if served ~= nil then return served end
+    end
     -- A script may now change a peer as well as read it: the peer's own binding/role checks and this
     -- node's per-call permission and workspace checks are the gate, exactly as for an ordinary call
     -- (31/10, the operator asked code mode to do everything it can). The `calls` batch below stays
@@ -3470,11 +3305,6 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         end
       end
     end
-    -- Say what was repaired, so the model learns the shape instead of relying on the repair.
-    if call.hoisted and type(result) == "table" then
-      result.normalized = "remote: moved " .. table.concat(call.hoisted, ", ")
-        .. " to the top level. Canonical shape: " .. REMOTE_EXAMPLE
-    end
     return result
   end
 
@@ -3522,7 +3352,7 @@ function M.has_effect(name, args)
   -- a job id only waits on the queue (a read), so the args decide which - see `lua/core/whatsapp.lua`.
   local whatsapp_effect = whatsapp_lib.effect(name, args)
   if whatsapp_effect then return whatsapp_effect ~= 'read' end
-  if name:sub(1,4)=='mcp_' then return not mcp.is_read(name) end;if name:sub(1,5)=='peer_' then return not dofile('lua/core/federation.lua').is_read(name) end;return READ_ONLY[name] ~= true end
+  if name:sub(1,4)=='mcp_' then return not mcp.is_read(name) end;return READ_ONLY[name] ~= true end
 
 function M.start_parallel_bash(calls, memory, role, ctx)
   -- A hook layer that must see every call cannot be skipped by the parallel path: while hooks are
@@ -3724,8 +3554,14 @@ local dispatch = M.dispatch
 -- granted.
 
 
-function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call)
+function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
   ctx=ctx or {}
+  -- The node arm has no name of its own to call: only `where` reaches it (see AT).
+  if name==AT then return {error='unknown_tool:'..tostring(name),effect='none'} end
+  local node=type(where)=='table' and where.node or nil
+  if node~=nil and (type(node)~='string' or node=='') then
+    return {error='at_node_required',effect='none',note='tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}); tools.nodes() lists them.'}
+  end
   -- Every return of this wrapper is a refusal a model may read, so all of them pass the one renderer.
   local function refuse(value)
     if type(value)~="table" or value.error==nil then return value end
@@ -3754,9 +3590,18 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call)
   -- The canonical checkout is one shared resource (lua/core/canonical_guard.lua): a session that does not
   -- hold the landing lease may not write into it. Refused HERE, before the tool runs, because a check after
   -- the write is a report about damage, not a boundary. Reads stay allowed.
-  local protected = canonical_guard.guard(name, call_args, ctx)
+  -- A call addressed to another node guards that node's files there; this node's canonical checkout is not in it.
+  local protected = node==nil and canonical_guard.guard(name, call_args, ctx) or nil
   if protected then return refuse(protected) end
-  local ok,result=pcall(dispatch,memory,name,call_args,role,ctx,cwd_provenance)
+  local ok,result
+  if node~=nil then
+    -- A retired name is refused here as it is for a local call, and nothing travels for it.
+    local retired = M.retired(name)
+    if retired then return { error = retired, tool = tostring(name), effect = "none" } end
+    ok,result=pcall(dispatch,memory,AT,{node=node,capability=name,args=call_args or {}},role,ctx,cwd_provenance)
+  else
+    ok,result=pcall(dispatch,memory,name,call_args,role,ctx,cwd_provenance)
+  end
   -- Uncertainty is for unknown *effects*, not for refusals. A result the node marked
   -- `effect:"none"` never reached the client, so it cannot have changed anything, and
   -- branding the run's claims for it would take the client away from the run that had
@@ -3815,9 +3660,9 @@ do
   -- what it saw before and only the answer a script receives changes. The record keeps every field -
   -- `operation {action="status", id=<operation_id>}` answers it (lua/core/bash_result.lua, mission
   -- slim-tool-results).
-  M.dispatch = function(memory, name, args, role, ctx, cwd_provenance, same_call)
+  M.dispatch = function(memory, name, args, role, ctx, cwd_provenance, same_call, where)
     return bash_result.slim_for(name, args,
-      status.stamp(inner(memory, name, args, role, ctx, cwd_provenance, same_call)))
+      status.stamp(inner(memory, name, args, role, ctx, cwd_provenance, same_call, where)))
   end
 end
 

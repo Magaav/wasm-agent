@@ -16,6 +16,13 @@ if reason then error('this test refuses to run (' .. reason .. ')') end
 
 local original_dofile = dofile
 local json = original_dofile('lua/vendor/json.lua')
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 local memory = original_dofile('lua/core/memory.lua'); memory.setup()
 -- ONE nodes instance for this script, tools.lua and federation.lua, so the transport stand-in below is the
 -- one they call (the pattern scripts/test-remote-edit.lua uses).
@@ -75,7 +82,10 @@ with_stub_nodes(function()
   federation.refresh()
 end)
 local ctx = { user_id = 'master' }
-local function call(name, args) return tools.dispatch(memory, name, args, 'master', ctx) end
+local function call(name, args)
+  if name == 'remote' then return at_dispatch(tools, memory, args, 'master', ctx) end
+  return tools.dispatch(memory, name, args, 'master', ctx)
+end
 
 -- 1. A peer whose catalogue lacks the field gets the refusal, and NOTHING is sent to it.
 sent = {}

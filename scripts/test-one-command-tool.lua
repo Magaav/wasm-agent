@@ -106,14 +106,15 @@ if part(3) then
   local peer_caller = { node_id = 'oct-scratch-peer', role = 'master' }
   local peer_ctx = { session_id = 'peer:oct-scratch-peer', user_id = 'master' }
   local function locally(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
-  local function relay(name, params, raw)
-    if name ~= 'remote' then return locally(name, params, raw) end
-    if params.capability == 'bash' then
+  -- P3 (mission peer-is-local): a peer's bash is bash with its node - the dispatch closure's fourth argument.
+  local function relay(name, params, raw, node)
+    if node == nil then return locally(name, params, raw) end
+    if name == 'bash' then
       -- wait_s = 1 stands for the transport's hold, so the peer answers a handle as a 0 s local wait does. The answer
       -- enters this node the way the remote arm lets it in: its op named by the node (lua/core/handle.lua).
       local answer = wa_peer_dispatch('bash', { command = params.command, wait_s = 1 }, peer_caller, 'master')
-      if type(answer) == 'table' then answer.node = params.node end
-      return pending.handle_owner.qualify_answer(answer, params.node)
+      if type(answer) == 'table' then answer.node = node end
+      return pending.handle_owner.qualify_answer(answer, node)
     end
     return { error = 'relay_stand_in_unsupported' }
   end
@@ -125,9 +126,9 @@ if part(3) then
     return answer
   end
   local command = "printf 'alpha\\nbeta\\n'; echo warn >&2; sleep 3; echo omega"
-  local function table_of(dispatch, tool, params, scope)
+  local function table_of(dispatch, tool, params, scope, node)
     local opts = { scope = scope, ctx = ctx }
-    local h = pending.invoke(dispatch, opts, tool, params, json.encode(params), 0)
+    local h = pending.invoke(dispatch, opts, tool, params, json.encode(params), 0, nil, node)
     -- The command prints 'alpha\n' first and then sleeps 3 s. A read issued the instant the handle exists can land
     -- before the process has printed anything (seen under load: "" locally, "alpha\n" through the relay, whose
     -- hop is slower), so both sides read once the first 6 bytes exist - bounded, still well inside the sleep.
@@ -143,13 +144,13 @@ if part(3) then
     local again = pending.cancel(dispatch, opts, h.op)
     local failing = pending.invoke(dispatch, opts, tool, (function()
       local copy = {} for k, v in pairs(params) do copy[k] = v end
-      copy.command = 'echo out; echo bad >&2; sleep 2; exit 3' return copy end)(), '{}', 0)
+      copy.command = 'echo out; echo bad >&2; sleep 2; exit 3' return copy end)(), '{}', 0, nil, node)
     local failed_entry = pending.wait(dispatch, opts, failing.op)
     local thrown = pending.thrown(opts, failed_entry)
     return { handle = h, early = early, done = done, page = page, err = err, again = again, thrown = thrown }
   end
   local here = table_of(locally, 'bash', { command = command }, 'oct-local-scope')
-  local there = table_of(relay, 'remote', { node = 'oct-scratch-peer', capability = 'bash', command = command }, 'oct-peer-scope')
+  local there = table_of(relay, 'bash', { command = command }, 'oct-peer-scope', 'oct-scratch-peer')
   check(here.handle.state == 'pending' and there.handle.state == 'pending',
     '3: both calls answer a handle: ' .. json.encode({ here.handle.state, there.handle.state }))
   check(there.handle.node ~= nil, '3: the peer handle names its node')
@@ -223,7 +224,7 @@ if part(5) then
   local in_listing = false
   for _, name in ipairs(seen.listed or {}) do if name == 'operation' then in_listing = true end end
   check(type(seen.listed) == 'table' and #seen.listed > 5 and not in_listing, '5: searchTools("*") lists no operation: ' .. json.encode(seen):sub(1, 300))
-  check(has(seen.threw, 'tools.operation is not a tool here'), '5: a script that still calls it is not run: ' .. tostring(seen.threw))
+  check(has(seen.threw, 'retired: operation'), '5: a script that still calls it is not run: ' .. tostring(seen.threw))
   check(has(seen.described, 'retired: operation'), '5: and describeTool answers the one line: ' .. tostring(seen.described):sub(1, 300))
   local described = value_of(run('const e = await searchTools("select:read_op"); const g = await searchTools("read"); text(JSON.stringify({e: e[0], names: g.map(x => x.name), globals: g.filter(x => x.global).length}));'))
   check(type(described.e) == 'table' and has(described.e.description, 'read(op, {offset, limit, stream})'), '5: read_op describes the read global: ' .. json.encode(described):sub(1, 300))
