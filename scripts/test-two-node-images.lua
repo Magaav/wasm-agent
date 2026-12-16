@@ -84,13 +84,9 @@ local function skip(label, why)
 end
 
 -- ---- the scratch tree, the binary and the ports ------------------------------------------------
-local scratch = tostring(os.getenv("GATE_ROOT") or os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
-local root = scratch .. "/two-node-pair-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
 -- Node A is THIS process (its own scratch home, identity and policy) - not a third home: the caller half
 -- has to be the node under test, not a copy of it.
 local paths = dofile("lua/core/paths.lua")
-local home_b = root .. "/b"
-local home_rdv = root .. "/rdv"
 local lua_root = host.getenv("WASM_AGENT_LUA_ROOT") or "."
 lua_root = tostring(host.canonical_path(lua_root) or lua_root)
 
@@ -126,23 +122,32 @@ if not (mesh_port and node_port and client_port and rendezvous_port and own_node
 end
 rendezvous_url = "http://127.0.0.1:" .. tostring(rendezvous_port)
 
--- Is this directory outside every git checkout? Asked of git, never guessed from the path.
+
+-- Match fleetkey::in_git_checkout even for an empty .git marker that Git ignores.
 local function outside_any_repo(dir)
   if type(dir) ~= "string" or dir == "" then return false end
-  local code = sh("git -C " .. string.format("%q", dir) .. " rev-parse --show-toplevel >/dev/null 2>&1")
-  return code ~= 0
+  local code = sh("cd -P -- '" .. dir:gsub("'","'\\''") .. [[' || exit 1
+    test -w . || exit 1
+    while :; do
+      test ! -e .git || exit 1
+      test "$PWD" != / || break
+      cd -P .. || exit 1
+    done]])
+  return code == 0
 end
 local scratch, scratch_why
-for _, candidate in ipairs({ os.getenv("TMPDIR"), "/tmp", os.getenv("GATE_ROOT") }) do
+for _, candidate in ipairs({ os.getenv("TMPDIR") or "", "/tmp", "/var/tmp", os.getenv("GATE_ROOT") }) do
   if outside_any_repo(candidate) then scratch, scratch_why = candidate, "not a git checkout" break end
 end
 if not scratch then
-  print("SKIP two-node pair: every scratch candidate (TMPDIR, /tmp, GATE_ROOT) is inside a git checkout, "
+  print("SKIP two-node pair: every scratch candidate (TMPDIR, /tmp, /var/tmp, GATE_ROOT) is inside a git checkout, "
     .. "and the fleet key this pair needs refuses one")
   return
 end
 scratch = tostring(scratch):gsub("/+$", "")
 local root = scratch .. "/two-node-pair-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+local home_b = root .. "/b"
+local home_rdv = root .. "/rdv"
 print("two-node: the pair's tree is " .. root .. " (" .. scratch_why .. ")")
 
 local function field(text, name)

@@ -68,16 +68,24 @@ end
 local function field(text, name)
   return tostring(text):match('"' .. name .. '":"([^"]*)"')
 end
+-- Match fleetkey::in_git_checkout even for an empty .git marker that Git ignores.
 local function outside_any_repo(dir)
   if type(dir) ~= "string" or dir == "" then return false end
-  return sh("git -C " .. string.format("%q", dir) .. " rev-parse --show-toplevel >/dev/null 2>&1") ~= 0
+  local code = sh("cd -P -- '" .. dir:gsub("'","'\\''") .. [[' || exit 1
+    test -w . || exit 1
+    while :; do
+      test ! -e .git || exit 1
+      test "$PWD" != / || break
+      cd -P .. || exit 1
+    done]])
+  return code == 0
 end
 local scratch
-for _, candidate in ipairs({ os.getenv("TMPDIR"), "/tmp", os.getenv("GATE_ROOT") }) do
+for _, candidate in ipairs({ os.getenv("TMPDIR") or "", "/tmp", "/var/tmp", os.getenv("GATE_ROOT") }) do
   if outside_any_repo(candidate) then scratch = candidate break end
 end
 if not scratch then
-  print("SKIP two-node transfer: every scratch candidate (TMPDIR, /tmp, GATE_ROOT) is inside a git checkout")
+  print("SKIP two-node transfer: every scratch candidate (TMPDIR, /tmp, /var/tmp, GATE_ROOT) is inside a git checkout")
   return
 end
 scratch = tostring(scratch):gsub("/+$", "")
