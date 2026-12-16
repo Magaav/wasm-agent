@@ -1335,10 +1335,10 @@ local NO_BROWSER = 'There is no browser in a script: no window, document, locati
 local NO_NET = 'A script has no network: fetch an address with await tools.bash({command: "curl -s <url>"}), '
   ..'and reach another node with the nodes and remote tools - a remote call is how a script runs a tool on a peer.'
 local GLOBAL_FIX = {
-  Buffer = 'There is no Buffer in this sandbox: a file body is a string, so tools.write({path, content}) '
-    ..'writes it here and tools.remote({node: "<name>", capability: "write", path: "<path>", content: "<text>"}) '
-    ..'puts it on a peer in one call. Bytes that must not pass through JavaScript go in the run call\'s raw '
-    ..'argument (raw: {script: "..."}) and reach the script as raw.script. Base64 is built in: btoa, atob.',
+  Buffer = 'There is no Buffer in this sandbox: base64 is built in as btoa and atob, and a file body is a '
+    ..'string - tools.write({path, content}) writes it here and tools.remote({node: "<name>", capability: "write", '
+    ..'path: "<path>", content: "<text>"}) puts it on a peer in one call. Bytes that must not pass through '
+    ..'JavaScript go in the run call\'s raw argument (raw: {script: "..."}) and reach the script as raw.script.',
   HOME = 'There are no environment variables in a script: read one with '
     ..'await tools.bash({command: "printenv HOME"}) - a command runs with this node\'s environment.',
 
