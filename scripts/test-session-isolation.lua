@@ -566,15 +566,22 @@ end
 -- A peer call needs a signed caller on the mesh and nothing on this node fabricates one, so the branch was
 -- never exercised (round 1 said so). It is a named function now: called with a caller table it is the same
 -- code a verified peer reaches, and what it must do is derive the peer's SESSION from the caller.
-local peer_start = wa_peer_dispatch("operation", { action = "start", command = command, timeout_seconds = 60 },
+-- Since peer-is-local P2 a peer starts work the one way a local caller does: bash with wait_s:0 answers a handle
+-- (the retired operation tool's old-wire start can no longer start anything, so this case used to skip its checks).
+local peer_start = wa_peer_dispatch("bash", { command = command, timeout_seconds = 60, wait_s = 0 },
   { node_id = "iso-peer-node", role = "master" }, "master")
 ok(type(peer_start) == 'table', "a peer call dispatches: " .. json.encode(peer_start or {}):sub(1, 160))
+if type(peer_start) == 'table' and peer_start.operation_id == nil and type(peer_start.op) == 'string' then
+  peer_start.operation_id = peer_start.op
+end
+ok(type(peer_start) == 'table' and type(peer_start.operation_id) == 'string',
+  "the peer's long call answers a handle the isolation checks below read: " .. json.encode(peer_start or {}):sub(1, 200))
 if type(peer_start) == 'table' and type(peer_start.operation_id) == 'string' then
   local peer_state = tools.supervise(memory, { action = "status", id = peer_start.operation_id, wait_ms = 0 },
     "master", { session_id = "peer:iso-peer-node", user_id = "master" }) or {}
   eq(peer_state.session, "peer:iso-peer-node", "the work a peer asks for belongs to that peer's own session")
-  local forged = wa_peer_dispatch("operation", { action = "list", session_id = "iso-session-a" },
-    { node_id = "iso-peer-node", role = "master" }, "master") or {}
+  local forged = wa_peer_handle({ action = "list", session_id = "iso-session-a" },
+    { node_id = "iso-peer-node", role = "master" }) or {}
   ok(not listed(forged, id), "a peer that names a session in its arguments cannot adopt it")
   tools.supervise(memory, { action = "cancel", id = peer_start.operation_id }, "master",
     { session_id = "peer:iso-peer-node", user_id = "master" })
