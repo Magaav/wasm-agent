@@ -55,7 +55,7 @@ import {
   queuePosition, waitingRows, classOf, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
   baselineOf, recordBaseline, checkCommandKey, recoverUnpushed, writeHolder, clearHolder, gitCommonDir,
   ORCHESTRATOR_SEAT, SEAT_BEAT_SECONDS, SEAT_HOLD_MAX, seatMalformed, claimSeat, beatSeat, endSeat,
-  TRAIN_MAX, TRAIN_ALONE, changedPaths, touchesTrainAlone,
+  TRAIN_MAX, TRAIN_ALONE_WHY, LANDING_PATH, changedPaths, touchesTrainAlone, touchesLandingPath,
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
@@ -1617,7 +1617,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', env});
     const planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || '';
     // A landing-path ship rides alone and holds the lease, so it arrives PROVEN, whatever its plan (Fable 01/12, #262).
-    const alone = touchesTrainAlone(canonical, base, options.branch);
+    const alone = touchesLandingPath(canonical, base, options.branch);
     if (!forced && !alone && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
     say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
@@ -2240,20 +2240,20 @@ async function commandProve(options) {
 
 
 // ---- the train's helpers ------------------------------------------------------------------------------------------
-// TRAIN_MAX, TRAIN_ALONE, changedPaths and touchesTrainAlone live in scripts/lib/landing-queue.mjs: the lane runner
+// TRAIN_MAX, TRAIN_ALONE, LANDING_PATH, changedPaths and touchesTrainAlone live in scripts/lib/landing-queue.mjs: the lane runner
 // (scripts/q-runner.mjs) hands this queue every request that can ride by the SAME rule the holder takes riders by.
 // THE LANDING PATH, PRINTED FOR THE CHECK TABLE (amendment 02/12 10:04Z, mission contract-checks-are-rows): the
 // checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the code whose
-// change makes a waiter re-exec), QUEUE_CODE_EXTRA (what that code needs to start) and TRAIN_ALONE (what rides
-// alone, above) - so `wa_fast_check_map` (scripts/lib/fast-rows.sh) asks for them here instead of keeping a second,
-// hand-written copy of what the landing path is. TRAIN_ALONE is a rule over changed paths and not a list, so it is
+// change makes a waiter re-exec), QUEUE_CODE_EXTRA (what that code needs to start) and LANDING_PATH (what the
+// check table calls the landing path; not what rides alone, see lib/landing-queue.mjs) - so `wa_fast_check_map` (scripts/lib/fast-rows.sh) asks for them here instead of keeping a second,
+// hand-written copy of what the landing path is. LANDING_PATH is a rule over changed paths and not a list, so it is
 // matched against the files this tree HAS: a new file under a prefix the rule covers is printed the day it is
 // committed, and the rule itself still judges a changed path at landing time.
 function landingPaths(root = SELF_ROOT) {
   const paths = new Set([...QUEUE_CODE, ...QUEUE_CODE_EXTRA]);
   const listing = git(root, ['ls-files']);
   if (listing.status === 0) {
-    for (const p of String(listing.stdout || '').split('\n')) if (p && TRAIN_ALONE.test(p)) paths.add(p);
+    for (const p of String(listing.stdout || '').split('\n')) if (p && LANDING_PATH.test(p)) paths.add(p);
   }
   return [...paths].sort();
 }
@@ -2441,7 +2441,7 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
       const merged = resolveCommit(tree, 'HEAD');
       const already = db && merged ? proofOf(db, treeDigest(canonical, merged).retest) : null;
       const staleFrom = db && merged ? reproveFrom(db, canonical, options.branch, merged) : null;
-      if (!already && planLine && db && (options.offLeaseForced || staleFrom || (!planLine.startsWith('plan full') && touchesTrainAlone(canonical, resolveCommit(canonical, 'origin/main'), options.branch)))) {
+      if (!already && planLine && db && (options.offLeaseForced || staleFrom || (!planLine.startsWith('plan full') && touchesLandingPath(canonical, resolveCommit(canonical, 'origin/main'), options.branch)))) {
         out.proof = {merged, tip: resolveCommit(canonical, options.branch), planLine, diffBase: staleFrom || null, why: staleFrom ? 'was proven, and main moved since' : options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'};
       } else if (already) {
         say(`static door: ${options.branch} on ${merged.slice(0, 12)} is already proven (${already.verified_by}); no proof run`);
@@ -2726,7 +2726,7 @@ async function commandLand(options) {
       : options.offLeaseForced ? 'a forced re-entry past the holder bound is judged on its own tree'
       : merged === headAt ? 'nothing was merged'
       : '';
-    const aloneWhy = trainOff ? '' : touchesTrainAlone(canonical, upstream, options.branch) ? 'it touches the landing path or the sentinel'
+    const aloneWhy = trainOff ? '' : touchesTrainAlone(canonical, upstream, options.branch) ? TRAIN_ALONE_WHY
       : (!provenRide && options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch))) ? 'proven off the lease and WA_LANDING_TRAIN_PROVEN=0'
       : '';
     const trainAllowed = !trainOff && !aloneWhy;
@@ -2740,7 +2740,7 @@ async function commandLand(options) {
         if (train.length >= TRAIN_MAX - 1) break;
         const tip = resolveCommit(canonical, rider.branch);
         if (!tip) { skipped.push(`#${rider.id} ${rider.branch}: no tip`); continue; }
-        if (touchesTrainAlone(canonical, upstream, rider.branch)) { skipped.push(`#${rider.id} ${rider.branch}: it touches the landing path`); continue; }
+        if (touchesTrainAlone(canonical, upstream, rider.branch)) { skipped.push(`#${rider.id} ${rider.branch}: ${TRAIN_ALONE_WHY}`); continue; }
         if (!provenRide && offLeaseProvenFor(db, rider.branch, tip)) { skipped.push(`#${rider.id} ${rider.branch}: proven off the lease`); continue; }
         // Taken atomically: a row its lander withdrew a moment ago is not taken.
         if (db.prepare(`UPDATE queue SET state='riding', train=? WHERE id=? AND state='waiting'`).run(id, rider.id).changes !== 1) continue;
@@ -3489,7 +3489,7 @@ async function commandSubmit(options) {
 // decides nothing, lands nothing and opens no database. Its one caller is the check table that has to answer to the
 // same paths (scripts/lib/fast-rows.sh, wa_fast_queue_paths).
 // `landing-paths --code` prints only the queue's OWN CODE (QUEUE_CODE + QUEUE_CODE_EXTRA): those are the files whose
-// imports and spawns the check table also follows, and the rule over changed paths (TRAIN_ALONE) is not a reason to
+// imports and spawns the check table also follows, and the rule over changed paths (LANDING_PATH) is not a reason to
 // read every hub script it covers.
 function commandLandingPaths(options) {
   const list = options.code ? [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].sort() : landingPaths(options.repo || SELF_ROOT);
