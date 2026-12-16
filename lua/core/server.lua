@@ -1296,8 +1296,42 @@ local function node_capability(capability, args, caller, request)
       session_id=tostring(args.parent_session_id or ""), remote=true,
       placement=args.placement,
     })
+  elseif capability == "operation" then
+    -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older
+    -- than P2 asks about a handle it holds on this node as the capability `operation` ({action, id, ...}). It is
+    -- answered by the handle route, which admits the handle actions only - a `start` from it is refused there.
+    return wa_peer_handle(args, caller)
   end
   return wa_peer_dispatch(capability, args, caller, author, request)
+end
+
+-- THE HANDLE ROUTE, SERVED (mission peer-is-local, P2). A verified peer asks about an op of ITS OWN on this node -
+-- the one a bash it sent here answered as {state:"pending", op} - with the action and the id. It is answered by this
+-- node's supervisor (lua/core/tools.lua supervise) in the peer's own session (`peer:<node_id>`, the session that
+-- owns every op a peer call started here), so a peer reads, waits for and cancels its own work and nobody else's.
+-- The same actions a local handle has, and no `start`: work is started by bash, never through a handle.
+function wa_peer_handle(args, caller)
+  args = type(args) == "table" and args or {}
+  caller = caller or {}
+  local author = nodeslib.author_of(caller)
+  if not author then return { error = "forbidden_role" } end
+  local action = tostring(args.action or "status")
+  local handle = dofile("lua/core/handle.lua")
+  if not handle.ACTIONS[action] then
+    return { error = "handle_action_unknown", action = action, effect = "none",
+      note = "a handle answers status, wait, await, read, cancel, list and background; work starts with bash" }
+  end
+  if args.scope == "node" then
+    return { error = "peer_node_scope_not_granted", effect = "none", caller = tostring(caller.node_id or ""),
+      note = "a node-wide scope over the mesh needs this node's explicit grant to that peer; none is configured, so the request is refused rather than served" }
+  end
+  local copy = {}
+  for key, value in pairs(args) do copy[key] = value end
+  copy.action = action
+  local role = users.normalize(caller.role)
+  local ctx = { user_id = author, node_id = nodeslib.node_name(), peer_call = true, role = role,
+    session_id = "peer:" .. tostring(caller.node_id or "unknown") }
+  return toolslib.supervise(memory, copy, role, ctx)
 end
 
 -- A peer acts in ITS OWN peer-session scope (session isolation, finding 3).
@@ -1345,6 +1379,7 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     user_id = author,
     node_id = nodeslib.node_name(),
     peer_call = true,
+    role = role,
     session_id = peer_session,
     -- What the CALLER's own process stated about this session, read from the signed body (M.remote_call)
     -- and never from `args`: the page of a file that session was served on THIS node (`read_pages`),
@@ -1559,16 +1594,13 @@ local MANAGED_CAPABILITIES = { status=true, set_role=true, read=true, write=true
   -- roster attestation grades it `call`, the strongest grant, which is the right price for
   -- installing a runtime rather than inheriting `control`'s price for a shell.
   update=true,
-  -- `operation`, restored 2026-11-10. Measured cause of its loss: this list never named it (it
-  -- was created whole in 6342ce8b, 2026-09-20, and `operation` has not been in it since); the
-  -- call that worked on 2026-11-04 reached an *unbound* node, where `enrollment.managed()` was
-  -- false and this list did not run at all. Binding the node switched the gate on and the call
-  -- became `capability_not_granted`. The `operation` tool is master-only in dispatch
-  -- (`lua/core/tools.lua`, `forbidden_for_role`), so admitting the name admits masters only.
   -- What this node accepts for the asking caller (item 7 of the node-ops round). A READ: it runs the
   -- same catalogue the node's own gate answers from, admits no call, and is the answer `tools.nodes`
   -- asks a peer for - without it every peer reported capabilities = [] whatever it could do.
   capabilities=true,
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older than
+  -- P2 follows a handle on this node through the capability `operation`; node_capability answers it from the handle
+  -- route (wa_peer_handle), never from a tool - the tool is retired (lua/core/retired.lua).
   operation=true,
   -- The two halves of ONE transfer between nodes (lua/core/remote_transfer.lua, mission
   -- files-move-between-nodes): `fetch_chunk` serves a bounded piece of a path this node holds and
@@ -1638,7 +1670,11 @@ end
 function wa_node_call(payload, from, public_key, ts, signature, mesh)
   local ok, request = pcall(json.decode, payload)
   if not ok or type(request) ~= "table" then return json.encode({ error = "bad_request" }) end
-  local capability = request.capability or ""
+  -- The signed handle route (lua/core/nodes.lua M.handle_call): a body that names `route = "handle"` and no capability.
+  -- It is admitted as what it follows - a bash this caller started here - so a managed node's list and the mesh grade
+  -- it as `bash`, and it is answered by wa_peer_handle, never by a tool.
+  local route_handle = request.route == "handle" and request.capability == nil
+  local capability = route_handle and "bash" or (request.capability or "")
   if capability == "" then return json.encode({ error = "bad_request" }) end
   if capability == "remote" then return json.encode({ error = "remote_cannot_recurse" }) end
   -- The roster's basis for this call. Resolved before the caller's own signature is verified only
@@ -1671,12 +1707,15 @@ function wa_node_call(payload, from, public_key, ts, signature, mesh)
       -- The one line that says the mesh widened the managed list, and for what.
       emit({ type = "log", message = "mesh admission: " .. capability .. " admitted by the " .. verb .. " verb" })
     end
-    enrollment.audit(caller, capability, "started")
-    local ran, result = pcall(node_capability, capability, request.args, caller, request)
-    enrollment.audit(caller, capability, ran and not result.error and "completed" or "failed")
+    enrollment.audit(caller, route_handle and "handle" or capability, "started")
+    local ran, result
+    if route_handle then ran, result = pcall(wa_peer_handle, request.handle, caller)
+    else ran, result = pcall(node_capability, capability, request.args, caller, request) end
+    enrollment.audit(caller, route_handle and "handle" or capability, ran and not result.error and "completed" or "failed")
     if not ran then return answer({ error = tostring(result) }) end
     return answer(result)
   end
+  if route_handle then return answer(wa_peer_handle(request.handle, caller)) end
   return answer(node_capability(capability, request.args, caller, request))
 end
 

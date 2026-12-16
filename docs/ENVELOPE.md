@@ -74,7 +74,6 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `tool_result`: Read an exact byte range of a truncated tool result
 - `route_task`: Optional telemetry note: how this turn was handled (orchestration mode)
 - `forget`: Delete a stored fact by id
-- `operation`: Run or collect a supervised long command
 - `ls`: List a directory
 - `grep`: Find lines matching literal text
 - `diagnose`: Run a fixed read/grep check sequence once
@@ -152,7 +151,6 @@ runs on the client too, while `bash` runs on this node.
 | `route_task` | `route` `task` `reason?` | Optional telemetry note: how this turn was handled (orchestration mode) |
 | `forget` | `id` | Delete a stored fact by id |
 | `bash` | `command` `cwd?` `stdin?` `timeout_seconds?` | Run a shell command on this machine |
-| `operation` | `action` `command?` `cwd?` `id?` `limit?` `offset?` `scope?` `stdin?` `stream?` `timeout_seconds?` `wait_for?` `wait_ms?` | Run or collect a supervised long command |
 | `read` | `path` `column?` `limit?` `node?` `offset?` `version?` | Read a file (text or image), paged |
 | `write` | `content` `path` `node?` `truncate?` | Create or overwrite a file |
 | `edit` | `path` `edits?` `node?` `range_edits?` | Replace a versioned range returned by read |

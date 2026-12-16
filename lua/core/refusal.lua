@@ -357,8 +357,8 @@ local CODES={
  -- the dispatcher and the tools it reaches
  unknown_tool={message='this node has no tool named `{input}` (or the role does not permit it) ({origin}).',
   fix='ask `searchTools("*")` for the names that exist, or `searchTools("{input}")` for the nearest ones; every entry answers whether it is callable.'},
- retired={message='the batch tool `{tool}` was retired: code mode is the batch ({origin}).',input_from='tool',origin='retired.lua',
-  fix='call the single tool once per item inside a script - `Promise.all(items.map(x => tools.<name>(x)))` for reads, a serial loop for effects; the message names the replacement call.'},
+ retired={message='the tool `{tool}` was retired ({origin}).',input_from='tool',origin='retired.lua',
+  fix='use the spelling the refusal names - a retired batch tool is the single tool once per item inside a script (`Promise.all(items.map(x => tools.<name>(x)))` for reads, a serial loop for effects); a retired `operation` is bash({command, wait_s:0}) and then wait/read/cancel(op).'},
  forbidden_for_role={message='the role `{input}` may not call {tool} on this node ({origin}).',
   fix='this is an authority decision, not an argument: a master session can, and `capabilities()` lists what this role may read.'},
  forbidden={message='the caller is not allowed this record: it belongs to another user ({origin}).',

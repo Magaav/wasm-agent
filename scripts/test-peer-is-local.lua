@@ -14,6 +14,12 @@
 -- disk - the same path when it exists here (project_path), the operator's mapping (project_map), else the
 -- node's own directory (node) - and an explicit cwd wins as given.
 --
+-- P2 (one handle) rows: `operation` is refused by name on both sides; a peer's long bash answers an op named by its
+-- node ("<node>:op-..."), and wait/read/cancel on it answer what they answer on a local op - through the ONE handle
+-- owner (lua/core/handle.lua) and the peer's handle route (wa_peer_handle), with the wire stood in for in process;
+-- the route admits the handle actions only; and the MIGRATION (until P6): a peer older than P2 answers the handle
+-- route with an unsigned bad_request, and the caller falls back to its old `operation` capability.
+--
 -- Hermetic: one process, a scratch home, no network. The peer half is the real wa_peer_dispatch; the caller's
 -- transport is not exercised here (scripts/test-remote-call-shape.lua owns the wire shape).
 local guard = dofile('scripts/lib/test-home-guard.lua')
@@ -151,16 +157,17 @@ do
   check(keys(mine) == keys(theirs), 'the two handles carry the same fields\n  local ' .. keys(mine)
     .. '\n  peer  ' .. keys(theirs))
   -- Settled through the operation the handle names, in the session that owns it on each side.
-  local peer_ctx = { session_id = 'peer:' .. caller.node_id, user_id = 'master', peer_call = true }
+  local peer_ctx = { session_id = 'peer:' .. caller.node_id, user_id = 'master', peer_call = true, role = 'master' }
+  local handle = pending.handle_owner
   local function settled(ctx, op)
     local state
     for _ = 1, 20 do
-      state = tools.dispatch(memory, 'operation', { action = 'await', id = op, wait_ms = 1000, output = true }, 'master', ctx)
+      state = handle.call(ctx, { action = 'await', id = op, wait_ms = 1000, output = true })
       if type(state) == 'table' and state.settled == true then break end
     end
     return state
   end
-  local done_local = type(mine) == 'table' and settled(local_ctx, mine.op) or nil
+  local done_local = type(mine) == 'table' and settled({ session_id = sid, user_id = 'master', role = 'master' }, mine.op) or nil
   local done_peer = type(theirs) == 'table' and settled(peer_ctx, theirs.op) or nil
   check(type(done_peer) == 'table' and done_peer.settled == true and done_peer.process_exit_code == 0,
     'the peer handle settles: ' .. canonical(done_peer):sub(1, 300))
@@ -256,6 +263,128 @@ do
   check(type(read_sent) == 'table' and canonical(read_sent.args) == canonical({ path = 'x' }),
     'any other tool travels exactly as written: ' .. canonical(read_sent and read_sent.args):sub(1, 200))
   check(type(sent) == 'table' and sent.project == here, 'and the project beside them, not inside')
+end
+
+-- 5. P2 ONE HANDLE. `operation` is no tool: refused by name, locally and for a peer, with the one sentence.
+do
+  local retired = dofile('lua/core/retired.lua')
+  local here_answer = tools.dispatch(memory, 'operation', { action = 'list' }, 'master', { session_id = sid, user_id = 'master' })
+  check(type(here_answer) == 'table' and here_answer.error == retired.text('operation') and here_answer.effect == 'none',
+    'operation is refused by name here: ' .. canonical(here_answer):sub(1, 300))
+  local peer_answer = wa_peer_dispatch('operation', { action = 'list' }, caller, 'master')
+  check(type(peer_answer) == 'table' and peer_answer.error == retired.text('operation'),
+    'and for a peer, with the same sentence: ' .. canonical(peer_answer):sub(1, 300))
+  local listed = false
+  for _, item in ipairs(tools.catalog('master')) do if item['function'].name == 'operation' then listed = true end end
+  check(not listed, 'and it is in no catalogue')
+  -- The route serves the handle actions and nothing else: work starts with bash.
+  local started = wa_peer_handle({ action = 'start', command = 'printf no' }, caller)
+  check(type(started) == 'table' and started.error == 'handle_action_unknown', 'the handle route starts nothing: '
+    .. canonical(started):sub(1, 200))
+end
+
+-- 6. A PEER HANDLE IS THE LOCAL HANDLE. The caller half is the real pending layer: the call goes out as `remote`
+-- (stood in for by the peer's real wa_peer_dispatch plus the remote arm's one step, qualify_answer), and every later
+-- question goes through the real handle owner to the peer's real handle route (wa_peer_handle); only the wire is
+-- in process. The same script runs against a local bash; the answers must match except `node` and the op ids.
+do
+  local handle = pending.handle_owner
+  local real_peer = handle.peer
+  local routed = {}
+  handle.peer = function(node, args)
+    routed[#routed + 1] = tostring(node) .. ' ' .. tostring(args.action) .. ' ' .. tostring(args.id)
+    local answer = wa_peer_handle(args, caller)
+    if type(answer) == 'table' then answer.node = node end
+    return answer
+  end
+  local function stand_in(name, params, raw)
+    if name ~= 'remote' then return local_dispatch(name, params, raw) end
+    local args = {}
+    for key, value in pairs(params) do if key ~= 'node' and key ~= 'capability' then args[key] = value end end
+    local answer = wa_peer_dispatch('bash', args, caller, 'master')
+    if type(answer) == 'table' then answer.node = params.node end
+    return handle.qualify_answer(answer, params.node)
+  end
+  local peer_opts = { ctx = { session_id = sid, user_id = 'master', role = 'master' },
+    scope = host.sha256('pil-caller:' .. sid), dispatch = stand_in }
+  local command = 'printf one; sleep 2; printf two'
+  local mine = pending.invoke(local_dispatch, local_opts, 'bash', { command = command }, json.encode({ command = command }), 0, nil)
+  -- wait_s:0 travels to the peer, which answers its handle at once (the peer honours the caller's wait, P1).
+  local remote_params = { node = caller.node_id, capability = 'bash', command = command, wait_s = 0 }
+  local theirs = pending.invoke(stand_in, peer_opts, 'remote', remote_params, json.encode(remote_params), 0, nil)
+  check(type(mine) == 'table' and mine.state == 'pending', 'the local call is a handle: ' .. canonical(mine):sub(1, 200))
+  check(type(theirs) == 'table' and theirs.state == 'pending' and type(theirs.op) == 'string'
+    and theirs.op:find(caller.node_id .. ':op-', 1, true) == 1,
+    'the peer op is named by its node: ' .. tostring(theirs and theirs.op))
+  check(type(theirs) == 'table' and theirs.node == caller.node_id, 'and the handle says the node')
+  local function strip(value)
+    if type(value) ~= 'table' then return value end
+    local out = {}
+    for key, item in pairs(value) do if key ~= 'node' and key ~= 'tool' then out[key] = item end end
+    return out
+  end
+  local done_mine = pending.wait(local_dispatch, local_opts, mine.op, { wait_s = 30 })
+  local done_theirs = pending.wait(stand_in, peer_opts, theirs.op, { wait_s = 30 })
+  check(type(done_theirs) == 'table' and tostring(done_theirs.stdout or '') == 'onetwo',
+    'wait(op) on the peer handle answers the command: ' .. canonical(done_theirs):sub(1, 300))
+  check(canonical(strip(bash_result.slim_for('bash', { command = command }, done_mine)))
+      == canonical(strip(bash_result.slim_for('bash', { command = command }, done_theirs))),
+    'and the same answer as the local wait, except node\n  local ' .. canonical(done_mine):sub(1, 500)
+      .. '\n  peer  ' .. canonical(done_theirs):sub(1, 500))
+  local page_mine = pending.read(local_dispatch, local_opts, mine.op, { offset = 3 })
+  local page_theirs = pending.read(stand_in, peer_opts, theirs.op, { offset = 3 })
+  check(type(page_theirs) == 'table' and page_theirs.error == nil
+      and canonical(strip(page_mine)) == canonical(strip(page_theirs)),
+    'read(op, {offset}) pages the peer op as it pages a local one\n  local ' .. canonical(page_mine):sub(1, 300)
+      .. '\n  peer  ' .. canonical(page_theirs):sub(1, 300))
+  -- cancel: a long command on each side, stopped by its handle.
+  local long_mine = pending.invoke(local_dispatch, local_opts, 'bash', { command = 'sleep 60' }, '{"command":"sleep 60"}', 0, nil)
+  local long_params = { node = caller.node_id, capability = 'bash', command = 'sleep 60', wait_s = 0 }
+  local long_theirs = pending.invoke(stand_in, peer_opts, 'remote', long_params, json.encode(long_params), 0, nil)
+  local stop_mine = pending.cancel(local_dispatch, local_opts, long_mine.op)
+  local stop_theirs = pending.cancel(stand_in, peer_opts, long_theirs.op)
+  check(type(stop_theirs) == 'table' and stop_theirs.cancelled == true and stop_theirs.state == 'cancelled',
+    'cancel(op) stops the peer op: ' .. canonical(stop_theirs):sub(1, 200))
+  check(canonical(strip(stop_mine)) == canonical(strip(stop_theirs)), 'and answers what a local cancel answers\n  local '
+    .. canonical(stop_mine):sub(1, 200) .. '\n  peer  ' .. canonical(stop_theirs):sub(1, 200))
+  -- Every question went to the op's node, and on the wire the id is the peer's own (the node is the route's word).
+  local plain = #routed > 0
+  for _, line in ipairs(routed) do
+    if not line:match('^' .. caller.node_id:gsub('%p', '%%%0') .. ' %a+ op%-[%d%-]+$') then plain = false end
+  end
+  check(plain, 'every question about the peer op went to its node through the handle route, by its own id: '
+    .. table.concat(routed, ' | '):sub(1, 300))
+  handle.peer = real_peer
+end
+
+-- 7. MIGRATION until P6 (mission peer-is-local, decision 2): a peer older than P2 answers the handle route with an
+-- unsigned bad_request (its door reads a body without a capability that way), and the caller asks again on the old
+-- wire, the `operation` capability, with the same action and id. P6 deletes the fallback and this check with it.
+do
+  local bodies = {}
+  local real_request, real_find, real_headers, real_mesh = nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled
+  nodes.find = function() return { node_id = 'pil-old', name = 'pil-old', online = true } end
+  nodes.signed_headers = function() return { ['X-WA-Ts'] = '1', ['X-WA-Sig'] = 'x' } end
+  nodes.mesh_enabled = function() return false end
+  nodes.request = function(_node, _path, body)
+    bodies[#bodies + 1] = json.decode(body)
+    if #bodies == 1 then return { status = 200, body = '{"error":"bad_request"}' } end
+    return { error = 'remote_unreachable' }
+  end
+  nodes.handle_call('pil-old', { action = 'status', id = 'op-1-2-3', wait_ms = 0 })
+  nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled = real_request, real_find, real_headers, real_mesh
+  check(type(bodies[1]) == 'table' and bodies[1].route == 'handle' and bodies[1].capability == nil
+      and type(bodies[1].handle) == 'table' and bodies[1].handle.id == 'op-1-2-3',
+    'the handle route names the route and the op, and no capability: ' .. canonical(bodies[1]):sub(1, 200))
+  check(type(bodies[2]) == 'table' and bodies[2].capability == 'operation' and type(bodies[2].args) == 'table'
+      and bodies[2].args.action == 'status' and bodies[2].args.id == 'op-1-2-3',
+    'MIGRATION: an older peer is asked again on its operation capability: ' .. canonical(bodies[2]):sub(1, 200))
+  check(#bodies == 2, 'and only once: ' .. #bodies .. ' bodies')
+  -- And the other direction: an older CALLER's `operation` capability is answered by the handle route (server.lua).
+  local source = host.read_file('lua/core/server.lua') or ''
+  check(source:find('elseif capability == "operation" then', 1, true) ~= nil
+      and source:find('return wa_peer_handle(args, caller)', 1, true) ~= nil,
+    'MIGRATION: an older caller\'s operation capability is served by the handle route')
 end
 
 print(string.format('peer is local: %d checks, %d failed', checks, failed))

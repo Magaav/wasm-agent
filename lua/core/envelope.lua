@@ -361,7 +361,7 @@ function M.resolve(catalog,name,ctx)
   -- A retired batch is not a typo, so it does not get the typo answer: a name that was removed on
   -- purpose answers the one sentence that says what to do instead (`lua/core/retired.lua`).
   local retired_lib=dofile('lua/core/retired.lua')
-  local retired=retired_lib.text(name) or retired_lib.window_closed_text(name)
+  local retired=retired_lib.text(name)
   if retired then return nil,retired end
   -- The name is the model's own text: bound what is echoed back into the transcript, and search
   -- near matches on the bounded form so a huge string cannot cost a quadratic scan.
