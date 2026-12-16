@@ -57,6 +57,18 @@ check(not pcall(seat.decode,decision("bash","{}"),tools),"undeclared tool refuse
 check(not pcall(seat.decode,decision("run","[]"),tools),"array refused")
 check(not pcall(seat.decode,'{"action":"run"',tools),"truncated response refused")
 check(seat.decode('{"action":"answer","text":"done","arguments":"{}"}',tools).content=="done","final reply")
+local function script(code,args,name)
+  return seat.decode(json.encode({action=name or "run",code=code,text="",arguments=args}),tools)
+end
+local code=[=[const a="quoted";
+return await tools.bash({command:"echo 'ok'"})]=]
+local decoded=script(code,'{"raw":{"src":"line"}}')
+local args=json.decode(decoded.tool_calls[1]["function"].arguments)
+check(args.code==code and args.raw.src=="line","script and raw bytes survive")
+check(not pcall(script,code,'{"code":"other"}'),"ambiguous script refused")
+check(not pcall(script,code,"{}","bash"),"undeclared script refused")
+check(not pcall(script,code,"{"),"malformed object refused")
+check(not pcall(script,"","{}"),"empty script refused")
 p.unpin()
 p.scope_session("seat-unrelated")
 check(p.active().id=="opencode-go","unrelated session keeps default")

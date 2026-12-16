@@ -76,8 +76,8 @@ local function schema(tools)
     local fn = tool["function"] or tool
     if type(fn.name) == "string" then names[#names+1] = fn.name end
   end
-  return {type="object",additionalProperties=false,required={"action","text","arguments"},
-    properties={action={type="string",enum=names},text={type="string"},arguments={type="string"}}}
+  return {type="object",additionalProperties=false,required={"action","text","arguments","code"},
+    properties={action={type="string",enum=names},code={type="string"},text={type="string"},arguments={type="string"}}}
 end
 
 function M.decode(text, tools, model, usage)
@@ -92,9 +92,21 @@ function M.decode(text, tools, model, usage)
       local fn=tool["function"] or tool
       if fn.name and fn.name==decision.action then allowed=true end
     end
+    if not allowed then error("openai_sub_undeclared_tool: no tool dispatched",0) end
     local valid,obj=pcall(json.decode,decision.arguments)
-    if not allowed or not valid or type(obj)~="table" or not decision.arguments:match("^%s*{") then
-      error("openai_sub_invalid_tool_call",0)
+    if not valid or type(obj)~="table" or not decision.arguments:match("^%s*{") then
+      error("openai_sub_invalid_tool_arguments: expected a JSON object, no tool dispatched",0)
+    end
+    -- Keep the script out of nested JSON. Preserve any raw map and accept older envelopes.
+    if decision.code~=nil and decision.code~="" then
+      if decision.action~="run" or type(decision.code)~="string" or obj.code~=nil then
+        error("openai_sub_ambiguous_script: no tool dispatched",0)
+      end
+      obj.code=decision.code
+      decision.arguments=json.encode(obj)
+    end
+    if decision.action=="run" and (type(obj.code)~="string" or not obj.code:match("%S")) then
+      error("openai_sub_missing_script: no tool dispatched",0)
     end
     calls[1]={id="call_"..host.sha256(text..tostring(host.now())):sub(1,24),type="function",
       ["function"]={name=decision.action,arguments=decision.arguments}}
@@ -109,15 +121,18 @@ function M.complete(model, effort, messages, tools)
   local dir,ok=capture("umask 077; mktemp -d /tmp/wa-openai.XXXXXXXXXX")
   dir=dir:gsub("[\r\n]+$","")
   if not ok or dir=="" then error("openai_sub_scratch_unavailable",0) end
-  local function run()
+  local function run(repair)
     local function put(name, data)
       local f=assert(io.open(dir.."/"..name,"wb"))
       assert(f:write(data)); assert(f:close())
     end
     put("schema",json.encode(schema(tools)))
-    put("input", [[Respond as the model for this WA conversation. Follow the system messages in order.
-Return one decision. To finish, set action to answer, text to your reply, arguments to "{}".
-To use a declared WA tool, set action to its name, arguments to its JSON object encoded as a string,
+    put("input", (repair and "Previous tool arguments were invalid. Nothing ran. For run use code for the script and arguments set to {}.\n" or "") .. [[Respond as the model for this WA conversation. Follow the system messages in order.
+Return one decision. Set code to the empty string except for run.
+For the declared run tool put the JavaScript directly in code. Use arguments "{}" unless supplying a raw map.
+Never put the script inside arguments or send both forms. Do not use Markdown fences.
+To finish, set action to answer, text to your reply, arguments to "{}".
+To use another declared WA tool, set action to its name, arguments to its JSON object encoded as a string,
 and text to optional commentary. WA executes the action and returns the result. Do not act independently.
 ]] .. json.encode({messages=messages,tools=tools or {}}))
     local cmd="cd "..q(dir).." && "..command(600)..
@@ -146,6 +161,12 @@ and text to optional commentary. WA executes the action and returns the result. 
     return M.decode(output,tools,model,usage)
   end
   local success,reply=pcall(run)
+  -- Only decoding failures qualify. No tool has been handed to WA at this point.
+  if not success and type(reply)=="string" and (reply:match("^openai_sub_invalid_tool_arguments:")
+      or reply:match("^openai_sub_missing_script:") or reply:match("^openai_sub_ambiguous_script:")) then
+    os.remove(dir.."/answer")
+    success,reply=pcall(run,true)
+  end
   for _,name in ipairs({"input","schema","answer"}) do os.remove(dir.."/"..name) end
   os.remove(dir)
   if not success then error(reply,0) end
