@@ -31,6 +31,10 @@ host.http_stream = host.http
 local load_file = dofile
 local getenv = host.getenv
 host.getenv = function(name)
+  -- Keep real provider pinning in the control turn, but don't discover an inherited vault.
+  if name == 'WASM_AGENT_VAULT_URL' or name == 'WASM_AGENT_OPENCODE_GO_VAULT_URL' then
+    return nil
+  end
   if name == 'WASM_AGENT_LLM_API_KEY' then return 'offline-fixture' end
   if name == 'WASM_AGENT_PROVIDER' then return 'opencode-go' end
   if name == 'WASM_AGENT_LLM_MODEL' then return 'deepseek-v4.1-flash' end
