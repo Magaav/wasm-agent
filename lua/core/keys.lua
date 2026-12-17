@@ -56,6 +56,32 @@ function M.set(name, value)
   return { ok = true, name = name, path = path, replaced = replaced }
 end
 
+-- Operator-only CLI. Never parse a value from a management command. Recheck
+-- after the prompt so a concurrent replacement is not silently overwritten.
+function M.manage(line, ask)
+  local action, name = line:match('^/vault%s+%-%-(%a+)%s+(%S+)%s*$')
+  if not M.valid_name(name) or (action ~= 'add' and action ~= 'update' and action ~= 'remove') then
+    return 'usage: /vault --add|--update|--remove <name>'
+  end
+  local path = M.path(name)
+  local before = host.read_file(path)
+  if action == 'add' and before ~= nil then return 'key already exists' end
+  if action ~= 'add' and before == nil then return 'key not found' end
+  local removing = action == 'remove'
+  local answer = ask({ title = action .. ' key ' .. name, input = 'secret',
+    lines = { removing and 'Type the key name to confirm removal.' or 'Enter the value here, never in a tool argument.' },
+    placeholder = removing and 'key name' or 'value' })
+  if not answer or answer == '' or (removing and answer ~= name) then return 'cancelled' end
+  if host.read_file(path) ~= before then return 'key changed; retry' end
+  if removing then
+    if not host.remove_file or not host.remove_file(path) then return 'key removal failed' end
+    return 'removed ' .. name
+  end
+  local result = M.set(name, answer)
+  if not result.ok then return result.error end
+  return (result.replaced and 'updated ' or 'added ') .. name
+end
+
 -- The stored keys' names, sorted. Names only: this is what the prompt and the UI list.
 function M.names()
   local names = {}

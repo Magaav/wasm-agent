@@ -84,4 +84,22 @@ ok(not once:find(collision, 1, true) and once == redact.secrets(once), 'stable f
 local again = redact.value({ stdout = secret, [collision] = collision })
 ok(again.stdout == once and again[once] == once, 'structured output uses the safe fallback too')
 for _, name in ipairs({'small','prefix','service_x'}) do host.exec("rm -f '" .. keys.path(name) .. "'", "") end
+local function manage(action, answer)
+  return keys.manage('/vault --' .. action .. ' sample', function(page)
+    assert(page.input == 'secret')
+    return answer
+  end)
+end
+ok(manage('update',secret)=='key not found','update never creates')
+ok(manage('add',nil)=='cancelled','cancel add')
+ok(manage('add',secret)=='added sample','add via prompt')
+ok(manage('add','different')=='key already exists','add never replaces')
+ok(manage('remove','wrong')=='cancelled','wrong confirmation')
+ok(host.read_file(keys.path('sample'))==secret,'unchanged after cancellation')
+ok(manage('update','replacement')=='updated sample','update via prompt')
+ok(keys.manage('/vault --remove sample',function() keys.set('sample',secret); return 'sample' end)=='key changed; retry','stale confirmation refused')
+ok(keys.manage('/vault --add ../bad',error):match('usage'),'invalid name never prompted')
+ok(keys.manage('/vault --update sample extra',error):match('usage'),'no inline secret')
+ok(manage('remove','sample')=='removed sample','confirmed removal')
+ok(host.read_file(keys.path('sample'))==nil,'removed from scratch store')
 print("vault keys ok (" .. checks .. " checks)")
