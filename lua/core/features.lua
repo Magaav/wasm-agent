@@ -100,7 +100,7 @@ function M.seam(feature)
   if not entry then return false, tostring(reason or 'features_unavailable') end
   if entry.active == 'component' then return true, tostring(entry.reason or 'active_component') end
   if entry.enabled ~= true then return false, 'seam_disabled' end
-  return false, tostring(entry.reason or 'component_unavailable')
+  return false, tostring(entry.reason or 'component_unavailable'), entry.source
 end
 
 -- The whole node's table, as data (`wa features` prints it, the CLI and a skill read it).
