@@ -174,6 +174,28 @@ do
       .. tostring(done_peer and done_peer.timeout_ms))
 end
 
+-- A never-issued, well-formed handle follows the same missing-record path as a pruned one.
+-- This exercises the real runtime without changing retention or asking for node-wide scope.
+do
+  local stale = 'op-pil-missing-record'
+  local function not_found(answer)
+    return type(answer) == 'table' and type(answer.error) == 'string'
+      and answer.error:find('operation_not_found', 1, true) ~= nil
+  end
+  for _, action in ipairs({ 'status', 'await' }) do
+    -- Dispatch stamps owner/session onto args, so do not share the input table.
+    local function args() return { action = action, id = stale, wait_ms = 0 } end
+    local mine = local_dispatch('operation', args())
+    local theirs = wa_peer_dispatch('operation', args(), caller, 'master')
+    local a, b = canonical(mine), canonical(theirs)
+    local detail = '\n  local ' .. a:sub(1, 700) .. '\n  peer  ' .. b:sub(1, 700)
+    check(not_found(mine) and not_found(theirs), action .. ': both name operation_not_found' .. detail)
+    check(not_found(mine) and not_found(theirs) and mine.input == stale and theirs.input == stale,
+      action .. ': the refusal quotes the handle' .. detail)
+    check(a == b, action .. ': stale-handle answers agree' .. detail)
+  end
+end
+
 -- 3. ONE CWD RESOLVER. The caller's project travels in the signed body (request.project), never in args.
 do
   local function peer_pwd(request, args)

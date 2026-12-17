@@ -2351,8 +2351,14 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- while a long one runs (docs/TOOL-PROGRESS.md). Drawn, never used as a policy fact.
     if args.action == "await" then args.tool = "operation" end
     local ok, raw = pcall(host.operation, args.action or "status", json.encode(args))
-    if not ok then return {error=tostring(raw)} end
-    local answer = json.decode(raw)
+    local answer
+    if ok then answer = json.decode(raw) else answer = {error=tostring(raw)} end
+    -- Quote the missing handle, not the host args with their injected owner/session.
+    local err = type(answer) == "table" and answer.error
+    if type(err) == "string" and (err == "operation_not_found" or err:match("^operation_not_found:")) then
+      answer.input = args.id
+    end
+    if not ok then return answer end
     -- BUG F: a start without timeout_seconds silently ran under the runner's kind default (300 s for a
     -- command), and the long `timeout_notice` that said so was cut in the model's view. One short line
     -- that survives any truncation says it.
