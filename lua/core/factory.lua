@@ -410,7 +410,7 @@ function M.render(report)
       .. " since " .. brt(ship.running.since)) or "queue free"
     out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or 0) .. " waiting"
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
-    if ship.stuck then out[#out + 1] = "         STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since) end
+      .. (ship.stuck and ("; STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since)) or "")
   end
   local items = report.items
   if items then
@@ -446,7 +446,7 @@ function M.render(report)
     or "never run (wa factory health; every landing starts it)") .. store
   local v = report.verdict
   if v then
-    out[#out + 1] = string.format("         verdict %s %s, %s landing(s) behind, %s%s", tostring(v.sha):sub(1, 12),
+    out[#out] = out[#out] .. string.format(" | verdict %s %s, %s landing(s) behind, %s%s", tostring(v.sha):sub(1, 12),
       v.state == "red" and "RED" or tostring(v.state), v.behind and tostring(v.behind) or "?", v.age or "", v.phases and ("; " .. v.phases) or "")
   end
   local deploy = L.deploy or {}
