@@ -20,6 +20,10 @@ local mock_provider = {
     { id = "opencode-go", base_url = "https://o", api_key = "k" },
     { id = "no-key", base_url = "https://n", api_key = "" },
   } end,
+  list_models = function(id)
+    if id=='opencode-go' then return {'deepseek-v4.1-flash'} end
+    return {'claude-fable-5-2'}
+  end,
   settings = function() return { model = "claude-fable-5-2" } end,
   unservable = function(model, route)
     asked_route = route and route.id or nil
@@ -36,7 +40,7 @@ local api = dofile("lua/core/subagents.lua")
 dofile = original_dofile
 
 local ctx = { user_id = "route-owner", role = "master", session_id = "parent", run_id = "parent-run", model = "claude-fable-5-2" }
-local profile = { approved_models = { "deepseek-v4.1-flash" } }
+local profile = {}
 
 -- 1. Nothing asked: the caller's model on the active route, exactly as before.
 local selected, problem = api.selection({}, ctx, profile)

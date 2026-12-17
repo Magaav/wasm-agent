@@ -155,6 +155,9 @@ overrides.WASM_AGENT_LLM_MODEL = 'deepseek-v4.1-flash'
 local memory = dofile('lua/core/memory.lua')
 memory.setup()
 local subagents = dofile('lua/core/subagents.lua')
+local before_catalogue_child=#sent
+local catalogue_child=assert(subagents.selection({model='glm-5.3'},{model='deepseek-v4.1-flash'},{}))
+check(catalogue_child.model=='glm-5.3' and #sent==before_catalogue_child,'local route catalogue grants a sibling without HTTP')
 local function write_profile(name, body)
   assert(host.write_file(paths.config() .. '/subagent-profiles/' .. name .. '.json', json.encode(body)),
     'write profile ' .. name)

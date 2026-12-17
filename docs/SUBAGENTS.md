@@ -268,9 +268,16 @@ Rules, each enforced in `lua/core/subagents.lua`:
   fallback.** Omitted or empty `model` and `reasoning` use the profile's values;
   profiles without those values inherit the caller's actual model/reasoning
   (model falls back to node settings when the caller has none). `provider` uses
-  the profile's value, else the active configured route. A requested/default
-  model must equal the caller's model, be in `approved_models`, or appear in
-  `WASM_AGENT_SUBAGENT_MODELS`; reasoning must be supported by that model.
+  the profile's value, else the active configured route. All models offered by that route are
+  available to workers by default. Discovery uses declared, cached and local
+  catalogue data. An explicit model absent locally can trigger a provider
+  catalogue lookup. Reasoning must be supported by the model.
+  To exclude models from subagents across routes, set
+  `WASM_AGENT_SUBAGENT_BLOCKED_MODELS=model-a,model-b` in `~/.wasm-agent/env`
+  and restart the relevant processes. Exact model IDs apply to explicit,
+  profile and inherited selections, including profile `approved_models`.
+  A blocked default fails explicitly without substitution. The old
+  `WASM_AGENT_SUBAGENT_MODELS` allowlist is no longer needed.
   A child may be placed on another route this node holds a credential for: the
   route and model become the CHILD session's own selection (`session_selection`,
   `lua/core/state.lua`), so neither the caller's session nor the node default
