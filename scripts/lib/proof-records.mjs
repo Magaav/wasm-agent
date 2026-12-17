@@ -62,7 +62,7 @@ export function proofRecords(text) {
 // from, the names it classified, the red names it charged, and the compiles it recorded.
 export function parseProofLog(text) {
   const facts = {
-    narrowed: null, narrow_request: '', narrow_reason: '',
+    narrowed: null, narrow_request: '', narrow_reason: '', fallback_reason: null,
     rows_selected: null, rows_total: null, checks_selected: null, checks_total: null,
     classified_main_red: [], classified_flaky: [], red: [], environment: [],
     verdict_line: '', compiles_s: null, lua_rows: null, lua_passed: null,
@@ -74,6 +74,11 @@ export function parseProofLog(text) {
   for (const raw of lines) {
     const line = raw.replace(/\r$/, '');
     let m;
+    // Fast can widen the Lua scope even after ship-check announced a narrow plan.
+    if ((m = /^fast: NOT NARROWED - the whole suite runs: (.*)$/.exec(line))) {
+      facts.fallback_reason = m[1].trim();
+      continue;
+    }
     // fast.sh: "fast: narrowed by the landing plan (<request>): 12 of 140 Lua rows; the never-dropped core rows ..."
     if ((m = /^fast: narrowed by the landing plan \((.*)\): (\d+) of (\d+) Lua rows/.exec(line))) {
       facts.narrowed = true;
@@ -131,6 +136,11 @@ export function parseProofLog(text) {
     // fast.sh's verdict line, the last thing it prints: "fast path ok (12 checks, 0 skipped, 96s)".
     if ((m = /^fast path (.*)$/.exec(line))) { facts.verdict_line = m[1]; continue; }
   }
+  if (facts.fallback_reason !== null) {
+    facts.narrowed = false;
+    facts.narrow_reason = facts.fallback_reason;
+    facts.rows_selected = facts.rows_total = null;
+  }
   if (buildLines > 0) facts.compiles_s = Math.round(compiles * 10) / 10;
   return facts;
 }
@@ -162,7 +172,7 @@ export function runSplit(result) {
 export function buildProofRecord({
   mission = '', branch = '', sha = '', base = '', diff_base = null,
   started_at = 0, ended_at = 0, verdict = 'died', why = '', slot = null, load = null,
-  retest = false, retest_from = null, log = null, branch_path = '',
+  planned_scope = null, retest = false, retest_from = null, log = null, branch_path = '',
   own_row = [], not_judged = null, flaky_green_alone = [], forgiven = [], logFacts = null, phases = null, result = null,
 } = {}) {
   const facts = logFacts || parseProofLog('');
@@ -198,6 +208,9 @@ export function buildProofRecord({
     flaky_green_alone: (flaky_green_alone || []).slice(0, 8),
     // land-free item 5: every red row a proof forgave, by name and why (scripts/lib/proof-forgive.mjs).
     forgiven: (forgiven || []).slice(0, 8).map((f) => ({name: String(f.name || ''), why: String(f.why || '').slice(0, 240)})),
+    planned_scope: planned_scope || null,
+    actual_scope: facts.narrowed === true ? 'narrow' : facts.narrowed === false ? 'full' : null,
+    fallback_reason: facts.fallback_reason ?? null,
     narrowed: facts.narrowed === null ? null : Boolean(facts.narrowed),
     narrow_request_or_reason: facts.narrowed ? (facts.narrow_request || '') : (facts.narrow_reason || ''),
     rows_selected: rowsSelected,
@@ -308,5 +321,6 @@ export function proofTableLine(record) {
     : (record.why || (record.red && record.red.length ? record.red.join(' ') : '?')))
     : record.verdict === 'died' ? (record.why || 'no verdict')
       : (record.red && record.red.length ? record.red.join(' ') : '');
-  return `${at}  ${branch}  ${sha}  ${String(record.verdict || '?').padEnd(7)}  ${total}s  ${narrowed}  ${rows.padEnd(11)}  ${checks.padEnd(10)}  ${split.padEnd(29)}  ${show(record.slot).padStart(4)} ${show(record.load).padStart(5)}  ${(record.retest ? 'yes' : 'no').padEnd(6)}  ${record.mission ? record.mission + ' ' : ''}${why}`;
+  const fallback = record.fallback_reason ? ' [fallback from ' + (record.planned_scope || 'unknown plan') + ': ' + record.fallback_reason + ']' : '';
+  return `${at}  ${branch}  ${sha}  ${String(record.verdict || '?').padEnd(7)}  ${total}s  ${narrowed}  ${rows.padEnd(11)}  ${checks.padEnd(10)}  ${split.padEnd(29)}  ${show(record.slot).padStart(4)} ${show(record.load).padStart(5)}  ${(record.retest ? 'yes' : 'no').padEnd(6)}  ${record.mission ? record.mission + ' ' : ''}${why}${fallback}`;
 }

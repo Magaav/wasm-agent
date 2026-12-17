@@ -1614,7 +1614,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     const took = Math.round((Date.now() - started) / 1000);
     // ONE LINE PER PROOF, ANY END (job 1): the off-lease proof is a proof, and it says so where the other ones do.
     const proofRecord = fields => ({mission: '', branch: options.branch, sha: merged, base, diff_base: prior, started_at: startedAt,
-      ended_at: now(), logFacts: parseProofLog(readFileText(log)), phases: readFileJson(phasesFile),
+      ended_at: now(), planned_scope: planLine, logFacts: parseProofLog(readFileText(log)), phases: readFileJson(phasesFile),
       result: readFileJson(resultFile), log, ...fields});
     // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
     if (captured.code === 0 && !pinned()) {
@@ -2236,7 +2236,7 @@ async function commandProve(options) {
     const logFacts = parseProofLog(readFileText(log));
     const runPhases = readFileJson(phasesFile);
     const runResult = readFileJson(resultFile);
-    const recordOf = fields => ({...proofFacts, sha: head, diff_base: base, ended_at: now(), logFacts, phases: runPhases,
+    const recordOf = fields => ({...proofFacts, sha: head, diff_base: base, ended_at: now(), planned_scope: planLine, logFacts, phases: runPhases,
       result: runResult, log, ...fields});
     const after = {head: gitOk(worktree.path, ['rev-parse', 'HEAD']).trim(), clean: gitOk(worktree.path, ['status', '--porcelain']).trim() === ''};
     if (captured.code === 0 && (!after.clean || after.head !== head)) {
@@ -2471,7 +2471,7 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
     const took = Math.round((Date.now() - started) / 1000);
     // ONE LINE PER PROOF, ANY END (job 1): the door proof is a proof too.
     const proofRecord = fields => ({mission: '', branch: options.branch, sha: merged, base: resolveCommit(canonical, 'origin/main'),
-      diff_base: diffBase, started_at: startedAt, ended_at: now(), logFacts: parseProofLog(readFileText(log)),
+      diff_base: diffBase, started_at: startedAt, ended_at: now(), planned_scope: planLine, logFacts: parseProofLog(readFileText(log)),
       phases: readFileJson(phasesFile), result: readFileJson(resultFile), log, ...fields});
     if (run.status === 0) {
       finishProof(items, proofRecord({verdict: 'green'}));
