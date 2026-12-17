@@ -111,6 +111,9 @@ if [ -n "$create_line" ] && [ -n "$edit_line" ] && [ "$edit_line" -gt "$create_l
 grep -q 'wa_release_latest_decision' "$ROOT/scripts/release-linux.sh" && ok 'the decision is the lib rule, not an inline test' || bad 'release-linux.sh does not call the lib'
 grep -q 'release-latest.sh' "$ROOT/scripts/release-linux.sh" && ok 'and the lib is sourced' || bad 'the lib is not sourced'
 
+windows_assets=$'install-windows.ps1\nwa-windows-x64.zip\nwa-windows-x64.zip.sha256'
+same 'all Windows client assets present' "$(wa_release_missing_windows_client "$windows_assets")" ''
+same 'Windows ZIP name must match exactly' "$(wa_release_missing_windows_client $'install-windows.ps1\nx-wa-windows-x64.zip\nwa-windows-x64.zip.sha256')" 'wa-windows-x64.zip'
 printf 'release-latest-gate: %s checks, %s failed\n' "$checks" "$failed"
 if [ "$failed" -eq 0 ]; then echo 'release-latest-gate ok'; exit 0; fi
 exit 1

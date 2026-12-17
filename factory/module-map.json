@@ -29620,7 +29620,9 @@
       "id": "pipeline-release-linux",
       "kind": "shell",
       "paths": [
-        "scripts/release-linux.sh"
+        "scripts/install-windows.ps1",
+        "scripts/release-linux.sh",
+        "scripts/stage-windows-client.py"
       ],
       "checks": [
         "cli-help",
@@ -64916,6 +64918,17 @@
         "linux-release-index-gate"
       ],
       "note": "Offline release index and clean-cache component install fixture, run by the fast path."
+    },
+    {
+      "id": "row-wake-mission-context",
+      "kind": "test",
+      "paths": [
+        "scripts/test-wake-mission-context.lua"
+      ],
+      "checks": [
+        "scripts/test-wake-mission-context.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

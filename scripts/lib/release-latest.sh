@@ -25,6 +25,14 @@ wa_release_expected_asset() {
   esac
 }
 
+# GitHub Latest is also the Windows client channel. Match complete names, not substrings.
+wa_release_missing_windows_client() {
+  local asset
+  for asset in install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256; do
+    if ! printf '%s\n' "$1" | grep -Fxq -- "$asset"; then printf '%s\n' "$asset"; fi
+  done
+}
+
 # A FULL version is v<digits>.<digits>.<digits>, nothing else. A suffix (v0.2.0-rc1, a rehearsal) never takes Latest.
 wa_release_full_tag() {
   printf '%s' "${1:-}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
