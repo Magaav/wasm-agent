@@ -202,6 +202,21 @@ function M.secret_values()
   end
   -- A prefix must not leave the tail of a longer credential visible.
   table.sort(values, function(a,b) return #a.value > #b.value end)
+  -- Never insert another credential as part of a replacement. Otherwise a
+  -- second pass can expand the first mask again (including in field names).
+  local function safe(marker)
+    for _, item in ipairs(values) do
+      if marker:find(item.value, 1, true) then return false end
+    end
+    return true
+  end
+  local fallback = safe("[hidden]") and "[hidden]" or (safe("***") and "***" or "")
+  local checked = {}
+  for _, item in ipairs(values) do
+    local marker = item.mask or "<redacted>"
+    if checked[marker] == nil then checked[marker] = safe(marker) and marker or fallback end
+    item.mask = checked[marker]
+  end
   return values
 end
 
