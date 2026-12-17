@@ -393,14 +393,9 @@ wa_fast_check_reached_by() {
 # from the runner (every `check <name>` line) minus the two lists, so it cannot drift - it is the worklist of the
 # next conversion, and a reader can see how much of the runner is still unconditional.
 wa_fast_unruled_checks() {
-  local name
-  {
-    awk '$1 ~ /^#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && $(i + 1) ~ /^[A-Za-z0-9._-]+$/) print $(i + 1) }' scripts/fast.sh
-  } | sort -u | while IFS= read -r name; do
-    grep -qxF -- "$name" <<< "$(wa_fast_core_checks)" && continue
-    grep -qxF -- "$name" <<< "$(wa_fast_ruled_checks)" && continue
-    printf '%s\n' "$name"
-  done
+  awk '$1 ~ /^#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && $(i + 1) ~ /^[A-Za-z0-9._-]+$/) print $(i + 1) }' scripts/fast.sh | sort -u |
+    awk 'FILENAME == ARGV[1] { excluded[$0] = 1; next } !($0 in excluded)' \
+      <(wa_fast_core_checks; wa_fast_ruled_checks) -
 }
 
 # The rows this tree's fast path would run, one repo-relative path per line, cwd = the tree root: every
