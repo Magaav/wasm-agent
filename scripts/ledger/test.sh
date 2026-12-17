@@ -240,5 +240,15 @@ case "$out" in *"ledger OFF: the binary dies under its tracer"*"on=0 tool="*) ec
 out=$(probe "$base/lives"); checks=$((checks + 1))
 case "$out" in *"on=1 tool=$base/probe-store/"*) echo "ok   probe: a binary that runs under the tracer keeps the ledger on" ;;
   *) failed=$((failed + 1)); echo "FAIL probe: a binary that runs under the tracer lost the ledger: $out" ;; esac
+# Exercise the actual fast worker as well as the ledger primitives above.
+if command -v node >/dev/null 2>&1; then
+  checks=$((checks + 1))
+  if ! bash "$here/../test-fast-ledger-retry.sh"; then
+    failed=$((failed + 1))
+    echo "FAIL ledger contract: fast worker retry fixture"
+  fi
+else
+  echo "SKIP fast-ledger-retry: node not on PATH"
+fi
 echo "ledger contract: $checks checks, $failed failed"
 [ "$failed" = 0 ]
