@@ -41,7 +41,7 @@ def stage(candidate, commit, output):
                         row = records[name]
                         if not data or len(data) != row['bytes'] or hashlib.sha256(data).hexdigest() != row['sha256']:
                             raise ValueError(f'bad candidate member: {name}')
-                        client.writestr(name, data)
+                        client.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
                 sha = hashlib.sha256((output / ASSET).read_bytes()).hexdigest()
                 (output / (ASSET + '.sha256')).write_text(f'{sha}  {ASSET}\n', encoding='ascii')
                 shutil.copyfile(Path(__file__).with_name('install-windows.ps1'), output / 'install-windows.ps1')

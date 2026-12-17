@@ -89,6 +89,32 @@ cp "$ROOT/scripts/publish-linux-channel.sh" "$ROOT/scripts/check-linux-channel-f
 # The verifier is the REAL one: a signature is worth what the verifier says it is, so the fixture judges the
 # publisher's chain with the same code a node installs with.
 cp "$ROOT/scripts/lib/release-signing.sh" "$ROOT/scripts/lib/release-completeness.sh" "$repo/scripts/lib/"
+cp "$ROOT/scripts/stage-windows-client.py" "$ROOT/scripts/install-windows.ps1" "$repo/scripts/"
+cp "$ROOT/scripts/lib/release-latest.sh" "$repo/scripts/lib/"
+cat > "$repo/scripts/publish-windows.sh" <<'WINDOWS'
+set -eu
+[ "$1" = --tree ] && [ "$3" = --commit ] && [ "$5" = --version ] && [ "$7" = --build-only ] && [ "$#" = 7 ]
+[ "$6" = "${EXPECTED_TAG#v}-${4:0:12}" ]
+digest=$(python3 - "$HOME/candidate.zip" "${WINDOWS_COMMIT_OVERRIDE:-$4}" <<'PYZIP'
+import hashlib, json, pathlib, sys, zipfile
+path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
+names = ['wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
+         'WebView2Loader.dll', 'ui/index.html', 'LICENSE']
+with zipfile.ZipFile(path, 'w') as package:
+    records = []
+    for name in names:
+        data = name.encode()
+        package.writestr(name, data)
+        records.append(dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    package.writestr('manifest.json', json.dumps(dict(schema=1, source_commit=commit,
+                     target='x86_64-pc-windows-gnu', files=records)))
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+path.with_suffix('.zip.sha256').write_text(f'{digest}  {path.name}\n')
+print(digest)
+PYZIP
+)
+printf 'windows-channel\tbuilt\t%s\t%s\t%s\n' "$6" "$digest" "$HOME/candidate.zip"
+WINDOWS
 wa_fake_gh_seed_components "$repo" "$FAKE_GH_STATE" || exit 1
 component_dir=$(printf '%s\n' "$FAKE_GH_STATE"/components-*)
 chmod +x "$repo/scripts/publish-linux-channel.sh" "$repo/scripts/check-linux-channel-fresh.sh"
@@ -354,6 +380,29 @@ mv "$T/descriptor" "$component_dir/fixture.json" || exit 1
 out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --verify-components-only 2>&1); rc=$?
 [ "$rc" = 0 ] && grep -q '^verified components-' <<<"$out" && [ "$(index_now)" = "$before" ] \
   && ok 'reuse: complete components verify without rewriting the index' || bad 'reuse success' "$out"
+
+# The real Windows stager and actual publication order, with no network or cross-build.
+for fault in candidate tag missing_client corrupt_client ok; do
+  export EXPECTED_TAG=v0.2.0
+  rm -rf "$FAKE_GH_STATE/$EXPECTED_TAG" "$FAKE_GH_STATE/$EXPECTED_TAG.commit" "$FAKE_GH_STATE/latest"
+  before=$(index_now)
+  case "$fault" in
+    candidate) export WINDOWS_COMMIT_OVERRIDE=$OLD; expected=windows_client_stage_failed ;;
+    tag) mkdir "$FAKE_GH_STATE/$EXPECTED_TAG"; echo "$OLD" > "$FAKE_GH_STATE/$EXPECTED_TAG.commit"; expected=release_commit_mismatch ;;
+    *) expected=publish_not_readback ;;
+  esac
+  out=$(FAKE_GH_FAIL=$fault bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" --latest-client 2>&1); rc=$?
+  unset WINDOWS_COMMIT_OVERRIDE
+  if [ "$fault" = ok ]; then
+    [ "$rc" = 0 ] && [ "$(cat "$FAKE_GH_STATE/latest")" = "$EXPECTED_TAG" ] \
+      && [ "$(cat "$FAKE_GH_STATE/$EXPECTED_TAG.commit")" = "$NEW" ] \
+      && ok 'same-commit Windows and Linux assets uploaded and verified before promotion' || bad 'combined publication' "$out"
+  else
+    [ "$rc" = 1 ] && grep -q "$expected" <<<"$out" && [ ! -e "$FAKE_GH_STATE/latest" ] \
+      && [ "$(index_now)" = "$before" ] \
+      && ok "combined publication refuses $fault before promotion" || bad "combined refusal: $fault" "$out"
+  fi
+done
 
 [ "${failed:-0}" = 0 ] && printf '\nlinux-channel: %d checks passed\n' "$pass" && exit 0
 printf '\nlinux-channel: %d passed, %d FAILED\n' "$pass" "$failed" >&2
