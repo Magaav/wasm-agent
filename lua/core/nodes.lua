@@ -1878,9 +1878,9 @@ local function delivered(node, capability, headers, response)
     -- work: `wa update work --tree --commit 53bb69b1` answered
     -- {error:"remote_refused", reason:"relay_request_timeout", node_status:504, layer:"node"} - "the
     -- node refused" - while the node was 66 s into a request it had accepted and had refused nothing
-    -- at all. So the deadline codes answer not_known_yet: retryable, unverified, and pointing at the
-    -- read-back that CAN settle it. The list is an allow-list: every other non-200 keeps the refusal
-    -- rendering it had, so a real unknown_caller is still a refusal with its hint.
+    -- at all. Keep those deadlines uncertain and unverified. The update caller supplies its own
+    -- readback using the update record ID; a transport ID gives no such contract for arbitrary calls.
+    -- Every other non-200 keeps its existing refusal rendering.
     if code and M.RELAY_DEADLINE_REASONS[code] then
       local layer = response.transport == "direct" and "node" or "relay"
       local name = tostring(node.name or node.node_id or "the peer")
@@ -1890,13 +1890,9 @@ local function delivered(node, capability, headers, response)
         node_status = layer == "node" and tonumber(response.status) or nil,
         transport = response.transport, verified = false, retryable = true, rid = response.rid,
         message = string.format("NOT KNOWN YET: %s did not answer before the transport gave up on this call "
-          .. "and the answer was %s, which says nothing about whether it ran - it was NOT refused. "
-          .. "Read the request back by its id on that node before asking again: a second request with the "
-          .. "same id starts nothing new.", name, tostring(code)),
-        fix = string.format("ask that node what became of it: tools.at(%s).%s({action:\"status\", id:<id>}) - "
-          .. "the id is in the request you sent, and the node answers accepted/running/installed/failed from its "
-          .. "own records.",
-          string.format("%q", name), tostring(capability or "<tool>")),
+          .. "and the answer was %s, which says nothing about whether it ran - it was NOT refused.",
+          name, tostring(code)),
+        fix = "Check the effects on that node before re-issuing the call. If you cannot establish what happened, do not replay it.",
         input = tostring(capability or "the remote call") }
     end
     if code then

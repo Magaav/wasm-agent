@@ -164,6 +164,22 @@ nodes.find=function(sel) if sel=='signer' then return self_peer elseif sel=='dir
 direct_answer=reply(403,{error='relay_route_forbidden'})
 r=nodes.remote_call('direct','bash',{command='true'})
 check(r.error=='remote_refused' and r.reason=='relay_route_forbidden' and r.node_status==403 and r.transport=='direct','direct non-200 refusal reported with its status')
+-- IDs do not give generic calls a replay or status contract.
+for _, call in ipairs({
+  function() return nodes.remote_call('direct','bash',{command='true',id='fixture'}) end,
+  function() return nodes.remote_call('direct','mcp_fixture_write',{id='fixture'}) end,
+  function() return nodes.handle_call('direct',{action='cancel',id='fixture'}) end,
+}) do
+  direct_answer=reply(504,{error='relay_request_timeout'})
+  local before=count.direct
+  r=call()
+  check(r.error=='not_known_yet' and r.not_known_yet and r.state=='unknown' and r.verified==false
+    and r.layer=='node' and r.node_status==504,'deadline keeps uncertainty and transport evidence')
+  check(count.direct==before+1,'deadline does not trigger another send')
+  check(has(r.message,'whether it ran') and not has(r.message,'same id')
+    and has(r.fix,'before re-issuing') and not has(r.fix,'action:"status"'),
+    'deadline must not promise ID replay or invent status: '..json.encode(r))
+end
 direct_answer=reply(200,{error='stale_request'})
 r=nodes.remote_call('direct','bash',{command='true'})
 check(r.error=='remote_refused' and r.reason=='stale_request' and r.transport=='direct' and has(r.hint,'date -u'),'direct unsigned refusal')
