@@ -33,6 +33,7 @@ local M = {}
 
 M.RUNNING_MS = 50
 M.PAGE = 200
+M.STALL_MS = 120000
 -- At most this many pages per step: a run that wrote thousands of events while the console was busy is drawn over
 -- a few steps, never in one blocking burst that freezes the input box.
 M.PAGES_PER_STEP = 10
@@ -65,6 +66,7 @@ function M.new(session_id, opts)
   return setmetatable({
     session_id = tostring(session_id or ""),
     reader = opts.reader or host_reader(),
+    clock = opts.clock or (host and host.monotonic_ms),
     drawn = opts.drawn or function() return 0 end,
     following = {},   -- run_id -> { after = journal seq, mine = { [ledger seq] = true } }
     done = {},        -- run_id -> true: ended, or not this console's to draw when first met
@@ -79,7 +81,7 @@ local function pull(self, id, follow, draw)
     local first = follow.after == nil
     local got, page = pcall(self.reader.events, self.session_id, id, follow.after or 0, M.PAGE,
       first and (tonumber(self.drawn()) or 0) or nil)
-    if not got or type(page) ~= "table" or page.error then return false end
+    if not got or type(page) ~= "table" or page.error or type(page.events) ~= "table" then return false end
     if first then follow.after = tonumber(page.start_seq) or 0 end
     local events = page.events or {}
     for _, entry in ipairs(events) do
@@ -111,7 +113,10 @@ function Follower:step(draw, hooks)
   hooks = hooks or {}
   if not self.reader or self.session_id == "" then return false end
   local ok, answer = pcall(self.reader.runs, self.session_id)
-  if not ok or type(answer) ~= "table" or answer.error then return false end
+  if not ok or type(answer) ~= "table" or answer.error or type(answer.runs) ~= "table" then
+    for _, follow in pairs(self.following) do follow.quiet_since = nil end
+    return false
+  end
   local node = answer.node
   local busy, listed = false, {}
   for _, run in ipairs(answer.runs or {}) do
@@ -132,6 +137,7 @@ function Follower:step(draw, hooks)
         -- ledger tail draws it, as before this module.
       end
       if follow then
+        local before = follow.after
         local drained = pull(self, id, follow, draw)
         if node ~= "alive" then
           finish(self, id, "unknown", hooks)
@@ -139,6 +145,24 @@ function Follower:step(draw, hooks)
           finish(self, id, run.state, hooks)
         else
           busy = true
+          -- Advisory only: silence in a readable, drained journal is not proof of failure
+          -- (a slow provider or tool can be quiet). Never time queued or unreadable work,
+          -- end the follow, settle effects, or dispatch anything because of this signal.
+          if run.state ~= "running" or not drained or not self.clock then
+            follow.quiet_since = nil
+          else
+            local now = self.clock()
+            if before ~= follow.after then
+              follow.quiet_since, follow.stall_reported = now, nil
+            else
+              follow.quiet_since = follow.quiet_since or now
+            end
+            local elapsed = now - follow.quiet_since
+            if elapsed >= M.STALL_MS and not follow.stall_reported and hooks.stalled then
+              follow.stall_reported = true
+              pcall(hooks.stalled, id, elapsed)
+            end
+          end
         end
       end
     end

@@ -222,4 +222,37 @@ cut:event({ type = "delta", text = "what streamed before the node went away" })
 cut:follow_ended("unknown", nil)
 eq(times(cut_text(), "what streamed before the node went away"), 1, "a run that ended with no reply keeps what streamed")
 
+-- A live process is not proof that a decision is progressing. Use only journal evidence.
+local tick, reports, outcome = 0, {}, nil
+local session = "stall-fixture"
+local run = { run_id = 62, state = "running" }
+journal.node, journal.runs[session] = "alive", { run }
+local observed = follow.new(session, { reader = reader, clock = function() return tick end })
+local function observe()
+  return observed:step(nil, {
+    stalled = function(id) reports[#reports + 1] = id end,
+    ended = function(_, state) outcome = state end,
+  })
+end
+observe()
+for _ = 1, 3 do
+  tick = tick + follow.STALL_MS - 1
+  add(62, "progress")
+  observe()
+end
+eq(#reports, 0, "continuing decision progress does not stall")
+tick = tick + follow.STALL_MS
+eq(observe(), true, "frozen decision stays followed even with a live node")
+eq(reports[1], 62, "report the frozen decision by run id")
+observe()
+eq(#reports, 1, "one report per quiet interval")
+eq(outcome, nil, "stall does not settle effects")
+journal.node = "gone"
+eq(observe(), false, "gone owner ends the follow")
+eq(outcome, "unknown", "effects remain unknown")
+journal.node = "alive"
+add(62, "retained evidence")
+eq(observe(), false, "does not reopen or replay the unknown run")
+eq(#reports, 1, "no second stall after unknown end")
+
 print("PASS test-run-follow (" .. checks .. " checks)")

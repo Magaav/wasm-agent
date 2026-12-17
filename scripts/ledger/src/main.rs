@@ -9,6 +9,7 @@
 //!   wa-ledger why  --tree <dir> --name <row> [--input k=v]...
 //!   wa-ledger check --tree <dir> --name <row> [--input k=v]... [--embedded k=v]... (exit 0 = need not run)
 //!   wa-ledger store --tree <dir> --name <row> [--input k=v]... [--ignore p]... --trace <file> --seconds <n>
+//!   wa-ledger compare-lua <prior.rec> <current.rec> (report only)
 //!   wa-ledger stats
 //!
 //! `check` and `store` are `run` in two halves, for a runner whose rows are shell functions it must start itself.
@@ -388,7 +389,7 @@ fn parse(mut argv: Vec<String>) -> Args {
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("wa-ledger: {}\n  wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>\n  wa-ledger why  --tree <dir> --name <row> [--input k=v]...\n  wa-ledger stats", why);
+    eprintln!("wa-ledger: {}\n  wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>\n  wa-ledger why  --tree <dir> --name <row> [--input k=v]...\n  wa-ledger compare-lua <prior.rec> <current.rec>\n  wa-ledger stats", why);
     exit(2)
 }
 
@@ -650,6 +651,58 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     Ok(inputs)
 }
 
+// Compare explicit snapshots, not cache candidates. In particular this must not
+// call lookup/current: the report neither searches for a hit nor replays Git questions.
+fn comparison_record(path: &str) -> Result<(String, BTreeMap<String, String>), String> {
+    let body = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut name = None;
+    let mut inputs = BTreeMap::new();
+    for line in body.lines() {
+        match line.splitn(3, '\t').collect::<Vec<_>>().as_slice() {
+            ["name", value] if name.is_none() => name = Some(*value),
+            ["secs" | "at", _] => (),
+            ["i", key, value] if !key.is_empty() => {
+                if inputs.insert((*key).to_owned(), (*value).to_owned()).is_some() {
+                    return Err("duplicate input key".into());
+                }
+            }
+            _ => return Err("malformed record line".into()),
+        }
+    }
+    let name = name.filter(|n| n.starts_with("lua:scripts/") && n.ends_with(".lua"))
+        .ok_or("expected a Lua row name (lua:scripts/….lua)")?;
+    Ok((name.to_owned(), inputs))
+}
+
+fn comparison_status(key: &str, prior: Option<&String>, current: Option<&String>) -> &'static str {
+    let known = |value: &str| {
+        if value.is_empty() || matches!(value, "?" | "-" | "unknown") { return false; }
+        if key.starts_with("X:") { return true; }
+        if key.starts_with("T0:") || key.starts_with("T1:") || key.starts_with("W:") {
+            return value != "f:?" && !(value.starts_with("l:") && (value.ends_with(":?") || value.ends_with(":-")));
+        }
+        key.starts_with("A:") || key.starts_with("Q:") || key == "G:rust"
+    };
+    match (prior, current) {
+        (Some(a), Some(b)) if known(a) && known(b) => if a == b { "same" } else { "changed" },
+        _ => "unknown",
+    }
+}
+
+fn compare_lua(argv: &[String]) {
+    let [prior, current] = argv else { usage("compare-lua needs prior and current record paths"); };
+    let (row, prior) = comparison_record(prior).unwrap_or_else(|e| usage(&format!("prior: {e}")));
+    let (current_row, current) = comparison_record(current).unwrap_or_else(|e| usage(&format!("current: {e}")));
+    if row != current_row { usage("compare-lua requires two records for the same row"); }
+    println!("ledger: input comparison for {row:?} (report only; not a reuse verdict)");
+    let keys: BTreeSet<&str> = prior.keys().chain(current.keys()).map(String::as_str)
+        .chain(["X:bin", "X:runner", "X:row", "X:env"]).collect();
+    for key in keys {
+        // Values may contain environment data. Report only the key and classification.
+        println!("{}\t{key:?}", comparison_status(key, prior.get(key), current.get(key)));
+    }
+}
+
 fn why(args: Args) -> ! {
     match lookup(&args) {
         Ok(record) => { println!("ledger: {} would be a HIT ({} input(s) unchanged, {:.1} s)", args.name, record.inputs.len(), record.seconds); exit(0) }
@@ -677,6 +730,7 @@ fn main() {
     match verb.as_str() {
         "run" => run(parse(argv)),
         "why" => why(parse(argv)),
+        "compare-lua" => compare_lua(&argv),
         "check" => check(parse(argv)),
         "store" => store_verb(parse(argv)),
         "stats" => stats(),
