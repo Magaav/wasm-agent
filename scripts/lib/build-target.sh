@@ -375,7 +375,7 @@ wa_build_deletable() { # <path> <kind: island|buildcache|tree-target|child>
     island)
       parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || return 1
       [ "$parent" = "$(cd "$root" 2>/dev/null && pwd -P)" ] || return 1
-      [ "$base" = target ] && return 1
+      case "$base" in target|store|build.lock) return 1 ;; esac
       ;;
     buildcache)
       [ "$base" = build-cache ] || return 1
@@ -498,7 +498,7 @@ wa_build_known_trees() {
 # Deletes every target dir that is not the one build root's children, and prints the reclaim to stderr.
 # Cheap when there is nothing to do (one `[ -e ]` per candidate tree). Never deletes source, never a
 # git object, never the cargo registry: the candidates are `target`/`target-*` directories under a
-# checkout of this repo, children of `<root>/build` that are not `target`, and `<root>/build-cache`.
+# checkout of this repo, obsolete children of `<root>/build`, and `<root>/build-cache`.
 # Prints the bytes reclaimed on stdout.
 wa_build_sweep() { # [--quiet]
   local quiet=${1:-} tree legacy total=0 count=0 bytes root home common
@@ -506,12 +506,12 @@ wa_build_sweep() { # [--quiet]
   # HOME says, so a scratch-home build test deleted the rust/target of the tree running the full gate.
   [ "${WA_BUILD_SWEEP:-1}" = 0 ] && { printf '0'; return 0; }
   root=$(wa_build_root)
-  # 1. islands an older layout wrote: children of <root>/build other than `target`.
+  # 1. islands an older layout wrote: preserve the shared store (wa_build_store_put owns eviction).
   for legacy in "$root"/*; do
     [ -e "$legacy" ] || [ -L "$legacy" ] || continue
     # The node's build lock lives here (rule 2 (heat)) and is NOT build output: it is the one file that
     # must outlive every sweep, or a queued build loses the lock it is waiting on.
-    case "$(basename "$legacy")" in target|build.lock) continue ;; esac
+    case "$(basename "$legacy")" in target|store|build.lock) continue ;; esac
     bytes=$(wa_build_delete "$legacy" island) || continue
     total=$((total + bytes)); count=$((count + 1))
   done

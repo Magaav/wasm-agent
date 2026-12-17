@@ -29,17 +29,18 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # rustup fetches it once per node.
 # WA_COMPONENT_TOOLCHAIN=node builds with the node's default compiler. That is a diagnosis aid - it
 # shows what the compiler contributes - and never where a pinned artifact comes from.
+# Exit 3 names an unavailable toolchain for fast.sh. Compiler failures remain red.
 COMPONENT_TOOLCHAIN="${WA_COMPONENT_TOOLCHAIN:-$(wa_component_lock_toolchain "$PWD")}"
 if [ "$COMPONENT_TOOLCHAIN" != node ]; then
   command -v rustup >/dev/null 2>&1 || {
     echo "error: component builds are pinned to rustc $COMPONENT_TOOLCHAIN (components.lock) and rustup is not on PATH; install rustup, or WA_COMPONENT_TOOLCHAIN=node for a build whose bytes are not the pinned ones" >&2
-    exit 2
+    exit 3
   }
   if ! rustup toolchain list 2>/dev/null | grep -q "^$COMPONENT_TOOLCHAIN"; then
     printf 'component toolchain %s is not installed; fetching exactly: rustup toolchain install %s --profile minimal --target wasm32-wasip2 --target wasm32-wasip1\n'       "$COMPONENT_TOOLCHAIN" "$COMPONENT_TOOLCHAIN" >&2
     rustup toolchain install "$COMPONENT_TOOLCHAIN" --profile minimal --target wasm32-wasip2 --target wasm32-wasip1 >&2 || {
       echo "error: cannot install rustc $COMPONENT_TOOLCHAIN (offline?); the pinned component bytes need it" >&2
-      exit 2
+      exit 3
     }
     # What was actually installed, by version and commit - a channel name is a request, not an answer.
     printf 'component toolchain fetched: %s [%s]\n'       "$(rustup run "$COMPONENT_TOOLCHAIN" rustc -V 2>/dev/null)" "$(rustup run "$COMPONENT_TOOLCHAIN" rustc -Vv 2>/dev/null | awk '/^commit-hash/{print $2}')" >&2
@@ -94,13 +95,11 @@ ensure_target() {
 }
 
 # A component with C inside (the graph: tree-sitter + SQLite) needs a wasm C toolchain: wasi-sdk
-# (WASI_SDK=<dir>, else ~/wasi-sdk*, else /opt/wasi-sdk*). Exported when found; pure-Rust
-# components build without it, and a C one fails with a clear message instead of a cc error.
-SDK="${WASI_SDK:-}"
-if [ -z "$SDK" ]; then
-  for candidate in "$HOME"/wasi-sdk* /opt/wasi-sdk*; do [ -d "$candidate/share/wasi-sysroot" ] && SDK="$candidate"; done
-fi
-if [ -n "$SDK" ] && [ -d "$SDK/share/wasi-sysroot" ]; then
+# Use the same SDK as the fast runner, including a node's WASI_SDK_PATH.
+# Pure Rust components still build without a C toolchain.
+. "$PWD/scripts/lib/build-requirements.sh"
+SDK=$(wa_component_sdk) || exit 3
+if [ -n "$SDK" ]; then
   ext=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ext=".exe";; esac
   for t in wasm32_wasip1 wasm32_wasip2; do
     export "CC_$t=$SDK/bin/clang$ext" "AR_$t=$SDK/bin/llvm-ar$ext"
@@ -111,7 +110,7 @@ fi
 # What built these bytes, on the record: a build that does not match the pin is diagnosed by these two
 # versions first, and a run that reports them cannot be mistaken for one that used another toolchain.
 sdk_record='none'
-if [ -n "${SDK:-}" ]; then sdk_record="$(head -1 "$SDK/VERSION" 2>/dev/null)"; sdk_record="${sdk_record:-$SDK}"; fi
+if [ -n "${SDK:-}" ]; then sdk_record="$(head -1 "$SDK/VERSION" 2>/dev/null || true)"; sdk_record="${sdk_record:-$SDK}"; fi
 printf 'component toolchain: %s (pinned: %s); wasi-sdk: %s\n' "$(rustc -V 2>/dev/null)" "${COMPONENT_TOOLCHAIN:-default}" "$sdk_record" >&2
 
 # --- Reproducible bytes: the checkout path is not an input ------------------------------------
@@ -306,7 +305,7 @@ for crate in rust/components/*/; do
   TARGET="${TARGET:-wasm32-wasip2}"
   ensure_target "$TARGET"
   if grep -q '"needs_wasi_sdk"[[:space:]]*:[[:space:]]*true' "$crate/manifest.json" && [ -z "${WASI_SYSROOT:-}" ]; then
-    echo "error: component $name needs wasi-sdk (C inside); set WASI_SDK=<dir>" >&2; exit 2
+    echo "error: component $name needs wasi-sdk (C inside); set WASI_SDK=<dir>" >&2; exit 3
   fi
   # THE BUILD, timed. A component is a module because a change to it compiles and ships on
   # its own (ARCHITECTURE.md, "Modules over the monolith"), and the fast path prints what each of

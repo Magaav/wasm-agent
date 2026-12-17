@@ -96,6 +96,24 @@ wa_build_env_refuse() { # <code> <what>
 WA_RUST_MIN_DEFAULT="1.89"   # std File::lock (wa-sentinel) is the newest std API the tree needs
 WA_BUILD_MISSING=""
 
+# Resolve the same SDK for the component cache, the builder and the run's
+# diagnostics. Keep the historical explicit override and discovery order.
+wa_component_sdk() {
+  local sdk="${WASI_SDK:-${WASI_SDK_PATH:-}}" candidate
+  if [ -z "$sdk" ]; then
+    for candidate in "$HOME"/wasi-sdk* /opt/wasi-sdk*; do
+      [ -d "$candidate/share/wasi-sysroot" ] && sdk="$candidate"
+    done
+  fi
+  if [ -n "$sdk" ]; then
+    [ -d "$sdk/share/wasi-sysroot" ] || {
+      printf 'error: WASI SDK %s has no share/wasi-sysroot; check WASI_SDK and WASI_SDK_PATH\n' "$sdk" >&2
+      return 2
+    }
+    (CDPATH= cd -P -- "$sdk" && pwd -P) || return 2
+  fi
+}
+
 wa_build_env() { # reads build.env: EXPORTS every key it audits, puts tool directories on PATH
   local file="${WASM_AGENT_HOME:-$HOME}/.wasm-agent/build.env" key value dir entry known
   if [ -f "$file" ]; then

@@ -71,7 +71,7 @@ import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {proveSlots, proveEnvironment} from './lib/prove-budget.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 import {proofRecordLine, proofRecords, parseProofLog, buildProofRecord, ownRowsNotJudged,
-  proofWindows, proofStatusLine, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
+  proofWindows, proofStatusLine, doorProofRows, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
 // THE QUEUE'S OWN TOOLCHAIN (30/11, #180): the per-landing publish failed cargo_missing because the caller's PATH
@@ -3562,7 +3562,7 @@ function commandHistory(options) {
     const itemsDir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
     reclaimProveStarts(itemsDir);
     const records = proofTableRows(proofRecords(readFileText(proofRecordsFile(itemsDir))), Number(options.limit || 10));
-    if (options.json) return emit(records, options);
+    if (options.json) return emit(options.doorSha ? doorProofRows(records, options.doorSha) : records, options);
     say(PROOF_TABLE_HEADER);
     for (const record of records) say(proofTableLine(record));
     if (!records.length) say('(no proof records yet)');

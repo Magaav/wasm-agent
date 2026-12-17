@@ -64,6 +64,17 @@ d=$(wa_build_store_get "$k0" components) || d=''
 [ -n "$d" ] && [ "$(cat "$d/set/x.wasm" 2>/dev/null)" = first ] && ok || fail "get does not return what put wrote: '$d'"
 wa_build_store_put "$k0" components "$T/set-b" 'second writer' && ok || fail "a second put of the same key is not an error"
 [ "$(cat "$d/set/x.wasm")" = first ] && ok || fail "a second writer replaced the first entry"
+# Simulate a later proof after the legacy sweep grace period, in the fixture only.
+(
+  export WA_BUILD_THIS_TREE="$R" WA_BUILD_SWEEP=1 WASM_AGENT_BUILD_GRACE=0
+  wa_build_known_trees() { printf '%s\n' "$R"; }
+  mkdir -p "$(wa_build_root)/old-layout"
+  wa_build_sweep --quiet >/dev/null
+  test ! -e "$(wa_build_root)/old-layout" &&
+    test "$(wa_build_store_get "$k0" components)" = "$d" &&
+    test "$(cat "$d/set/x.wasm")" = first
+) && ok || fail "sweep must remove legacy output while preserving the shared component set"
+wa_build_deletable "$(wa_build_store_root)" island && fail "store allowed as a legacy island" || ok
 # an entry without .complete is not an entry
 mkdir -p "$(wa_build_store_root)/components/halfwritten/set"
 wa_build_store_get halfwritten components >/dev/null && fail "a directory with no .complete was believed" || ok
@@ -75,5 +86,42 @@ for i in 1 2 3; do WA_BUILD_STORE_KEEP=2 wa_build_store_put "prune$i" components
 n=$(ls -1d "$(wa_build_store_root)"/components/*/ 2>/dev/null | wc -l | tr -d ' ')
 [ "$n" = 2 ] && [ -f "$(wa_build_store_root)/components/prune3/.complete" ] && ok || fail "pruning kept $n entries (want the 2 newest, prune3 among them)"
 ls -1d "$(wa_build_store_root)"/components/.tmp.* >/dev/null 2>&1 && fail "a temporary directory was left behind" || ok
+
+# The SDK named by the node, the component store key and the actual compiler
+# must agree even when the runner's HOME contains a different SDK.
+. "$ROOT/scripts/lib/build-requirements.sh"
+sdk="$T/record sdk"
+other="$T/home/wasi-sdk-1"
+mkdir -p "$sdk/share/wasi-sysroot" "$other/share/wasi-sysroot"
+got=$(HOME="$T/home" WASI_SDK= WASI_SDK_PATH="$sdk" wa_component_sdk)
+[ "$got" = "$(cd "$sdk" && pwd -P)" ] && ok || fail "recorded SDK lost: $got"
+override=$(WASI_SDK="$other" WASI_SDK_PATH="$sdk" wa_component_sdk)
+[ "$override" = "$(cd "$other" && pwd -P)" ] && ok || fail "SDK override lost: $override"
+WASI_SDK="$T/missing" wa_component_sdk >/dev/null 2>&1 && fail 'missing sysroot accepted' || ok
+
+# Drive the shipped prepare function against a failing builder in the fixture.
+# Its exit class must survive and no row may start after the build fails.
+(
+  cd "$R" || exit 1
+  work="$T/run"; mkdir -p "$work"
+  component_sdk="$got"; FAST_COMPONENT_NAMES=graph
+  unset WA_FAST_COMPONENTS_DIR WA_FAST_IN_DOCKER
+  native() { printf '%s' "$1"; }
+  cargo() { return 1; }
+  wa_build_store_key() { printf '%s' "$4" > "$work/key"; return 1; }
+  eval "$(sed -n '/^fast_components_prepare() {/,/^fast_components_prepare || exit/p' "$ROOT/scripts/fast.sh" | sed '$d')"
+  cat > scripts/build-components.sh <<'BUILDER'
+echo "sdk-v2:$WASI_SDK"
+exit "$BUILD_EXIT"
+BUILDER
+  for code in 3 1; do
+    export BUILD_EXIT="$code"
+    rc=0
+    fast_components_prepare >"$work/out" 2>&1 || rc=$?
+    [ "$rc" = "$code" ] && grep -Fq 'component build failed' "$work/out" &&
+      [ "$(cat "$work/key")" = "sdk-v2:$got" ] && grep -Fqx "$(cat "$work/key")" "$work/out" || exit 1
+  done
+  WA_FAST_IN_DOCKER=1 fast_components_prepare >"$work/out" && grep -q 'components SKIPPED' "$work/out"
+) && ok || fail 'component key, failure class, diagnostic or intentional Docker skip changed'
 
 if [ "$failed" = 0 ]; then echo "build store ok: $checks checks"; else echo "build store: $failed of $checks checks failed"; exit 1; fi

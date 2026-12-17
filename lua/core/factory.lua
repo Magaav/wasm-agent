@@ -39,8 +39,17 @@ local function quote(value) return "'" .. tostring(value or ""):gsub("'", "'\\''
 -- Seams: a test replaces these, production uses the host.
 M.now = function() return os.time() end
 M.run = function(command, cwd)
-  local ok, answer = pcall(json.decode, host.exec(command, cwd or "", 60))
-  if not ok or type(answer) ~= "table" then return { code = 1, stdout = "", stderr = "no answer" } end
+  local function failed(reason)
+    return { code = 125, stdout = "", stderr = "host.exec: " .. trim(reason):sub(1, 400) }
+  end
+  local ran, raw = pcall(host.exec, command, cwd or "", 60)
+  if not ran then return failed(raw) end
+  local ok, answer = pcall(json.decode, raw)
+  if not ok or type(answer) ~= "table" then return failed("invalid execution response") end
+  if trim(answer.error) ~= "" then return failed(answer.error) end
+  if not tonumber(answer.code) then
+    return failed(trim(answer.stderr) ~= "" and answer.stderr or "missing exit code")
+  end
   return answer
 end
 M.read = function(path) return host.read_file and host.read_file(path) end
@@ -77,11 +86,17 @@ end
 -- The queue's answer goes through a FILE: host.exec keeps a bounded view of stdout (24 KB), and a day of queue
 -- history is several times that.
 local function queue_json(repo, args)
-  local out = M.data_dir() .. "/tmp/factory-" .. tostring(host.getenv("USER") or "") .. "-" .. tostring(M.now()) .. ".json"
-  M.run("mkdir -p " .. quote(M.data_dir() .. "/tmp"), repo)
+  local dir = M.data_dir() .. "/tmp"
+  local created = M.run("mkdir -p " .. quote(dir) .. " && mktemp " .. quote(dir .. "/factory-XXXXXXXXXX"), repo)
+  local out = trim(created.stdout)
+  if tonumber(created.code) ~= 0 or out == "" then
+    return nil, "queue scratch unavailable: " .. trim(created.stderr):sub(1, 160)
+  end
   local answer = M.run("node scripts/landing-queue.mjs " .. args .. " --json --repo " .. quote(repo) .. " > " .. quote(out), repo)
-  local text = M.read(out) or ""
+  local read, text = pcall(M.read, out)
   M.run("rm -f " .. quote(out), repo)
+  if not read then return nil, "queue scratch read failed: " .. trim(text):sub(1, 160) end
+  text = text or ""
   if tonumber(answer.code) ~= 0 then return nil, trim(answer.stderr ~= "" and answer.stderr or text):sub(1, 200) end
   local ok, value = pcall(json.decode, text)
   if not ok then return nil, "the queue answered no JSON" end
@@ -395,7 +410,7 @@ function M.render(report)
       .. " since " .. brt(ship.running.since)) or "queue free"
     out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or 0) .. " waiting"
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
-    if ship.stuck then out[#out + 1] = "         STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since) end
+      .. (ship.stuck and ("; STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since)) or "")
   end
   local items = report.items
   if items then
@@ -431,7 +446,7 @@ function M.render(report)
     or "never run (wa factory health; every landing starts it)") .. store
   local v = report.verdict
   if v then
-    out[#out + 1] = string.format("         verdict %s %s, %s landing(s) behind, %s%s", tostring(v.sha):sub(1, 12),
+    out[#out] = out[#out] .. string.format(" | verdict %s %s, %s landing(s) behind, %s%s", tostring(v.sha):sub(1, 12),
       v.state == "red" and "RED" or tostring(v.state), v.behind and tostring(v.behind) or "?", v.age or "", v.phases and ("; " .. v.phases) or "")
   end
   local deploy = L.deploy or {}
