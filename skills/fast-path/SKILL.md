@@ -49,6 +49,21 @@ instead of being requested (`fast_narrow:unknown_row`). A `git diff` that fails 
 nothing: the list carries a note naming the branch whose diff could not be read, the plan takes the full path, and
 no rows file is written - the whole suite runs, and the evidence says why.
 
+For a **report-only** comparison of two saved input snapshots of the same Lua row:
+
+```bash
+wa-ledger compare-lua <prior.rec> <current.rec>
+```
+
+Supply the two records explicitly (prior first); the command does not select a ledger
+candidate, re-run the row, replay Git questions, or update the ledger. It reports
+`same`, `changed`, or `unknown` per key, including `X:runner` and `X:env`, without
+printing input values. `X:env` is a caller-supplied environment fingerprint in the
+record's `i` table; the normal fast ledger does not capture it, so its absence is
+reported as `unknown`, not equality. Use copied records for report-only annotations.
+Missing inputs and ambiguous read results are also unknown. Exit 0 means the report
+was produced, not that either proof can be reused or that coverage is complete.
+
 A pass with a `SKIP` row is reported as skipped, never as a run that tested it: the reasons are
 printed under the counts. A machine-only failure (`cannot fork`, exit 125/126) is retried once,
 serially, and only then reported as the machine (exit 3) - the landing queue reads that as "retry",
