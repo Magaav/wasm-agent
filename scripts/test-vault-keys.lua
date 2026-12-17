@@ -60,5 +60,16 @@ ok(not redact.text(redact.secrets("x " .. secret)):find(secret, 1, true), "the C
 local line = keys.prompt_line()
 ok(line and line:find("service_x", 1, true) and not line:find(secret, 1, true), "the prompt names the key only", line)
 
-host.exec("rm -f '" .. keys.path("service_x") .. "'", "")
+local mask = 'xxxx[...value_masked]'
+local nested = redact.value({ payload = { [secret] = { stderr = secret } } })
+ok(not json.encode(nested):find(secret, 1, true), 'nested field names and values are scrubbed')
+ok(nested.payload[mask].stderr == mask, 'vault output uses the terminal mask')
+ok(keys.masked('/vault github ' .. secret) == '/vault github ' .. mask, 'masked terminal echo')
+ok(keys.set('small', 'q7!').ok, 'short key fixture')
+ok(redact.secrets('got q7!') == 'got ' .. mask, 'short keys are not ignored')
+ok(keys.set('prefix', 'plain-looking').ok, 'overlapping keys')
+ok(redact.secrets(secret) == mask, 'longer credential matched first')
+local both = redact.value({[secret] = true, ['q7!'] = false})
+ok(both[mask] ~= nil and both[mask .. '#2'] ~= nil, 'two masked fields survive')
+for _, name in ipairs({'small','prefix','service_x'}) do host.exec("rm -f '" .. keys.path(name) .. "'", "") end
 print("vault keys ok (" .. checks .. " checks)")

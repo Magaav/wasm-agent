@@ -11,13 +11,13 @@
 -- or sent to the provider. The shape rules there also mask any output of a call that names a `.key`.
 --
 -- The value itself never passes through anything that remembers: not the transcript (the CLI echoes
--- `/vault <name> ••••`), not the editor's history (terminal_editor.rs skips `/vault ` lines), not
+-- `/vault <name> xxxx[...value_masked]`), not the editor's history (terminal_editor.rs skips `/vault ` lines), not
 -- steering (a slash line is never steered), not a model turn. The window posts it to `/vault/key`
 -- from a password field; its composer refuses to send a `/vault` line as a message.
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
 
-local M = {}
+local M = { MASK = "xxxx[...value_masked]" }
 
 -- Short enough to type, safe as a file name and as a shell word: no path, no dot, no space.
 M.NAME = "^[%a_][%w_%-]*$"
@@ -75,7 +75,7 @@ function M.values()
     local value = host.read_file(M.path(name))
     if type(value) == "string" then
       value = value:gsub("^%s+", ""):gsub("%s+$", "")
-      if #value >= 4 then values[#values + 1] = { name = "VAULT_KEY:" .. name, value = value } end
+      if #value > 0 then values[#values + 1] = { name = "VAULT_KEY:" .. name, value = value, mask = M.MASK } end
     end
   end
   return values
@@ -94,7 +94,7 @@ end
 function M.masked(line)
   local name, value = M.parse(line)
   if not name then return line end
-  return "/vault " .. name .. ((value and value ~= "") and " \226\128\162\226\128\162\226\128\162\226\128\162" or "")
+  return "/vault " .. name .. ((value and value ~= "") and " " .. M.MASK or "")
 end
 
 -- The prompt's line about keys: the names and how to use one, or nil when there are none.
