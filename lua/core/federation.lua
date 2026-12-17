@@ -557,6 +557,10 @@ function M.cached() return load_cache() end
 -- is the only place a turn may wait on peers, and only once in ten minutes.
 function M.catalog()
   local cache = load_cache()
+  -- Evaluator children have a sink, not live peers. Building a script's tool catalogue
+  -- must not refresh the roster before its addressed call even reaches the sink.
+  local sink = host.getenv('WA_EVAL_SINK_DIR')
+  if sink and sink ~= '' then return cache end
   local age = host.now() - (tonumber(cache.at) or 0)
   if age > M.TTL then
     local tried = tonumber(meta_get(CACHE_KEY .. '.tried')) or 0

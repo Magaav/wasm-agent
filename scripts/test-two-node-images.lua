@@ -494,21 +494,31 @@ print(len(png))
   ok(changed.changes == nil, "and the model's value carries no list: a card is the reader's")
 
   -- ---- 5. the receiving half of a peer call's working directory ------------------------------
+  local handle = dofile("lua/core/handle.lua")
+  local function peer_record(operation_id)
+    -- The caller holds a routed handle, but the peer stores its operation under the local id.
+    local node, op = handle.parse(operation_id)
+    ok(node == id_b.node_id, "the operation names the peer's stable identity: " .. operation_id)
+    ok(op:match("^op%-%d+%-%d+%-%d+$") ~= nil, "the peer operation has a local id: " .. op)
+    local bytes = host.read_file(home_b .. "/.wasm-agent/operations/" .. op .. "/state.json")
+    ok(type(bytes) == "string", "the peer has a state record for " .. operation_id)
+    local record = decode(bytes, "the peer's record")
+    ok(type(record) == "table" and record.operation_id == op, "the state record names the same operation")
+    ok(record.session == "peer:" .. id_a.node_id, "the operation belongs to the calling peer's session")
+    return record
+  end
   local with_cwd = at_dispatch(tools, memory, { node = id_b.node_id, capability = "bash",
     command = "pwd", cwd = tree }, "master", ctx)
   ok(type(with_cwd) == "table" and with_cwd.error == nil and type(with_cwd.operation_id) == "string",
     "a bash call on the peer answers an operation: " .. json.encode(with_cwd and { error = with_cwd.error }))
-  local record = decode(host.read_file(home_b .. "/.wasm-agent/operations/" .. tostring(with_cwd.operation_id)
-    .. "/state.json") or "{}", "the peer's record") or {}
+  local record = peer_record(with_cwd.operation_id)
   ok(tostring(record.cwd) == tree, "the peer's own record carries the directory this node named: " .. tostring(record.cwd))
   ok(tostring(record.cwd_source) == "explicit", "and says it came from the caller: " .. tostring(record.cwd_source))
   local auto = at_dispatch(tools, memory, { node = id_b.node_id, capability = "bash", command = "pwd" }, "master", ctx)
   ok(type(auto) == "table" and type(auto.operation_id) == "string", "a bash call with no directory answers")
-  local auto_record = decode(host.read_file(home_b .. "/.wasm-agent/operations/" .. tostring(auto.operation_id)
-    .. "/state.json") or "{}", "the peer's record") or {}
+  local auto_record = peer_record(auto.operation_id)
   print("two-node: peer cwd_source for a call that named no directory: " .. tostring(auto_record.cwd_source))
-  ok(tostring(auto_record.cwd_source) ~= "explicit",
-    "a call that named no directory is not recorded as the caller's word")
+  ok(auto_record.cwd_source == "node", "a call that named no directory uses the peer node default")
 end
 
 local ran, problem = pcall(run)

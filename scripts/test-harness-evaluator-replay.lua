@@ -185,6 +185,21 @@ host.write_file(nested_probe, [[
 local json = dofile('lua/vendor/json.lua')
 local memory = dofile('lua/core/memory.lua')
 memory.setup()
+-- Tripwires count attempts even if the dispatcher catches the error. Never call the real route.
+local real_dofile, routed = dofile, 0
+local function tripwire()
+  routed = routed + 1
+  error('replay reached peer discovery or dispatch')
+end
+function dofile(path)
+  local module = real_dofile(path)
+  if path == 'lua/core/nodes.lua' then
+    module.find, module.list, module.remote_call = tripwire, tripwire, tripwire
+  elseif path == 'lua/core/federation.lua' then
+    module.call_at = tripwire
+  end
+  return module
+end
 local tools = dofile('lua/core/tools.lua')
 local sid = memory.start_session('', 'replay nested sink probe', { user_id = 'master' })
 local code = 'let out; try { const r = await tools.at("fixture-peer-nested").read('
@@ -193,7 +208,7 @@ local code = 'let out; try { const r = await tools.at("fixture-peer-nested").rea
 local r = tools.dispatch(memory, 'codemode', { code = code }, 'master',
   { session_id = sid, user_id = 'master', role = 'master', cwd = '/' })
 local shown = type(r.items) == 'table' and type(r.items[1]) == 'table' and tostring(r.items[1].text or '') or ''
-print(json.encode({ ok = r.ok, error = r.error, shown = shown }))
+print(json.encode({ ok = r.ok, error = r.error, shown = shown, routed = routed }))
 ]])
 local nested_cmd = 'env -i PATH=' .. core.shquote(scratch .. '/bin:/usr/local/bin:/usr/bin:/bin')
   .. ' HOME=' .. core.shquote(scratch .. '/home')
@@ -218,21 +233,22 @@ check(nested.ok == true and tostring(nested.shown):find('^REFUSED:', 1) ~= nil,
 check(tostring(nested.shown):find('hook_denied', 1, true) ~= nil
   and tostring(nested.shown):find('eval-sink', 1, true) ~= nil,
   'the refusal inside the script is the replay sink\'s own (' .. tostring(nested.shown):sub(1, 300) .. ')')
--- The evidence, from what the sink RECORDED: an event naming the inner tool and the script's own
--- arguments, which an outer name could not carry.
-local nested_events, nested_payloads = 0, 0
+check(nested.routed == 0, 'peer discovery and dispatch attempts: ' .. tostring(nested.routed))
+-- The sink must name the route AND carry the actual inner tool and arguments.
+local nested_payloads = 0
 for _, entry in ipairs(core.entries(scratch .. '/sink')) do
   if entry.kind == 'file' and tostring(entry.name):match('^event%-') then
-    local body = read(scratch .. '/sink/' .. entry.name) or ''
-    if body:find('fixture-peer-nested', 1, true) ~= nil then
-      nested_events = nested_events + 1
-      if body:find('"tool_name":"remote"', 1, true) ~= nil
-        or body:find('"tool_name": "remote"', 1, true) ~= nil then nested_payloads = nested_payloads + 1 end
+    local event = json.decode(read(scratch .. '/sink/' .. entry.name) or '{}')
+    local input = event.tool_input or {}
+    if event.tool_name == 'remote' and input.node == 'fixture-peer-nested'
+      and input.capability == 'read' and (input.args or {}).path == '/etc/hostname' then
+      nested_payloads = nested_payloads + 1
     end
   end
 end
-check(nested_events > 0, 'the sink saw the call made inside the script (its arguments are in the event)')
-check(nested_payloads > 0, 'and it saw it under the inner tool\'s own name, not the outer one')
+check(nested_payloads == 1, 'exactly one sink event identifies the addressed read and its arguments')
+check((read(scratch .. '/sink/served.log') or ''):find('remote\n', 1, true) ~= nil,
+  'the sink served the remote refusal decision')
 
 -- The PATH guards refuse a remote command and record it.
 local pushed = core.exec('env -i PATH=' .. core.shquote(scratch .. '/bin:/usr/local/bin:/usr/bin:/bin')

@@ -3559,14 +3559,23 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
   local boundary = not same_call and hook_depth == 0 and hookslib.active()
   local call_args = args
   local pre
+  local function hook_denied(verdict)
+    return refuse({ error = 'hook_denied', denied_by = verdict.blocked_by, permission = verdict.permission,
+      reason = verdict.reason, effect = 'none', hook_system_messages = verdict.system_messages,
+      note = 'A configured hook refused this call: ' .. tostring(verdict.reason) })
+  end
+  -- The route itself crosses a boundary even for reads. Keep the remote hook name viable
+  -- after the remote tool retired, and consult it before resolving a node or an export.
+  if node ~= nil and hook_depth == 0 and hookslib.configured() then
+    local route = hook_fire('PreToolUse', { tool_name = 'remote',
+      tool_input = { node = node, capability = name, args = args or {} },
+      tool_call_id = ctx.tool_call_id, cwd = ctx.cwd or platform.cwd() }, hook_ctx(ctx))
+    if route.blocked then return hook_denied(route) end
+  end
   if boundary then
     pre = hook_fire('PreToolUse', { tool_name = name, tool_input = args or {},
       tool_call_id = ctx.tool_call_id, cwd = ctx.cwd or platform.cwd() }, hook_ctx(ctx))
-    if pre.blocked then
-      return refuse({ error = 'hook_denied', denied_by = pre.blocked_by, permission = pre.permission,
-        reason = pre.reason, effect = 'none', hook_system_messages = pre.system_messages,
-        note = 'A configured hook refused this call: ' .. tostring(pre.reason) })
-    end
+    if pre.blocked then return hook_denied(pre) end
     if next(pre.updated_input or {}) ~= nil then
       local merged = {}
       for key, value in pairs(args or {}) do merged[key] = value end
