@@ -7609,6 +7609,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-native-decision-queue",
+      "kind": "test",
+      "paths": [
+        "scripts/test-native-decision-queue.lua"
+      ],
+      "checks": [
+        "scripts/test-native-decision-queue.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-native-guidance",
       "kind": "test",
       "paths": [
