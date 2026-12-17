@@ -66,6 +66,8 @@ The 18/11-03/12 entries above are history; this is the live queue.
 | 6 | change/wake-core | running (staged 16/12), brief `~/Work/missions/wake-core/brief.md` | Victor 16/12 "apply them all": wake W1 replace-by-key, W2 a session closes its own loop, W4 honest wake_list; evidence `wa turns` clusters T-f69146, T-a711c5, T-0581cd, T-080ebb, T-1c2185, T-1437d1, T-12a916 |
 | 7 | change/wake-events | queued, brief `~/Work/missions/wake-events/brief.md` | W3 wake on operation settle + every_seconds alone, W5 probe sees `last`, can cancel, can back off; after 6 (same files) |
 | 8 | change/wake-owner | queued, brief `~/Work/missions/wake-owner/brief.md` | W6 the selfloop component is the one owner of the wake rules, Lua a seam; after 7 |
+| F9 | [factory-sibling](factory-sibling.md) | queued | Awaiting comparable production train: verify e511e39be |
+| F10 | [factory-deferred](factory-deferred.md) | running (change/factory-deferred) | Accepted: durable benchmark rollout and production median/p90 |
 
 Landed 13/12: change/turns-keeps-newest (harness-polish phase 1); change/mission-presence-other-uid (a reused pid no
 longer blocks `mission.sh start`).
