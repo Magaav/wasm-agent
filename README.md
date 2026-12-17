@@ -185,6 +185,17 @@ it is bundled) and published with `--publish-bundle`; `scripts/test-linux-releas
 installer's fixture suite, `scripts/test-linux-launcher.sh` proves the paste-able line above refreshes its
 clone (no network).
 
+### Windows x64: normal client
+
+Once GitHub Latest carries the Windows assets, paste into **CMD or PowerShell**:
+
+```text
+powershell -nop -c "[Net.ServicePointManager]::SecurityProtocol=3072;iex ((New-Object Net.WebClient).DownloadString('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1'))"
+```
+
+No admin or enrollment. Open a new terminal and run `wa --version`. Re-running
+updates the client without changing identity or data. See [Windows installation and release wiring](docs/INSTALL.md#windows-x64-github-latest-client).
+
 ## Running the developer preview
 
 Published assets are the Linux bundles above, the Android bundles (`releases/index.json`) and the

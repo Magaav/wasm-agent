@@ -448,6 +448,14 @@ else
 fi
 decision=$(wa_release_latest_decision "$tag" "$current_latest" "$EXPECTED_TARGETS" "$assets")
 case "$decision" in
+  take*|skip:latest_unknown*)
+    missing_windows=$(wa_release_missing_windows_client "$assets")
+    if [ -n "$missing_windows" ]; then
+      decision="skip:missing_windows_client attach these assets to $tag before promotion: $(echo "$missing_windows" | paste -sd ' ' -) (docs/INSTALL.md)"
+    fi
+    ;;
+esac
+case "$decision" in
   take*)
     say "latest: $decision"
     gh release edit "$tag" --repo "$REPO" --prerelease=false --latest \
