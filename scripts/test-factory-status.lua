@@ -63,7 +63,7 @@ factory.read = function(path)
   end
   return nil
 end
-factory.list = function() return { 'land-1', 'release-1', 'release-2', 'ring.json' } end
+factory.list = function() return { 'land-1', 'release-1', 'release-2', 'release-lane', 'release-cut-v013.db', 'ring.json' } end
 factory.data_dir = function() return '/scratch' end
 -- The health record has its own reader; factory.read does not intercept it.
 -- Exercise the populated health line without depending on the caller's main-health.json.
@@ -87,6 +87,23 @@ check(report.lanes.release.gate_s == 630 and report.lanes.release.run == 'releas
 check(report.lanes.deploy.seconds == 42 and report.lanes.deploy.node == 'peer', 'deploy is the journal deploy step')
 check(report.lanes.update.measured == false and report.lanes.install.measured == false and not factory.render(report):find('update   [%d]'),
   'update and install keep no record yet, and say so')
+do
+  local runner = factory.run
+  factory.run = function(command)
+    if command:find('delivery.mjs', 1, true) then
+      return { code = 0, stdout = json.encode({ active = 1, queued = 2, review = 4, unknown = 0,
+        matched = 8, landed = 9, median_s = 777, p90_s = 1900, running_id = 55 }) }
+    end
+    return runner(command)
+  end
+  local measured = factory.collect({ repo = '/repo', data = '/scratch' })
+  factory.run = runner
+  check(measured.delivery and measured.delivery.matched == 8, 'JSON includes the actual request lane')
+  local line = factory.render(measured)
+  check(line:find('1 active (#55), 2 queued, 4 need review', 1, true), 'request backlog, not just the final queue')
+  check(line:find('8/9 matched', 1, true) and line:find('median 777s, p90 1900s', 1, true), 'exact revision coverage')
+  check(factory.render(report):find('requests unavailable', 1, true), 'no journal must not look like no requests')
+end
 local screen = factory.render(report)
 for _, lane in ipairs({ 'ship', 'deploy', 'release', 'update', 'install' }) do
   check(screen:find('\n' .. lane .. ' ', 1, true) ~= nil, 'the screen has the ' .. lane .. ' lane:\n' .. screen)
