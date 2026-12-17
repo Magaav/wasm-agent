@@ -462,7 +462,7 @@ end
 -- hosts differ: the build needs a toolchain, the signature needs the vault's admin listener, and the ship
 -- needs a git remote. Keeping them apart is what makes a rerun of one of them cheap - and a signature that
 -- arrives after a stopped run is not thrown away with the build.
-M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "engine", "deploy", "canaries", "linux", "fresh", "report" }
+M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "engine", "deploy", "canaries", "linux", "fresh", "windows", "report" }
 
 -- ---------------------------------------------------------------- the LANDING (FACTORY.md rule 10)
 --
@@ -708,6 +708,7 @@ function M.plan_steps(category)
     steps.publish = skip("docs-only: no release to publish")
     steps.linux = skip("docs-only: nothing is compiled, so there is no bundle for the public channel either")
     steps.fresh = skip("docs-only: no bundle was published, so there is nothing for a fresh machine to install")
+    steps.windows = skip("docs-only: nothing is compiled, so there is no Windows package to publish")
     steps.deploy = skip("docs-only: no node needs these bytes (a document is not loaded at runtime)")
     steps.canaries = skip("docs-only: nothing was installed, so no node runs new bytes to prove")
   elseif category == "lua-scripts-only" then
@@ -718,6 +719,7 @@ function M.plan_steps(category)
     steps.publish = skip("a Lua-only round publishes no node release; the signed record is the round's evidence and the deploy is the transport")
     steps.linux = skip("a Lua-only round builds no bundle, and the public channel publishes prebuilt bundles: it moves with the next compiled release")
     steps.fresh = skip("a Lua-only round published no bundle, so the install proof has nothing to install (it is proved by the next compiled release)")
+    steps.windows = skip("a Lua-only round builds no binary, so the Windows package moves with the next compiled release")
     steps.deploy = run("the ring, in order: the nodes take the Lua tree and keep their binary (the deploy's Lua fast path)")
     steps.canaries = run("every feature this node runs proves itself, after the deploy read-back; a failed canary makes the release red by name")
   elseif category == "components" then
@@ -729,6 +731,7 @@ function M.plan_steps(category)
     steps.publish = skip("publishing the bundle needs a credential host: the exact gh line is in the artifacts evidence and the report")
     steps.linux = skip("a components bundle is not a node bundle: the public Linux channel publishes wa/wa-sentinel with their runtime, not wasm components")
     steps.fresh = skip("a components bundle is not a node bundle, so the public channel published nothing for a fresh machine to install")
+    steps.windows = skip("a components bundle is not a node release: the Windows package carries wa.exe and its runtime, not wasm components")
     steps.deploy = run("the ring installs the repinned components (and their binary, if the pins moved one)")
   end
   return steps
@@ -830,7 +833,7 @@ M.EVENT_STEP = { collect = "collected", plan = "planned", review = "reviewed", m
   tests = "tests", push = "pushed", main = "main", install = "installed", health = "main-health",
   artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", engine = "engine-release",
   linux = "linux-channel",
-  fresh = "fresh-install", deploy = "deployed", report = "reported" }
+  fresh = "fresh-install", windows = "windows-channel", deploy = "deployed", report = "reported" }
 -- A step whose fact has two halves: `installed` says the record named the landing, `install-verified` says the
 -- node runs THIS landing's Lua. Two rows, in that order, written only when the step answered green (a failed
 -- install writes `installed` red and `install-failed` from the step itself, never a verified row).
@@ -5083,6 +5086,87 @@ impl.fresh = function(run, options)
   local missing = names("not_proved")
   return true, { detail = string.format("proved %d: %s%s", proved, table.concat(proved_names, ", "),
     (#missing > 0 and ("; not proved " .. #missing .. ": " .. table.concat(missing, ", ")) or "")) }
+end
+
+-- THE WINDOWS PACKAGE (15/12). The paste-once Windows installer (scripts/bootstrap-windows.ps1, served as
+-- <service>/releases/install.ps1) installs whatever <service>/releases/windows-service.json names. Before this step
+-- nothing in a release rebuilt it: the published package stayed on a September build that signed the old
+-- announcement, and every new Windows guest was refused by the rendezvous (register -> 401). This step builds the
+-- package from this release's commit on Linux and publishes it with ONE command (scripts/publish-windows.sh),
+-- which reads the descriptor and the package back over HTTPS before it answers. The installer's pattern needs a
+-- pre-release suffix, so the Windows version is the release's number plus the commit: 0.1.21-<sha12>.
+M.WINDOWS_SCRIPT = "scripts/publish-windows.sh"
+local function windows_refusal(text)
+  for line in tostring(text):gmatch("[^\r\n]+") do
+    local name = line:match("^windows%-channel: ([%a][%w_]*):")
+    if name then return name, line end
+  end
+  return nil, first_line(text)
+end
+
+function M.windows_version(version, sha)
+  local base = tostring(version or ""):gsub("^v", "")
+  local short = tostring(sha or ""):sub(1, 12)
+  if base == "" or #short < 12 then return nil end
+  return base .. (base:find("-", 1, true) and "." or "-") .. short
+end
+
+impl.windows = function(run, options)
+  local evidence = sink(run, "windows")
+  local tree, sha = run.tree, run.journal.tree_commit
+  if not tree or rev(tree, "HEAD") == nil then
+    return false, { error = "windows_without_tree", observed = "this run has no checkout to build the Windows package from",
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
+  end
+  if not sha or #tostring(sha) < 12 then
+    return false, { error = "windows_without_commit", observed = "the run records no landed commit (tree_commit)",
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
+  end
+  local short = tostring(sha):sub(1, 12)
+  -- THE NUMBER THE LINUX CHANNEL PUBLISHED, when this run published one; else the tree's own (M.tree_version).
+  local version = type(run.journal.linux) == "table" and run.journal.linux.version or nil
+  if not version or version == "" then
+    local current, why_version = M.tree_version(tree)
+    if not current then
+      return false, { error = "windows_version_unreadable", observed = tostring(why_version),
+        next = "set M.PRODUCT_VERSION in " .. M.VERSION_FILE .. " and cut again" }
+    end
+    version = M.format_product_version(current)
+  end
+  local windows_version = M.windows_version(version, sha)
+  local command = "bash " .. M.WINDOWS_SCRIPT .. " --tree " .. quote(slashes(tree)) .. " --commit " .. quote(sha) ..
+    " --version " .. quote(windows_version)
+  evidence(command_line("build and publish the Windows package", command))
+  local published = M.exec(command, slashes(tree), 7200)
+  local text = tostring(published.stdout or "") .. "\n" .. tostring(published.stderr or "")
+  evidence(text)
+  if (tonumber(published.code) or 1) ~= 0 then
+    local name, line = windows_refusal(text)
+    return false, { error = "windows_" .. tostring(name or "failed"),
+      detail = "Windows publication for " .. short .. " could not be verified. Check the live descriptor before retrying.",
+      observed = tostring(line or "the publisher answered nothing"),
+      evidence = M.evidence_path(run.id, "windows"),
+      next = "the publisher's own words are in " .. M.evidence_path(run.id, "windows") ..
+        "; fix what it names, then wa factory release --run " .. tostring(run.id) .. "" }
+  end
+  local got_version, hash, url
+  local receipts = 0
+  for line in tostring(published.stdout or ""):gmatch("[^\r\n]+") do
+    local v, h, u = line:match("^windows%-channel\tpublished\t([^\t]+)\t(%x+)\t(%S+)$")
+    if line:match("^windows%-channel\tpublished\t") then
+      receipts = receipts + 1
+      got_version, hash, url = v, h, u
+    end
+  end
+  if receipts ~= 1 or got_version ~= windows_version or not hash or #hash ~= 64 or
+      not url:match("^https://[^/]+/.+") then
+    return false, { error = "windows_no_verdict", detail = "the Windows publisher did not provide one receipt with the requested version, a valid SHA-256 digest and an HTTPS URL",
+      observed = first_line(text), evidence = M.evidence_path(run.id, "windows"),
+      next = "run it by hand: " .. command }
+  end
+  run.journal.windows = { version = got_version, sha256 = hash, url = url, commit = tostring(sha),
+    state = "published", at = now() }
+  return true, { detail = "published " .. got_version .. " (" .. hash:sub(1, 12) .. ") at " .. url }
 end
 
 -- the ring, as configured: `--ring name:mode,...`, else `<config>/land/ring.json`, else M.RING.

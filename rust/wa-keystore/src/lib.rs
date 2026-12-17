@@ -360,6 +360,7 @@ impl Keystore {
     }
 
     /// The keyring this keystore reads its wrapping key from: the user's, except in this crate's tests.
+    #[cfg(target_os = "linux")]
     fn keyring(&self) -> i32 {
         #[cfg(test)]
         {

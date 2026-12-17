@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 function Get-WaReleaseFiles {
   @(
-    'wa.exe', 'wa-window.exe', 'wa-sentinel.exe', 'WebView2Loader.dll',
+    'wa.exe', 'wa-operations-supervisor.exe', 'wa-term.exe', 'wa-window.exe', 'wa-sentinel.exe', 'WebView2Loader.dll',
     'ui/index.html', 'ui/style.css', 'ui/app.js', 'ui/components.js', 'ui/render.wasm',
     'ui/manifest.webmanifest', 'ui/service-worker.js', 'ui/icon-192.png', 'ui/icon-512.png',
     'ui/fonts.css', 'ui/fonts/waIcons-Regular.ttf', 'ui/fonts/JetBrainsMono-Regular.ttf',
@@ -41,7 +41,7 @@ function Test-WaReleasePackage([string]$PackagePath) {
   }
   if ($manifest.version -cnotmatch '^\d+\.\d+\.\d+-[a-z0-9][a-z0-9.-]*$' -or
       $manifest.source_commit -cnotmatch '^[0-9a-f]{40}$' -or
-      $manifest.target -cne 'x86_64-pc-windows-msvc') {
+      $manifest.target -cnotin @('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')) {
     throw 'invalid_candidate_identity'
   }
   $expected = @(Get-WaReleaseFiles)

@@ -210,7 +210,9 @@ verify() { # -> the verifier's text output in VOUT, its rc in VRC
   # THE MACHINE'S ANSWER, through the seam service-target.sh gives a fixture: a unit file that runs this install's wa,
   # and the pid that unit owns (the stub node is python, so the port's process image is not an answer here).
   printf '[Service]\nExecStart=%s serve --port %s\n' "$INST/wa" "$PORT" > "$WORK/wa-serve.service"
-  VOUT="$(env -u WA_DEPLOY_ROOT -u WASM_AGENT_LUA_ROOT WA_INSTALL_DIR="$INST" WA_PORT="$PORT" WA_WAKES_WAIT_SECONDS=3 \
+  # GIT_CEILING_DIRECTORIES=$WORK (16/12): verify-install asks git for "the tree" of the install; a scratch dir nested in
+  # another checkout (a worktree under ~/wasm-agent) let git climb out of $WORK and grade THAT repo's HEAD and status.
+  VOUT="$(env -u WA_DEPLOY_ROOT -u WASM_AGENT_LUA_ROOT GIT_CEILING_DIRECTORIES="$WORK" WA_INSTALL_DIR="$INST" WA_PORT="$PORT" WA_WAKES_WAIT_SECONDS=3 \
     WA_SERVICE_UNIT_FILE="$WORK/wa-serve.service" WA_SERVICE_PID="$(tr -d '[:space:]' < "$INST/serve.pid" 2>/dev/null)" \
     WASM_AGENT_HOME="$SCRATCH_HOME" WA_HOME_BEFORE_OVERRIDE="$SCRATCH_HOME" PATH="$STUB:$PATH" \
     bash "$INST/scripts/verify-install.sh" 2>&1)"; VRC=$?
