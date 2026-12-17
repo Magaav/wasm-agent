@@ -16,13 +16,15 @@ body=$(awk '/^wa_fast_stop_armed\(\) \{/{i=1} i{print} i&&/^export -f wa_fast_st
 [ -n "$body" ] || { echo 'FAIL the stop helpers are not in scripts/fast.sh'; exit 1; }
 eval "$body"
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/wa-test-fast-stop.XXXXXX") || exit 2
+WORK=$(mktemp -d "${WA_TEST_ROOT:-${TMPDIR:-/tmp}}/wa-test-fast-stop.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT
 export FAST_STOP_FILE="$WORK/stop"
 
 unset WA_FAST_STOP
+: > "$FAST_STOP_FILE" || exit 2
 if wa_fast_stopped; then r=1; else r=0; fi
 ok 'unarmed, an existing flag stops nothing' "$([ "$r" = 0 ] && echo 1)"
+rm -f "$FAST_STOP_FILE" || exit 2
 wa_fast_stop
 if [ -e "$FAST_STOP_FILE" ]; then r=1; else r=0; fi
 ok 'unarmed, a red creates no flag' "$([ "$r" = 0 ] && echo 1)"
@@ -60,17 +62,24 @@ cp "$WORK/duration" "$list"
 wa_fast_lua_prioritize "$hint" "$list"
 ok 'missing hints preserve duration order' "$(cmp -s "$WORK/duration" "$list" && echo 1)"
 printf 'old\n' > "$hint"
-exec 3< "$hint"
 printf '%s\n' $'1\t1\tred-fast\tfailed\tcode' $'1\t2\tred-slow\tfailed\tcode' \
   $'1\t3\tremoved\tfailed\tcode' $'1\t0\tgreen\tspawn\tenvironment' \
   $'0\t0\tslow\tskipped\tnotrun' > "$WORK/results"
-wa_fast_lua_save_failures "$hint" "$WORK/results"
-ok 'publication replaces the file without rewriting an open snapshot' \
-  "$( [ "$(cat <&3)" = old ] && [ "$(cat "$hint")" = $'red-fast\nred-slow\nremoved' ] && echo 1)"
-exec 3<&-
+snapshot_replaced() (
+  # fd 3 can belong to the runner's preloaded ledger tracer. Replacing it
+  # makes later redirections eligible to receive trace records as data.
+  local snapshot_fd
+  exec {snapshot_fd}< "$hint" || return 1
+  wa_fast_lua_save_failures "$hint" "$WORK/results"
+  [ "$(cat <&"$snapshot_fd")" = old ] &&
+    [ "$(cat "$hint")" = $'red-fast\nred-slow\nremoved' ]
+)
+ok 'publication replaces the file without rewriting an open snapshot' "$(snapshot_replaced && echo 1)"
 printf '%s\n' red-fast malformed >> "$hint"
 printf '%s\n' red-slow red-fast slow green > "$WORK/expected"
+printf 'other writer\n' > "$list.priority"
 wa_fast_lua_prioritize "$hint" "$list"
+ok 'ranking leaves the fixed staging path untouched' "$( [ "$(cat "$list.priority")" = 'other writer' ] && echo 1)"
 ok 'known failures lead; each group retains its original order' "$(cmp -s "$WORK/expected" "$list" && echo 1)"
 ok 'stale, malformed and duplicate hints do not change membership' \
   "$(cmp -s <(sort "$WORK/duration") <(sort "$list") && echo 1)"

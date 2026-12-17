@@ -1008,13 +1008,19 @@ export -f lua_run run_lua native wa_fast_row_exec wa_fast_row_seconds wa_fast_wa
 # A worktree-local hint, never a source of rows. Stably partition the already ordered list
 # so ties and the no-timings order stay exactly as they were within each group.
 wa_fast_lua_prioritize() { # <hint> <ordered list>
-  local hint=$1 list=$2
+  local hint=$1 list=$2 tmp
   [ -f "$hint" ] && [ -s "$hint" ] || return 0
-  awk 'FILENAME == ARGV[1] {failed[$0]=1; next}
+  # Stage beside the list, but never truncate a fixed staging path left by another writer.
+  tmp=$(mktemp "$list.priority.XXXXXX") || return 1
+  if awk 'FILENAME == ARGV[1] {failed[$0]=1; next}
        ($0 in failed) {print; next}
        {rest[++n]=$0}
-       END {for (i=1; i<=n; i++) print rest[i]}' "$hint" "$list" > "$list.priority" 2>/dev/null \
-    && mv "$list.priority" "$list"
+       END {for (i=1; i<=n; i++) print rest[i]}' "$hint" "$list" > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$list"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 wa_fast_lua_save_failures() { # <hint> <final Lua TSV>
   local hint=$1 rows=$2 tmp
