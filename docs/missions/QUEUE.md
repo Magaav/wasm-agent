@@ -67,7 +67,7 @@ The 18/11-03/12 entries above are history; this is the live queue.
 | 7 | change/wake-events | queued, brief `~/Work/missions/wake-events/brief.md` | W3 wake on operation settle + every_seconds alone, W5 probe sees `last`, can cancel, can back off; after 6 (same files) |
 | 8 | change/wake-owner | queued, brief `~/Work/missions/wake-owner/brief.md` | W6 the selfloop component is the one owner of the wake rules, Lua a seam; after 7 |
 | F9 | [factory-sibling](factory-sibling.md) | queued | Awaiting comparable production train: verify e511e39be |
-| F10 | [factory-deferred](factory-deferred.md) | queued | Accepted: durable benchmark rollout and production median/p90 |
+| F10 | [factory-deferred](factory-deferred.md) | running (change/factory-deferred) | Accepted: durable benchmark rollout and production median/p90 |
 
 Landed 13/12: change/turns-keeps-newest (harness-polish phase 1); change/mission-presence-other-uid (a reused pid no
 longer blocks `mission.sh start`).
