@@ -358,8 +358,7 @@ end
 -- component sees anything.
 -- The switch is the `selfloop` feature (docs/FEATURES.md), asked at every route through the one
 -- resolver (`lua/core/features.lua`): turning it on in `policy.json` reaches a running node without a
--- restart, and a feature that is on with no component installed answers `component_missing` (reported
--- below) instead of the loop quietly looking native.
+-- restart. The resolver reports missing components even when the prompt does not log them.
 local features = dofile("lua/core/features.lua")
 -- The test seam: two instances of this module in one process (native and seam) share one `host.features`
 -- table, so the component test sets this on the instance it wants routed. A node never sets it.
@@ -383,8 +382,8 @@ end
 -- One component call. Returns the seam's answer (which may be a refusal), or nil and the reason there
 -- is none.
 local function seam(op, args)
-  local active, reason = seam_component()
-  if not active then return nil, reason end
+  local active, reason, source = seam_component()
+  if not active then return nil, reason, source end
   if type(host.selfloop) ~= "function" then return nil, "component_capability_missing" end
   args.op = op
   local ok, answer = pcall(host.selfloop, json.encode(args))
@@ -403,9 +402,13 @@ end
 
 -- Route one operation, or answer nil when the native path has to run.
 local function routed(op, args)
-  local answer, reason = seam(op, args)
+  local answer, reason, source = seam(op, args)
   if answer ~= nil then return answer end
-  if reason ~= "seam_disabled" then note_fallback(op, reason) end
+  -- Standalone clients ship no seam components. Default absence is visible in
+  -- `wa features`; explicit enablement and other failures still log here.
+  if reason ~= "seam_disabled" and not (reason == "component_missing" and source == "default") then
+    note_fallback(op, reason)
+  end
   return nil
 end
 
