@@ -3032,18 +3032,32 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- capability, with the offline answer and the mixed-fleet refusals that path owns; any other tool is the
     -- node's own, and travels below as itself.
     -- A built-in tool (it has a tier here) is never an export: a peer exports its connectors only (federation.exported).
+    local id_only
     if type(call.capability) == "string" and not M.tier_of[call.capability] then
-      local served = dofile('lua/core/federation.lua').call_at(call.node, call.capability, call.args)
+      local served
+      served, id_only = dofile('lua/core/federation.lua').call_at(call.node, call.capability, call.args)
       if served ~= nil then return served end
     end
     -- A script may now change a peer as well as read it: the peer's own binding/role checks and this
     -- node's per-call permission and workspace checks are the gate, exactly as for an ordinary call
     -- (31/10, the operator asked code mode to do everything it can). The `calls` batch below stays
     -- read-only on the wire: it is one signed round trip of 1-8 reads, enforced again on the peer.
-    local node = nodeslib.find(call.node)
+    local node, problem = nodeslib.find(call.node, id_only)
+    if problem then return { error = problem, effect = "none" } end
     if not node then
       return { error = "unknown_node:" .. tostring(call.node), online_nodes = online_nodes(),
         note = "No peer is named " .. tostring(call.node) .. ". Use one of online_nodes (or a node_id from the nodes tool)." }
+    end
+    local field = M.peer_guarded_fields[call.capability]
+    if not node.local_node and field and call.args[field] ~= nil then
+      local supported, version = dofile('lua/core/federation.lua').declares(node.node_id, call.capability, field)
+      if not supported then
+        return { error = 'peer_field_unsupported', effect = 'none', capability = call.capability,
+          field = field, peer = call.node, peer_version = version,
+          message = 'Peer ' .. call.node .. ' (version ' .. version .. ') has not confirmed support for '
+            .. call.capability .. '.' .. field .. '; nothing was sent.',
+          fix = 'Omit the field, or update the peer and refresh its catalogue.' }
+      end
     end
     -- ONE TRANSFER, ANY FILE, EITHER DIRECTION (mission files-move-between-nodes, item 1).
     -- `fetch` brings a file from that node HERE and `put` sends this node's file THERE, as one call:
@@ -3166,7 +3180,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         -- answers exactly what it answered before, and the refusal below is unchanged (an old node keeps
         -- working; nothing is assumed about the peer's build).
         local sent = call.capability == "read" and dofile('lua/core/remote_image.lua').request(call.args) or call.args
-        result=nodeslib.remote_call(call.node, call.capability, sent, peer_options(memory, ctx, options))
+        local wire = peer_options(memory, ctx, options)
+        wire.node_id_only = node.node_id ~= nil
+        result=nodeslib.remote_call(node.node_id or call.node, call.capability, sent, wire)
         -- A peer's bash handle names its node from here on ("<node>:op-..."), so wait/read/cancel(op) reach it.
         if call.capability == "bash" then handle_lib.qualify_answer(result, node.node_id or node.name) end
       end
@@ -3457,6 +3473,19 @@ local function parameters_of(name,role)
   end
  end
  return nil
+end
+
+-- Fields older peers may silently ignore. Publish only these bits, not the built-in tools themselves.
+M.peer_guarded_fields = { bash = 'stdin', grep = 'context' }
+function M.peer_field_support()
+  local support = {}
+  for name, field in pairs(M.peer_guarded_fields) do
+    local parameters = parameters_of(name, 'master')
+    if parameters and parameters.properties and parameters.properties[field] then
+      support[name] = { [field] = true }
+    end
+  end
+  return support
 end
 
 local catalog_parameters, CATALOG_TTL = {}, 30

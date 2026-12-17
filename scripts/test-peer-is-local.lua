@@ -25,7 +25,7 @@
 --
 -- P4 (one deadline) and P5 (one rule set) rows, section 9: one verb per handle action; one slice schedule for a local
 -- and a peer op; a peer start spends the call's own wait once; the relay deadline says the handle's way, with no
--- relay number; stdin reaches a real peer (its federation catalogue lists connectors only); no peer-only read fence
+-- relay number; stdin reaches a peer that advertises support; no peer-only read fence
 -- or batch; and the node-protocol actions travel as signed routes, with the MIGRATION both ways until P6.
 --
 -- Hermetic: one process, a scratch home, no network. The peer half is the real wa_peer_dispatch; the caller's
@@ -502,13 +502,17 @@ do
   nodes.operator_status = function() return { operator_of_peer = true } end
   nodes.mesh_enabled = function() return false end
   nodes.remote_call = function(node, capability, args, options)
+    if capability == 'federation' then return shared_federation.serve(args, {role = 'master'}) end
     sent[#sent + 1] = { node = node, capability = capability, args = args }
     return wa_peer_dispatch(capability, args, caller, 'master', options)
   end
-  -- NO STAND-IN FOR THE PEER'S CATALOGUE (P4/P5, leftover d): the caller used to confirm `stdin`/`context` against the
-  -- peer's kept FEDERATION catalogue, which lists connectors only (federation.exported), so a real peer's bash stdin was
-  -- refused peer_field_unsupported before it left. This section stubbed that check to true and hid the bug; the check is
-  -- deleted (the peer's own dispatch validates its own schema), and the stub with it - so `bash stdin` below is the row.
+  -- Prime the real field-support cache from the peer's catalogue over the same in-process wire.
+  local list, reachable = nodes.list, nodes.reachable
+  nodes.list = function() return { nodes.find(PEER) } end
+  nodes.reachable = function() return true end
+  shared_federation.refresh()
+  nodes.list, nodes.reachable = list, reachable
+  sent = {}
   pending.handle_owner.peer = function(node, args)
     local answer = wa_peer_handle(args, caller)
     if type(answer) == 'table' then answer.node = node end
@@ -689,14 +693,14 @@ do
   check(nodes.handle_fix({ name = PEER }):find('tools.at("' .. PEER .. '").bash({command, wait_s:0})', 1, true) ~= nil,
     'P4 and its fix starts the work as a handle on that node')
 
-  -- (e) Leftover d, the premise: this build's federation catalogue (what a peer answers for `catalog`) lists its
-  -- connectors only - no bash, no grep - so a caller that confirmed bash's stdin against it refused every real peer.
-  -- Section 8's `bash stdin` row is the fix's proof; this pins why the check was deleted rather than repaired.
+  -- (e) Field support travels beside the connector-only exports, not as callable exports.
   local exported = shared_federation.exported()
   local lists_bash = false
   for _, tool in ipairs(exported) do if tool.name == 'bash' or tool.name == 'grep' then lists_bash = true end end
   check(not lists_bash, 'P4 a peer\'s federation catalogue names no built-in tool (' .. #exported .. ' exported)')
-  check(shared_federation.declares == nil, 'P4 and the field check that read it is gone')
+  local catalogue = shared_federation.serve({action = 'catalog'}, {role = 'master'})
+  check(catalogue.field_support.bash.stdin and catalogue.field_support.grep.context,
+    'P4 guarded fields are advertised separately')
 
   -- (f) P5: no peer-only read fence and no batch: a peer call meets the rules a local call meets.
   check(tools.REMOTE_READ == nil and tools.remote_read_refusal == nil, 'P5 no peer-only read set on the tools module')

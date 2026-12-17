@@ -937,18 +937,28 @@ function M.not_registered_refusal(selector)
       .. "`wa bind status` says what the rendezvous knows about this node." }
 end
 
-function M.find(selector)
-  if not selector or selector == "" then return nil end
-  -- THE QUICK ROW, AND ONLY HERE (review r1, 23/11). A lookup reads a name, a node_id and an endpoint -
-  -- never a resource sample - and this is the path every remote call takes, so it is the one that must not
-  -- pay the 120 ms CPU window. Everything that SHOWS the row ('wa nodes' and the window through
-  -- nodes_cli, the nodes tool's list, fleetview) passes no option and keeps the measured figure.
-  local by_name
-  for _, node in ipairs(M.list({ live_capabilities = false, quick_resources = true })) do
-    if node.node_id == selector or node.id == selector then return node end
-    if not by_name and node.name == selector then by_name = node end
+-- Resolve identity before capabilities: a stable ID takes precedence over names.
+function M.select(rows, selector, id_only)
+  if type(selector) ~= 'string' or selector == '' then return nil end
+  local exact, named, duplicate_name
+  for _, node in pairs(rows) do
+    if (node.node_id or node.id) == selector then
+      if exact then return nil, 'ambiguous_node:' .. selector end
+      exact = node
+    elseif not id_only and node.name == selector then
+      duplicate_name = named ~= nil
+      named = node
+    end
   end
-  return by_name
+  if exact then return exact end
+  if duplicate_name then return nil, 'ambiguous_node:' .. selector end
+  return named
+end
+
+function M.find(selector, id_only)
+  if not selector or selector == '' then return nil end
+  -- Only a quick roster row: no capability probes or resource sampling.
+  return M.select(M.list({ live_capabilities = false, quick_resources = true }), selector, id_only)
 end
 
 -- Trust a caller only when the rendezvous agrees on its key.
@@ -1797,8 +1807,12 @@ end
 -- The roster half of a signed call: the peer <selector> names, or the refusal that says why there is none. Shared by
 -- M.remote_call and M.handle_call (mission peer-is-local, P2), so a handle on a peer is looked up exactly as the call
 -- that started it was.
-local function resolve_peer(selector)
-  local node = M.find(selector)
+local function resolve_peer(selector, id_only, original_name)
+  local node, problem = M.find(original_name or selector, not original_name and id_only)
+  if original_name and node and node.node_id ~= selector then
+    return nil, { error = "ambiguous_node:" .. original_name, effect = "none" }
+  end
+  if problem then return nil, { error = problem, effect = "none" } end
   if not node then
     -- A COLD roster during an outage is not "no such node": it is "the rendezvous could not be
     -- asked". Answering unknown_node here is what made a network blip look like a deleted peer.
@@ -1916,8 +1930,8 @@ local function send_route(node, route, args, body, headers, mesh_enabled)
   return delivered(node, route, headers, response)
 end
 
-local function protocol_call(selector, route, args)
-  local node, refused = resolve_peer(selector)
+local function protocol_call(selector, route, args, id_only, original_name)
+  local node, refused = resolve_peer(selector, id_only, original_name)
   if not node then return refused end
   local body = json.encode({
     from_node_id = (M.identity() or {}).node_id,
@@ -1932,8 +1946,10 @@ local function protocol_call(selector, route, args)
 end
 
 function M.remote_call(selector, capability, args, options)
+  local id_only = type(options) == "table" and options.node_id_only == true
+  local original_name = type(options) == "table" and options.original_node_name or nil
   if M.PROTOCOL_ROUTES[capability] then
-    local answer = protocol_call(selector, capability, args)
+    local answer = protocol_call(selector, capability, args, id_only, original_name)
     -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
     -- P5 has no protocol route - its door answers a body with no capability with an unsigned `bad_request` (read here
     -- as remote_refused/bad_request) - and still serves the action as a capability: asked again on that old wire,
@@ -1942,7 +1958,7 @@ function M.remote_call(selector, capability, args, options)
       return answer
     end
   end
-  local node, refused = resolve_peer(selector)
+  local node, refused = resolve_peer(selector, id_only, original_name)
   if not node then return refused end
   local ts = math.floor(host.now())
   -- The body is built before it is signed, and the signature travels in the headers rather than

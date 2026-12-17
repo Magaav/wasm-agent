@@ -14,9 +14,7 @@
 --      would have written does not exist);
 --   2. the same wrong key through the outer tool door answers the same code and the same suggestion: one
 --      rule, two doors, no per-tool copy;
---   3. an OPEN schema (a tool that forwards its arguments) is not refused for a key it does not declare -
---      `remote` carries its capability's own fields that way, and the answer is the node's own answer
---      about the call, never an argument refusal;
+--   3. a known peer's call uses the same closed schema, and malformed argument containers never dispatch;
 --   4. a CLOSED schema is refused even where the handler used to ignore the key (`capabilities`);
 --   5. a healthy call is untouched: it answers what it always answered, with no refusal anywhere in it.
 --
@@ -84,12 +82,54 @@ check(tostring(outer.fix):find('content', 1, true) ~= nil,
 check(outer.effect == 'none', 'with no effect: ' .. json.encode(outer):sub(1, 300))
 check(host.read_file(target) == nil, 'and still nothing ran')
 
--- 3. RETIRED with the remote tool (mission peer-is-local, P3): it was the one tool whose schema was open because it
--- forwarded another tool's arguments. A call on a peer is the tool's own call now - tools.at(node).<tool>(args) - so
--- its own (closed) schema judges it, HERE, before anything travels: an undeclared field is refused by name.
-local on_peer = tools.dispatch(memory, 'capabilities', { stats = true }, 'master', ctx, nil, nil, { node = 'no-such-peer-here' })
-check(tostring(on_peer.error):find('unknown_argument:stats', 1, true) ~= nil or tostring(on_peer.error):find('unknown_node', 1, true) ~= nil,
-  'a call on a peer answers as the tool itself or as the node lookup, never as an open schema: ' .. json.encode(on_peer):sub(1, 300))
+-- 3. Use a known peer and replace its transport in this process. Never fall back to a live lookup or send.
+local peer = 'argument-fixture-peer'
+local lookups, sends = 0, 0
+local fixture = { node_id = peer, name = peer, online = true }
+local original_dofile = dofile
+local nodes = dofile('lua/core/nodes.lua')
+nodes.find = function(selector)
+  lookups = lookups + 1
+  assert(selector == peer, 'unexpected peer: ' .. tostring(selector))
+  return fixture
+end
+nodes.operator_status = function() return { operator_of_peer = true } end
+nodes.remote_call = function(selector, name, args)
+  sends = sends + 1
+  assert(selector == peer and name == 'capabilities', 'unexpected fixture call')
+  return { capabilities = args.names or {} }
+end
+dofile = function(path)
+  if path == 'lua/core/nodes.lua' then return nodes end
+  return original_dofile(path)
+end
+-- tools.lua captures nodes at load time.
+tools = dofile('lua/core/tools.lua')
+local at = 'tools.at(' .. json.encode(peer) .. ').capabilities'
+local function capture(call)
+  return run('try { await ' .. call .. '; return "accepted"; } catch (e) { return String(e.message); }')
+end
+local on_peer = capture(at .. '({stats:true})')
+check(on_peer.ok and tostring(on_peer.value):find('unknown_argument:stats', 1, true),
+  'a known peer uses the same closed schema: ' .. shown(on_peer))
+check(sends == 0, 'unknown_argument:stats made zero sends')
+for _, arg in ipairs({ 'null', '[]', '[1]', 'false', '0', '""', '"x"' }) do
+  local local_call = capture('tools.capabilities(' .. arg .. ')')
+  local remote_call = capture(at .. '(' .. arg .. ')')
+  check(local_call.ok and tostring(local_call.value):find('schema_type:arguments', 1, true),
+    'local call refuses ' .. arg .. ': ' .. shown(local_call))
+  check(remote_call.ok and tostring(remote_call.value):find('schema_type:arguments', 1, true),
+    'peer call refuses ' .. arg .. ': ' .. shown(remote_call))
+  check(#(remote_call.attempts or {}) == 0 and lookups == 0 and sends == 0,
+    'malformed peer args never entered dispatch: ' .. arg)
+end
+for _, args in ipairs({ '', 'undefined', '{}', '{names:["read"]}' }) do
+  local expected = args:find('names', 1, true) and 'read' or ''
+  local on_fixture = run('const r = await ' .. at .. '(' .. args .. '); return r.capabilities.join(",");')
+  check(on_fixture.ok and on_fixture.value == json.encode(expected), 'valid peer args: ' .. shown(on_fixture))
+end
+check(lookups == 4 and sends == 4, 'only the four valid calls reached the fixture')
+dofile = original_dofile
 
 -- 4. A CLOSED SCHEMA, where the handler used to ignore the key.
 local closed = tools.dispatch(memory, 'capabilities', { stats = true }, 'master', ctx)

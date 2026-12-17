@@ -1279,9 +1279,16 @@ end
 -- path, bash_result.rg_replace). A peer's handle is slimmed with the capability its executor only ever
 -- adopts for a command (`bash`), so a peer that answers fat costs the caller nothing new. A handle whose
 -- tool is neither is answered exactly as its executor built it.
+-- Pre-P3 peer bash records say "remote". Use bash semantics for their script
+-- result without changing the stored tool, scope or handle key.
+local function result_tool(record)
+  if record.tool == "remote" and type(record.node) == "string" and record.node ~= "" then return "bash" end
+  return tostring(record.tool or "")
+end
+
 local function script_result(record, result)
   if type(result) ~= "table" or type(record) ~= "table" then return result end
-  local tool = tostring(record.tool or "")
+  local tool = result_tool(record)
   if tool ~= "bash" then return result end
   return bash_result.slim_for(tool, { command = record.command }, result)
 end
@@ -1698,7 +1705,7 @@ function M.thrown(opts, value, nothrow)
   for _, entry in ipairs(entries) do
     local record = type(entry) == "table" and index.ops[tostring(entry.op)] or nil
     if type(record) == "table" and record.nothrow ~= true and (entry.state == "done" or entry.state == "failed") then
-      local tool = tostring(record.tool or "")
+      local tool = result_tool(record)
       local params = { command = record.command, node = record.node }
       local thrown = bash_fails.thrown(tool, params, entry, false)
       if thrown then return thrown end

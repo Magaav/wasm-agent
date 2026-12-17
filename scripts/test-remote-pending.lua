@@ -164,6 +164,54 @@ do
   check(seen['rp-scratch-peer:op-legacy-remote'] == 'cancel' and not seen['op-legacy-remote'], 'legacy cancellation uses peer')
   handle_owner.call = saved
 end
+-- A pre-P3 peer bash was persisted as remote, with an unqualified lookup key.
+do
+  local saved_peer = handle_owner.peer
+  local node, id = "rp-scratch-peer", "op-legacy-exit"
+  local command = "echo legacy-out; echo legacy-err >&2; exit 7"
+  local calls = 0
+  handle_owner.peer = function(where, args)
+    check(where == node and args.id == id, "legacy wait routes to the peer with its plain supervisor id")
+    calls = calls + 1
+    if args.action == "read" then
+      local text = args.stream == "stderr" and "legacy-err\n" or "legacy-out\n"
+      return { content = text, available_bytes = #text, next_offset = #text }
+    end
+    check(args.action == "status", "legacy wait observes rather than re-dispatches")
+    return { operation_id = id, state = "completed", settled = true, process_exit_code = 7,
+      output_complete = true, owner = "peer-private", stdout_path = "/peer/stdout" }
+  end
+  local function no_dispatch() error("legacy wait must not dispatch") end
+  local function fixture(suffix, start_nothrow, cmd)
+    local key = host.sha256(scope .. "-legacy-exit-" .. suffix)
+    assert(pending.save(key, { ops = { [id] = { op = id, tool = "remote", kind = "operation",
+      state = "running", scope = key, node = node, command = cmd, started_at = host.now(),
+      nothrow = start_nothrow } } }))
+    return { scope = key }
+  end
+  local opts = fixture("default", nil, command)
+  local outside = pending.wait(no_dispatch, { scope = scope }, id, { wait_s = 0 })
+  check(outside.reason == "unknown_op" and calls == 0, "legacy record is scoped and cannot be polled from another scope")
+  local value = pending.wait(no_dispatch, opts, id, { wait_s = 0 })
+  local thrown = pending.thrown(opts, value)
+  check(type(thrown) == "table" and thrown.error == "bash_exit" and thrown.code == 7,
+    "persisted remote bash exit 7 must throw bash_exit; got " .. tostring(thrown and thrown.error))
+  check(thrown.stdout == "legacy-out\n" and thrown.stderr == "legacy-err\n" and thrown.command == command
+    and thrown.message:find(" on " .. node, 1, true), "legacy failure carries both streams and names its command and peer")
+  check(value.op == id and value.tool == "remote" and value.node == node and value.operation_id == node .. ":" .. id,
+    "legacy wait keeps the stored handle identity and qualified supervisor pointer")
+  check(value.owner == nil and value.stdout_path == nil and value.process_exit_code == nil,
+    "legacy peer exit uses the slim bash result")
+  local retained = pending.retained(id, opts.scope)
+  check(retained and retained.owner == "peer-private" and retained.stdout_path == "/peer/stdout",
+    "full peer result remains retained under the original key")
+  check(pending.open(opts.scope).ops[id].tool == "remote", "legacy record is not relabelled")
+  check(pending.thrown(opts, value, true) == nil, "wait nothrow suppresses a legacy exit")
+  local quiet = fixture("nothrow", true, command)
+  local returned = pending.wait(no_dispatch, quiet, id, { wait_s = 0 })
+  check(returned.code == 7 and pending.thrown(quiet, returned) == nil, "persisted start nothrow returns the legacy exit")
+  handle_owner.peer = saved_peer
+end
 -- The two "nodes" share one process, and so one run-cancelled flag: `in_peer` says which half is running, so a stop
 -- of the CALLER's run (4b) is not also read as a stop by the peer half serving it.
 local in_peer = false

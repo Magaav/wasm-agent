@@ -174,7 +174,8 @@ function M.serve(args, caller, dispatch)
   local action = args.action or 'catalog'
   if action == 'catalog' then
     local identity = dofile('lua/core/nodes.lua').identity() or {}
-    return { ok = true, schema = M.SCHEMA, node_id = identity.node_id, tools = M.exported(), connectors = M.connectors() }
+    return { ok = true, schema = M.SCHEMA, node_id = identity.node_id, tools = M.exported(), connectors = M.connectors(),
+      field_support = dofile('lua/core/tools.lua').peer_field_support() }
   elseif action == 'control' then
     return M.control_here(args, caller)
   elseif action == 'import' then
@@ -498,6 +499,7 @@ function M.refresh()
       end
       if type(answer) == 'table' and answer.ok and type(answer.tools) == 'table' then
         entry.tools = answer.tools
+        if type(answer.field_support) == 'table' then entry.field_support = answer.field_support end
         -- The build the peer says it runs, when it says one: a refusal about a field the peer's catalogue
         -- does not declare can then name the version instead of "unknown" (mission
         -- tool-args-honest-and-same-on-peers, mixed-fleet follow-up). Absent stays absent - never invented.
@@ -552,6 +554,17 @@ end
 -- a window's own request timeout cannot afford; a view that must answer now (GET /mcp) reads this and says
 -- how old it is.
 function M.cached() return load_cache() end
+
+-- Cache-only; key by resolved node id, not by a reusable display name. The connector
+-- catalogue cannot tell us which arguments a peer accepts on its built-in tools.
+function M.declares(node_id, tool, field)
+  local peer = (load_cache().peers or {})[tostring(node_id)]
+  if not peer then return false, 'unknown' end
+  local fields = type(peer.field_support) == 'table' and peer.field_support[tool]
+  return peer.online ~= false and peer.offline ~= true and type(fields) == 'table' and fields[field] == true,
+    peer.version or 'unknown'
+end
+
 
 -- The cache, refreshed when it is older than TTL (at most once per RETRY when peers keep failing). This
 -- is the only place a turn may wait on peers, and only once in ten minutes.
@@ -700,13 +713,14 @@ end
 -- tool did not run - rather than "unknown", which would read as a tool that never existed.
 function M.tool_on(selector, tool_name)
   if type(selector) ~= 'string' or type(tool_name) ~= 'string' or whatsapp_spelling(tool_name) then return nil end
-  for _, peer in pairs(load_cache().peers or {}) do
-    if peer.name == selector or peer.node_id == selector then
-      for _, tool in ipairs(peer.tools or {}) do
-        if tool.name == tool_name then return peer, tool end
-      end
-      return nil
+  local peer, problem = dofile('lua/core/nodes.lua').select(load_cache().peers or {}, selector)
+  if problem then return nil, nil, problem end
+  if peer then
+    for _, tool in ipairs(peer.tools or {}) do
+      if tool.name == tool_name then return peer, tool end
     end
+    -- A miss on an exact ID can fall back to a native capability, never its namesake.
+    if peer.node_id == selector then return nil, nil, nil, true end
   end
   return nil
 end
@@ -869,8 +883,9 @@ end
 -- the peer's kept catalogue lists the tool (a connector, served by its federation capability). nil when it does
 -- not: then the tool is the node's own and travels as any other call on that node.
 function M.call_at(selector, tool_name, args)
-  local peer, tool = M.tool_on(selector, tool_name)
-  if not peer then return nil end
+  local peer, tool, problem, id_only = M.tool_on(selector, tool_name)
+  if problem then return { error = problem, effect = 'none' } end
+  if not peer then return nil, id_only end
   -- OFFLINE IS SAID ONCE, FIRST, AND AT ONCE (item 4). Every route to a peer tool ends in this function - a
   -- script's tools.at(node).<tool> and a direct call - so the answer is the same on all of them, it costs no probe and no relay hold, and it names the peer, when it was last seen and what
   -- the caller can do. `effect:'none'` is literal: nothing was sent, so nothing ran and nothing is owed.
@@ -907,7 +922,7 @@ function M.call_at(selector, tool_name, args)
       alternative = also and { peer = also.peer, tool = also.spelling } or nil }
   end
   local answer = dofile('lua/core/nodes.lua').remote_call(peer.node_id, 'federation',
-    { action = 'call', name = tool.name, args = args or {} })
+    { action = 'call', name = tool.name, args = args or {} }, { node_id_only = true, original_node_name = selector ~= peer.node_id and selector or nil })
   if type(answer) == 'table' then
     answer.peer = answer.peer or peer.name
   end
