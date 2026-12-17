@@ -158,7 +158,8 @@ export function landingQueueLand({canonical, script = null, env = {}, args = []}
     // whether its owner is still alive - #205 was approved, then rejected owner_stale after 3631 s of a quiet owner.
     land.push('--lane-admitted', String(request.id));
     const out = await run(process.execPath, [script || path.join(canonical, 'scripts', 'landing-queue.mjs'), ...land,
-      ...args, ...(others.length ? ['--train-with', others.join(',')] : [])],
+      ...args, ...(others.length ? ['--train-with', others.join(',')] : []),
+      ...(others.length && train.handoffAt ? ['--train-handoff-at', String(train.handoffAt)] : [])],
       {timeoutMs: cap.seconds * 1000, cwd: canonical, env});
     const text = `${out.stdout}${out.stderr}`;
     const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n'), train: trainDecision(text), cap};

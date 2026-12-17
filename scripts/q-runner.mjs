@@ -202,13 +202,14 @@ export async function runTrain(db, opts = {}) {
     log(riders.length ? `#${head.id} ${head.branch}: handed over with ${riders.map((r) => `#${r.id} ${r.branch}`).join(', ')} - one train, the checks once`
       : `#${head.id} ${head.branch}: handed over alone: no other admitted request can ride`);
   }
+  const handoffAt = Math.floor(Date.now() / 1000);
   const members = [head, ...riders];
   const branches = members.map((r) => r.branch);
   const staggerMs = opts.staggerMs ?? 200;
   const results = await Promise.all(members.map(async (row, i) => {
     // The head starts first, so it is normally the one granted; the train forms whichever of them is.
     if (i) await new Promise((r) => setTimeout(r, i * staggerMs));
-    const train = members.length > 1 ? {head: head.id, with: branches.filter((b) => b !== row.branch)} : null;
+    const train = members.length > 1 ? {head: head.id, handoffAt, with: branches.filter((b) => b !== row.branch)} : null;
     const done = await runRequest(db, row, {...opts, train});
     if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, done.payload || {cause: done.cause});
     if (done.outcome === 'landed' && opts.onLanded) opts.onLanded(row, done);
