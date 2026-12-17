@@ -68,8 +68,25 @@ local gone=run('return await tools.operation({action:"list"});')
 -- P3: the harness says a retired name's own sentence (lua/core/retired.lua), not "not a tool here".
 check(json.encode(gone):find('retired: operation',1,true)~=nil and #(gone.calls or {})==0,
   'operation is not a tool inside, and nothing was dispatched: '..json.encode(gone):sub(1,300))
-local told=run('return JSON.stringify(await describeTool("operation"));')
-check(json.encode(told):find('retired: operation',1,true)~=nil,'and describeTool names the one handle spelling: '..json.encode(told):sub(1,400))
+local retired=dofile('lua/core/retired.lua')
+local told=run([[const names=["operation","remote","read_many","peer_example__read"];
+const described=await Promise.all(names.map(n=>describeTool(n)));
+const selected=await searchTools("select:sessions,operation,remote,read_many,peer_example__read,no_such_tool");
+return JSON.stringify({described,selected});]])
+check(told.ok and #(told.calls or {})==0,'retirement discovery dispatches no tools')
+local discovery=json.decode(json.decode(told.value))
+local names={'operation','remote','read_many','peer_example__read'}
+local function retired_miss(row,name)
+ return row.name==name and row.found==false and row.error=='unknown_tool'
+  and not row.callable and row.parameters==nil and row.retired==retired.text(name)
+end
+for i,name in ipairs(names) do
+ check(retired_miss(discovery.described[i],name) and retired_miss(discovery.selected[i+1],name),
+  'describeTool and mixed select carry retirement guidance for '..name)
+end
+check(#discovery.selected==6 and discovery.selected[1].name=='sessions' and discovery.selected[1].callable==true
+ and discovery.selected[6].found==false and discovery.selected[6].retired==nil,
+ 'mixed select preserves the permitted hit and ordinary miss')
 local reconcile=run('return await tools.resource({action:"reconcile",key:"k"});')
 check(not json.encode(reconcile):find('codemode_action_not_available',1,true),'resource reconcile is admitted inside')
 local claims=run('return await tools.resource({action:"list"});')
