@@ -5,6 +5,32 @@
   "notes": "newest first; one entry per published Linux bundle and target; read by scripts/linux/bootstrap.sh",
   "releases": [
     {
+      "tag": "v0.1.24",
+      "commit": "ceb40102d04cbb21f5f151687f9af39a83f1c5d1",
+      "commit_short": "ceb40102d04c",
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x64",
+      "manifest_sha256": "a4d61094579ff535f86237cc7e91c3ec4e587b8cd7a1ad126026282dc4a99e93",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.24/wa-linux-x64-musl-ceb40102d04c.tar.gz",
+      "size": 26871897,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T18:55:41Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.24",
+      "commit": "ceb40102d04cbb21f5f151687f9af39a83f1c5d1",
+      "commit_short": "ceb40102d04c",
+      "target": "aarch64-unknown-linux-musl",
+      "arch": "arm64",
+      "manifest_sha256": "93452a792903761216f0b66746f3c5a544675cc1ae863aa24cf3c4ae6dfae19f",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.24/wa-linux-arm64-musl-ceb40102d04c.tar.gz",
+      "size": 24528598,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T18:55:45Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
       "tag": "v0.1.23",
       "commit": "9822d809ac75e3e33baeeefc0d69edfe0253a7a2",
       "commit_short": "9822d809ac75",
@@ -741,5 +767,5 @@
       "built_utc": "2026-10-30T16:46:48Z"
     }
   ],
-  "generated_utc": "2026-12-17T09:53:35Z"
+  "generated_utc": "2026-12-17T18:55:45Z"
 }
