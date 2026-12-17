@@ -49,10 +49,9 @@ try {
   try {
     [IO.Directory]::Move($next, $bin)
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (!($path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -eq $bin })) {
-      $path = if ($path) { "$($path.TrimEnd(';'));$bin" } else { $bin }
-      [Environment]::SetEnvironmentVariable('Path', $path, 'User')
-    }
+    $other = @($path -split ';' | Where-Object { $_ -and $_.Trim().TrimEnd('\') -ne $bin })
+    $newPath = (@($bin) + $other) -join ';'
+    if ($path -cne $newPath) { [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') }
   } catch {
     if (Test-Path -LiteralPath $bin) { [IO.Directory]::Move($bin, $next) }
     if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $bin) }
