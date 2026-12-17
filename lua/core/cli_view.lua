@@ -3894,8 +3894,13 @@ function METHODS:event(event)
     else self:reasoning_block(event.text) end
     self:flow_flush()
   elseif kind == "commentary" then
-    self:commentary_flush()
-    self:commentary_block(event.text)
+    -- Responses closes a streamed item with the whole text. Consume only that
+    -- draft, leaving interleaved items for their own completion or flush.
+    local id = tostring(event.pending_id or event.message_id or "")
+    local draft = self.commentary_open and self.commentary_open[id]
+    if draft then self.commentary_open[id] = nil end
+    local body = tostring(event.text or "")
+    self:commentary_block(body:match("%S") and body or draft)
   elseif kind == "commentary_delta" then
     self:commentary_piece(event)
   elseif kind == "commentary_end" then

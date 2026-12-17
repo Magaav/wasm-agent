@@ -540,6 +540,31 @@ ok(has(streamed.text(), "checking the logs"), "and is printed once, whole")
 streamed_view:event({ type = "commentary_end", message_id = "c2" })
 local _, count = streamed.text():gsub("checking the logs", "")
 ok(count == 1, "never twice")
+do
+-- Responses emits both the incremental draft and the authoritative whole item.
+local function piece(id, text)
+  streamed_view:event({type='commentary_delta', pending_id=id, text=text})
+end
+local function settle(id, text)
+  streamed_view:event({type='commentary', pending_id=id, message_id='m'..id, text=text})
+end
+piece('a', 'checking ')
+piece('a', 'the worker')
+piece('b', 'unfinished draft')
+settle('a', 'checking the worker')
+local _, copies = streamed.text():gsub('checking the worker', '')
+ok(copies == 1, 'Responses commentary prints once when the full item follows its deltas')
+ok(not has(streamed.text(), 'unfinished draft'), 'closing one item leaves a different draft open')
+settle('b', 'corrected result')
+ok(has(streamed.text(), 'corrected result') and not has(streamed.text(), 'unfinished draft'),
+  'the settled item replaces its draft')
+settle('c', 'checking the worker')
+local _, repeated = streamed.text():gsub('checking the worker', '')
+ok(repeated == 2, 'identical words from distinct items remain visible')
+piece('d', 'fallback text')
+settle('d', '')
+ok(has(streamed.text(), 'fallback text'), 'an empty completion preserves the streamed text')
+end
 -- A chat-completions provider's commentary is the step's `content` beside its tool calls, and it
 -- arrives as `step_phase` (agent.lua); a DeepSeek run printed none of it before this.
 local chat = recorder()
