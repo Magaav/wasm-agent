@@ -34,9 +34,23 @@ say() { echo "engine-release $1 $2"; }
 . scripts/lib/build-target.sh || fail setup "scripts/lib/build-target.sh could not be read"
 
 t=$(ms)
-wa_build_run "$PWD" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-engine > "$out/engine-build.log" 2>&1 \
+# Each cut uses a fresh checkout. Retain the engine's Cargo fingerprints across
+# cuts on this node and snapshot the executable before releasing the lock.
+engine="$out/wa-engine"
+(
+  target="${CARGO_TARGET_DIR:-$(wa_build_target_root)/release-engine}"
+  case "$target" in /*|[A-Za-z]:[\/]*) ;; *) target="$PWD/$target" ;; esac
+  if ! command -v flock >/dev/null 2>&1; then target="$(wa_build_target "$PWD")"; fi
+  wa_build_hold_write "$target" engine-release >/dev/null || exit 1
+  trap 'wa_build_hold_clear "$target"' EXIT
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>>"$target/.engine-release.lock" || exit 1
+    flock -w "${WA_BUILD_LOCK_WAIT:-1800}" 8 || exit 1
+  fi
+  CARGO_TARGET_DIR="$target" wa_build_run "$PWD" cargo build --quiet --release --offline --locked --manifest-path rust/Cargo.toml -p wa-engine || exit 1
+  cp "$target/release/wa-engine" "$engine.tmp" && mv -f "$engine.tmp" "$engine"
+) > "$out/engine-build.log" 2>&1 \
   || fail engine-build "cargo build -p wa-engine failed: $(tail -n 3 "$out/engine-build.log" | tr '\n' ' ' | cut -c1-200)"
-engine="$(wa_build_target "$PWD")/release/wa-engine"
 [ -x "$engine" ] || fail engine-build "no engine binary at $engine"
 say engine_build_ms $(( $(ms) - t ))
 
@@ -67,12 +81,22 @@ overlay_pinned() {
 }
 overlay_pinned || fail pinned "the pinned bytes could not be copied"
 
-publish() { "$engine" publish "${store[@]}" --tree . --lock "$out/lock.json" --channel "$root/channel" --source "$out/components" > "$out/publish.txt" 2>&1; }
+publish() { "$engine" publish "${store[@]}" --tree . --lock "$out/lock.json" --channel "$root/channel" --source "$out/components" --missing-out "$out/missing-components" > "$out/publish.txt" 2>&1; }
 t=$(ms)
 if ! publish; then
   say publish_needs_build "$(tail -n 1 "$out/publish.txt" | cut -c1-160)"
+  # Only a missing artifact calls for compilation. Never pass an empty list
+  # to build-components.sh, where no arguments means every component.
+  [ -s "$out/missing-components" ] || fail publish "$(tail -1 "$out/publish.txt")"
+  components=()
+  while IFS= read -r name; do
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && -f "rust/components/$name/Cargo.toml" ]] || fail component "invalid component $name"
+    components+=("$name")
+  done < "$out/missing-components"
+  [ "${#components[@]}" -gt 0 ] || fail component "empty component selection"
+  say build_components "${components[*]}"
   b=$(ms)
-  WA_COMPONENTS_DIR="$out/components" bash scripts/build-components.sh > "$out/build-components.log" 2>&1 \
+  WA_COMPONENTS_DIR="$out/components" bash scripts/build-components.sh "${components[@]}" > "$out/build-components.log" 2>&1 \
     || fail components-build "$(tail -n 2 "$out/build-components.log" | tr '\n' ' ' | cut -c1-200)"
   say components_build_ms $(( $(ms) - b ))
   overlay_pinned || fail pinned "the pinned bytes could not be copied over the build"

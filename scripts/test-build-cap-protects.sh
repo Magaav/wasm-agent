@@ -70,9 +70,13 @@ d_keep=$(mk "$work/new-wt" 'now')
 ( wa_build_hold_write "$d_held" "fixture holder" >/dev/null; sleep 300 ) & holder=$!
 for _ in $(seq 50); do [ -d "$d_held/.wa-build.hold.d" ] && break; sleep 0.1; done
 
+mkdir -p "$target/release-cut" "$target/release-engine" "$target/release-stale"
 # OVER THE CAP (1 byte): everything unprotected goes, everything protected stays and is named, and the cap says
 # one sentence instead of evicting a protected tree. The build goes on (rc 0).
 (cd "$work/new-wt" && WASM_AGENT_BUILD_CAP_BYTES=1 bash "$lib" capenforce "$d_keep") > "$work/out" 2> "$work/err"; rc=$?
+ok '[ -d "$target/release-cut" ] && [ -d "$target/release-engine" ]' 'the cap preserves both warm release targets'
+ok '[ ! -d "$target/release-stale" ]' 'other unnamed directories remain evictable'
+touch -d '3 days ago' "$target/release-cut" "$target/release-engine"
 ok '[ "$rc" = 0 ]' "the cap does not fail the build (rc $rc)"
 ok '[ -d "$d_main" ] && grep -qF "kept $(basename "$d_main") (origin/main'"'"'s build" "$work/err"' "origin/main's tree is kept though it is the oldest, and the cap says so"
 ok '[ -d "$d_health" ] && grep -qF "kept $(basename "$d_health") (health'"'"'s tree" "$work/err"' "health's tree is kept (by name, at an older commit than main), and named"
@@ -96,4 +100,5 @@ ok '[ "$(git -C "$work/repo" rev-parse origin/main)" != "$c1" ]' 'origin/main mo
 (cd "$work/new-wt" && WASM_AGENT_BUILD_CAP_BYTES=1 bash "$lib" capenforce "$d_keep") > "$work/out" 2> "$work/err"
 ok '[ ! -d "$d_main" ] && grep -q "deleted $(basename "$d_main") .*not protected" "$work/err"' 'when main moves, the previous main tree is an ordinary candidate'
 ok '[ -d "$d_health" ] && [ -d "$d_held" ] && [ -d "$d_recent" ]' 'and the protected ones are still there'
+ok '[ ! -d "$target/release-cut" ] && [ ! -d "$target/release-engine" ]' 'old release caches are evictable'
 echo "build cap protects: $n checks passed"

@@ -324,6 +324,20 @@ wa_build_protected() { # <dir>
     printf "health's tree: %s" "$(wa_build_health_tree)"
     return 0
   fi
+  # Release worktrees are temporary. Keep only the two fixed release targets
+  # for the same recent-use window as a live checkout. Clearing the last build
+  # hold updates the target directory mtime. Older targets are evictable.
+  case "$base" in
+    release-cut|release-engine)
+      stamp=$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null || echo 0)
+      hours=${WASM_AGENT_BUILD_RECENT_HOURS:-24}
+      age=$(( $(date +%s) - stamp ))
+      if [ "$age" -ge 0 ] && [ "$age" -lt "$(awk -v h="$hours" 'BEGIN{ printf "%d", (h+0)*3600 }')" ]; then
+        printf 'release build used %sh ago (within %sh, WASM_AGENT_BUILD_RECENT_HOURS)' "$((age / 3600))" "$hours"
+        return 0
+      fi
+      ;;
+  esac
   tree=''
   [ -f "$dir/tree" ] && tree=$(cat "$dir/tree" 2>/dev/null)
   if [ -z "$tree" ] || [ ! -d "$tree" ] || [ ! -e "$tree/.git" ]; then
