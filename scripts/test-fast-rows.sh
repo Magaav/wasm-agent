@@ -327,8 +327,6 @@ ok
 both="$(printf '%s\n' "$core_checks" | grep -xFf <(wa_fast_ruled_checks) || true)"
 [ -z "$both" ] || fail "a check is both core and ruled: $both"
 ok
-runner_checks="$(bash -c '. "$0"/scripts/lib/fast-rows.sh; exit 0' "$ROOT"; printf '%s\n' "$core_checks" "$(wa_fast_ruled_checks)" "$(wa_fast_unruled_checks)" | sort -u | grep -c .)"
-named_checks="$(printf '%s\n' "$core_checks"; wa_fast_ruled_checks; wa_fast_unruled_checks | grep -vxFf <(printf '%s\n' "$core_checks") | grep -vxFf <(wa_fast_ruled_checks) )"
 [ -n "$(wa_fast_unruled_checks)" ] || fail "every check of the runner is ruled: the remainder is empty, so this list is not being derived"
 ok
 
