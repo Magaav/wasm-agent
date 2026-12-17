@@ -10997,6 +10997,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-wake-mission-context",
+      "kind": "test",
+      "paths": [
+        "scripts/test-wake-mission-context.lua"
+      ],
+      "checks": [
+        "scripts/test-wake-mission-context.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-wake-read-model",
       "kind": "test",
       "paths": [
