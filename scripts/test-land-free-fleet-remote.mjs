@@ -92,22 +92,22 @@ else {
 fs.writeFileSync(path.join(seedTree, 'README'), 'base\n');
 git(seedTree, 'add', '.'); git(seedTree, 'commit', '-qm', 'base');
 if (!identityOnly) git(seedTree, 'push', '-q', 'origin', 'HEAD:main');
-const base = git(seedTree, 'rev-parse', 'HEAD');
+const initialBase = git(seedTree, 'rev-parse', 'HEAD');
 const tips = {};
 for (const b of ['change/one', 'change/two', 'change/three']) {
-  git(seedTree, 'checkout', '-qb', b, base);
+  git(seedTree, 'checkout', '-qb', b, initialBase);
   fs.writeFileSync(path.join(seedTree, b.replace(/\W/g, '_')), `${b}\n`);
   git(seedTree, 'add', '.'); git(seedTree, 'commit', '-qm', b); if (!identityOnly) git(seedTree, 'push', '-q', 'origin', `${b}:refs/heads/${b}`);
   tips[b] = git(seedTree, 'rev-parse', 'HEAD');
 }
 // The proof command: the branch's own file is there and the tree is the tip (a real node runs scripts/fast.sh).
 const cmd = 'sleep 1; test "$(git rev-parse HEAD)" = "$(git rev-parse HEAD)" && ls change_* >/dev/null';
-const prove = (node, branch, opts = {}) => proveOnNode({node, tree: path.join(S, `tree-${node}`), origin, branch, tip: tips[branch], base: opts.base ?? base, cmd: opts.cmd ?? cmd, needs: ['cargo'],
+const prove = (node, branch, base, opts = {}) => proveOnNode({node, tree: path.join(S, `tree-${node}`), origin, branch, tip: tips[branch], base, cmd: opts.cmd ?? cmd, needs: ['cargo'],
   env: nodeEnv(node, opts), bin: BIN});
 
 // 1. two nodes prove two branches at the same time, each in its own checkout, each record signed with its key
 const t0 = Date.now();
-const [p1, p2] = await Promise.all([prove('oc', 'change/one'), prove('nb', 'change/two')]);
+const [p1, p2] = await Promise.all([prove('oc', 'change/one', initialBase), prove('nb', 'change/two', initialBase)]);
 const wall = (Date.now() - t0) / 1000;
 ok(p1.ok && p2.ok, `both proofs are green and signed: ${JSON.stringify({p1: p1.why, p2: p2.why})}`);
 ok(p1.record.node === 'oc' && p1.record.tip === tips['change/one'] && p2.record.node === 'nb' && p2.record.tip === tips['change/two'], 'each record is of the exact tip, by its node');
@@ -116,9 +116,9 @@ ok(wall < p1.record.seconds + p2.record.seconds, `...in parallel: ${wall.toFixed
 
 // 2. the lane admits both on the verified signatures against the signed roster
 const laneEnv = nodeEnv('lane');
-const requestFor = (branch) => ({branch, sha: tips[branch], base, plan: proofPlanId(cmd)});
-const a1 = admitRemoteProof({envelope: p1.envelope, request: requestFor('change/one'), env: laneEnv, bin: BIN});
-const a2 = admitRemoteProof({envelope: p2.envelope, request: requestFor('change/two'), env: laneEnv, bin: BIN});
+const requestFor = (branch, base) => ({branch, sha: tips[branch], base, plan: proofPlanId(cmd)});
+const a1 = admitRemoteProof({envelope: p1.envelope, request: requestFor('change/one', initialBase), env: laneEnv, bin: BIN});
+const a2 = admitRemoteProof({envelope: p2.envelope, request: requestFor('change/two', initialBase), env: laneEnv, bin: BIN});
 ok(a1.ok && a2.ok, `the lane admits both remote proofs: ${a1.why} | ${a2.why}`);
 
 if (!identityOnly) {
@@ -141,7 +141,11 @@ if (!identityOnly) {
   ok(firstParent.length === 3 && firstParent.filter((s) => /^merge\(change\/(one|two)\)/.test(s)).length === 2, `main moved forward twice, one merge each: ${firstParent.join(' | ')}`);
 
   // 4. a lost race is not a lost landing: main moves between the read and the swap, and the swap re-merges on it
-  const p3 = await prove('oc', 'change/three');
+  const raceBase = git(origin, 'rev-parse', 'refs/heads/main');
+  const p3 = await prove('oc', 'change/three', raceBase);
+  ok(p3.ok && p3.envelope, `third proof is green and signed on scratch main ${raceBase}: ${p3.why}`);
+  const a3 = admitRemoteProof({envelope: p3.envelope, request: requestFor('change/three', raceBase), env: laneEnv, bin: BIN});
+  ok(a3.ok && a3.record.node === 'oc', `the lane admits the third signed proof before the race: ${a3.why}`);
   const l3 = laneTree(3);
   git(l3, 'fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*');
   let raced = false;
@@ -152,25 +156,27 @@ if (!identityOnly) {
     fs.writeFileSync(path.join(seedTree, 'other'), 'other\n'); git(seedTree, 'add', '.'); git(seedTree, 'commit', '-qm', 'another writer');
     git(seedTree, 'push', '-q', 'origin', 'HEAD:main');
   }});
-  ok(p3.ok && c3.ok && c3.attempts === 2 && c3.tries[0].pushed === false, `the lost swap is refused and re-merged on the new main: ${JSON.stringify(c3)}`);
+  ok(c3.ok && c3.attempts === 2 && c3.tries[0].expected === raceBase && c3.tries[0].pushed === false, `the lost swap is refused and re-merged on the new main: ${JSON.stringify(c3)}`);
   ok(onMain(tips['change/three']) && git(origin, 'log', '--format=%s', 'refs/heads/main').includes('another writer'), '...and main keeps both the other writer and the landing');
 
 }
 
 // Signed proofs and requests must agree on both identities before green can be accepted.
 // 5. every untrusted proof is refused by name
-const refusal = (envelope, request = requestFor('change/one'), env = laneEnv) => admitRemoteProof({envelope, request, env, bin: BIN});
-const request = requestFor('change/one');
+// Existing envelopes still bind the initial base; new proofs must use the now-current scratch main.
+const request = requestFor('change/one', initialBase);
+const currentBase = git(origin, 'rev-parse', 'refs/heads/main');
+const refusal = (envelope, expected = request, env = laneEnv) => admitRemoteProof({envelope, request: expected, env, bin: BIN});
 const checkRefusal = (envelope, expected, why) => {
   const result = refusal(envelope, expected);
   ok(!result.ok && result.why.startsWith(why + ':') && result.record, `${why}: ${result.why}`);
 };
 checkRefusal(p1.envelope, {...request, base: tips['change/two']}, 'remote_proof_base_mismatch');
-checkRefusal(p1.envelope, {...request, base: base.slice(0, 12)}, 'remote_proof_base_identity_missing');
+checkRefusal(p1.envelope, {...request, base: initialBase.slice(0, 12)}, 'remote_proof_base_identity_missing');
 checkRefusal(p1.envelope, {...request, plan: undefined}, 'remote_proof_plan_identity_missing');
-const otherPlan = await prove('oc', 'change/one', {cmd: 'true'});
+const otherPlan = await prove('oc', 'change/one', currentBase, {cmd: 'true'});
 ok(otherPlan.ok && otherPlan.record.plan === proofPlanId('true'), 'signed plan identifies the actual command');
-checkRefusal(otherPlan.envelope, request, 'remote_proof_plan_mismatch');
+checkRefusal(otherPlan.envelope, requestFor('change/one', currentBase), 'remote_proof_plan_mismatch');
 checkRefusal(p1.envelope, {...request, plan: proofPlanId(cmd, [])}, 'remote_proof_plan_mismatch');
 for (const field of ['base', 'plan']) {
   const legacy = JSON.parse(p1.envelope);
@@ -180,13 +186,13 @@ for (const field of ['base', 'plan']) {
   legacy.sig = crypto.sign(null, Buffer.from(`wa-proof-v1|oc|${legacy.node_key}|${legacy.record}`), keys.oc.privateKey).toString('hex');
   checkRefusal(JSON.stringify(legacy), request, `remote_proof_${field}_identity_missing`);
 }
-const moved = await prove('oc', 'change/one', {base: tips['change/two'], cmd: 'exit 42'});
+const moved = await prove('oc', 'change/one', tips['change/two'], {cmd: 'exit 42'});
 ok(!moved.ok && moved.refused === 'base_moved' && !moved.record, 'moved base refuses before command execution');
-const w = await prove('work', 'change/one', {cargo: false});
+const w = await prove('work', 'change/one', currentBase, {cargo: false});
 ok(!w.ok && w.refused === 'toolchain_missing' && /toolchain_missing:cargo on work/.test(w.why) && !w.record, `a node without cargo refuses by name, proving nothing: ${w.why}`);
-const m = await prove('mail', 'change/one');
+const m = await prove('mail', 'change/one', currentBase);
 ok(m.envelope, `the guest can sign its own proof: ${m.why}`);
-const rm = refusal(m.envelope);
+const rm = refusal(m.envelope, requestFor('change/one', currentBase));
 ok(!rm.ok && /proof_node_not_master:mail/.test(rm.why), `a guest's correctly signed proof is refused: ${rm.why}`);
 const tampered = JSON.parse(p1.envelope); tampered.record = tampered.record.replace('"verdict":"green"', '"verdict":"green","x":1');
 const rt = refusal(JSON.stringify(tampered));
@@ -196,7 +202,7 @@ forged.node_key = keys.mallory.pub;
 forged.sig = crypto.sign(null, Buffer.from(`wa-proof-v1|oc|${keys.mallory.pub}|${forged.record}`), keys.mallory.privateKey).toString('hex');
 const rf = refusal(JSON.stringify(forged));
 ok(!rf.ok && /proof_key_mismatch:oc/.test(rf.why), `a proof signed by another key in oc's name is refused: ${rf.why}`);
-const rs = refusal(p1.envelope, {...requestFor('change/one'), sha: tips['change/two']});
+const rs = refusal(p1.envelope, {...request, sha: tips['change/two']});
 ok(!rs.ok && rs.cause === 'stale_sha' && /remote_proof_stale/.test(rs.why), `a proof of another tip is refused: ${rs.why}`);
 const rl = refusal(p1.envelope, undefined, nodeEnv('lane', {nodesBin: rendezvous('lane', {oc: 'mallory'})}));
 ok(!rl.ok && /roster_disagrees:oc key/.test(rl.why), `a rendezvous that lies about oc's key is refused: ${rl.why}`);
