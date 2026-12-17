@@ -62,8 +62,6 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
     WA_LEDGER=0; return 0
   fi
   export WA_LEDGER WA_LEDGER_TOOL="$dir/wa-ledger" WA_LEDGER_TRACER="$dir/watrace.so" WA_LEDGER_TREE="$ROOT"
-  # The journal is append-only and shared; the run's own slice starts at this line.
-  if [ -f "$WA_LEDGER_STORE/journal.tsv" ]; then wc -l < "$WA_LEDGER_STORE/journal.tsv" > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; else printf 0 > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; fi
   # What no path can say. The runner decides how a row is started, so a change to the runner is a change to
   # every row. The binary runs from a scratch path, so it is named by what it was BUILT FROM - and in two parts,
   # because it embeds the Lua tree and so every Lua edit is a new binary (measured 06/12: one module changed and
@@ -153,8 +151,56 @@ wa_ledger_row_key() { # <row name>
   esac
 }
 
+# A failed attempt may have an older green in the shared ledger. Keep negative
+# evidence per worktree. These tickets can force work, never grant a pass.
+wa_retry_prepare() { # <worktree git dir> <run dir> <selected Lua rows>
+  local file row key
+  export WA_REDS="$1/wa-fast-reds" WA_RETRY="$2/retry"
+  mkdir -p "$WA_REDS" "$WA_RETRY" || return 1
+  : > "$2/priority" || return 1
+  for file in "$WA_REDS"/red-??????????; do
+    [ -f "$file" ] || continue
+    IFS= read -r row < "$file" || continue
+    case "$row" in
+      lua:scripts/*) printf '%s\n' "${row#lua:}" >> "$2/priority" || return 1 ;;
+      check:*) ;;
+      *) continue ;;
+    esac
+    key=${row//\//%}
+    printf '%s\n' "${file##*/}" >> "$WA_RETRY/$key" || return 1
+  done
+  # Stable partition of the existing plan. A stale ticket cannot add or drop a row.
+  if [ -s "$2/priority" ]; then
+    awk 'NR==FNR {red[$0]=1; next}
+      $0=="scripts/test-fast-row-environment.lua" {print; next}
+      $0 in red {first[++n]=$0; next} {rest[++m]=$0}
+      END {for(i=1;i<=n;i++) print first[i]; for(i=1;i<=m;i++) print rest[i]}' \
+      "$2/priority" "$3" > "$2/reordered" && mv "$2/reordered" "$3" || return 1
+  fi
+}
+
+wa_retry_red() {
+  local ticket
+  ticket=$(mktemp "$WA_REDS/.new-XXXXXXXXXX") || return 1
+  printf '%s\n' "$1" > "$ticket" && mv "$ticket" "$WA_REDS/red-${ticket##*new-}" || return 1
+  wa_retry_clear "$1"
+}
+
+wa_retry_clear() {
+  local ticket list="${WA_RETRY:-}/${1//\//%}"
+  [ -n "${WA_RETRY:-}" ] && [ -f "$list" ] || return 0
+  # A concurrent run's newer failure is absent from our snapshot.
+  while IFS= read -r ticket; do
+    [[ $ticket =~ ^red-[a-zA-Z0-9]{10}$ ]] && rm -f -- "$WA_REDS/$ticket"
+  done < "$list"
+}
+
 # Exit 0 and one line on stdout when the row need not run.
 wa_ledger_check() { # <row name>
+  if [ -n "${WA_RETRY:-}" ] && [ -f "$WA_RETRY/${1//\//%}" ]; then
+    echo "ledger: MISS $1 - failed in a previous attempt"
+    return 1
+  fi
   "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
     --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" 2>/dev/null
@@ -176,7 +222,8 @@ wa_ledger_store() { # <row name> <trace file> <milliseconds>
   "$WA_LEDGER_TOOL" store --tree "$WA_LEDGER_TREE" --name "$1" \
     --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" "${ignore[@]}" \
-    --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1
+    --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1 &&
+    wa_retry_clear "$1"
   rm -f "$2" 2>/dev/null
   return 0
 }

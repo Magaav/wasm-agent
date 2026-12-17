@@ -26,10 +26,33 @@ local history = {
 local status = { holder = { branch = 'd', id = 5, granted_at = NOW - 45 * 60 }, waiting = { {}, {} },
   previous_release = { id = 4, landed_at = NOW - 2 * h, release = { state = 'failed',
     targets = { x = { state = 'failed', detail = 'publish-node-binaries: signature_stale: the sums changed' } } } } }
-local files = {}
+do
+  local original = host.exec
+  for _, case in ipairs({
+    {function() error('supervisor unavailable') end, 'supervisor unavailable'},
+    {function() return '{"error":"exec refused","code":1}' end, 'exec refused'},
+    {function() return '{"stderr":"bind denied"}' end, 'bind denied'},
+    {function() return '{}' end, 'missing exit code'},
+    {function() return 'garbage' end, 'invalid execution response'},
+  }) do
+    host.exec = case[1]
+    local result = factory.run("unused")
+    check(result.code == 125 and result.stderr:find(case[2],1,true), 'host failure: ' .. case[2])
+  end
+  host.exec = function() return '{"code":1,"stderr":""}' end
+  check(factory.run("unused").code == 1, 'ordinary process failure retains its exit code')
+  host.exec = original
+end
+local files, serial, used = {}, 0, {}
 factory.run = function(command)
+  if command:find('&& mktemp ',1,true) then
+    serial = serial + 1
+    return { code=0, stdout='/scratch/tmp/factory-' .. serial .. '\n' }
+  end
+  local removed = command:match("^rm %-f '([^']+)'$")
+  if removed then files[removed] = nil end
   local out = command:match("> '([^']+)'$")
-  if out then files[out] = json.encode(command:find(' status ', 1, true) and status or history) end
+  if out then check(not used[out], 'same-second readers have separate files'); used[out]=true; files[out] = json.encode(command:find(' status ', 1, true) and status or history) end
   return { code = 0, stdout = '', stderr = '' }
 end
 factory.read = function(path)
@@ -42,8 +65,14 @@ factory.read = function(path)
 end
 factory.list = function() return { 'land-1', 'release-1', 'release-2', 'ring.json' } end
 factory.data_dir = function() return '/scratch' end
+-- The health record has its own reader; factory.read does not intercept it.
+-- Exercise the populated health line without depending on the caller's main-health.json.
+factory.health_record = function()
+  return { sha = ('b'):rep(40), verdict = 'green', ok = true, at = '2026-11-30T14:00:00Z' }
+end
 
 local report = factory.collect({ repo = '/repo', data = '/scratch' })
+check(serial == 2 and next(files) == nil, 'private scratch files are cleaned up')
 local ship = report.lanes.ship
 check(ship.attempts == 3, 'only attempts inside the 24 h window count: ' .. tostring(ship.attempts))
 check(ship.landed == 2 and ship.refused == 1, 'two landed, one refused: ' .. json.encode(ship))
@@ -65,6 +94,7 @@ end
 check(screen:find('median landed attempt: merge 2s, checks 200s, deploy_gate 5s', 1, true), 'the screen shows where a landing\'s seconds go:\n' .. screen)
 check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true), 'ship shows its targets')
 check(screen:find('STUCK: #5', 1, true) and not screen:find('per-landing publish', 1, true), 'a stuck holder is on the screen, a per-landing publish never')
+check(screen:find('verdict bbbbbbbbbbbb green', 1, true), 'a populated health record is visible within the budget')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')
 
 -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"): the queue's status carries

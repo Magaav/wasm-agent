@@ -986,7 +986,8 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf], hel
         for child in children.flatten() {
             let path = child.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if name == "target" || PROTECTED.contains(&name.as_str()) {
+            // The component store has its own retention policy in wa_build_store_put.
+            if matches!(name.as_str(), "target" | "store" | "build.lock") || PROTECTED.contains(&name.as_str()) {
                 continue;
             }
             let (bytes, files) = measure(&path);

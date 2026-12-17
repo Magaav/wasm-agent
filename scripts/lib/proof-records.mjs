@@ -279,6 +279,14 @@ export function proofTableRows(records, limit = 10) {
   return records.slice(-Math.max(1, Number(limit) || 10)).reverse();
 }
 
+// Door reads need the newest verdict for this commit and durations for the ETA.
+// Keep the search window and order identical to history, even for repeated SHAs.
+export function doorProofRows(rows, sha) {
+  const match = rows.find(row => row.sha === sha);
+  return rows.filter(row => row === match || row.seconds != null).map(row =>
+    row === match ? row : {seconds: row.seconds});
+}
+
 export const PROOF_TABLE_HEADER =
   'at (UTC)          branch                              sha          verdict  total   narrowed rows        checks     split s (checks/lua/compiles)  slot load  retest  red / why';
 

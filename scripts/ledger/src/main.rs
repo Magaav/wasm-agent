@@ -321,7 +321,8 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
 }
 
 /// None when every input still has its recorded digest; otherwise the first one that moved, said plainly.
-fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, maybe: &BTreeMap<String, String>) -> Option<String> {
+fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, maybe: &BTreeMap<String, String>,
+               rejected: &mut Vec<(String, String)>) -> Option<String> {
     for name in extra.keys() {
         if !record.inputs.contains_key(&format!("X:{}", name)) { return Some(format!("input {} was not part of that record", name)); }
     }
@@ -332,6 +333,7 @@ fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, m
     for (key, was) in &record.inputs {
         let now = current(key, tree, extra);
         if &now != was {
+            rejected.push((key.clone(), was.clone()));
             let what = if was == "-" { "appeared" } else if now == "-" { "is gone" } else { "changed" };
             if let Some(question) = key.strip_prefix("Q:") {
                 let mut parts = question.split('\x1f');
@@ -419,9 +421,14 @@ fn lookup(args: &Args) -> Result<Record, String> {
     files.sort();
     files.reverse();
     let mut why = String::new();
+    // Up to 24 historical versions often fail on exactly the same input. A mismatch
+    // can only reject another candidate during this lookup. Never cache a pass:
+    // every hit must still read and validate all inputs, including Git answers.
+    let mut rejected = Vec::new();
     for file in &files {
         if let Some(record) = read_record(file) {
-            match first_moved(&record, &args.tree, &args.extra, &args.maybe) {
+            if rejected.iter().any(|(key, value)| record.inputs.get(key) == Some(value)) { continue; }
+            match first_moved(&record, &args.tree, &args.extra, &args.maybe, &mut rejected) {
                 None => return Ok(record),
                 Some(moved) => if why.is_empty() { why = moved; },
             }

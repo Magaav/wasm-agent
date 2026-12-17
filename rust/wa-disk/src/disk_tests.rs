@@ -379,6 +379,9 @@ fn an_island_from_the_layout_this_replaced_goes_before_a_build_uses_new_space() 
     // The 13/11 evidence: 73 build dirs, 196 GB, none ever deleted. An `build/<tree>-<hash>` island is
     // not the one build root, so it is space a build must reclaim rather than keep.
     let root = scratch("legacy-island");
+    let cached = root.join("build/store/components/key/set/test.wasm");
+    write(&cached, "cached");
+    write(&root.join("build/build.lock"), "lock");
     let legacy = root.join("build").join("graphdb-baseline-0123456789ab");
     std::fs::create_dir_all(legacy.join("target")).unwrap();
     write(&legacy.join("target/file.rlib"), &"x".repeat(1024));
@@ -401,6 +404,8 @@ fn an_island_from_the_layout_this_replaced_goes_before_a_build_uses_new_space() 
     write(&source, "[workspace]\n");
     clean(&root, &CleanOptions { days: 7, dry_run: false, now: now_epoch() }).expect("clean");
     assert!(!legacy.exists(), "the legacy island is gone");
+    assert!(cached.is_file(), "the shared build store survives cleanup");
+    assert!(root.join("build/build.lock").is_file(), "the build lock survives cleanup");
     assert!(live.is_dir(), "the cell in use is still there");
     assert!(source.is_file(), "no source is ever touched");
     let _ = std::fs::remove_dir_all(&root);
