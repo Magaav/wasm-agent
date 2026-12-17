@@ -4300,6 +4300,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-call-exit-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-call-exit.sh"
+      ],
+      "checks": [
+        "call-exit"
+      ],
+      "note": "run by the fast.sh check call-exit: changing it re-runs only that check"
+    },
+    {
       "id": "row-canary-not-proven",
       "kind": "test",
       "paths": [
@@ -18410,6 +18421,7 @@
         "bash-changes-pty",
         "block-resize-pty",
         "body-stall-replay-pty",
+        "call-exit",
         "chat-start-pty",
         "cli-help",
         "cli-leaves-no-supervisor",
