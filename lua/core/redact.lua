@@ -276,6 +276,9 @@ end
 -- displayed. Tables are copied; the caller's table is left alone. Returns the copy and the
 -- aggregated `{NAME = count, ...}` of what was found.
 -- `ctx` (optional) is `{tool = name, args = table}`: the call the result came from.
+local schema_fields = { ok=true, stdout=true, stderr=true, code=true, status=true,
+  error=true, message=true, result=true, value=true, name=true, tool=true, args=true }
+
 function M.value(v, ctx)
   local secrets = M.secret_values()
   local hits = {}
@@ -297,7 +300,18 @@ function M.value(v, ctx)
     elseif type(x) == "table" then
       local out = {}
       for key, item in pairs(x) do
-        local safe = type(key) == "string" and walk(key, true) or key
+        -- Legacy short credentials can be a single letter in a protocol field.
+        -- Only exempt known schema names from partial matches, never an exact key.
+        local safe = key
+        if type(key) == "string" then
+          if schema_fields[key] then
+            for _, secret in ipairs(secrets) do
+              if key == secret.value then safe = walk(key, true); break end
+            end
+          else
+            safe = walk(key, true)
+          end
+        end
         if out[safe] ~= nil then
           local i = 2
           while out[safe .. "#" .. i] ~= nil do i = i + 1 end

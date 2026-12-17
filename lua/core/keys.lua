@@ -49,6 +49,7 @@ function M.set(name, value)
   if value == "" then return { error = "key_value_required", note = "usage: /vault <name> <value>" } end
   if #value > M.MAX_VALUE then return { error = "key_value_too_long" } end
   if value:find("[\r\n]") then return { error = "key_value_multiline", note = "a key is one line" } end
+  if #value < 4 then return { error = "key_value_too_short", note = "a vault key must be at least four bytes" } end
   local path = M.path(name)
   local replaced = type(host.read_file(path)) == "string"
   if not host.write_file(path, value) then return { error = "key_write_failed", path = path } end
