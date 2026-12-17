@@ -1094,7 +1094,7 @@ if [ -s "$work/lua.tsv" ]; then
     ls -1t "$rows_dir"/*.tsv 2>/dev/null | tail -n +41 | xargs -r rm -f
   }
 fi
-ran=$((ran + lua_total)); fails=$((fails + lua_fail));
+ran=$((ran + lua_total - lua_notrun)); fails=$((fails + lua_fail));
 awk -F'\t' '$1!=0{ if ($5=="hung") printf "FAIL lua %s (hung): %s\n",$3,$4; else if ($5=="environment") printf "FAIL lua %s (exit %s, environment): %s\n",$3,$1,$4; else printf "FAIL lua %s (exit %s): %s\n",$3,$1,$4 }' "$work/lua.tsv"
 # refusals-that-help (e): the one line above names the row and its first error. A mission then re-runs the
 # row by hand to learn the rest, so each failed row also gets: EVERY assertion the row printed (not the
@@ -1124,7 +1124,7 @@ done
 # Which tree and which binary produced the verdicts below: a report that cannot say this is not a report
 # (refusals-that-help (e)). The binary is the one every Lua row in this run was given.
 echo "fast: tree $(git rev-parse --short HEAD 2>/dev/null || echo unknown) binary ${FAST_LUA_BIN:-${WA_BIN:-unknown}}"
-echo "fast: lua $((lua_total - lua_fail))/$lua_total passed ($(wa_fast_row_skips | grep -c . ) excluded: scripts/fast-path.exclude)"
+echo "fast: lua $((lua_total - lua_fail - lua_notrun))/$lua_total passed ($(wa_fast_row_skips | grep -c . ) excluded: scripts/fast-path.exclude)"
 [ "$envleft" -gt 0 ] && echo "fast: $envleft of them never ran: the machine ran out of processes (fork/spawn), see scripts/lib/fast-environment.sh"
 # A hung row is neither a pass nor a verdict on the code, and it is counted apart from both: its process
 # group was killed (scripts/lib/fast-watchdog.sh), so the run that follows it is not measuring a tree that
@@ -1156,9 +1156,9 @@ done
 # whether the variables this runner sets arrive in the node (`scripts/test-fast-row-environment.lua`), so a
 # probe that skipped - the table it reads was dropped, which is exactly the incident - would otherwise let
 # the run call itself green by saying nothing. Its own failure is already a FAIL row; this covers the
-# silent case.
+# silent case. A first-red stop is not an execution: its placeholder exit 0 does not require a marker.
 probe_row=scripts/test-fast-row-environment.lua
-probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f{print $1}' "$work/lua.tsv" 2>/dev/null | head -1)
+probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f {print ($5=="notrun" ? $5 : $1); exit}' "$work/lua.tsv" 2>/dev/null)
 if [ "${probe_status:-missing}" = "0" ] && ! grep -q '^fast row environment ok' "$work/logs/$(basename "$probe_row").out" 2>/dev/null; then
   fails=$((fails + 1))
   echo "FAIL fast-row-environment (exit 1): the probe row passed without confirming the table it was given: $(last_line_of "$work/logs/$(basename "$probe_row").out")"
@@ -2678,7 +2678,11 @@ if [ "${WA_LIVE_GUARD:-1}" != 0 ] && [ -f "$ROOT/scripts/live-home-guard.sh" ]; 
   else ran=$((ran + 1)); record_row pass checks live-home-guard 0 0 0 ''; fi
 fi
 
-if [ "$fails" = 0 ]; then
+if [ "$fails" = 0 ] && [ "$lua_notrun" -gt 0 ]; then
+  # A stopped batch normally has a recorded red. Without one it still cannot certify the selected rows.
+  exit_code=1
+  verdict_line="fast path FAILED (Lua rows not run, but no failure recorded, ${elapsed}s)"
+elif [ "$fails" = 0 ]; then
   exit_code=0
   verdict_line="fast path ok ($ran checks, $skipped skipped, ${elapsed}s)"
 elif [ "${envfails:-0}" -gt 0 ] && [ "${envfails:-0}" = "$fails" ]; then

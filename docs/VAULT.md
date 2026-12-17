@@ -185,6 +185,10 @@ token, a service API key) is stored with `/vault`, in the CLI or the window:
   `WASM_AGENT_KEYS_DIR` moves the store).
 - The model is told the names and the path, never a value, and uses a key by reference:
   `curl -H "Authorization: Bearer $(cat ~/.wasm-agent/keys/github.key)" ...`.
+- `/vault --add github` and `/vault --update github` prompt privately and refuse an existing or
+  missing name respectively. `/vault --remove github` requires retyping the name. Removal deletes
+  the local file, not the credential at its provider. In code mode `tools.vault.add("github")`,
+  `.update("github")` and `.remove("github")` return an operator command, not a completed change.
 - New values must be at least four bytes. Existing shorter values are still masked in output.
 - In code mode `tools.vault.key("github")` constructs a frozen reference with `name`, `ref`
   (`vault:github`) and `value` (`xxxx[...value_masked]`). It does not check existence, retrieve a

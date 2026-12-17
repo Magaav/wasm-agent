@@ -243,28 +243,14 @@ corruption or mismatched downloads; trust comes from GitHub release access and H
 
 `install.sh`, the legacy `scripts/install.ps1` SSH installer, and the managed guest bootstrap are separate.
 
-### Attach Windows assets before promoting GitHub Latest
+### How the factory publishes GitHub Latest
 
-From the release source tree, use an x64 candidate ZIP and its adjacent `.sha256` from either
-`scripts/package-windows.ps1` or `scripts/release-windows.sh`. Stage into a new directory using the
-full source commit the release tag points at. Staging verifies the candidate and writes assets locally;
-it never builds, uploads or changes the managed channel.
-
-```bash
-python3 scripts/stage-windows-client.py "$candidate_zip" "$release_commit" "$new_dir"
-```
-
-After reviewing and testing the staged assets, attach them to the **same prerelease tag as Linux**
-(not to a separate Windows tag). Publication is a distinct release-operator action:
-
-```bash
-gh release upload "$tag" --repo Magaav/wasm-agent \
-  "$new_dir/install-windows.ps1" "$new_dir/wa-windows-x64.zip" "$new_dir/wa-windows-x64.zip.sha256"
-```
-
-Confirm all three assets and their digests before promoting. The `release-linux.sh` Latest gate
-requires those exact asset names. If Linux already ran, attach Windows and rerun the Linux
-publication step to re-evaluate the gate. Do not repoint Latest to a Windows-only tag.
+`wa factory release` builds the same-commit Windows x64 candidate through the Windows
+publisher's build-only mode. It stages the standalone client automatically, uploads it
+with the Linux bundles and signed checksums to one GitHub prerelease, then verifies the
+release commit and asset digests before promoting an eligible version to Latest.
+The separate managed Windows step reuses the cached build and still publishes to the
+rendezvous channel. No manual ZIP staging or Windows-only tag is needed.
 
 ## The trust chain, end to end
 

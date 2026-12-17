@@ -343,7 +343,14 @@ return {
   var rawWait=helpers.wait; helpers.wait=function(){ return commandFields(rawWait.apply(null,arguments)); };
   helpers.sleep=timerSleep;
   /* Reference constructor only: no lookup, no secret in the JS heap, no authority. */
-  helpers.vault=Object.freeze({key:function(name){
+  function vaultRequest(action){
+    return function(name){
+      if(arguments.length!==1) throw new TypeError('vault operations accept a key name only');
+      var ref=helpers.vault.key(name);
+      return Object.freeze({ref:ref.ref,state:'operator_required',command:'/vault --'+action+' '+ref.name});
+    };
+  }
+  helpers.vault=Object.freeze({add:vaultRequest('add'),update:vaultRequest('update'),remove:vaultRequest('remove'),key:function(name){
     if(typeof name!=='string'||!/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new TypeError('invalid vault key name');
     return Object.freeze({name:name,ref:'vault:'+name,value:'xxxx[...value_masked]'});
   }});

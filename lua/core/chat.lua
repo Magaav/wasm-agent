@@ -1655,6 +1655,8 @@ function M.run(argv)
           end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
+    elseif line:match('^/vault%s+%-%-') then
+      ui.say('  vault: ' .. keys.manage(line, function(page) return ui.ask(balloon.page(page)) end))
     elseif line == "/vault" or line:sub(1, 7) == "/vault " then
       -- Handled here and nowhere else: the line never reaches `turn`, so the value never reaches a
       -- model, a transcript row or the ledger. Without a value, the value is asked for in a secret page
