@@ -28,13 +28,16 @@ local SHA, MAIN = ("a"):rep(40), ("b"):rep(40)
 -- What the world answers unless a case says otherwise: a branch with one commit main lacks, in its own worktree,
 -- nothing in the lane, no proof, nothing running, no release, a node that is up, a session the lane knows.
 local BASE = {
+  { "proofs-XXXXXXXXXX", 0, "/data/factory/proofs-1000.json" },
+  { "landings-XXXXXXXXXX", 0, "/data/factory/landings-1000.json" },
   { "test -f", 1 },
   { "refs/heads/change/x^{commit}", 0, SHA },
   { "refs/heads/change/none^{commit}", 1 },
   { "rev-parse origin/main", 0, MAIN },
   { "merge-base --is-ancestor", 1 },
+  { "merge-tree --write-tree", 0, MAIN },
   { "worktree list --porcelain", 0, "/wt" },
-  { "status --porcelain", 0, "0" },
+  { "status --porcelain | wc", 0, "0" },
   { "queue.mjs' status --json", 0, "[]" },
   { "lane-owner.mjs' whoami", 0, json.encode({ session = "sess-1", who = "top-level session" }) },
   { "kill -0", 1 },
@@ -51,6 +54,7 @@ local BASE = {
 
 local function world(rules, files)
   files = files or {}
+  files["/data/factory/proofs-1000.json"] = files["/data/factory/proofs-1000.json"] or "[]"
   local ran = {}
   local F = {
     now = function() return 1000 end,
@@ -117,6 +121,41 @@ local function shaped(a, label)
 end
 
 -- ------------------------------------------------------------------------------------------------------- land
+do
+  for _, rule in ipairs({ {"fetch -q origin", 124}, {"rev-parse origin/main", 128}, {"merge-base", 128} }) do
+    local F, ran = world({rule})
+    local a = door.land(F, {branch="change/x"})
+    check(a.code == 1 and not did(ran, "setsid"), "no launch on failed " .. rule[1])
+  end
+  local opts = door.parse("land", {"factory", "land", "change/x", "--check"})
+  check(opts and opts.check and not door.parse("land", {"factory", "land", "change/x", "--check", "--approve"}), "preview cannot approve")
+  for _, case in ipairs({
+    { {}, "merges locally" },
+    { { "rev-parse --verify", 1, "", "no answer" }, "branch lookup failed" },
+    { { "merge-tree", 1, MAIN .. "\na.lua\n\nAuto-merging a.lua" }, "merge conflict" },
+    { { "merge-tree", 128 }, "merge check failed" },
+    { { "status --porcelain", 0, " M file" }, "check worktree" },
+    { { "merge-base", 0 }, "already on local origin/main" },
+    { { "rev-parse origin/main", 1 }, "missing origin/main" },
+  }) do
+    local F, ran = world(case[1][1] and {case[1]} or {})
+    local a = door.land(F, opts)
+    check(a.state == case[2] and not did(ran, "fetch") and not did(ran, "landing-queue.mjs") and not did(ran, "setsid"), "offline preview: " .. case[2])
+    if case[2] == "merges locally" then
+      local cmd = did(ran, "merge-tree --write-tree")
+      check(has(cmd, "merge.wa-module-map.driver=node ") and has(cmd, "/repo/scripts/lib/module-map-merge.mjs") and has(cmd, "%O %A %B"), "preview uses the landing module-map driver")
+    end
+  end
+  for _, rule in ipairs({ { "mktemp", 1 }, { "history --proves", 1 } }) do
+    local F, ran = world({ rule })
+    local a = door.land(F, { branch = "change/x" })
+    check(a.state == "proof history unavailable" and not did(ran, "setsid"), "unknown history never starts a duplicate proof")
+  end
+  local F, ran = world({ { "kill -0 4242", 0 } }, { ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900" })
+  local a = door.land(F, { branch = "change/x", again = true })
+  check(a.state == "proving" and not did(ran, "setsid"), "retry joins a running proof")
+end
+
 do
   local F, ran = world({ { "merge-base --is-ancestor", 0 } })
   local a = door.land(F, { branch = "change/x" })
@@ -250,6 +289,19 @@ do
   check(a.state == "proving" and did(ran, "setsid"), "--again proves it once more")
 end
 do
+  local running = { ["/data/factory/prove-branch-change-x.pid"] = "4242 900 aaaaaaaaaaaa /data/factory/prove-aaaaaaaaaaaa.log\n" }
+  local F,ran = world({{"kill -0 4242",0,"row 12 of 84"}},running)
+  local a=door.land(F,{branch="change/x"})
+  check(a.state=="proving" and has(table.concat(a.facts," "),"row 12"),"live proof shows progress")
+  check(not did(ran,"fetch") and not did(ran,"node ") and not did(ran,"worktree list") and #ran<=3,
+    "live poll has no remote, Node, history or worktree cost")
+  for _,bad in ipairs({{1,"","git EPERM"},{0,"invalid"},{0,"{}"},{0,"[1]"}}) do
+    F,ran=world({{"queue.mjs' status --json",bad[1],bad[2],bad[3]}})
+    a=door.land(F,{branch="change/x"})
+    check(a.state=="queue unavailable" and not did(ran,"setsid"),"unknown queue cannot authorize new work")
+  end
+end
+do
   local running = { ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900\n" }
   local F, ran = world({ { "kill -0 4242", 0 }, { "tail -n 1", 0, "row 12 of 84" } }, running)
   local a = door.land(F, { branch = "change/x" })
@@ -267,7 +319,7 @@ do
   -- THE TIP MOVED UNDER A RUNNING PROOF (07/12): the prover merged origin/main into the branch, so the commit the door
   -- reads now (aaaa...) has no pid file of its own - the proof began at bbbb... The branch's record says it is running.
   local moved = { ["/data/factory/prove-branch-change-x.pid"] = "4343 940 bbbbbbbbbbbb /data/factory/prove-bbbbbbbbbbbb.log\n" }
-  local F, ran = world({ { "kill -0 4343", 0 }, { "tail -n 1", 0, "row 3 of 84" } }, moved)
+  local F, ran = world({ { "kill -0 4343", 0, "row 3 of 84" } }, moved)
   local a = door.land(F, { branch = "change/x" })
   shaped(a, "land/proving, tip moved")
   check(a.state == "proving" and a.code == 0, "a proof running for the BRANCH is proving, whatever the tip is now: " .. a.state)
@@ -280,10 +332,10 @@ do
   F, ran = world({}, moved)
   a = door.land(F, { branch = "change/x" })
   check(a.state == "proving" and did(ran, "setsid"), "a dead prover's branch record does not hold a new proof back: " .. a.state)
-  -- --again is a proof on purpose, beside whatever runs.
+  -- --again cannot replace the PID of a live proof after a merge.
   F, ran = world({ { "kill -0 4343", 0 } }, moved)
   a = door.land(F, { branch = "change/x", again = true })
-  check(a.state == "proving" and did(ran, "setsid"), "--again still starts one on purpose")
+  check(a.state == "proving" and not did(ran, "setsid"), "retry joins the branch even when the prover moved its tip")
 end
 do
   local F, ran = world({ { "list-units 'wa-release-cut-", 0, "wa-release-cut-1796652347.service" } })
@@ -300,6 +352,8 @@ do
   check(started and has(started, "landing-queue.mjs") and has(started, "prove --branch") and has(started, "/wt") and has(started, "sess-1"),
     "detached, in the branch's own worktree, owned by the asking session")
   check(has(started, "/data/factory/prove-aaaaaaaaaaaa.log"), "with its own log")
+  local busy = door.land((world({ { "flock -n -E 73 -F", 73 } })), { branch = "change/x" })
+  check(busy.state == "proving" and has(busy.facts[#busy.facts], "another caller"), "concurrent requests join the winner")
   check(has(started, "/data/factory/prove-branch-change-x.pid") and has(started, " aaaaaaaaaaaa /data/factory/prove-aaaaaaaaaaaa.log"),
     "and it leaves the BRANCH's own record: pid, start, the tip it began at and that log")
   F, ran = world({ { "lane-owner.mjs' whoami", 0, json.encode({ session_why = "operation op-1 names no session" }) } })

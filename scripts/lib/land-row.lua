@@ -317,7 +317,7 @@ printf 'PUBLISHREADY artifacts/%s %s source=%s\n' "$TAG" "$(git -C "$STAGE" rev-
 local CHANNEL_SCRIPT = [[
 #!/usr/bin/env bash
 set -uo pipefail
-commit=; tree=.; tag=; targets=; out=; index=
+commit=; tree=.; tag=; targets=; out=; index=; verify_only=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --commit) commit=$2; shift 2 ;;
@@ -326,10 +326,16 @@ while [ $# -gt 0 ]; do
     --targets) targets=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
+    --verify-components-only) verify_only=1; shift ;;
     --reason) shift 2 ;;
     *) shift ;;
   esac
 done
+if [ "$verify_only" = 1 ]; then
+  [ "${WA_TEST_CHANNEL_FAIL:-}" != components ] || { echo 'linux-channel: component_release_incomplete: fixture refusal' >&2; exit 1; }
+  [ -n "$commit" ]
+  exit $?
+fi
 [ -n "$commit" ] && [ -n "$index" ] || { echo 'linux-channel: commit_value_required' >&2; exit 1; }
 case "${WA_TEST_CHANNEL_FAIL:-}" in
   build) echo 'linux-channel: build_failed: the fixture refused the build' >&2; exit 1 ;;
@@ -365,6 +371,27 @@ echo "linux-channel: index $index"
 exit 0
 ]]
 
+-- Fixture only: check the factory arguments and return one receipt without building or contacting a channel.
+local WINDOWS_SCRIPT = [=[
+#!/usr/bin/env bash
+set -eu
+tree="" commit="" version=""
+usage() { echo "windows-channel: usage: expected --tree, --commit and --version" >&2; exit 1; }
+while [ "$#" -gt 0 ]; do
+  [ "$#" -ge 2 ] || usage
+  case "$1" in
+    --tree) tree=$2 ;;
+    --commit) commit=$2 ;;
+    --version) version=$2 ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ -n "$tree" && "$commit" =~ ^[0-9a-f]{40}$ && "$version" == *[-.]${commit:0:12} ]] || usage
+[ "$(git -C "$tree" rev-parse HEAD)" = "$commit" ] || usage
+printf 'windows-channel\tpublished\t%s\t%s\t%s\n' "$version" "$(printf '%064d' 0)" "https://fixture.invalid/wasm-agent-$version-windows-x64.zip"
+]=]
+
 -- A stand-in for `scripts/verify-fresh-install.sh`, the install proof of `wa factory release`'s `fresh` step (Fable
 -- 22/11). What it keeps is the CONTRACT the step depends on: the flags it is called with (`--commit`, `--ref`,
 -- `--base`, `--index`, `--no-aarch64`, `--no-upgrade`, `--with-node`), its five proof lines (tab separated)
@@ -381,6 +408,7 @@ while [ $# -gt 0 ]; do
     --ref) ref=$2; shift 2 ;;
     --base) base=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
+    --verify-components-only) verify_only=1; shift ;;
     *) shift ;;
   esac
 done
@@ -507,6 +535,7 @@ local function setup_fixture()
   write_file(repo .. "/scripts/publish-artifacts-branch.sh", SHIPPER_SCRIPT)
   write_file(repo .. "/scripts/publish-linux-channel.sh", CHANNEL_SCRIPT)
   write_file(repo .. "/scripts/verify-fresh-install.sh", FRESH_SCRIPT)
+  write_file(repo .. "/scripts/publish-windows.sh", WINDOWS_SCRIPT)
   -- The channel's index and its freshness check are REAL (the check reads the fixture repository's own
   -- node-<sha12> tags), so the `linux` step is held to the same verdict a fresh machine would get.
   must("mkdir -p " .. repo .. "/releases", "create releases/")
@@ -548,7 +577,7 @@ local function setup_fixture()
   must("mkdir -p " .. repo .. "/generated", "create the generated directory")
   write_file(repo .. "/generated/files.txt", "a.txt\n")
   must("chmod +x scripts/publish-node-binaries.sh scripts/publish-artifacts-branch.sh scripts/sign-release.sh " ..
-    "scripts/publish-linux-channel.sh scripts/check-linux-channel-fresh.sh scripts/verify-fresh-install.sh",
+    "scripts/publish-linux-channel.sh scripts/check-linux-channel-fresh.sh scripts/verify-fresh-install.sh scripts/publish-windows.sh",
     "exec bits", repo)
   must("git add -A && git commit -q -m base", "the base commit", repo)
   must("git push -q origin main && git push -q oc-in main", "publish the base", repo)

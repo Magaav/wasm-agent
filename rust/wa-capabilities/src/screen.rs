@@ -1284,7 +1284,9 @@ fn program_path() -> Result<std::path::PathBuf, Failure> {
         "no {}: this node's own executable path cannot be read ({e})", proto::PROGRAM)))?;
     let dir = exe.parent().ok_or_else(|| Failure::new(proto::code::PROGRAM_MISSING, format!(
         "no {}: this node's executable has no directory", proto::PROGRAM)))?;
-    let path = dir.join(proto::PROGRAM);
+    // `wa-term.exe` on Windows: the installer ships the pair with the platform's own suffix (measured 15/12 on a
+    // Windows guest: every command printed term_program_missing for `...\wa-term`, the file being `wa-term.exe`).
+    let path = dir.join(format!("{}{}", proto::PROGRAM, std::env::consts::EXE_SUFFIX));
     if path.is_file() { return Ok(path) }
     Err(Failure::new(proto::code::PROGRAM_MISSING, format!(
         "no {} beside this node ({}): the installer places the pair together - install it there, or build it with 'cargo build -p wa-term --bin wa-term'",

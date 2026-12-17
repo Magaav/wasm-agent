@@ -5,7 +5,7 @@
 //
 // Usage:
 //   node scripts/queue.mjs submit <branch> <sha> <mission> [--priority] [--note <text>] [--json] [--wait <s>]
-//   node scripts/queue.mjs status [--json]
+//   node scripts/queue.mjs status [--json] [--sha <full-sha>]
 //   node scripts/queue.mjs show <id> [--json]
 //   node scripts/queue.mjs events [--since <id>] [--json] [--follow [--for <s>] [--until <id>]]
 //   node scripts/queue.mjs approve <branch> <sha> [--repo <dir>]   (the review lane's token decides)
@@ -140,7 +140,11 @@ try {
   }
 
   if (cmd === 'status') {
-    const rows = openRequests(db);
+    const sha = argv.flags.sha;
+    if ('sha' in argv.flags && !/^[0-9a-f]{40}$/.test(sha)) die(2, 'status --sha requires a full commit id');
+    const requests = openRequests(db, sha);
+    // Keep proof polling within the host stdout limit even for large file lists.
+    const rows = sha && argv.flags.json ? requests.map(({id, sha, submitted_at}) => ({id, sha, submitted_at})) : requests;
     if (argv.flags.json) say(JSON.stringify(rows));
     else { if (!rows.length) say('no open requests'); for (const row of rows) say(fmtRequest(db, row)); }
     process.exit(0);

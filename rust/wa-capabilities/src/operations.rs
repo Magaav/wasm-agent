@@ -211,6 +211,8 @@ fn own(child: std::process::Child) {
     if let Ok(mut held) = OWNED.lock() { *held = Some(child); }
     RELEASE_ONCE.call_once(|| {
         // SAFETY: `release_owned` is an `extern "C"` function that takes nothing and unwinds nothing.
+        // Windows has no libc dependency here; there the supervisor's watchdog releases it (see above).
+        #[cfg(unix)]
         unsafe { libc::atexit(release_owned); }
     });
 }

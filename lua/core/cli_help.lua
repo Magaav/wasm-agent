@@ -48,8 +48,8 @@ M.ACTING = {
     -- THE THREE DOORS AND THE QUESTION (lua/core/factory_door.lua, 07/12). Each reads where its stage stands, does
     -- the one step that is due, and ends with "next: <command>"; none of them waits.
     { name = "land", lines = {
-      "usage: wa factory land <branch> [--approve] [--again] [--session <id>]   a committed branch onto main:",
-      "  proves it, asks the lane, reads the landing; --approve is your self-review of a reviewed path" } },
+      "usage: wa factory land <branch> [--check] [--approve] [--again] [--session <id>]   a committed branch onto main:",
+      "  --check previews the local merge offline. Omit it to prove and queue. --approve records self-review" } },
     -- THE CUT IS THIS VERB AND THERE IS NO SECOND SPELLING (EVOLUTION-PLAN.md section 5, 12/12): `wa factory
     -- release` absorbs the cut, so the cut's own flags travel through it and no other verb cuts a release.
     { name = "release", lines = {

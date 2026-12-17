@@ -78,6 +78,11 @@ try {
       --manifest-path (Join-Path $root $crate.manifest)
     if ($LASTEXITCODE -ne 0) { throw "build_failed: $($crate.name)" }
     Copy-Asset (Join-Path $targetDir "$target/release/$($crate.binary)") $crate.binary
+    if ($crate.name -eq 'host') {
+      # wa.exe runs managed operations through this program, beside it.
+      Copy-Asset (Join-Path $targetDir "$target/release/wa-operations-supervisor.exe") 'wa-operations-supervisor.exe'
+      Copy-Asset (Join-Path $targetDir "$target/release/wa-term.exe") 'wa-term.exe'
+    }
   }
   $loaders = @(Get-ChildItem -LiteralPath (Join-Path $build "window/$target/release/build") `
     -Filter WebView2Loader.dll -Recurse | Where-Object {
