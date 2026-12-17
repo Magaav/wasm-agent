@@ -1016,6 +1016,10 @@ local function thread_row(row)
   return row
 end
 
+-- Node-state notes stay in the ledger but are neither a question nor an answer.
+-- Use the writer's phase, not text that a reader might also type.
+local recovery_turn = "NOT (role='user' AND phase='session_update')"
+
 -- `opts.states` adds each session's derived state (see "interruptions" below) to
 -- the row: the engine view lists threads, and a thread that died mid-answer must
 -- be distinguishable from a settled one without opening it.
@@ -1028,6 +1032,16 @@ function M.list_sessions(user_id, limit, opts)
   -- native query rather than being silently ignored.
   if not opts.path then
     local rows = seam_or_native("sessions", { user_id = user_id, limit = limit, states = opts.states and true or false })
+    if rows and opts.states then
+      -- Components that return the literal tail need the native batch query
+      -- when a node update is last, not one lookup per affected thread.
+      for _, row in ipairs(rows) do
+        if row.last_role == "user" and row.last_phase == "session_update" then
+          rows = nil
+          break
+        end
+      end
+    end
     if rows ~= nil then
       for _, row in ipairs(rows) do
         if opts.states then
@@ -1057,7 +1071,7 @@ function M.list_sessions(user_id, limit, opts)
   sql = sql .. " FROM sessions s"
   if opts.states then
     sql = sql .. " LEFT JOIN messages l ON l.session_id=s.id " ..
-                 "AND l.seq=(SELECT MAX(seq) FROM messages WHERE session_id=s.id)"
+                 "AND l.seq=(SELECT MAX(seq) FROM messages WHERE session_id=s.id AND " .. recovery_turn .. ")"
   end
   local params, where = {}, {}
   if user_id and user_id ~= "" then where[#where + 1] = "s.user_id=?"; params[#params + 1] = user_id end
@@ -1937,7 +1951,8 @@ end
 function M.session_state(session_id)
   local session = M.session(session_id)
   if not session then return nil end
-  local rows = query("SELECT * FROM messages WHERE session_id=? ORDER BY seq DESC LIMIT 1", {session_id})
+  local rows = query("SELECT * FROM messages WHERE session_id=? AND " .. recovery_turn ..
+    " ORDER BY seq DESC LIMIT 1", {session_id})
   local last = rows[1]
   local state = classify(last)
   local pending = nil
