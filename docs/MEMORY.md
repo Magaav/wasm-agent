@@ -71,7 +71,8 @@ event we cannot observe is a claim the code should not make, so the derived stat
 `unfinished` and the notice says both possibilities out loud.
 
 So the **state is derived from the ledger**, which is appended to as the turn
-proceeds. The last turn is an exact record of how far the process got:
+proceeds. Phase-tagged user-role session updates remain in the ledger as context,
+but recovery skips them when choosing the last turn:
 
 | state | last turn | meaning |
 | --- | --- | --- |
