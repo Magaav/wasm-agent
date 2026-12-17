@@ -234,6 +234,16 @@ local function deferred_detail(row,error)
   -- new and the answer is byte-identical when it is not - which is what lets the deploy gate below skip its
   -- UPDATE instead of rewriting 32 rows on every tick.
   if detail == note or detail:sub(-#note) == note then return detail end
+  -- Compare only the last deploy reminder, ignoring its changing display age.
+  -- Keep the first observation intact. A different request or target still adds a note.
+  if note:find('wake not started: deploy_waiting:', 1, true) == 1 then
+    local function stable(text)
+      return (text:gsub(', asked %d+[smhd] ago%)', ', asked earlier)')
+        :gsub('a deploy has been running %d+[smhd] ago%)', 'a deploy is running)'))
+    end
+    local last = detail:match('.* | (wake not started: deploy_waiting:.*)$') or detail
+    if stable(last) == stable(note) then return detail end
+  end
   return detail=='' and note or (detail..' | '..note)
 end
 
@@ -553,7 +563,6 @@ function wa_completion_run(raw)
     if next_detail ~= tostring(row.detail or '') then
       exec('UPDATE child_completions SET detail=? WHERE child_id=?',{next_detail,row.child_id})
     end
-    exec('UPDATE child_completions SET detail=? WHERE child_id=?',{deferred_detail(row,result),row.child_id})
     return json.encode({not_started=true,deploy_waiting=result})
   end
   if not ok then host.stream(json.encode({type='error',error=tostring(result)})) end
