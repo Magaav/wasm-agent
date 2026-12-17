@@ -176,7 +176,8 @@ reading both:
   caller with its own `context_overflow` - that is the operator's choice.
 * `Notification` is produced where the agent already tells the reader something
   that is not the answer (a wave-closure notice, a failed closure report).
-* `PreDeploy`/`PostDeploy` are `/update`'s request boundary. `PostDeploy` means
+* `PreDeploy` runs once after `/update`'s source deploy checks and can veto before
+  backup or enqueue. Sentinel still owns final admission. `PostDeploy` means
   the sentinel named a durable request (`queued=true`, `installed=false`); it is
   never an install.
 * `ComponentInstall`/`ComponentSwap` are the service registry's install and
