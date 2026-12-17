@@ -7609,6 +7609,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-native-decision-queue",
+      "kind": "test",
+      "paths": [
+        "scripts/test-native-decision-queue.lua"
+      ],
+      "checks": [
+        "scripts/test-native-decision-queue.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-native-guidance",
       "kind": "test",
       "paths": [
@@ -63658,58 +63669,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-land-windows",
-      "kind": "test",
-      "paths": [
-        "scripts/test-land-windows.lua"
-      ],
-      "checks": [
-        "scripts/test-land-windows.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "shell-test-windows-compile",
-      "kind": "shell",
-      "paths": [
-        "scripts/test-windows-compile.sh"
-      ],
-      "checks": [
-        "windows-compile"
-      ],
-      "note": "the Windows compile check: changing it re-runs it"
-    },
-    {
-      "id": "pipeline-release-windows",
-      "kind": "shell",
-      "paths": [
-        "scripts/release-windows.sh"
-      ],
-      "checks": [
-        "windows-compile",
-        "scripts/test-land-windows.lua",
-        "scripts/test-land-release.lua",
-        "scripts/test-land-until.lua"
-      ],
-      "note": "the Windows package pipeline: compile, Windows step, release round and staged-tree checks"
-    },
-    {
-      "id": "pipeline-publish-windows",
-      "kind": "shell",
-      "paths": [
-        "scripts/publish-windows.sh",
-        "scripts/test-publish-windows.sh"
-      ],
-      "checks": [
-        "windows-compile",
-        "scripts/test-land-windows.lua",
-        "scripts/test-land-release.lua",
-        "scripts/test-land-until.lua",
-        "publish-windows"
-      ],
-      "note": "the Windows package pipeline: compile, Windows step, release round and staged-tree checks plus the offline publisher fixture"
-    },
-    {
       "id": "row-trap-guards",
       "kind": "test",
       "paths": [
@@ -64871,6 +64830,58 @@
         "scripts/test-native-subscription.lua",
         "scripts/test-openai-sub.lua"
       ]
+    },
+    {
+      "id": "row-land-windows",
+      "kind": "test",
+      "paths": [
+        "scripts/test-land-windows.lua"
+      ],
+      "checks": [
+        "scripts/test-land-windows.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "shell-test-windows-compile",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-windows-compile.sh"
+      ],
+      "checks": [
+        "windows-compile"
+      ],
+      "note": "the Windows compile check: changing it re-runs it"
+    },
+    {
+      "id": "pipeline-release-windows",
+      "kind": "shell",
+      "paths": [
+        "scripts/release-windows.sh"
+      ],
+      "checks": [
+        "windows-compile",
+        "scripts/test-land-windows.lua",
+        "scripts/test-land-release.lua",
+        "scripts/test-land-until.lua"
+      ],
+      "note": "the Windows package pipeline: compile, Windows step, release round and staged-tree checks"
+    },
+    {
+      "id": "pipeline-publish-windows",
+      "kind": "shell",
+      "paths": [
+        "scripts/publish-windows.sh",
+        "scripts/test-publish-windows.sh"
+      ],
+      "checks": [
+        "windows-compile",
+        "scripts/test-land-windows.lua",
+        "scripts/test-land-release.lua",
+        "scripts/test-land-until.lua",
+        "publish-windows"
+      ],
+      "note": "the Windows package pipeline: compile, Windows step, release round and staged-tree checks plus the offline publisher fixture"
     },
     {
       "id": "row-linux-release-index-gate-sh",
