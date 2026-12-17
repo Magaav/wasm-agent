@@ -1188,6 +1188,11 @@ function M.run(argv)
   -- with it, the way `answered` closes a run of this console (mission console-follow-answer).
   local followed_reply = {}
   local follow_hooks = {
+    stalled = function(id, elapsed)
+      view:line(cli_view.paint(string.format(
+        "  run %d: possible stalled decision (no journal progress for %ds); still following. Inspect before retrying.",
+        id, math.floor(elapsed / 1000)), "warning", view.live))
+    end,
     started = function(id)
       followed_reply[id] = nil
       snapshot_status({ color = view.live, cached = true })
