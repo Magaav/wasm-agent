@@ -138,5 +138,29 @@ ok(cancels == 0, 'still nothing cancelled: ' .. cancels)
 -- how the next call gets one without waiting for the deadline at all.
 ok(type(nodes.known_capabilities()) == 'table', 'the known-capabilities reader answers a table, never nil')
 
+-- Setup and all pending peers share one explicit wait. Advance the fixture clock
+-- for setup and actual requested slices; the host still sleeps for each slice.
+local original_operation = host.operation
+local polls = 0
+host.operation = function(action, raw)
+  if action == 'start' then clock = clock + 0.125 end
+  if action == 'await' then
+    local ms = json.decode(raw).wait_ms
+    if ms == 0 then polls = polls + 1 end
+    clock = clock + ms / 1000
+  end
+  return original_operation(action, raw)
+end
+local both = { roster[1], { node_id = 'peer-2', name = 'second', online = true } }
+local spent = waited_ms_total
+local pair = nodes.list({ peers = both, wait_s = 0.5, keep_running = true, probe = true })
+ok(waited_ms_total - spent == 375, 'one shared wait after setup: ' .. (waited_ms_total - spent))
+ok(starts == 2 and polls == 1 and cancels == 0, 'poll the second peer without cancelling either')
+ok(pair[2].capabilities_reason == 'probe_pending' and pair[3].capabilities_reason == 'probe_pending',
+  'both peers remain pending')
+nodes.list({ peers = both, wait_s = 0, keep_running = true, probe = true })
+ok(starts == 2 and polls == 3 and cancels == 0, 'zero wait rejoins both children without blocking')
+host.operation = original_operation
+
 host = real_host
 print('nodes answers now ok (' .. checks .. ' checks)')

@@ -546,7 +546,11 @@ local function probe_inflight()
   return t, now, alive
 end
 
-local function probe_peers(peers, opts)
+local function probe_peers(peers, opts, until_s)
+  local function remaining(ms)
+    if not until_s then return ms end
+    return math.max(0, math.min(ms, math.floor((until_s - host.now()) * 1000)))
+  end
   opts = opts or {}
   if type(host.operation) ~= "function" then return {} end
   local runtime = json.decode(host.runtime_info and host.runtime_info() or "") or {}
@@ -670,8 +674,10 @@ local function probe_peers(peers, opts)
           settled_results[entry.id] = found
           break
         end
-        if host.sleep then pcall(host.sleep, 100) else break end
-        waited_ms = waited_ms + 100
+        local pause = remaining(100)
+        if pause == 0 or not host.sleep then break end
+        pcall(host.sleep, pause)
+        waited_ms = waited_ms + pause
       end
       if out[entry.id] == nil then out[entry.id] = { capabilities = nil, reason = "probe_leaseholder_pending" } end
     elseif entry.result then
@@ -688,13 +694,13 @@ local function probe_peers(peers, opts)
       local deadline_ms = tonumber(opts.wait_s or opts.deadline_s or PROBE_DEADLINE_S) * 1000
       local waited_ms, snapshot = 0, {}
       while true do
-        local slice = math.min(PROBE_WAIT_SLICE_MS, math.max(1, deadline_ms - waited_ms))
+        local slice = remaining(math.min(PROBE_WAIT_SLICE_MS, math.max(1, deadline_ms - waited_ms)))
         local settled, state = pcall(host.operation, "await", json.encode({ id = entry.operation_id,
           owner = PROBE_OWNER, wait_ms = slice }))
         snapshot = settled and (json.decode(state) or {}) or {}
         if type(snapshot) ~= "table" or snapshot.settled == true or snapshot.error then break end
         waited_ms = waited_ms + slice
-        if waited_ms >= deadline_ms then break end
+        if slice == 0 or waited_ms >= deadline_ms or (until_s and remaining(1) == 0) then break end
         now = host.now()
       end
       if type(snapshot) == "table" and snapshot.error and not entry.owned then
@@ -780,6 +786,8 @@ end
 -- options and behaves exactly as before.
 function M.list(opts)
   opts = opts or {}
+  local budget = opts.keep_running and tonumber(opts.wait_s)
+  local until_s = budget and (host.now() + math.max(0, budget))
   local identity = M.identity() or {}
   local out = {
     {
@@ -845,7 +853,7 @@ function M.list(opts)
     for _, peer in ipairs(peers) do
       if peer.node_id ~= identity.node_id then candidates[#candidates + 1] = peer end
     end
-    if #candidates > 0 then live_probes = probe_peers(candidates, opts) end
+    if #candidates > 0 then live_probes = probe_peers(candidates, opts, until_s) end
   end
   local roster = type(opts.peers) == "table" and opts.peers or fetch_peers(false, opts.cached)
   for _, peer in ipairs(roster) do
