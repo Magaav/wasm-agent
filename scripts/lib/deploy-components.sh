@@ -250,13 +250,15 @@ wa_component_install() {
     echo "component_would_install: $dest/$name.wasm"
     return 0
   fi
-  for file in "$name.wasm" "$name.json"; do
+  # Always refresh the rollback set above, but keep unchanged live files
+  # in place. The digest remains the last file switched for a changed module.
+  for file in "$name.wasm" "$name.json" "$name.wasm.sha256"; do
+    if [ -f "$dest/$file" ] && [ ! -L "$dest/$file" ] && cmp -s "$stage/$file" "$dest/$file"; then
+      continue
+    fi
     cp -f "$stage/$file" "$dest/.$file.tmp" && mv -f "$dest/.$file.tmp" "$dest/$file" \
       || { echo "component_install_failed: $dest/$file" >&2; return 3; }
   done
-  cp -f "$stage/$name.wasm.sha256" "$dest/.$name.wasm.sha256.tmp" \
-    && mv -f "$dest/.$name.wasm.sha256.tmp" "$dest/$name.wasm.sha256" \
-    || { echo "component_install_failed: $dest/$name.wasm.sha256" >&2; return 3; }
   # What landed is what was verified: a torn copy is not a component.
   actual="$(wa_component_sha256 "$dest/$name.wasm")" || return 7
   if [ "$actual" != "$(cat "$dest/$name.wasm.sha256" 2>/dev/null)" ]; then

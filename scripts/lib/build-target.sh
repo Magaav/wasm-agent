@@ -556,7 +556,9 @@ EOF
     # `publish-<purpose>` is the per-landing publish's target dir (scripts/landing-queue.mjs PUBLISH_TARGET_DIR,
     # 30/11): it builds from a pinned worktree that is gone by the next sweep, on purpose, so no live tree owns it.
     # Deleting it mid-build failed #189's cross compile. The cap evicts it by age like deploy-*.
-    case "$(basename "$legacy")" in publish-*) continue ;; esac
+    # release-cut is also purpose-owned. The retained Cargo fingerprints decide
+    # which crates are fresh across release worktrees. The disk cap still applies.
+    case "$(basename "$legacy")" in publish-*|release-cut) continue ;; esac
     # A live tree the enumeration above found, by name ...
     case "$live" in *" $(basename "$legacy") "*) continue ;; esac
     # ... or a tree the marker names and that is still a checkout, which covers a tree deeper than the
