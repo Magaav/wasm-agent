@@ -403,6 +403,56 @@ do
   handle.peer = real_peer
 end
 
+-- A self-addressed bash keeps cwd provenance, guards, and session ownership.
+do
+  local owner = pending.handle_owner
+  local saved_find, saved_remote = nodes.find, nodes.remote_call
+  local me = nodes.identity().node_id
+  local peer_id = string.rep('f', 32)
+  local name = nodes.node_name()
+  nodes.find = function(selector)
+    if selector == me or selector == name then return { local_node = true, node_id = me, name = name } end
+    if selector == peer_id then return { node_id = peer_id, name = name } end
+  end
+  local sent = 0
+  nodes.remote_call = function(selector, tool)
+    sent = sent + 1
+    check(selector == peer_id and tool == 'bash', 'exact selector reaches the same-named peer')
+    return { state = 'pending', op = 'op-1-2-3', node = name }
+  end
+  local where = {node = me}
+  local own_ctx = {session_id = sid, user_id = 'master', role = 'master', parallel_start = true}
+  local provenance = { cwd = here, source = 'explicit' }
+  local invalid = tools.dispatch(memory, 'bash', {command='printf wrong'}, 'master', own_ctx, nil, nil, {})
+  check(invalid.error == 'at_node_required' and invalid.effect == 'none', 'missing where.node never starts locally')
+  local refused = tools.dispatch(memory, 'bash', {command='printf wrong', cwd=here..'/absent'}, 'master', own_ctx, nil, nil, where)
+  check(refused.error ~= nil and refused.operation_id == nil, 'self-addressed invalid cwd is refused before start')
+  local started = tools.dispatch(memory, 'bash', {command='pwd', cwd=here}, 'master', own_ctx, provenance, nil, where)
+  local op = started.operation_id or started.op
+  check(type(op) == 'string' and owner.parse(op) == nil, 'self-addressed operation has a plain handle: '..canonical(started))
+  if op then
+    local foreign = owner.call({session_id='pil-other',user_id='master',role='master'}, {action='status',id=op})
+    check(foreign.error == 'operation_not_yours', 'foreign session does not own the self-addressed operation')
+    local done = owner.call(own_ctx, {action='wait',id=op,wait_ms=2000})
+    check(done.error == nil and done.effective_cwd == here, 'the owning session sees the same cwd: '..canonical(done))
+  end
+  check(sent == 0, 'self addressing did not send a peer call')
+  local addressed = tools.dispatch(memory, 'bash', {command='printf peer'}, 'master', own_ctx, nil, nil, {node=peer_id})
+  check(addressed.op == peer_id..':op-1-2-3', 'duplicate name does not erase the stable handle qualifier')
+  local saved_peer = owner.peer
+  owner.peer = function(selector, args)
+    return { target = selector, plain = args.id }
+  end
+  for _, action in ipairs({'wait','read','cancel'}) do
+    local result = owner.call(own_ctx, {action=action,id=addressed.op})
+    check(result.target == peer_id and result.plain == 'op-1-2-3', action..' keeps the explicitly selected node')
+  end
+  local legacy = owner.call(own_ctx, {action='status',id='legacy-name:op-1-2-3'})
+  check(legacy.target == 'legacy-name' and legacy.plain == 'op-1-2-3', 'legacy name-qualified handle still routes')
+  owner.peer = saved_peer
+  nodes.find, nodes.remote_call = saved_find, saved_remote
+end
+
 -- 7. MIGRATION until P6 (mission peer-is-local, decision 2): a peer older than P2 answers the handle route with an
 -- unsigned bad_request (its door reads a body without a capability that way), and the caller asks again on the old
 -- wire, the `operation` capability, with the same action and id. P6 deletes the fallback and this check with it.
@@ -674,7 +724,7 @@ do
   local p = nodes.remote_call('pil-route', 'update', {action='status'})
   nodes.mesh_attempt = saved_attempt
   nodes.mesh_enabled = function() return false end
-  check(mesh_routes.handle == 'handle' and h.error == 'mesh_denied', 'handle respects mesh refusal')
+  check(mesh_routes.bash == 'handle' and h.error == 'mesh_denied', 'handle respects mesh refusal')
   check(mesh_routes.update == 'update' and p.error == 'mesh_denied', 'protocol respects mesh refusal')
   nodes.request = function(_node, _path, body)
     bodies[#bodies + 1] = json.decode(body)

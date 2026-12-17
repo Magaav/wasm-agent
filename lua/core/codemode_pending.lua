@@ -923,7 +923,7 @@ local function peer_bash(node)
         return { result = { error = tostring(result), effect = "unknown", replay_allowed = false } }
       end
       if type(result) == "table" and result.state == "pending" and type(result.op) == "string" and result.op ~= "" then
-        local where = tostring(result.node or node)
+        local where = handle_lib.parse(result.op) or result.node or node
         return { op = handle_lib.qualify(where, result.op), node = where,
           command = type(params.command) == "string" and params.command ~= "" and params.command or nil }
       end
@@ -1327,6 +1327,9 @@ end
 -- argument more of a call on a peer (`tools.at(node).<tool>(args)`, mission peer-is-local P3): a bash there is the
 -- bash handle with a peer start; every other tool is its own call, dispatched to that node.
 function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
+  -- Self-addressed bash uses the ordinary local start/adoption path and its
+  -- session context, rather than passing a peer-only wait_s to a local tool.
+  if name == "bash" and handle_lib.is_this_node(node) then node = nil end
   if node ~= nil and node ~= "" then
     if name ~= "bash" then return dispatch(name, params, raw, node) end
     -- The caller's own wait travels as the call's own argument: the peer answers within it, or its handle.

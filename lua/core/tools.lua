@@ -130,7 +130,7 @@ local REMOTE_REFUSALS = {
 }
 
 local function online_nodes()
-  local ok, list = pcall(nodeslib.list)
+  local ok, list = pcall(nodeslib.list, { live_capabilities = false, quick_resources = true })
   local names = {}
   if ok and type(list) == "table" then
     for _, node in ipairs(list) do
@@ -1942,7 +1942,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- added to a schema later is accepted here the moment it is declared. A dropped argument used to be a
   -- call that ran as a different call and answered as if it had not; see lua/core/tool_arguments.lua.
   if not tool_arguments then tool_arguments = dofile('lua/core/tool_arguments.lua') end
-  local argument_refusal = tool_arguments.refusal(name, args, M.parameters(name, role), ctx)
+  -- AT is an internal envelope already built by the dispatch wrapper, not a
+  -- catalogue tool. Looking it up refreshes peer connector catalogues even
+  -- before a call that must be refused without contacting the peer.
+  local argument_refusal = name ~= AT and tool_arguments.refusal(name, args, M.parameters(name, role), ctx)
   if argument_refusal then return argument_refusal end
   -- Connectors run only inside code mode when this run has it; a direct or routed call is pointed there.
   -- One pathway (operator 14/11): under code mode a tool the MODEL calls directly runs as the one-line
@@ -3134,6 +3137,11 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       -- A call addressed to THIS node is this node's own tool call, so it runs under this session -
       -- for the file capabilities only, whose handlers take nothing else from the context. Without
       -- this, a self-addressed `edit` was the one edit on this machine with no fence and no record.
+      -- The outer boundary already ran PreToolUse; keep the original session and
+      -- cwd provenance, run the local guards, and do not run hooks twice.
+      if call.capability == "bash" then
+        return M.dispatch(memory, call.capability, call.args, role, ctx, cwd_provenance, true)
+      end
       local own = (call.capability == "read" or call.capability == "write" or call.capability == "edit")
       result=M.dispatch(memory, call.capability, call.args, role, own and ctx or nil)
     else
@@ -3160,7 +3168,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         local sent = call.capability == "read" and dofile('lua/core/remote_image.lua').request(call.args) or call.args
         result=nodeslib.remote_call(call.node, call.capability, sent, peer_options(memory, ctx, options))
         -- A peer's bash handle names its node from here on ("<node>:op-..."), so wait/read/cancel(op) reach it.
-        if call.capability == "bash" then handle_lib.qualify_answer(result, node.name) end
+        if call.capability == "bash" then handle_lib.qualify_answer(result, node.node_id or node.name) end
       end
       if type(result) == "table" and REMOTE_REFUSALS[result.error] then
         result.online_nodes = online_nodes()
@@ -3544,7 +3552,7 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
     return refusal.finalize(value,{tool=name,role=role,args=args,input=ctx.tool_arguments_json,
       parameters=parameters_of(name,role),site="the tool dispatcher"})
   end
-  if node~=nil and (type(node)~='string' or node=='') then
+  if where~=nil and (type(node)~='string' or node=='' or node:find('%c')) then
     return refuse({error='at_node_required',effect='none',note='tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}); tools.nodes() lists them.'})
   end
   local generation=ctx.resource_effect_generation or 0

@@ -783,11 +783,19 @@ local function approve_lib() approve_module=approve_module or dofile('lua/core/a
 -- validation, the wait and the answer are the local call's, and the node travels beside them to the dispatcher.
 local function at_strip(text)
  if type(text)~='string' then return text,nil end
- local body,node=text:match('^(.*),"%$node":"([^"\\]+)"}%s*$')
- if node then return body..'}',node end
- node=text:match('^{"%$node":"([^"\\]+)"}%s*$')
- if node then return '{}',node end
- return text,nil
+ local root,problem=contract.parse(text)
+ if not root then return text,nil,{error=problem,effect='none'} end
+ local selector=root.kind=='object' and root.children['$node']
+ if not selector then return text,nil end
+ local node=selector.value
+ if selector.kind~='string' or node=='' or node:find('%c') then
+  return text,nil,{error='at_node_required',effect='none'}
+ end
+ local fields={}
+ for _,key in ipairs(root.keys) do
+  if key~='$node' then fields[#fields+1]=json.encode(key)..':'..contract.raw(text,root.children[key]) end
+ end
+ return '{'..table.concat(fields,',')..'}',node
 end
 -- The catalogue name of a tool only `node` serves (federation's kept catalogue), by its guest (JS) name, or nil.
 local function peer_tool(s,js,node)
@@ -802,8 +810,8 @@ end
 local function settle_call(s,call)
  local value,success,admitted,pending_now
  local ctx=s.ctx
- local args_text,at_node=call.args,nil
- if not call.global then args_text,at_node=at_strip(normalize_args(call.args)) end
+ local args_text,at_node,at_error=call.args,nil,nil
+ if not call.global then args_text,at_node,at_error=at_strip(normalize_args(call.args)) end
  -- A tool only that node serves is listed here fenced, with its route (tools.at); called THERE it runs.
  if at_node and call.refused and not call.tool then
   local name=peer_tool(s,call.name,at_node)
@@ -819,6 +827,8 @@ local function settle_call(s,call)
  end
  if call.global then
   value,success=host_global(call.name,call.params,s.calls,s.selected,s.lookup,ctx,s.journal,s.popts)
+ elseif at_error then
+  value,success=at_error,false
  elseif call.refused and approve_lib().REQUESTABLE[call.name] then
   -- Item 29 (operator 14/12): a requestable direct-call-only tool runs nothing here; the script's call files
   -- ONE operator request (lua/core/approve.lua owns the queue, the decision and the wake) and gets its id.

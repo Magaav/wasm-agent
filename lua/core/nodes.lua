@@ -943,12 +943,12 @@ function M.find(selector)
   -- never a resource sample - and this is the path every remote call takes, so it is the one that must not
   -- pay the 120 ms CPU window. Everything that SHOWS the row ('wa nodes' and the window through
   -- nodes_cli, the nodes tool's list, fleetview) passes no option and keeps the measured figure.
+  local by_name
   for _, node in ipairs(M.list({ live_capabilities = false, quick_resources = true })) do
-    if node.name == selector or node.node_id == selector or node.id == selector then
-      return node
-    end
+    if node.node_id == selector or node.id == selector then return node end
+    if not by_name and node.name == selector then by_name = node end
   end
-  return nil
+  return by_name
 end
 
 -- Trust a caller only when the rendezvous agrees on its key.
@@ -1907,8 +1907,10 @@ end
 -- serve_protocol (lua/core/server.lua), never by its tool dispatch. The one list, read by both sides.
 M.PROTOCOL_ROUTES = { update = true, session_start = true, session_watch = true, stt = true, set_role = true }
 
-local function send_route(node, route, args, body, headers)
-  local mesh = M.mesh_enabled() and M.mesh_attempt(node, route, args, body, headers) or nil
+local function send_route(node, route, args, body, headers, mesh_enabled)
+  if mesh_enabled == nil then mesh_enabled = M.mesh_enabled() end
+  local capability = route == "handle" and "bash" or route
+  local mesh = mesh_enabled and M.mesh_attempt(node, capability, args, body, headers) or nil
   if mesh and mesh.refused then return mesh.refused end
   local response = (mesh and mesh.response) or M.request(node, "/node/call", body, headers)
   return delivered(node, route, headers, response)
@@ -2002,13 +2004,15 @@ function M.handle_call(selector, args)
   })
   local headers, problem = M.signed_headers("call", body)
   if not headers then return { error = problem } end
-  local answer = send_route(node, "handle", args, body, headers)
+  local mesh_enabled = M.mesh_enabled()
+  local answer = send_route(node, "handle", args, body, headers, mesh_enabled)
   -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
   -- P2 has no handle route - its door answers a body with no capability with an unsigned `bad_request`, read here as
   -- remote_refused/bad_request (M.verified_reply) - and still answers a handle through its `operation` capability. Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs
   -- the release that removes this; scripts/test-peer-is-local.lua pins it, so deleting it turns that check red.
-  if type(answer) == "table" and answer.error == "remote_refused" and answer.reason == "bad_request" then
-    return M.remote_call(selector, "operation", args)
+  if not mesh_enabled and type(answer) == "table" and answer.error == "remote_refused"
+      and answer.reason == "bad_request" and answer.node_status == 200 and answer.verified == false then
+    return M.remote_call(node.node_id, "operation", args)
   end
   return answer
 end

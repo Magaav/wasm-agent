@@ -31,9 +31,15 @@ local function tools() if not toolslib then toolslib = dofile("lua/core/tools.lu
 local nodeslib
 local function nodes() if not nodeslib then nodeslib = dofile("lua/core/nodes.lua") end return nodeslib end
 
-local function this_node()
-  local ok, name = pcall(function() return nodes().node_name() end)
-  return ok and type(name) == "string" and name ~= "" and name or nil
+function M.is_this_node(selector)
+  if type(selector) ~= 'string' then return false end
+  -- Stable ids are distinct from legacy display-name qualifiers, even if a
+  -- node happens to use a peer's id as its display name.
+  if #selector == 32 and selector:match('^%x+$') then
+    local identity = nodes().identity() or {}
+    return selector == identity.node_id
+  end
+  return selector == nodes().node_name()
 end
 
 -- "<node>:op-..." -> node, "op-..."; a plain id -> nil, id. The node part is what a peer answer named itself by.
@@ -48,7 +54,7 @@ end
 function M.qualify(node, op)
   if type(op) ~= "string" or op == "" then return op end
   if M.parse(op) ~= nil then return op end
-  if node == nil or node == "" or node == this_node() then return op end
+  if node == nil or node == "" or M.is_this_node(node) then return op end
   return tostring(node) .. ":" .. op
 end
 
@@ -58,9 +64,16 @@ function M.qualify_answer(answer, node)
   if type(answer) ~= "table" or node == nil then return answer end
   if type(answer.op) == "string" then answer.op = M.qualify(node, answer.op) end
   if type(answer.operation_id) == "string" then answer.operation_id = M.qualify(node, answer.operation_id) end
-  if type(answer.next) == "string" and type(answer.op) == "string" then
-    local _, plain = M.parse(answer.op)
-    if plain ~= answer.op then answer.next = answer.next:gsub("\"" .. plain:gsub("%p", "%%%0") .. "\"", "\"" .. answer.op .. "\"") end
+  local id = answer.op or answer.operation_id
+  if type(id) == "string" then
+    local _, plain = M.parse(id)
+    if plain ~= id then
+      for _, field in ipairs({ "next", "output_hint" }) do
+        if type(answer[field]) == "string" then
+          answer[field] = answer[field]:gsub('"' .. plain:gsub("%p", "%%%0") .. '"', function() return '"' .. id .. '"' end)
+        end
+      end
+    end
   end
   return answer
 end
@@ -84,7 +97,7 @@ function M.call(ctx, args)
   for key, value in pairs(args) do copy[key] = value end
   copy.action = action
   if args.id ~= nil then copy.id = op end
-  if node ~= nil and node ~= this_node() then
+  if node ~= nil and not M.is_this_node(node) then
     local answer = M.peer(node, copy)
     if type(answer) == "table" then
       answer.node = answer.node or node
@@ -102,7 +115,7 @@ end
 function M.demote(ctx, id)
   ctx = type(ctx) == "table" and ctx or {}
   local node, op = M.parse(id)
-  if node ~= nil and node ~= this_node() then
+  if node ~= nil and not M.is_this_node(node) then
     return { error = "handle_demote_on_its_node", node = node, effect = "none" }
   end
   return tools().supervise(nil, { action = "background", id = op }, ctx.role or "guest", ctx)

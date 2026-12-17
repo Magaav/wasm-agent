@@ -16,6 +16,13 @@ host.getenv=function(k) if overrides[k]~=nil then return overrides[k] or nil end
 -- Recorded, not ignored: the retry waits are part of what a caller promises (wa/relay-retry-after-jitter).
 local sleeps={}
 host.sleep=function(seconds) sleeps[#sleeps+1]=(tonumber(seconds) or 0)*1000 end
+-- This row models legacy relay and direct transport, not the host's mesh policy.
+-- Stub only the gate and fail if the fixture ever attempts an actual mesh call.
+host.script_run=function() return true end
+host.mesh_call=function(raw)
+  assert(json.decode(raw).gate==true,'unexpected mesh transport in relay/direct fixture')
+  return '{"enabled":false}'
+end
 local nodes=dofile('lua/core/nodes.lua')
 -- One module instance for this script and tools.lua, so the stubs below are the ones it sees.
 local original_dofile=dofile
@@ -183,7 +190,7 @@ check(count.lookup==lookups,'a second listing is served from the cache')
 -- 5. remote fails fast, and every refusal teaches the next step.
 count.send=0;count.lookup=0
 r=at_dispatch(tools,memory,{node='phone',capability='bash',command='id'},'master',ctx)
-check(r.error=='not_peer_operator' and r.reason=='unknown_caller' and count.send==0,'known refusal answered without sending the call')
+check(r.error=='not_peer_operator' and r.reason=='unknown_caller' and count.send==0,'known refusal answered without sending the call: '..json.encode(r)..' sends='..count.send)
 check(count.lookup==1,'a cached false is re-read once, fresh, before refusing')
 check(has(r.hint,'pinned operator of phone') and r.peer_operators[1]=='admin-node' and has(r.source,'nothing was sent'),'fail-fast names the operators and its source')
 check(type(r.online_nodes)=='table' and #r.online_nodes>1 and has(r.next,'operator_of_peer: true'),'online nodes and the next step')
