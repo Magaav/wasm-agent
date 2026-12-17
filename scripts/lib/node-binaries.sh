@@ -1476,13 +1476,55 @@ wa_node_disk_floor_ok() {
   return 1
 }
 
+# Resolve committed release bookkeeping only; neither coverage digest is normalized.
+wa_node_index_source() {
+  local repo="$1" tip="$2" source path=lua/core/build_identity.lua index=releases/index-linux.json
+  source=$(git -C "$repo" show "$tip:$index" 2>/dev/null | python3 -c '
+import json, re, sys
+try:
+    doc = json.load(sys.stdin)
+    source = doc["releases"][0]["commit"]
+    if (doc["schema"] != "wasm-agent-linux-release-index" or doc["schema_version"] != 1
+        or not re.fullmatch("[0-9a-f]{40}", source)):
+        sys.exit(1)
+    print(source)
+except (ValueError, KeyError, IndexError, TypeError):
+    sys.exit(1)
+' 2>/dev/null) || return 1
+  [ "$source" != "$tip" ] && git -C "$repo" merge-base --is-ancestor "$source" "$tip" || return 1
+  git -C "$repo" diff --quiet --no-ext-diff --no-renames --ignore-submodules=none \
+    "$source" "$tip" -- ':(top)' ":(top,exclude)$index" ":(top,exclude)$path" || return 1
+  python3 - "$repo" "$source" "$tip" "$path" <<'PYTHON' || return 1
+import re, subprocess, sys
+repo, source, tip, path = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", "-C", repo, *args], stderr=subprocess.DEVNULL)
+def identity(commit):
+    mode, kind, *_ = git("ls-tree", "--full-tree", commit, "--", path).split()
+    if kind != b"blob" or mode not in (b"100644", b"100755"):
+        raise ValueError()
+    raw = git("show", commit + ":" + path)
+    normalized, count = re.subn(rb'^M\.PRODUCT_VERSION = "[0-9]+\.[0-9]+\.[0-9]+"$',
+                               b'M.PRODUCT_VERSION = "<version>"', raw, flags=re.M)
+    if count != 1:
+        raise ValueError()
+    return mode, normalized
+try:
+    sys.exit(identity(source) != identity(tip))
+except (ValueError, subprocess.CalledProcessError):
+    sys.exit(1)
+PYTHON
+  printf '%s\n' "$source"
+}
+
 # <repo> <commit> <triple> <install> -> the directory holding this commit's verified binaries.
 #   1. WA_DEPLOY_BINARY_SOURCE=<dir>, when set: what an operator or another machine put there by hand;
 #      verified against node-<sha12>.manifest when that file is present (its absence is recorded, not
 #      trusted - the deploy's own digest and prove gate still run);
 #   2. this node's cache entry for the commit and triple (a previous deploy's download);
 #   3. the release (gh, else curl), cached - the EXACT commit's release first, always;
-#   4. when 3 answers "nothing usable is published for this commit and this target", the newest release
+#   4. the indexed source's exact release, only for a verified release-bookkeeping tip;
+#   5. when exact lookups answer "nothing usable is published for this commit and this target", the newest release
 #      whose `compiled_inputs=` digest matches this commit's (wa_node_release_digest_search): a docs-only
 #      or Lua-only descendant of a published commit needs no binary of its own.
 # Prints the directory on 0, and - only when the bytes are an older release's build - the two extra lines
@@ -1516,8 +1558,19 @@ wa_node_binary_source_resolve() {
       return 0
     fi
   fi
-  wa_node_binary_download "$repo" "$commit" "$triple" "$cache_root"; rc=$?
+  rc=0
+  wa_node_binary_download "$repo" "$commit" "$triple" "$cache_root" || rc=$?
   [ "$rc" = 8 ] || return "$rc"
+  local indexed
+  if indexed="$(wa_node_index_source "$repo" "$commit")"; then
+    if out="$(wa_node_binary_download "$repo" "$indexed" "$triple" "$cache_root")"; then
+      printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$out" "$(wa_node_release_tag "$indexed")" "$indexed"
+      return 0
+    else
+      rc=$?
+      if [ "$rc" != 8 ]; then printf '%s\n' "$out"; return "$rc"; fi
+    fi
+  fi
   # rc 8 is the one answer a caller may build after - "nothing usable is published for this commit and
   # this target" - and it is exactly where the digest fallback belongs: before the deploy pays for a
   # compiler it must ask whether the commit needs one at all.
