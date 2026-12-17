@@ -43,7 +43,7 @@ export CARGO_TARGET_DIR=$work/target MAIN_HEALTH_TEST_ARGS=$work/speed-args
 # as a binary stamped with the SUITE's commit rather than the fixture's, so the board was handed nothing and
 # this row failed inside the suite while passing alone. The switches that could make it accept a stale tree
 # binary are cleared for the same reason.
-unset WA_BIN WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD
+unset WA_BIN WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD WA_HEALTH_SPEED_MODE
 mkdir -p "$HOME" "$WASM_AGENT_HOME" "$TMPDIR" "$work/missions"
 # THE FIXTURE'S OWN MISSIONS ROOT AND SUITE LOCK, pinned rather than inherited. MEASURED 23/11, in this
 # mission's own end-to-end run: with WA_SUITE_LOCK exported by the caller, the fixture main-health this row
@@ -285,6 +285,47 @@ fi
 ok
 grep -qF 'another build replaced it while this run measured' <<< "$out" || fail "main-health does not name why the binary was refused: $out"
 ok
+# An unopenable queue must never leave a green shared receipt.
+mkdir "$WA_MISSIONS_ROOT/speed-jobs.sqlite3"
+out=$(WA_HEALTH_SPEED_MODE=deferred MAIN_HEALTH_FIXTURE_VERDICT=green bash "$script" --repo "$repo" --out "$json" 2>&1); rc=$?
+[ "$rc" = 2 ] || fail "deferred enqueue failure exited $rc: $out"
+jq -e '.ok == false and .not_judged_because == "speed_enqueue" and (.performance == null)' "$json" >/dev/null || fail "enqueue failure left a receipt"
+ok
+rmdir "$WA_MISSIONS_ROOT/speed-jobs.sqlite3"
+
+# Kill around the actual atomic shared receipt rename, not the enqueue CLI's stdout.
+mkdir -p "$repo/scripts/speed" "$repo/lua" "$repo/ui" "$repo/skills" "$work/shims"
+for dir in scripts/speed lua ui skills; do touch "$repo/$dir/.keep"; done
+cp "$root/scripts/lib/speed-stats.lua" "$repo/scripts/lib/"
+git_c add -A && git_c commit -qm 'speed snapshot paths' || fail 'snapshot commit'
+export REAL_MV=$(command -v mv) CRASH_RECEIPT="$json"
+cat > "$work/shims/mv" <<'SHIM'
+#!/bin/bash
+if [[ "$*" == "$CRASH_RECEIPT.tmp $CRASH_RECEIPT" ]] &&
+    jq -e '.performance.state == "pending"' "$CRASH_RECEIPT.tmp" >/dev/null; then
+  if [[ "$CRASH_SIDE" == after ]]; then "$REAL_MV" "$@" || exit; fi
+  kill -KILL "$PPID"
+  exit 99
+fi
+exec "$REAL_MV" "$@"
+SHIM
+chmod +x "$work/shims/mv"
+for side in before after; do
+  printf '{"sha":"previous"}\n' > "$json"
+  PATH="$work/shims:$PATH" CRASH_SIDE="$side" WA_HEALTH_SPEED_MODE=deferred \
+    MAIN_HEALTH_FIXTURE_VERDICT=green bash "$script" --repo "$repo" --out "$json" > "$work/crash-$side.log" 2>&1
+  [ "$?" = 137 ] || fail "did not kill around receipt ($side): $(cat "$work/crash-$side.log")"
+  state=$(python3 -B "$root/scripts/factory-speed.py" "$WA_MISSIONS_ROOT/speed-jobs.sqlite3" status)
+  jq -e '.pending == 1 and (.jobs | length == 1)' <<< "$state" >/dev/null || fail "missing durable job ($side)"
+  if [ "$side" = before ]; then
+    jq -e '.sha == "previous"' "$json" >/dev/null || fail 'green visible before rename'
+  else
+    jq -e --arg id "$(jq -r '.jobs[0].id' <<< "$state")" \
+      '.ok and .performance.job == $id and .performance.state == "pending"' "$json" >/dev/null || fail 'receipt does not identify durable job'
+  fi
+  ok
+done
+
 # Still one tree after every run above: reused, never piled up.
 [ "$(git -C "$repo" worktree list | grep -c "main-health") " = "1 " ] || fail "health runs piled up trees: $(git -C "$repo" worktree list)"
 ok

@@ -1800,6 +1800,8 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 # a second release path, so its row stays. The release-lane row is gone with the lane itself.
 check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
+check factory-speed python3 -B scripts/test-factory-speed.py
+check speed-journal python3 -B scripts/test-speed-journal.py
 # The record equals the last logged verdict (factory-boring item 5): a flaky-only tip turns the record green in
 # the step health.log says green; a broken tip stays red; a verdict about another commit is refused.
 check health-record-final bash scripts/test-health-record-final.sh

@@ -53,6 +53,11 @@ log="$items/health.log"
 # run, so the shared record had had no writer since 06:35 BRT while four landings went by and the guard read a
 # stale file. The RUN's own bookkeeping (below) stays in the git dir; the VERDICT has exactly one owner.
 shared=${WA_MISSIONS_ROOT:-$HOME/Work/missions}/main-health.json
+# Recovery is independent of admission mode, including inline rollback.
+speed_db="$(dirname "$shared")/speed-jobs.sqlite3"
+if [ -f "$speed_db" ]; then
+  python3 -B "$here/scripts/factory-speed.py" "$speed_db" kick >> "$log" 2>&1 || true
+fi
 say() { printf '%s factory-health: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$log"; }
 item() { printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "$3" "${4:-}" >> "$items/items.tsv"; }
 # A HEALTH RUN IS NEVER PREEMPTED BY A NEWER TIP (Fable 30/11 20:46Z, replacing "the newest tip wins" of 15:30Z,
