@@ -2298,6 +2298,8 @@ check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 # commit's release published: expected status 0, got 8") with nobody's fast path seeing it - the avell case for
 # its first update. Stub channel, fixture repository, no network, no cargo: 235 checks, ~10 s measured (03/12).
 check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
+# Local Git and file assets: release bookkeeping resolves without hiding drift, and clean installs verify component pins.
+check linux-release-index-gate bash scripts/test-linux-release-index-gate.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.
