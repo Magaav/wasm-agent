@@ -34,9 +34,23 @@ say() { echo "engine-release $1 $2"; }
 . scripts/lib/build-target.sh || fail setup "scripts/lib/build-target.sh could not be read"
 
 t=$(ms)
-wa_build_run "$PWD" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-engine > "$out/engine-build.log" 2>&1 \
+# Each cut uses a fresh checkout. Retain the engine's Cargo fingerprints across
+# cuts on this node and snapshot the executable before releasing the lock.
+engine="$out/wa-engine"
+(
+  target="${CARGO_TARGET_DIR:-$(wa_build_target_root)/release-engine}"
+  case "$target" in /*|[A-Za-z]:[\/]*) ;; *) target="$PWD/$target" ;; esac
+  if ! command -v flock >/dev/null 2>&1; then target="$(wa_build_target "$PWD")"; fi
+  wa_build_hold_write "$target" engine-release >/dev/null || exit 1
+  trap 'wa_build_hold_clear "$target"' EXIT
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>>"$target/.engine-release.lock" || exit 1
+    flock -w "${WA_BUILD_LOCK_WAIT:-1800}" 8 || exit 1
+  fi
+  CARGO_TARGET_DIR="$target" wa_build_run "$PWD" cargo build --quiet --release --offline --locked --manifest-path rust/Cargo.toml -p wa-engine || exit 1
+  cp "$target/release/wa-engine" "$engine.tmp" && mv -f "$engine.tmp" "$engine"
+) > "$out/engine-build.log" 2>&1 \
   || fail engine-build "cargo build -p wa-engine failed: $(tail -n 3 "$out/engine-build.log" | tr '\n' ' ' | cut -c1-200)"
-engine="$(wa_build_target "$PWD")/release/wa-engine"
 [ -x "$engine" ] || fail engine-build "no engine binary at $engine"
 say engine_build_ms $(( $(ms) - t ))
 

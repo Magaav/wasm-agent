@@ -324,6 +324,20 @@ wa_build_protected() { # <dir>
     printf "health's tree: %s" "$(wa_build_health_tree)"
     return 0
   fi
+  # Release worktrees are temporary. Keep only the two fixed release targets
+  # for the same recent-use window as a live checkout. Clearing the last build
+  # hold updates the target directory mtime. Older targets are evictable.
+  case "$base" in
+    release-cut|release-engine)
+      stamp=$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null || echo 0)
+      hours=${WASM_AGENT_BUILD_RECENT_HOURS:-24}
+      age=$(( $(date +%s) - stamp ))
+      if [ "$age" -ge 0 ] && [ "$age" -lt "$(awk -v h="$hours" 'BEGIN{ printf "%d", (h+0)*3600 }')" ]; then
+        printf 'release build used %sh ago (within %sh, WASM_AGENT_BUILD_RECENT_HOURS)' "$((age / 3600))" "$hours"
+        return 0
+      fi
+      ;;
+  esac
   tree=''
   [ -f "$dir/tree" ] && tree=$(cat "$dir/tree" 2>/dev/null)
   if [ -z "$tree" ] || [ ! -d "$tree" ] || [ ! -e "$tree/.git" ]; then
@@ -556,9 +570,7 @@ EOF
     # `publish-<purpose>` is the per-landing publish's target dir (scripts/landing-queue.mjs PUBLISH_TARGET_DIR,
     # 30/11): it builds from a pinned worktree that is gone by the next sweep, on purpose, so no live tree owns it.
     # Deleting it mid-build failed #189's cross compile. The cap evicts it by age like deploy-*.
-    # release-cut is also purpose-owned. The retained Cargo fingerprints decide
-    # which crates are fresh across release worktrees. The disk cap still applies.
-    case "$(basename "$legacy")" in publish-*|release-cut) continue ;; esac
+    case "$(basename "$legacy")" in publish-*) continue ;; esac
     # A live tree the enumeration above found, by name ...
     case "$live" in *" $(basename "$legacy") "*) continue ;; esac
     # ... or a tree the marker names and that is still a checkout, which covers a tree deeper than the
