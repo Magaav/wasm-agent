@@ -462,17 +462,17 @@ function M.render(report)
   if art then
     local parts = {}
     if art.published then
-      parts[#parts + 1] = "newest published " .. art.published.sha:sub(1, 12)
+      parts[#parts + 1] = "newest recorded publication " .. art.published.sha:sub(1, 12)
         .. (art.published.behind and (", " .. art.published.behind .. " commit(s) behind main") or "") .. ", " .. ago(now, art.published.at)
-    else parts[#parts + 1] = "nothing installable published yet" end
+    else parts[#parts + 1] = "no installable publication recorded" end
     if art.uninstallable and (not art.published or art.uninstallable.at > art.published.at) then
       parts[#parts + 1] = "NOT installable " .. art.uninstallable.sha:sub(1, 12) .. ": " .. tostring(art.uninstallable.why):sub(1, 60)
     end
-    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa factory release --commit " .. art.waiting.sha:sub(1, 12) .. ")" end
+    if art.waiting then parts[#parts + 1] = "request recorded for " .. art.waiting.sha:sub(1, 12) end
     if art.failed and (not art.published or art.failed.at > art.published.at) then
       parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
     end
-    out[#out + 1] = "artifact " .. table.concat(parts, "; ")
+    out[#out + 1] = "artifact ledger: " .. table.concat(parts, "; ") .. "; current guidance: wa factory next"
   end
   local upd, ins = L.update or {}, L.install or {}
   local verb = upd.verb and (upd.verb.code == 0 and (", wa update " .. fmt(upd.verb.seconds) .. " s")

@@ -492,17 +492,46 @@ do
   local REL = ("c"):rep(40)
   local index = { "show '" .. MAIN .. ":releases/index-linux.json'", 0, json.encode({ tag = "v0.1.19", commit = REL }) }
   local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green", at = "t" }) }
-  local F, ran = world({ index, { "PRODUCT_VERSION", 0 } }, green)
+  local ancestor = { "merge-base --is-ancestor", 0 }
+  local version_diff = { "--no-color -U0", 0, [[diff --git a/lua/core/build_identity.lua b/lua/core/build_identity.lua
+index 1234567..abcdef0 100644
+--- a/lua/core/build_identity.lua
++++ b/lua/core/build_identity.lua
+@@ -50 +50 @@ previous function
+-M.PRODUCT_VERSION = "0.1.19"
++M.PRODUCT_VERSION = "0.1.20"]] }
+  local F, ran = world({ index, ancestor, version_diff }, green)
   local a = door.release(F, {})
   shaped(a, "release/index only")
   check(a.state == "nothing to release" and a.code == 1 and has(table.concat(a.facts, "\n"), "v0.1.19 (cccccccccccc)"), "an index-only tip is refused, naming the last release: " .. a.state)
   check(not did(ran, "wa factory release --commit") and not did(ran, "factory-health.sh"), "and no cut and no health run is started for it")
   check(a.next == "wa factory deploy --commit cccccccccccc", "the next command installs the last release: " .. a.next)
-  a = door.next((world({ index, { "PRODUCT_VERSION", 0 } })))
-  shaped(a, "next/index only")
-  check(a.next == "wa factory deploy --commit cccccccccccc", "next agrees: " .. a.next)
-  -- code that differs is a release to cut
-  F, ran = world({ index, { "PRODUCT_VERSION", 1 }, { "wa factory release --commit", 0, "release: queued" } }, green)
+  local download = { "wa_deploy_proven", 0 }
+  F, ran = world({ index, ancestor, version_diff, download })
+  a = door.next(F)
+  shaped(a, "next/installed last release")
+  check(a.state == "up to date" and has(a.next, "none -") and not did(ran, "wa_deploy_proven"),
+    "installed indexed release wins even when download proof would accept the metadata tip")
+  local saved = INSTALLED
+  INSTALLED = REL:sub(1, 12)
+  local resolve = "rev-parse --disambiguate="
+  a = door.next((world({ index, ancestor, version_diff, download, { resolve, 0, REL } })))
+  check(a.state == "up to date", "a unique abbreviation resolves to the exact release commit")
+  a = door.next((world({ index, ancestor, version_diff, download, { resolve, 0, REL .. "\n" .. SHA } })))
+  check(a.next == "wa factory deploy", "an ambiguous abbreviation does not prove the release is installed")
+  INSTALLED = SHA
+  a = door.next((world({ index, ancestor, version_diff })))
+  check(a.next == "wa factory deploy --commit cccccccccccc", "a different installed commit still needs the indexed release")
+  INSTALLED = saved
+  local changed = { "--quiet", 1 }
+  a = door.next((world({ index, ancestor, changed })))
+  check(a.next == "wa factory release", "a real pending change outside the metadata still needs release")
+  a = door.next((world({ index, ancestor, changed, download })))
+  check(a.next == "wa factory deploy", "a real pending change with download proof still needs deploy")
+  local extra_edit = { version_diff[1], 0, version_diff[3] .. "\n+M.other = true" }
+  a = door.next((world({ index, ancestor, extra_edit })))
+  check(a.next == "wa factory release", "extra edits in build_identity.lua are not release metadata")
+  F, ran = world({ index, ancestor, changed, { "wa factory release --commit", 0, "release: queued" } }, green)
   a = door.release(F, {})
   check(a.state == "cut started", "a tip whose code differs from the last release is cut: " .. a.state)
 end

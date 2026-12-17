@@ -222,7 +222,9 @@ check(art.published.sha == 'aaaaaaaaaaaaaaaa' and art.waiting.sha == 'dddddddddd
 art.published.behind = 3
 report.artifacts = art
 local s3 = factory.render(report)
-check(s3:find('artifact newest published aaaaaaaaaaaa, 3 commit(s) behind main', 1, true) and s3:find('waiting dddddddddddd', 1, true)
+check(s3:find('wa factory next', 1, true) and not s3:find('wa factory release --commit', 1, true),
+  'artifact ledger requests cannot prescribe release when next may prescribe deploy')
+check(s3:find('artifact ledger: newest recorded publication aaaaaaaaaaaa, 3 commit(s) behind main', 1, true) and s3:find('request recorded for dddddddddddd', 1, true)
   and s3:find('FAILED cccccccccccc: exit 8: release_not_signed', 1, true), 'the artifact line:\n' .. s3)
 -- A published node that is NOT installable by download is not published (Fable 30/11).
 local art2 = factory.artifacts(table.concat({
@@ -231,7 +233,7 @@ local art2 = factory.artifacts(table.concat({
 check(art2.published.sha == 'aaaaaaaaaaaaaaaa' and art2.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'an uninstallable build is not the newest published')
 report.artifacts = art2
 local s4 = factory.render(report)
-check(s4:find('newest published aaaaaaaaaaaa', 1, true) and s4:find('NOT installable eeeeeeeeeeee: components-910b/agent-core.wasm missing', 1, true), 'the artifact line names it:\n' .. s4)
+check(s4:find('newest recorded publication aaaaaaaaaaaa', 1, true) and s4:find('NOT installable eeeeeeeeeeee: components-910b/agent-core.wasm missing', 1, true), 'the artifact line names it:\n' .. s4)
 local art3 = factory.artifacts((NOW - 60) .. '\tbuilt\teeeeeeeeeeeeeeee\tnode-eeee in 310s')
 check(art3.published == nil and art3.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'a row that says nothing about installability (before 30/11) is not published')
 report.artifacts = art
