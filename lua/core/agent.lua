@@ -254,15 +254,11 @@ local function generic_sections(role, declared, available)
   -- spent 248 steps and 40 minutes because nothing said how long work is run here, what to verify first,
   -- or when to stop and ask. They are stated once in the frozen prefix, so they cost their bytes on the
   -- first request of a session and nothing after that (docs/AGENT-LOOP.md, docs/PROMPT-CACHE.md).
-  local operation, bash = ref("operation"), ref("bash")
+  local bash = ref("bash")
   local log = bash and (" and whose log the next " .. bash .. " call cannot see") or ""
-  if operation then
-    s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
-      .. " whose process dies with the call that started it" .. log .. ": start it with " .. operation
-      .. ", then read, await or cancel it."
-  elseif bash and (declared.run or declared.codemode) then
-    -- ONE COMMAND TOOL (bash contract step 5): a script's model has no `operation` in its list, so the same rule
-    -- names the one handle it does have - started by bash, resumed by the sandbox's own wait/read/cancel.
+  if bash and (declared.run or declared.codemode) then
+    -- ONE COMMAND TOOL (bash contract step 5; the `operation` tool is retired, mission peer-is-local P2): the rule
+    -- names the one handle there is - started by bash, resumed by the sandbox's own wait/read/cancel.
     s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
       .. " whose process dies with the call that started it" .. log .. ": start it with `tools.bash({command, wait_s:0})`,"
       .. " then wait(op), read(op) or cancel(op) it."
@@ -942,10 +938,6 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
       lines[#lines+1]='Connector tools (MCP servers, peers) are found with tool_search.'
       if #deferred>0 then lines[#lines+1]='On demand:\n'..table.concat(deferred,'\n') end
     end
-    if available.remote then
-      lines[#lines+1]='A peer call is one flat object: tool_call(name="remote", arguments={"node":"<name>","capability":"bash","command":"..."})'
-        ..(session_options.codemode and ', or tools.remote(...) inside a script.' or '.')
-    end
     tools_text=table.concat(lines,'\n')
   elseif tool_list and #tool_list>0 then
     tools_text=tool_index(tool_list,'Available tools:')..'\n\nIn addition to the tools above, you may have access to other tools depending on the project.'
@@ -1428,7 +1420,7 @@ local function take_tool_images(name,output)
     for _, reference in ipairs(value._images or {}) do images[#images + 1] = reference end
     value._images = nil
   end
-  if name == "read" or name == "run" or name == "codemode" or name == "remote" then
+  if name == "read" or name == "run" or name == "codemode" then
     take(output)
   end
   return images

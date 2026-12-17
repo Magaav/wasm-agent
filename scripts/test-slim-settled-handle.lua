@@ -135,9 +135,11 @@ check(settled.node == here, 'and so does a settled local answer: ' .. tostring(s
 check(direct.stdin == nil and direct.timing == nil, 'and nothing else was added to it')
 
 -- 5. Nothing was dropped: the operation record still answers every field the answer stopped carrying.
-local record = script('const h = await tools.bash({command:"sleep 1; echo later", wait_s:0});'
-  .. ' await wait(h.op, {wait_s:60});'
-  .. ' const s = await tools.operation({action:"status", id:h.op}); text(JSON.stringify(s));')
+-- Since peer-is-local P2 the operation tool is retired: the full record is the node's own, read through the supervisor
+-- (lua/core/tools.lua M.supervise, the internal owner the node's callers use), never by a model.
+local started = script('const h = await tools.bash({command:"sleep 1; echo later", wait_s:0});'
+  .. ' await wait(h.op, {wait_s:60}); text(JSON.stringify({op: h.op}));')
+local record = tools.supervise(memory, { action = 'status', id = started.op, wait_ms = 0 }, 'master', ctx) or {}
 for _, key in ipairs({ 'timing', 'owner_boot', 'effective_cwd', 'stdout_path', 'stderr_path',
     'containment', 'cpu_priority', 'session' }) do
   check(record[key] ~= nil, 'the record still answers a field the entry stopped carrying: ' .. key)

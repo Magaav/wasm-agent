@@ -137,7 +137,7 @@ function M.route() return nil end
 -- `write_many`/`edit_many` are not entries: the batch tools were retired 12/11 (`lua/core/retired.lua`
 -- refuses both names ahead of this guard), so a name no dispatch can reach does not belong here.
 local DIRECT_EFFECT={write=true,edit=true,bash=true,shell=true,
-  integrate=true,spell_run=true,operation=true,session_worktree=true}
+  integrate=true,spell_run=true,session_worktree=true}
 -- Shell verbs whose whole effect is reading. Anything unlisted - an interpreter, a wrapper, a
 -- heredoc - counts as an effect: a wrong "read-only" would let the work through, while a
 -- wrong "effect" costs one refusal that names the required route.
@@ -456,7 +456,6 @@ function M.effectful(name,args)
   if not DIRECT_EFFECT[name] then return false end
   args=args or {}
   if name=='bash' or name=='shell' then return not M.read_only_command(args.command) end
-  if name=='operation' then return tostring(args.action or 'start')=='start' end
   if name=='session_worktree' then return tostring(args.action or 'status')~='status' end
   return true
 end

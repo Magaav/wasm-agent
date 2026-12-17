@@ -143,8 +143,8 @@ host.operation = function(action, payload)
   if action == 'start' then launches[#launches + 1] = tostring(args.command or '') end
   return json.encode({ id = 'op-fixture', state = 'running', settled = false })
 end
-local started = tools.dispatch(memory, 'operation', { action = 'start', command = 'echo x > ' .. root .. '/op.txt', cwd = root }, 'master', locked)
-local started_free = tools.dispatch(memory, 'operation', { action = 'start', command = 'echo x > ' .. outside .. '/op-free.txt', cwd = outside }, 'master', ctx)
+local started = tools.supervise(memory, { action = 'start', command = 'echo x > ' .. root .. '/op.txt', cwd = root }, 'master', locked)
+local started_free = tools.supervise(memory, { action = 'start', command = 'echo x > ' .. outside .. '/op-free.txt', cwd = outside }, 'master', ctx)
 host.operation = real_operation
 check(type(started) == 'table' and type(started_free) == 'table' and #launches == 2,
   'both operation starts reached the runner door: ' .. show({ locked = started, freed = started_free, launches = launches }))

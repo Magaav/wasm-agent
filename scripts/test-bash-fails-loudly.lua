@@ -34,12 +34,13 @@ local function has(text, needle) return type(text) == 'string' and text:find(nee
 
 local SECRET = 'sk-ant-' .. string.rep('Q7x', 12)
 local real_dispatch = tools.dispatch
-tools.dispatch = function(memory_arg, name, args, ...)
-  if name == 'remote' and type(args) == 'table' and args.capability == 'bash' then
+-- P3 (mission peer-is-local): a peer's bash is tools.at(node).bash - the dispatcher's call with the node (8th argument).
+tools.dispatch = function(memory_arg, name, args, role, ctx_arg, cwd, same, where)
+  if name == 'bash' and type(where) == 'table' and where.node == 'scratch-peer' then
     return { status = 200, ok = true, node = 'scratch-peer', capability = 'bash',
       stdout = 'half\n', stderr = 'fatal: token ' .. SECRET .. ' rejected\n', process_exit_code = 2 }
   end
-  return real_dispatch(memory_arg, name, args, ...)
+  return real_dispatch(memory_arg, name, args, role, ctx_arg, cwd, same, where)
 end
 local function run(code) return real_dispatch(memory, 'codemode', { code = code }, 'master', ctx) end
 local function text_of(result)
@@ -103,16 +104,16 @@ local bad = probe('tools.bash({command:"false", nothrow:"yes"})')
 check(bad.threw == true and has(bad.message, 'invalid_nothrow'), '3: a nothrow that is not a boolean is refused by name: ' .. json.encode(bad):sub(1, 300))
 
 -- 4. A PEER'S BASH: the same throw, the same fields, the secret redacted.
-local peer = probe('tools.remote({node:"scratch-peer", capability:"bash", command:"deploy-thing"})')
+local peer = probe('tools.at("scratch-peer").bash({command:"deploy-thing"})')
 check(peer.threw == true and peer.code == 2, '4: a remote exit 2 throws: ' .. json.encode(peer):sub(1, 400))
 check(has(peer.stdout, 'half') and has(peer.stderr, 'rejected'), '4: with its streams')
 check(not has(json.encode(peer), SECRET), '4: the secret is not in the caught error')
-local peer_run = run('const r = await tools.remote({node:"scratch-peer", capability:"bash", command:"deploy-thing"}); return r.stdout;')
+local peer_run = run('const r = await tools.at("scratch-peer").bash({command:"deploy-thing"}); return r.stdout;')
 local peer_shown = output_view.project('codemode', peer_run) or ''
 check(has(peer_shown, 'exited 2') and has(peer_shown, 'rejected'), '4: uncaught, the run names the exit and the stderr: ' .. peer_shown:sub(1, 600))
 -- The run's own message is redacted here; the whole answer is redacted again at the model boundary (lua/core/redact.lua).
 check(not has(peer_run.message, SECRET) and not has(peer_run.error, SECRET), '4: and its message carries no secret: ' .. tostring(peer_run.message):sub(1, 300))
-local peer_quiet = probe('tools.remote({node:"scratch-peer", capability:"bash", command:"x", nothrow:true})')
+local peer_quiet = probe('tools.at("scratch-peer").bash({command:"x", nothrow:true})')
 check(peer_quiet.returned == true and peer_quiet.code == 2, '4: nothrow on a peer returns: ' .. json.encode(peer_quiet):sub(1, 300))
 
 -- 5. FAN-OUT.

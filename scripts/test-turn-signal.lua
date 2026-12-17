@@ -437,38 +437,32 @@ end
 
 -- ---- #43: list/await answer ids and state, and a body only when asked --------------------------
 -- The real `operation` tool, through the real dispatcher: no source text, no copy of the rule.
-local started = tools_lib.dispatch(memory, "operation",
-  { action = "start", command = "echo item-43-body" }, "master", ctx)
+local started = tools_lib.supervise(memory, { action = "start", command = "echo item-43-body" }, "master", ctx)
 ok(type(started) == "table" and type(started.operation_id) == "string",
   "#43: a real operation starts and answers its id")
 local op_id = type(started) == "table" and started.operation_id or nil
 if op_id then
-  local settled = tools_lib.dispatch(memory, "operation",
-    { action = "await", id = op_id, wait_ms = 30000 }, "master", ctx)
+  local settled = tools_lib.supervise(memory, { action = "await", id = op_id, wait_ms = 30000 }, "master", ctx)
   ok(type(settled) == "table" and settled.operation_id == op_id, "#43: an await answers the id it was asked about")
   ok(type(settled) == "table" and settled.stdout == nil,
     "#43: and NOT the output body by default")
   eq(type(settled) == "table" and settled.stdout_omitted, #"item-43-body\n",
     "#43: while saying how many bytes it dropped")
   ok(type(settled) == "table" and settled.state ~= nil, "#43: with the state beside it")
-  local with_body = tools_lib.dispatch(memory, "operation",
-    { action = "await", id = op_id, wait_ms = 30000, output = true }, "master", ctx)
+  local with_body = tools_lib.supervise(memory, { action = "await", id = op_id, wait_ms = 30000, output = true }, "master", ctx)
   ok(type(with_body) == "table" and type(with_body.stdout) == "string"
     and with_body.stdout:find("item-43-body", 1, true) ~= nil,
     "#43: output=true returns the body")
 end
 -- A body larger than the floor: max_bytes below 1 KiB is still 1 KiB, and the record says how
 -- much was cut. The bytes are the operation's own (3000 x's, no newline).
-local big = tools_lib.dispatch(memory, "operation",
-  { action = "start", command = "head -c 3000 /dev/zero | tr \"\\0\" x" }, "master", ctx)
+local big = tools_lib.supervise(memory, { action = "start", command = "head -c 3000 /dev/zero | tr \"\\0\" x" }, "master", ctx)
 local big_id = type(big) == "table" and big.operation_id or nil
 if big_id then
-  local full = tools_lib.dispatch(memory, "operation",
-    { action = "await", id = big_id, wait_ms = 30000, output = true, max_bytes = 8192 }, "master", ctx)
+  local full = tools_lib.supervise(memory, { action = "await", id = big_id, wait_ms = 30000, output = true, max_bytes = 8192 }, "master", ctx)
   ok(type(full) == "table" and type(full.stdout) == "string" and #full.stdout == 3000,
     "#43: a body under the cap is returned whole")
-  local cut = tools_lib.dispatch(memory, "operation",
-    { action = "await", id = big_id, wait_ms = 30000, output = true, max_bytes = 4 }, "master", ctx)
+  local cut = tools_lib.supervise(memory, { action = "await", id = big_id, wait_ms = 30000, output = true, max_bytes = 4 }, "master", ctx)
   ok(type(cut) == "table" and type(cut.stdout) == "string" and #cut.stdout == 1024,
     "#43: a body over the cap is cut to the 1 KiB floor")
   eq(type(cut) == "table" and cut.stdout_truncated, 3000, "#43: and the record says how large it was")
@@ -553,12 +547,11 @@ ok(agent_lib.command_effect("bash", { command = "git status" }) == false,
   "item 4: the direct path calls git status a read")
 ok(agent_lib.command_effect("bash", { command = "rm -rf /tmp/x" }) == true,
   "item 4: and rm an effect")
--- (d) one page size: 24 KiB, the number the Rust page reads at, in the module and the schema.
+-- (d) one page size: 24 KiB, the number the Rust page reads at, in the module (the `operation` schema that copied
+-- it is retired, mission peer-is-local P2: lua/core/bash_result.lua VIEW is the one owner).
 local pages_lib = dofile("lua/core/codemode_pending.lua")
 eq(pages_lib.STDOUT_PAGE_BYTES, 24 * 1024, "item 4: the stdout page is the Rust page (24 KiB)")
 eq(pages_lib.STDERR_PAGE_BYTES, 8 * 1024, "item 4: and stderr 8 KiB")
-ok(source_of("lua/core/tools.lua"):find("maximum = " .. pages_lib.STDOUT_PAGE_BYTES, 1, true) ~= nil,
-  "item 4: the operation schema ceiling is that same byte")
 -- (e) the handle fields the view reads are documented, not only emitted.
 local codemode_doc = source_of("docs/CODEMODE.md")
 for _, field in ipairs({ "log_path", "output_bytes", "settled", "state_name", "stdout_path", "stderr_path" }) do

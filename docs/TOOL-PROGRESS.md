@@ -20,7 +20,7 @@ running call had no block of its own while it ran, so its progress was pinned to
 
 | part | rule |
 | --- | --- |
-| `⟳ <tool>` | the name the reader knows the call by (`bash`, `operation`); sent with the launch, drawn only |
+| `⟳ <tool>` | the name the reader knows the call by (`bash`); sent with the launch, drawn only |
 | `· <elapsed>` | how long this call has run: `45s`, `2m05s`, `1h02m` |
 | the detail | the newest line a known progress dialect recognizes, else the last non-empty line |
 | `▕███░░▏ n/m` | when the dialect carries numbers: a bar (the build loader's, 14 cells) and the count |

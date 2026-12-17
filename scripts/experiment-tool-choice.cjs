@@ -55,7 +55,7 @@ const PROFILES = {
     schema_version: 1, id: 'exp-op', operator_authorized: true,
     description: 'Experiment arm: the worker surface plus the supervised operation tool.',
     instructions: 'Do exactly the bounded task you were given, verify it, then stop and report what you did.',
-    allowed_tools: [...READ_ONLY, 'write', 'edit', 'bash', 'operation'], resources: {},
+    allowed_tools: [...READ_ONLY, 'write', 'edit', 'bash'], resources: {},
     limits: { max_depth: 0, timeout_seconds: 240, max_output_bytes: 65536, max_tokens: 60000 },
   },
   'exp-explore': {
@@ -76,21 +76,21 @@ const PROFILES = {
     schema_version: 1, id: 'exp-edit-control', operator_authorized: true,
     description: 'Code-writing benchmark control with the same complete tool surface as both treatments.',
     instructions: 'Do exactly the bounded task, preserve repository rules, and stop when the requested patch is ready.',
-    allowed_tools: [...READ_ONLY, 'graph', 'write', 'edit', 'bash', 'operation'], resources: {},
+    allowed_tools: [...READ_ONLY, 'graph', 'write', 'edit', 'bash'], resources: {},
     limits: { max_depth: 0, timeout_seconds: 1200, max_output_bytes: 131072, max_tokens: 30000000 },
   },
   'exp-edit-source-first': {
     schema_version: 1, id: 'exp-edit-source-first', operator_authorized: true,
     description: 'Code-writing treatment that makes editable source observations native and versioned.',
     instructions: 'Do exactly the bounded task. For source content you may edit, use read/read_many rather than cat, sed, head, tail, or Get-Content: shell output has no edit selection. Use graph for relationships or impact, not as a substitute for the exact source you change.',
-    allowed_tools: [...READ_ONLY, 'graph', 'write', 'edit', 'bash', 'operation'], resources: {},
+    allowed_tools: [...READ_ONLY, 'graph', 'write', 'edit', 'bash'], resources: {},
     limits: { max_depth: 0, timeout_seconds: 1200, max_output_bytes: 131072, max_tokens: 30000000 },
   },
   'exp-edit-graph-first': {
     schema_version: 1, id: 'exp-edit-graph-first', operator_authorized: true,
     description: 'Code-writing treatment that requires graph orientation before ordinary source discovery.',
     instructions: 'Do exactly the bounded task. Before grep, read, or shell source discovery, call graph overview once, then use graph search_symbols and symbol_source for the relevant implementation. Fall back to grep/read when graph evidence is absent, low-confidence, incomplete, or the file is data rather than a symbol. Use graph impact before finishing, and use native read/read_many for the exact source you edit.',
-    allowed_tools: [...READ_ONLY, 'graph', 'write', 'edit', 'bash', 'operation'], resources: {},
+    allowed_tools: [...READ_ONLY, 'graph', 'write', 'edit', 'bash'], resources: {},
     limits: { max_depth: 0, timeout_seconds: 1200, max_output_bytes: 131072, max_tokens: 30000000 },
   },
   'exp-review-source': {
