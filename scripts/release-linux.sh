@@ -371,6 +371,12 @@ fi
 
 # ---- publish ------------------------------------------------------------------------------------
 command -v gh >/dev/null || fail 'gh_missing: install the GitHub CLI to publish'
+# Do not upload, promote or write an index entry for a commit whose separately
+# distributed component set cannot be installed from a cold cache.
+. "$ROOT/scripts/lib/release-completeness.sh"
+wa_release_verify_components "$ROOT" "$commit" "$REPO" \
+  || fail 'component_release_incomplete: refusing Linux publication and index update'
+
 
 # SHA256SUMS: one file a human (and any script that is not this one) can check the release with -
 # `sha256sum -c SHA256SUMS`. It is built here, from the bytes about to be uploaded, and it ACCUMULATES

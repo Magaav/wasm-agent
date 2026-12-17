@@ -317,7 +317,7 @@ printf 'PUBLISHREADY artifacts/%s %s source=%s\n' "$TAG" "$(git -C "$STAGE" rev-
 local CHANNEL_SCRIPT = [[
 #!/usr/bin/env bash
 set -uo pipefail
-commit=; tree=.; tag=; targets=; out=; index=
+commit=; tree=.; tag=; targets=; out=; index=; verify_only=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --commit) commit=$2; shift 2 ;;
@@ -326,10 +326,16 @@ while [ $# -gt 0 ]; do
     --targets) targets=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
+    --verify-components-only) verify_only=1; shift ;;
     --reason) shift 2 ;;
     *) shift ;;
   esac
 done
+if [ "$verify_only" = 1 ]; then
+  [ "${WA_TEST_CHANNEL_FAIL:-}" != components ] || { echo 'linux-channel: component_release_incomplete: fixture refusal' >&2; exit 1; }
+  [ -n "$commit" ]
+  exit $?
+fi
 [ -n "$commit" ] && [ -n "$index" ] || { echo 'linux-channel: commit_value_required' >&2; exit 1; }
 case "${WA_TEST_CHANNEL_FAIL:-}" in
   build) echo 'linux-channel: build_failed: the fixture refused the build' >&2; exit 1 ;;
@@ -381,6 +387,7 @@ while [ $# -gt 0 ]; do
     --ref) ref=$2; shift 2 ;;
     --base) base=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
+    --verify-components-only) verify_only=1; shift ;;
     *) shift ;;
   esac
 done

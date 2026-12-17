@@ -192,6 +192,8 @@ local function install_real_chain()
   write_file(repo .. "/scripts/lib/build-requirements.sh", REQUIREMENTS)
   must("chmod +x scripts/release-linux.sh scripts/publish-linux-channel.sh scripts/lib/build-requirements.sh",
     "exec bits", repo)
+  must(". '" .. tree_root .. "/scripts/lib/fake-gh.sh' && wa_fake_gh_seed_components '" .. repo .. "' '" .. gh_state .. "'",
+    "seed the component release and the lock this cut pins")
   must("git add -A && git commit -q -m 'the release channel chain, as a release runs it'", "commit the chain", repo)
   must("git push -q origin main", "publish the chain", repo)
 end
