@@ -18,6 +18,7 @@ pub struct Grant {
     pub recipient: String,
     pub recipient_key: String,
     pub purpose: Purpose,
+    pub reference: String,
     pub issued_ms: i64,
     pub expires_ms: i64,
     pub id: [u8; 16],
@@ -54,6 +55,22 @@ impl Grant {
         {
             return Err("grant_recipient".into());
         }
+        let prefix = match self.purpose {
+            Purpose::Inference => "delegated/inference/",
+            Purpose::RepositoryRead => "delegated/repository-read/",
+        };
+        let alias = self
+            .reference
+            .strip_prefix(prefix)
+            .ok_or("grant_reference")?;
+        if alias.is_empty()
+            || alias.len() > 64
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("grant_reference".into());
+        }
         if self.issued_ms < 0
             || now < self.issued_ms
             || now >= self.expires_ms
@@ -81,13 +98,18 @@ impl SignedGrant {
         &self,
         r: &Roster,
         authenticated_peer: &str,
+        reference: &str,
         purpose: Purpose,
         approved: Option<&Grant>,
         now: i64,
     ) -> Result<(), String> {
         let g = &self.grant;
         g.check(r, now)?;
-        if approved != Some(g) || authenticated_peer != g.recipient || purpose != g.purpose {
+        if reference != g.reference
+            || approved != Some(g)
+            || authenticated_peer != g.recipient
+            || purpose != g.purpose
+        {
             return Err("grant_not_authorized".into());
         }
         let pk = hex::decode(r.key(&g.issuer).ok_or("grant_no_key")?).ok_or("grant_bad_key")?;
@@ -118,6 +140,7 @@ mod tests {
             recipient: "guest1".into(),
             recipient_key: hex::encode(&guest.public),
             purpose: Purpose::Inference,
+            reference: "delegated/inference/test".into(),
             issued_ms: 1,
             expires_ms: 100,
             id: [7; 16],
@@ -125,7 +148,29 @@ mod tests {
         assert!(g.clone().sign(&r, &guest, 1).is_err());
         let mut s = g.clone().sign(&r, &key, 1).unwrap();
         use Purpose::*;
-        s.verify(&r, "guest1", Inference, Some(&g), 1).unwrap();
+        s.verify(&r, "guest1", &g.reference, Inference, Some(&g), 1)
+            .unwrap();
+        assert!(s
+            .verify(
+                &r,
+                "guest1",
+                "delegated/inference/other",
+                Inference,
+                Some(&g),
+                1
+            )
+            .is_err());
+        for reference in [
+            "ssh/host",
+            "fleet/registry",
+            "delegated/inference/*",
+            "delegated/inference/../private",
+            "delegated/repository-read/test",
+        ] {
+            let mut bad = g.clone();
+            bad.reference = reference.into();
+            assert!(bad.sign(&r, &key, 1).is_err());
+        }
         for (p, op, a, t) in [
             ("guest2", Inference, Some(&g), 2),
             ("guest1", RepositoryRead, Some(&g), 2),
@@ -133,17 +178,21 @@ mod tests {
             ("guest1", Inference, Some(&g), 100),
             ("guest1", Inference, Some(&g), 0),
         ] {
-            assert!(s.verify(&r, p, op, a, t).is_err())
+            assert!(s.verify(&r, p, &g.reference, op, a, t).is_err())
         }
         r.signed = false;
-        assert!(s.verify(&r, "guest1", Inference, Some(&g), 2).is_err());
+        assert!(s
+            .verify(&r, "guest1", &g.reference, Inference, Some(&g), 2)
+            .is_err());
         r.signed = true;
         r.conflicts.insert("guest1".into(), "revoked".into());
-        assert!(s.verify(&r, "guest1", Inference, Some(&g), 2).is_err());
+        assert!(s
+            .verify(&r, "guest1", &g.reference, Inference, Some(&g), 2)
+            .is_err());
         r.conflicts.clear();
         s.grant.expires_ms += 1;
         assert!(s
-            .verify(&r, "guest1", Inference, Some(&s.grant), 2)
+            .verify(&r, "guest1", &g.reference, Inference, Some(&s.grant), 2)
             .is_err());
     }
 }
