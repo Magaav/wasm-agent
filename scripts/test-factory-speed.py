@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import select
+import signal
+import time
 import subprocess as sp
 import sys
 import tempfile
@@ -26,8 +29,13 @@ with tempfile.TemporaryDirectory(prefix='test-factory-speed-') as tmp:
         target = repo / name
         target.mkdir()
         (target / '.keep').touch()
+    fifo = work / 'probe-active'
+    hold = work / 'hold-probe'
+    os.mkfifo(fifo)
     for probe in ('cold-start', 'first-token', 'tool-roundtrip', 'remote', 'esc-stop', 'piped-start'):
         (repo / 'scripts/speed' / f'probe-{probe}.sh').write_text(
+            (f'if [ -f {hold} ]; then echo active > {fifo}; sleep 60; fi\n'
+             if probe == 'esc-stop' else '') +
             'printf "sample 1 100\\nsample 2 100\\nsample 3 100\\n"\n')
     baseline = ''.join(json.dumps({'sha': str(i) * 40, 'rows': {
         'start': {'ms': 10, 'load': 0, 'state': 'ok'}}}) + '\n' for i in range(1, 5))
@@ -42,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix='test-factory-speed-') as tmp:
     proof = work / 'proof'
     proof.write_text(json.dumps({'summary': {'ok': True, 'failed': 0}, 'env': {
         'commit': sha, 'bin': str(binary), 'bin_sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}}))
-    cli = [sys.executable, '-B', root / 'scripts/factory-speed.py', work / 'jobs.sqlite3']
+    cli = [sys.executable, '-B', root / 'scripts/factory-speed.py', work / 'speed-jobs.sqlite3']
     enqueue = [*cli, 'enqueue', sha, repo, proof, work]
     # Kill at the actual CLI's journal boundaries, without production fault switches.
     def crash(command, method, after):
@@ -82,14 +90,32 @@ module['main']()
                  '--bin', binary, '--history', inline, check=False)
     assert result.returncode == 3, result
     expected = json.loads(inline.with_name('speed-verdict.json').read_text())['red']
-    binary.unlink()
-    proof.unlink()
     newer = work / 'main-health.json'
     newer.write_text('{"sha":"newer","ok":true}\n')
     crash(['drain'], 'publish', False)
     assert status()['pending'] == 1
-    crash(['drain'], 'publish', True)
-    assert status()['pending'] == 0
+    hold.touch()
+    fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    active = sp.Popen([*cli, 'serve', '--interval', '0.1'], env=env, start_new_session=True)
+    try:
+        assert select.select([fd], [], [], 20)[0], 'worker never entered the probe'
+        assert os.read(fd, 100) == b'active\n'
+    finally:
+        os.killpg(active.pid, signal.SIGKILL)
+        active.wait(timeout=10)
+        os.close(fd)
+        hold.unlink()
+    assert status()['pending'] == 1
+    # No admission mode and no new health/landing invocation: resume on process startup.
+    resumed = sp.Popen([*cli, 'serve', '--interval', '0.1'], env=env, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 20
+        while status()['pending'] and time.monotonic() < deadline:
+            time.sleep(0.15)
+        assert status()['pending'] == 0
+    finally:
+        os.killpg(resumed.pid, signal.SIGTERM)
+        resumed.wait(timeout=10)
     workers = [sp.Popen([*cli, 'drain'], env=env) for _ in range(3)]
     assert all(p.wait(timeout=30) == 0 for p in workers)
     jobs = status()['jobs']
@@ -98,6 +124,22 @@ module['main']()
     assert verdict['alerts'] == expected and verdict['state'] == 'red', verdict
     assert verdict['measurement']['entry']['sha'] == sha
     assert newer.read_text() == '{"sha":"newer","ok":true}\n'
+    assert run(*enqueue).stdout == receipts[0]  # Baseline now includes this job.
+    inline_history = work / 'speed-history.jsonl'
+    assert inline_history.read_text() == baseline
+    assert not (work / 'speed-verdict.json').exists()
+    view = [json.loads(line) for line in run(*cli, 'history', inline_history).stdout.splitlines()]
+    assert view[-1]['sha'] == sha
+    board = root / 'scripts/speed-board.sh'
+    env['WA_MISSIONS_ROOT'] = tmp
+    assert '100' in run('bash', board, '--print', '--sha', sha).stdout
+    delivered = [json.loads(line) for line in run('bash', board, '--alerts', '--sha', sha).stdout.splitlines()]
+    assert [item['alert'] for item in delivered] == expected
+    assert len({item['id'] for item in delivered}) == len(expected)
+    # An inline re-measurement published later wins the view, but does not erase the late red.
+    inline_history.write_text(baseline + json.dumps({**view[-1], 'at': '2099-01-01T00:00:00Z'}) + '\n')
+    assert json.loads(run(*cli, 'history', inline_history).stdout.splitlines()[-1])['at'].startswith('2099')
+    assert run('bash', board, '--alerts', '--sha', sha).stdout == run(*cli, 'alerts').stdout
     run(*cli, 'drain')
     assert status()['jobs'] == jobs
 print('test-factory-speed ok: snapshots, racing retries/workers, alert parity, late red and drain')

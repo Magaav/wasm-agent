@@ -3,7 +3,8 @@
 #
 #   bash scripts/speed-board.sh --measure [--bin <wa>] [--root <tree>] [--sha <commit>] [--samples 5]
 #   bash scripts/speed-board.sh --print   [--sha <commit>]
-#   bash scripts/speed-board.sh --check   [--sha <commit>]
+#   bash scripts/speed-board.sh --check   # legacy inline check
+#   bash scripts/speed-board.sh --alerts  # durable deferred alerts (JSONL)
 #
 # WHERE IT RUNS. scripts/main-health.sh calls --measure once for the tip a landing produced, so EVERY
 # commit on main gets a line; status.sh calls --print, so Victor reads the table for the commit this
@@ -46,7 +47,7 @@ sha="${WA_SPEED_SHA:-}"
 mode=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --measure|--print|--check) mode="${1#--}"; shift ;;
+    --measure|--print|--check|--alerts) mode="${1#--}"; shift ;;
     --bin) bin=${2:?}; shift 2 ;;
     --root) root=${2:?}; shift 2 ;;
     --probes) probes=${2:?}; shift 2 ;;
@@ -58,6 +59,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$mode" ] || { echo "speed-board: refused(no_mode): say --measure, --print or --check" >&2; exit 2; }
+speed_db="$missions/speed-jobs.sqlite3"
+speed_worker="$root_default/scripts/factory-speed.py"
+if [ "$mode" = alerts ]; then
+  [ -f "$speed_db" ] || exit 0
+  exec python3 -B "$speed_worker" "$speed_db" alerts
+fi
 [ -n "$probes" ] || probes="$root_default/scripts/speed"
 for tool in lua5.4 jq; do
   command -v "$tool" >/dev/null 2>&1 || { echo "speed-board: refused(tool_missing): $tool is not on PATH, so nothing can be judged" >&2; exit 2; }
@@ -85,6 +92,15 @@ if [ -z "$sha" ]; then
   sha=$(git -C "$root" rev-parse -q --verify HEAD 2>/dev/null || true)
 fi
 [ -n "$sha" ] || { echo "speed-board: refused(no_commit): no --sha, nothing installed and no HEAD in $root" >&2; exit 2; }
+
+# Deferred verdicts are immutable. Merge only for comparison/display and never
+# write this view over the inline history or its tip verdict.
+if [ "$mode" = print ] && [ -f "$speed_db" ]; then
+  view=$(mktemp) || exit 2
+  trap 'rm -f "$view"' EXIT
+  python3 -B "$speed_worker" "$speed_db" history "$history" > "$view" || exit 2
+  history=$view
+fi
 
 if [ "$mode" = print ]; then
   stats_lua table "$history" "$sha"
@@ -256,9 +272,14 @@ jq -n --arg sha "$sha" --arg at "$(date -u +%FT%TZ)" --argjson load "$load_befor
 # samples before anything is written.
 stats_lua finish "$entry_file" > "$work/finished.json" 2>/dev/null && mv "$work/finished.json" "$entry_file"
 
+judge_history=$history
+if [ -f "$speed_db" ]; then
+  judge_history="$work/baseline.jsonl"
+  python3 -B "$speed_worker" "$speed_db" history "$history" > "$judge_history" || exit 2
+fi
 stats_lua append "$history" "$entry_file" > /dev/null || { echo "speed-board: refused(history_write_failed)" >&2; exit 2; }
 verdict_file="$(dirname "$history")/speed-verdict.json"
-stats_lua judge "$history" "$entry_file" > "$verdict_file" 2>/dev/null || verdict_file=""
+stats_lua judge "$judge_history" "$entry_file" > "$verdict_file" 2>/dev/null || verdict_file=""
 
 # The line the orchestrator reads, and the RED rows by name. A guarded or unavailable row is printed with
 # its reason: a speed board that hid what it could not measure would be the thing this mission exists to

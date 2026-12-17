@@ -29,16 +29,27 @@ class Journal:
                 enqueued TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 verdict TEXT, published TEXT)''')
 
+            db.execute('CREATE TABLE IF NOT EXISTS admissions (proof TEXT PRIMARY KEY, job TEXT NOT NULL)')
+
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
         db.execute('PRAGMA synchronous=FULL')
         return db
 
-    def enqueue(self, job, sha, bundle):
+    def enqueue(self, job, sha, bundle, *, admission=None):
         if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', sha):
             raise ValueError('expected a full commit SHA')
         manifest = encode({'sha': sha, 'bundle_sha256': digest(bundle)})
         with closing(self.connect()) as db, db:
+            if admission is not None:
+                db.execute('INSERT INTO admissions VALUES (?, ?) ON CONFLICT(proof) DO NOTHING',
+                           (admission, job))
+                chosen = db.execute('SELECT job FROM admissions WHERE proof=?', (admission,)).fetchone()[0]
+                if chosen != job:
+                    old = db.execute('SELECT manifest FROM jobs WHERE id=?', (chosen,)).fetchone()[0]
+                    if json.loads(old)['sha'] != sha:
+                        raise ValueError('proof reused for another SHA')
+                    return {'job': chosen, **json.loads(old)}
             db.execute('INSERT INTO jobs(id, sha, manifest, bundle) VALUES(?,?,?,?) '
                        'ON CONFLICT(id) DO NOTHING', (job, sha, manifest, bundle))
             if db.execute('SELECT manifest FROM jobs WHERE id=?', (job,)).fetchone()[0] != manifest:

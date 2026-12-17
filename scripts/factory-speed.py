@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'lib'))
@@ -24,6 +25,37 @@ def optional(path):
     except FileNotFoundError:
         return b''
 
+
+def history_view(history, rows):
+    inline = optional(history)
+    entries = {}
+    for line in inline.splitlines():
+        try:
+            entry = json.loads(line)
+            if isinstance(entry, dict) and isinstance(entry.get('sha'), str):
+                entries[entry['sha']] = (entry.get('at') or '', 1, entry)
+        except ValueError:
+            continue  # Match the legacy reader's tolerance for malformed lines.
+    for row in rows:
+        outcome = json.loads(row['verdict']) if row['verdict'] else None
+        if not outcome or not outcome['measurement']:
+            continue
+        entry = outcome['measurement']['entry']
+        # Order by admission, never by completion. Inline wins a same-second tie.
+        key = (row['enqueued'].replace(' ', 'T') + 'Z', 0)
+        if row['sha'] not in entries or key >= entries[row['sha']][:2]:
+            entries[row['sha']] = (*key, entry)
+    return ''.join(journal.encode(entry) + '\n' for _, _, entry in
+                   sorted(entries.values(), key=lambda item: item[:2])).encode()
+
+
+def alert_feed(rows):
+    for row in rows:
+        if row['verdict']:
+            outcome = json.loads(row['verdict'])
+            for index, alert in enumerate(outcome['alerts']):
+                yield {'id': f"{row['id']}:{index}", 'job': row['id'], 'sha': row['sha'],
+                       'published': row['published'], 'state': outcome['state'], 'alert': alert}
 
 def enqueue(db, args):
     sha, tree, result, missions = args
@@ -56,7 +88,7 @@ def enqueue(db, args):
     files = {
         'suite': git('archive', sha, 'scripts/speed-board.sh', 'scripts/speed',
                      'scripts/lib/speed-stats.lua', 'lua', 'ui', 'skills'),
-        'wa': executable, 'proof': proof, 'baseline': optional(history),
+        'wa': executable, 'proof': proof, 'baseline': history_view(history, db.status()),
         'landings': optional(landings), 'release': release.read_bytes() if release else b'',
         'settings': journal.encode(settings).encode(),
     }
@@ -67,9 +99,9 @@ def enqueue(db, args):
         for key, value in files.items():
             bundle.writestr(zipfile.ZipInfo(key), value, zipfile.ZIP_DEFLATED, compresslevel=1)
         bundle.writestr(zipfile.ZipInfo('manifest'), journal.encode(manifest))
-    # Byte-identical retries collapse; a different proof or set of inputs is a new job.
+    # The first snapshot for a proof wins even if the baseline changes on retry.
     packed = buf.getvalue()
-    return db.enqueue(journal.digest(packed), sha, packed)
+    return db.enqueue(journal.digest(packed), sha, packed, admission=journal.digest(proof))
 
 
 def measure(db, job, lock_fd):
@@ -112,8 +144,9 @@ def measure(db, job, lock_fd):
             raise ValueError(f'board exit {run.returncode}: {run.stdout}{run.stderr}')
         verdict = json.loads((work / 'speed-verdict.json').read_bytes())
         alerts = verdict['red']
-        entry = json.loads(history.read_bytes().splitlines()[-1])
-        if (entry['sha'] != outer['sha'] or verdict['sha'] != outer['sha']
+        entries = map(json.loads, history.read_bytes().splitlines())
+        entry = next((item for item in entries if item['sha'] == outer['sha']), {})
+        if (not entry or verdict['sha'] != outer['sha']
                 or bool(alerts) != (run.returncode == 3)):
             raise ValueError('board outputs disagree')
         return ('red' if alerts else 'green', alerts,
@@ -140,8 +173,10 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     producer = sub.add_parser('enqueue')
     producer.add_argument('inputs', nargs=4, metavar='INPUT', help='SHA TREE FAST_RESULT MISSIONS')
-    for cmd in ('kick', 'drain', 'status'):
+    for cmd in ('kick', 'drain', 'status', 'alerts'):
         sub.add_parser(cmd)
+    sub.add_parser('history').add_argument('inline', type=Path)
+    sub.add_parser('serve').add_argument('--interval', type=float, default=15)
     args = p.parse_args()
     os.umask(0o077)
     if args.command == 'kick':
@@ -150,11 +185,25 @@ def main():
                 subprocess.Popen([sys.executable, '-B', __file__, args.database, 'drain'],
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         return
+    if args.command == 'history':
+        rows = journal.Journal(args.database).status() if args.database.exists() else []
+        sys.stdout.buffer.write(history_view(args.inline, rows))
+        return
+    if args.command == 'serve':
+        if not 0 < args.interval < float('inf'):
+            p.error('--interval must be positive and finite')
+        while True:
+            if args.database.exists():
+                drain(journal.Journal(args.database))
+            time.sleep(args.interval)
     db = journal.Journal(args.database)
     if args.command == 'enqueue':
         print(journal.encode(enqueue(db, args.inputs)))
     elif args.command == 'drain':
         drain(db)
+    elif args.command == 'alerts':
+        for alert in alert_feed(db.status()):
+            print(journal.encode(alert))
     else:
         rows = db.status()
         for row in rows:
