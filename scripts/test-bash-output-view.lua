@@ -36,6 +36,8 @@ local function check(value, label) assert(value, label); checks = checks + 1 end
 local sid = memory.start_session('', 'bash output view', { user_id = 'master' })
 local ctx = { session_id = sid, user_id = 'master', role = 'master' }
 local function dispatch(name, params) return tools.dispatch(memory, name, params, 'master', ctx) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(params) return tools.supervise(memory, params, 'master', ctx) end
 -- ONE REAL RUN BLOCK: the route a model's script takes, and the value the script itself received.
 local function script(command)
   local code = 'text(JSON.stringify(await tools.bash({command:' .. json.encode(command) .. ', nothrow:true})));'
@@ -115,7 +117,7 @@ for _, call in ipairs({ { name = 'the script', run = script, bytes = true, stder
   local id, stream, offset = long.output_hint:match('read%("([^"]+)", {stream:"(%a+)", offset:(%d+)}%)')
   check(id ~= nil and stream == 'stdout', call.name .. ': it names a call, with an id and a stream: ' .. long.output_hint)
   check(id == long.operation_id, call.name .. ': the id is this command\'s own: ' .. tostring(id) .. ' vs ' .. tostring(long.operation_id))
-  local page = dispatch('operation', { action = 'read', id = id, stream = stream, offset = tonumber(offset), limit = 64 })
+  local page = supervise({ action = 'read', id = id, stream = stream, offset = tonumber(offset), limit = 64 })
   check(type(page) == 'table' and type(page.content) == 'string' and #page.content > 0,
     call.name .. ': and the call it names answers: ' .. show(page))
   check(tonumber(offset) == head, call.name .. ': from the byte where the beginning stops (' .. offset .. ' vs ' .. head .. ')')

@@ -26,6 +26,13 @@ local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
 if reason then error('this test refuses to run (' .. reason .. ')') end
 
 local json = dofile('lua/vendor/json.lua')
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 local real_getenv = host.getenv
 host.getenv = function(key)
   if key == 'WASM_AGENT_RAW_CODE' then return nil end
@@ -139,7 +146,7 @@ end
 -- this node can open. On the base tree this is the check that fails, with the refusal the model read.
 do
   answer = wire_answer(PICTURE_B64)
-  local got = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'read', path = PICTURE },
+  local got = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'read', path = PICTURE },
     'master', { user_id = 'master' })
   eq(type(got._images) == 'table' and #got._images or 0, 1,
     'the picture the peer sent is stored HERE and answered as this node reference (error: ' .. tostring(got.error) .. ')')
@@ -249,7 +256,7 @@ end
 local function fresh() return json.decode(WIRE) end
 do
   answer = fresh()
-  local got = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'read', path = PICTURE },
+  local got = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'read', path = PICTURE },
     'master', { user_id = 'master' })
   eq(got.error, nil, 'a transferred picture is not refused: ' .. tostring(got.note))
   eq(type(got._images) == 'table' and #got._images, 1, 'the answer carries one reference of THIS node')
@@ -263,7 +270,7 @@ end
 do
   answer = fresh()
   answer.image_data.sha256 = string.rep('d', 64)
-  local lied = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'read', path = PICTURE },
+  local lied = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'read', path = PICTURE },
     'master', { user_id = 'master' })
   eq(lied.error, 'remote_image_digest_mismatch', 'a peer whose digest does not match its bytes is refused by name')
   ok(lied._images == nil, 'and nothing is stored or handed on')
@@ -271,7 +278,7 @@ end
 do
   answer = fresh()
   answer.image_data.mime = 'application/x-not-an-image'
-  local wrong = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'read', path = PICTURE },
+  local wrong = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'read', path = PICTURE },
     'master', { user_id = 'master' })
   eq(wrong.error, 'remote_image_type_unsupported', 'a type this node does not store is refused by name')
 end
@@ -286,7 +293,7 @@ do
     if rounds == 1 then
       return { content = '', finish_reason = 'tool_calls', tool_calls = {
         { id = 'peer-picture', type = 'function', ['function'] = { name = 'run',
-          arguments = json.encode({ code = 'const p = await tools.remote({node:"scratch-peer",capability:"read",path:'
+          arguments = json.encode({ code = 'const p = await tools.at("scratch-peer").read({path:'
             .. json.encode(PICTURE) .. '}); return {ok:true}' }) } } } }
     end
     captured = messages
@@ -312,42 +319,15 @@ end
 do
   answer = { _images = { { name = 'old.png', mime = 'image/png', sha256 = string.rep('e', 64), bytes = 125,
     path = '/on/the/other/machine/old.png' } } }
-  local old = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'read', path = PICTURE },
+  local old = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'read', path = PICTURE },
     'master', { user_id = 'master' })
   eq(old.error, 'remote_image_transport_unsupported', 'a peer that sent no bytes keeps the named refusal of today')
   ok(old._images == nil, 'and no path from the other machine is handed on')
   answer = nil
 end
 
--- 7. A PICTURE INSIDE A calls BATCH IS REFUSED BY NAME, AND THE REFUSAL NAMES THE CALL THAT WORKS
--- (mission run-images-two-node, item 2). The batch is 1-8 reads in one signed round trip and its answer
--- is ordered text entries; a picture rides out with ONE call's own result. The refusal says so, with the
--- node and the path in it, instead of leaving a path on the other machine or a bare code.
-do
-  answer = fresh()
-  local batch = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'batch',
-    calls = { { capability = 'read', path = PICTURE }, { capability = 'ls', path = '/tmp' },
-      { capability = 'read', path = PICTURE } } }, 'master', { user_id = 'master' })
-  local entry = (type(batch) == 'table' and batch.results or {})[1] or {}
-  eq(entry.error, 'remote_image_batch_unsupported', 'a picture read inside calls is refused by name: '
-    .. json.encode(entry))
-  ok(tostring(entry.note or ''):find('as its own call', 1, true) ~= nil,
-    'and the refusal names the single call: ' .. tostring(entry.note))
-  ok(tostring(entry.note or ''):find('scratch-peer', 1, true) ~= nil, 'with the node in it')
-  ok(tostring(entry.note or ''):find(PICTURE, 1, true) ~= nil, 'and the path in it')
-  eq(entry.capability, 'read', 'the entry says which capability was refused')
-  ok(entry._images == nil, 'and no path from the other machine is handed on')
-  ok(type(batch.failed) == 'number' and batch.failed >= 1, 'the batch counts it as a failed entry')
-  local second = (type(batch) == 'table' and batch.results or {})[2] or {}
-  ok(second.error == nil or second.error == 'remote_image_batch_unsupported',
-    'an entry that read no picture answers what it always did: ' .. json.encode(second))
-  local third = (type(batch) == 'table' and batch.results or {})[3] or {}
-  eq(third.error, 'remote_image_batch_unsupported',
-    'and a peer that sent raw bytes in a batch entry is refused the same way, never handed on: '
-      .. json.encode({ error = third.error, keys = (function() local k = {} for key in pairs(third) do k[#k+1] = key end table.sort(k) return k end)() }))
-  ok(third.image_data == nil, 'the bytes are dropped from the entry')
-  answer = nil
-end
+-- 7. RETIRED with the remote tool (mission peer-is-local, P3): the caller-side `calls` batch was its capability; a
+-- picture read on a peer is the read tool on that node (section 5), one call, one picture.
 
 -- THIS NODE'S HALF OF A TRANSFER IS GUARDED (orchestrator's read, 30/11): a fetch WRITES its `to` here and a put
 -- READS its `path` here, so each is refused at a secret root exactly as `write`/`read` are - and no piece is
@@ -356,12 +336,12 @@ do
   local asked = {}
   local before = nodes.remote_call
   nodes.remote_call = function(selector, capability, args) asked[#asked + 1] = capability; return before(selector, capability, args) end
-  local fetched = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'fetch',
-    args = { path = '/on/the/other/machine/x', to = '~/.wasm-agent/scripts/mcp-client.mjs', overwrite = true } },
+  local fetched = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'fetch',
+    path = '/on/the/other/machine/x', to = '~/.wasm-agent/scripts/mcp-client.mjs', overwrite = true },
     'master', { user_id = 'master' })
   eq(fetched.error, 'secret_path_denied', 'a fetch onto connector code here is refused: ' .. tostring(fetched.note))
-  local sent = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'put',
-    args = { path = '~/.wasm-agent/secrets/mail-x.env', to = '/tmp/x' } }, 'master', { user_id = 'master' })
+  local sent = at_dispatch(tools, memory, { node = 'scratch-peer', capability = 'put',
+    path = '~/.wasm-agent/secrets/mail-x.env', to = '/tmp/x' }, 'master', { user_id = 'master' })
   eq(sent.error, 'secret_path_denied', 'a put of a secret file is refused before a byte leaves: ' .. tostring(sent.note))
   eq(#asked, 0, 'and the peer was asked for nothing')
   nodes.remote_call = before

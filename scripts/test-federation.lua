@@ -43,12 +43,15 @@ check(cache.peers['peer-1'] and #cache.peers['peer-1'].tools==2,'the online peer
 check(cache.peers['peer-2'] and cache.peers['peer-2'].error,'an older peer is recorded with its reason, not dropped silently')
 check(cache.peers['peer-3']==nil,'an offline peer is not asked')
 local names={}; for _,s in ipairs(federation.schemas()) do names[s['function'].name]=s['function'].description end
-check(names['peer_openclaw__chat_read'] and names['peer_openclaw__chat_read']:find('on peer openclaw',1,true),'the peer tool is listed under the peer name')
-check(federation.is_read('peer_openclaw__chat_read') and not federation.is_read('peer_openclaw__chat_send'),'the peer-approved tier travels')
-local answer=federation.call('peer_openclaw__chat_read',{chat='x'})
+-- P3 (mission peer-is-local): a peer's tool keeps its own name, said once with the nodes that serve it, and is
+-- called there as tools.at("<peer>").<tool>(args); the peer_<peer>__<tool> spelling is retired by name.
+check(names['chat_read'] and names['chat_read']:find('[on openclaw]',1,true),'the peer tool is listed by its own name, with the node that serves it')
+check(names['peer_openclaw__chat_read']==nil,'and never under the retired peer_<node>__ spelling')
+check(federation.is_read_at('openclaw','chat_read') and not federation.is_read_at('openclaw','chat_send'),'the peer-approved tier travels')
+local answer=federation.call_at('openclaw','chat_read',{chat='x'})
 check(answer.ok and answer.ran_on=='peer-1' and answer.tool=='chat_read' and answer.args.chat=='x','a call runs on the peer that holds it')
-check(federation.call('peer_nobody__thing',{}).error=='federation_tool_unknown','an unknown peer tool is refused locally')
-check(#federation.local_name(string.rep('n',40),string.rep('t',40))<=64,'names stay within the 64-character limit')
+check(federation.call_at('nobody','thing',{})==nil,'a tool no kept catalogue lists is no federated call: it travels as that node\'s own tool')
+check(federation.spelling('openclaw','chat_read')=='tools.at("openclaw").chat_read','one spelling for every surface')
 
 -- Listing never waits on the network while the cache is fresh.
 local before=#calls; federation.schemas(); check(#calls==before,'a fresh cache answers without asking peers')
@@ -68,8 +71,8 @@ nodes.reachable=nil; cache=federation.refresh()
 -- The tool layer exposes and routes them for a master only.
 dofile=real_dofile
 local tools=dofile('lua/core/tools.lua')
-check(tools.dispatch(memory,'peer_openclaw__chat_read',{},'guest',{}).error:find('forbidden_for_role',1,true),'a guest cannot use federated tools')
-check(tools.has_effect('peer_openclaw__chat_send') and not tools.has_effect('peer_openclaw__chat_read'),'effects follow the peer tier')
+check(tools.dispatch(memory,'chat_read',{},'guest',{},nil,nil,{node='openclaw'}).error:find('forbidden_for_role',1,true),'a guest cannot use federated tools')
+check(tools.dispatch(memory,'peer_openclaw__chat_read',{},'master',{}).error:find('tools.at("openclaw").chat_read',1,true),'the retired spelling is refused by name, with the one that works')
 -- The retired operator route (14/11): an installed profile exports NOTHING, and the name answers one
 -- sentence on every route - a local call, a federated one and a cached peer spelling.
 local paths=dofile('lua/core/paths.lua')
@@ -95,9 +98,9 @@ local called
 local served=federation.serve({action='call',name='whatsapp_operator',args={action='status',profile='laura-1'}},{role='master'},function() called=true end)
 check(served.ok==false and served.error=='federation_tool_not_exported' and not called,'a federated call is refused as not exported, and runs nothing')
 check(federation.whatsapp_spelling('whatsapp_operator') and federation.whatsapp_spelling('peer_openclaw__whatsapp_operator'),'the name and its peer spelling are spellings of the one surface, so nothing can export them')
-local through_peer=federation.call('peer_openclaw__whatsapp_operator',{})
+local through_peer=tools.dispatch(memory,'peer_openclaw__whatsapp_operator',{},'master',{})
 check(through_peer.ok==false and through_peer.error=='whatsapp_tool_retired' and through_peer.note==retired,'a cached peer spelling answers the same sentence')
-check(federation.resolve('peer_openclaw__whatsapp_operator')==nil,'and resolves to no tool here')
+check(federation.tool_on('openclaw','whatsapp_operator')==nil,'and resolves to no tool here')
 check(federation.operator_profiles==nil and federation.operator_call==nil and federation.operator_schema==nil,'the route itself is gone from the module, not merely unused')
 host.getenv=env
 
@@ -120,7 +123,7 @@ federation.refresh()
 -- names nodes; what each can serve is a result-time fact (the connector rows, `/mcp`, a call's own answer).
 check(table.concat(federation.cached_peers(),','):find('old-build',1,true) ~= nil,
   'a peer that answered with an error is still named: ' .. table.concat(federation.cached_peers(),','))
-check(policy.guidance:find('tools.nodes()',1,true) and policy.guidance:find('tools.remote({node, capability',1,true),'the hint names the peer list and the remote call; the rest is found with searchTools')
+check(policy.guidance:find('tools.nodes()',1,true) and policy.guidance:find('tools.at(node).<tool>(args)',1,true),'the hint names the peer list and the one spelling of a peer call; the rest is found with searchTools')
 
 -- History on a peer and the read-only remote batch, against stubbed peers (29/10).
 local sent={}
@@ -147,29 +150,22 @@ check(ptools.dispatch(memory,'sessions',{node='openclaw'},'guest',{user_id='g'})
 check(ptools.dispatch(memory,'search_messages',{query='x',node='openclaw'},'master',{user_id='master',peer_call=true}).error=='history_node_not_forwarded','a peer never forwards a history read')
 local old=ptools.dispatch(memory,'sessions',{node='old-build',all_owners=true,path='/repo'},'master',mctx)
 check(old.filter_ignored and old.note:find('search_messages',1,true),'an older peer that ignores the filter is named, with the fallback')
-local n0=#sent
-local batch=ptools.dispatch(memory,'remote',{node='openclaw',capability='batch',calls={{capability='read',path='/a'},{capability='bash',command='git log -1',cwd='/r'},{capability='sessions',all_owners=true}}},'master',mctx)
-check(batch.ok and batch.round_trips==1 and #batch.results==3 and #sent==n0+1 and sent[#sent].capability=='batch','three reads, one round trip: '..json.encode(batch))
-check(sent[#sent].args.calls[2].args.command=='git log -1' and sent[#sent].args.calls[2].args.cwd=='/r','flat entry params travel as args')
-local eff=ptools.dispatch(memory,'remote',{node='openclaw',capability='batch',calls={{capability='read',path='/a'},{capability='bash',command='rm -rf /x'}}},'master',mctx)
-check(eff.error=='remote_effect_outside_codemode' and eff.index==2 and #sent==n0+1,'an effect in a batch refuses the whole batch before anything is sent')
-check(ptools.dispatch(memory,'remote',{node='openclaw',capability='batch',calls={{capability='write',path='/a',content='x'}}},'master',mctx).error=='remote_effect_outside_codemode','write is never batched')
-local fb=ptools.dispatch(memory,'remote',{node='old-build',capability='batch',calls={{capability='read',path='/a'},{capability='ls',path='/'}}},'master',mctx)
-check(fb.ok and fb.round_trips==3 and fb.fallback:find('peer_has_no_batch',1,true) and fb.results[2].ran=='ls','an older peer gets the same reads one call each, said')
--- Inside a script (codemode_nested) every capability a peer authorizes now runs, reads and effects alike
--- (31/10); the batch form stays read-only, which is a wire contract, not a code-mode rule.
+-- The caller-side `calls` batch was the retired remote tool's (P3): batching to one node is P5's transport question.
+-- Inside a script (codemode_nested) every capability a peer authorizes runs, reads and effects alike (31/10),
+-- now as the tool's own call with the node (tools.at(node).<tool>).
 local nested={user_id='master',codemode_nested=true}
-check(ptools.dispatch(memory,'remote',{node='openclaw',capability='read',path='/a'},'master',nested).ran=='read','a nested remote read runs')
-check(ptools.dispatch(memory,'remote',{node='openclaw',capability='bash',command='git status --short',cwd='/r'},'master',nested).ran=='bash','a nested read-only bash runs')
-check(ptools.dispatch(memory,'remote',{node='openclaw',capability='edit',path='/a'},'master',nested).ran=='edit','a nested remote edit runs with its ordinary checks')
-check(ptools.dispatch(memory,'remote',{node='openclaw',capability='bash',command='git status > /tmp/x'},'master',nested).ran=='bash','a nested effectful bash runs too')
-check(ptools.remote_read_refusal('bash',{command='git status > /tmp/x'})~=nil,'the batch form still refuses an effectful command')
-check(ptools.dispatch(memory,'remote',{node='openclaw',capability='bash',command='touch /x'},'master',{user_id='master'}).ran=='bash','outside a script remote keeps its effects')
+local function at(name,args,ctx) return ptools.dispatch(memory,name,args,'master',ctx or nested,nil,nil,{node='openclaw'}) end
+check(at('read',{path='/a'}).ran=='read','a nested peer read runs')
+check(at('bash',{command='git status --short',cwd='/r'}).ran=='bash','a nested read-only bash runs')
+check(at('edit',{path='/a',edits={{old_text='a',new_text='b'}}}).ran=='edit','a nested peer edit runs with its ordinary checks')
+check(at('bash',{command='git status > /tmp/x'}).ran=='bash','a nested effectful bash runs too')
+check(at('bash',{command='touch /x'},{user_id='master'}).ran=='bash','outside a script a peer call keeps its effects')
 
--- Peer side: `batch` reruns the fence under the peer's own rules.
-check(ptools.remote_read_refusal('search_messages',{})==nil and ptools.remote_read_refusal('client',{})~=nil,'the read set is explicit')
--- A retired batch name is not a read any more: it is its own one sentence, from the same door.
-check(ptools.remote_read_refusal('read_many',{}).error=='retired: batch in code mode - Promise.all(items.map(x => tools.read(x)))',
+-- ONE RULE SET (mission peer-is-local P5): there is no peer-only read set any more. The `calls` batch and its fence
+-- (REMOTE_READ, remote_read_refusal) went with the remote tool - batching to one node is the transport's business -
+-- so a peer call meets exactly the rules a local call meets, and a retired batch name is refused by the one door.
+check(ptools.remote_read_refusal==nil and ptools.REMOTE_READ==nil,'no peer-only read fence is left on the tools module')
+check(at('read_many',{}).error=='retired: batch in code mode - Promise.all(items.map(x => tools.read(x)))',
   'a retired batch name is refused by name on the peer route too')
 
 -- "Last agent session on that repo": bound worktree or recorded file changes under the path.

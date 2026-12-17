@@ -26,6 +26,8 @@ local ctx = { session_id = sid, user_id = 'master' }; policy.pin(memory, 'master
 local checks = 0
 local function check(ok, message) assert(ok, message); checks = checks + 1 end
 local function dispatch(name, args, raw) return tools.dispatch(memory, name, args, 'master', ctx, raw) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(args) return tools.supervise(memory, args, 'master', ctx) end
 local function run(code) return tools.dispatch(memory, 'codemode', { code = code }, 'master', ctx) end
 
 -- ---------------------------------------------------------------- a foreground shell keeps it
@@ -35,21 +37,21 @@ check(type(foreground) == 'table' and foreground.ok == true, 'the foreground she
 -- The priority is on the OPERATION RECORD, which the answer names (mission slim-tool-results: a command
 -- answer keeps what a caller acts on, and the header above already says this row reads the fact from the
 -- record). The assertion is unchanged.
-local foreground_record = dispatch('operation', { action = 'status', id = foreground.operation_id })
+local foreground_record = supervise({ action = 'status', id = foreground.operation_id })
 check(tostring(foreground_record.cpu_priority) == 'default',
   'a call the run waits for keeps the node own priority: ' .. tostring(foreground_record.cpu_priority))
 
 -- ---------------------------------------------------------------- an explicit start is backgrounded
-local started = dispatch('operation', { action = 'start', command = 'sleep 3', timeout_seconds = 60 })
+local started = supervise({ action = 'start', command = 'sleep 3', timeout_seconds = 60 })
 check(type(started.operation_id) == 'string', 'the operation started: ' .. json.encode(started):sub(1, 200))
 -- wait_ms = 0 on every status read of a RUNNING op here (4e9d31da0, 28/11: a status waits for the op by default),
 -- because each one is a look at the op while it runs: a waiting read let 'sleep 5' finish before it was lowered.
-local state = dispatch('operation', { action = 'status', id = started.operation_id, wait_ms = 0 })
+local state = supervise({ action = 'status', id = started.operation_id, wait_ms = 0 })
 check(tostring(state.cpu_priority) ~= 'default' and tostring(state.cpu_priority) ~= 'nil',
   'work nobody waits for runs one step below the node: ' .. tostring(state.cpu_priority))
 check(tostring(state.cpu_priority):find('nice%+%d+') ~= nil or tostring(state.cpu_priority) == 'below_normal',
   'and the record names the priority it runs at: ' .. tostring(state.cpu_priority))
-pcall(dispatch, 'operation', { action = 'cancel', id = started.operation_id })
+pcall(supervise, { action = 'cancel', id = started.operation_id })
 
 -- ---------------------------------------------------------------- code mode: awaited vs left behind
 local scope = 'priority-scope-' .. tostring(math.floor(host.now() * 1000))
@@ -68,7 +70,7 @@ local left = pending.invoke(dispatch, opts, 'bash', { command = 'sleep 5', timeo
   '{"command":"sleep 5"}', 0)
 check(type(left) == 'table' and left.state == 'pending' and type(left.op) == 'string',
   'a code-mode call started with wait_s 0 answers a handle: ' .. json.encode(left or {}):sub(1, 200))
-local during = dispatch('operation', { action = 'status', id = left.op, wait_ms = 0 })
+local during = supervise({ action = 'status', id = left.op, wait_ms = 0 })
 check(tostring(during.cpu_priority) == 'default',
   'and while a script can still be waiting on it, it runs at the node own priority: '
     .. tostring(during.cpu_priority))
@@ -78,7 +80,7 @@ check(tostring(during.cpu_priority) == 'default',
 local lowered = pending.background(scope, dispatch, opts)
 check(type(lowered) == 'table' and (tonumber(lowered.count) or 0) >= 1,
   'the end of the script lowers the handles it left: ' .. json.encode(lowered or {}):sub(1, 200))
-local after = dispatch('operation', { action = 'status', id = left.op, wait_ms = 0 })
+local after = supervise({ action = 'status', id = left.op, wait_ms = 0 })
 check(tostring(after.cpu_priority) ~= 'default',
   'the handle nobody waits for now runs one step below the node: ' .. tostring(after.cpu_priority))
 check(tostring(after.cpu_priority):find('nice%+%d+') ~= nil or tostring(after.cpu_priority) == 'below_normal',
@@ -107,7 +109,7 @@ check(scripted.ok == true and type(scripted_value.op) == 'string',
 local reported = scripted.pending_backgrounded
 check(type(reported) == 'table' and (tonumber(reported.count) or 0) >= 1,
   'and the run says which handles it lowered: ' .. json.encode(reported or {}):sub(1, 300))
-local scripted_state = dispatch('operation', { action = 'status', id = tostring(scripted_value.op), wait_ms = 0 })
+local scripted_state = supervise({ action = 'status', id = tostring(scripted_value.op), wait_ms = 0 })
 check(tostring(scripted_state.cpu_priority) ~= 'default',
   'the record of that operation names the lower priority: ' .. tostring(scripted_state.cpu_priority))
 -- Cancelled from inside a script, so the handle is closed in the pending index too: a handle left
