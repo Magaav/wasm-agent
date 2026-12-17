@@ -231,6 +231,42 @@ end
 assert((tonumber(memory.session(quiet).interrupted_count) or 0) == 0,
   "a settled thread must not be recorded as unfinished")
 
+-- Node-state notes are durable context, not a new question or a reply.
+local dev_mode = dofile("lua/core/dev_mode.lua")
+local function append_update(id)
+  assert(dev_mode.append_note(id,
+    "\n\n[session update] Automated node state, not a message from the reader and not a new task."))
+end
+local metadata_only = session("metadata only")
+append_update(metadata_only)
+append_update(quiet)
+local behind_update = session("question before metadata")
+local question = "Which focused check failed?"
+memory.append_turn(behind_update, { role = "user", content = question })
+local question_seq = state(behind_update).seq
+append_update(behind_update)
+append_update(behind_update)
+for _, case in ipairs({ { metadata_only, "empty" }, { quiet, "answered" } }) do
+  local id, expected = case[1], case[2]
+  assert(state(id).state == expected, "a node update must not change a thread's " .. expected .. " state")
+  assert(waiting(id) == nil, "a node update must not appear in the unfinished list")
+  local agent = agentlib.new(id, function() end, "master", "master", "")
+  assert(agent:note_interruption() == false, "a node update must not trigger recovery")
+  assert((tonumber(memory.session(id).interrupted_count) or 0) == 0,
+    "a node update must not create an interruption record")
+end
+assert(memory.message_count(metadata_only) == 1, "metadata remains in the ledger")
+local still_waiting = waiting(behind_update)
+assert(still_waiting and still_waiting.state == "unfinished" and still_waiting.question == question,
+  "recovery must find the real unanswered question behind updates")
+assert(still_waiting.seq == question_seq, "recovery must point to the actual question")
+local resume = agentlib.new(behind_update, function() end, "master", "master", "")
+local resumed = resume:note_interruption()
+assert(resumed and resumed:find(question, 1, true) and not resumed:find("[session update]", 1, true),
+  "the recovery notice must name the question, not the node update")
+assert(memory.session(behind_update).interrupted_seq == question_seq,
+  "the durable recovery record must point to the actual question")
+
 print("recovery notice ok")
 
 -- ------------------------------------------------------------ the engine view
@@ -239,6 +275,9 @@ print("recovery notice ok")
 -- a per-row state lookup would be an N+1 on a list of 50.
 local listed = {}
 for _, row in ipairs(memory.list_sessions(nil, 200, { states = true })) do listed[row.id] = row end
+assert(listed[metadata_only] and listed[metadata_only].state == "empty", "the list must ignore metadata-only tails")
+assert(listed[quiet] and listed[quiet].state == "answered", "the list must preserve an answer before metadata")
+assert(listed[behind_update] and listed[behind_update].state == "unfinished", "the list must preserve an unanswered question before metadata")
 assert(listed[mid] and listed[mid].state == "unfinished", "the list must mark an unfinished thread")
 assert(listed[mid].state_detail and listed[mid].state_detail:find("read", 1, true) ~= nil,
   "the list must carry the reason, so a reader does not open every session")
