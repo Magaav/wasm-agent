@@ -336,6 +336,11 @@ return {
   /* ONE FAILURE RULE (bash contract step 5): wait(op) on a command that exited non-zero rejects as the direct call does, and the caught error carries the same fields (commandFields), so the script's own wait is this wrapper, under both spellings. */
   var rawWait=helpers.wait; helpers.wait=function(){ return commandFields(rawWait.apply(null,arguments)); };
   helpers.sleep=timerSleep;
+  /* Reference constructor only: no lookup, no secret in the JS heap, no authority. */
+  helpers.vault=Object.freeze({key:function(name){
+    if(typeof name!=='string'||!/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new TypeError('invalid vault key name');
+    return Object.freeze({name:name,ref:'vault:'+name,value:'xxxx[...value_masked]'});
+  }});
   var boundTools=wrapTools(G.tools,helpers), boundConsole=makeConsole(G.console);
   vars.bind({ tools:boundTools, console:boundConsole, results:results, parallel:parallel, searchTools:helpers.searchTools });
   var drain=timerDrain();

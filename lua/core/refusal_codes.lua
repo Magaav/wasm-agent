@@ -265,6 +265,7 @@ return {
   ['key_value_multiline']='keys.lua',
   ['key_value_required']='keys.lua',
   ['key_value_too_long']='keys.lua',
+  ['key_value_too_short']='keys.lua',
   ['key_write_failed']='keys.lua',
   ['landing_requires_may_land']='integrate.lua',
   ['landing_run_required']='integrate.lua',
