@@ -2584,6 +2584,14 @@ function M.rearm_stopped_loops(now, opts)
       elseif quiet < idle then why = "a turn is writing"
       elseif (tonumber(already and already.n) or 0) >= limit then why = "re-armed " .. limit .. " times already"
       elseif M.waiting_on_operator(row.notes) then why = "the session waits on the operator"
+      else
+        -- Defer only this automatic recovery, never a scheduled turn. Even a timestamp tie goes to
+        -- the user: an older operation must not hold recovery of a newer request.
+        local since = dep("handle_wake").expected_result_since(session_id, now)
+        if since and not query([[SELECT 1 FROM messages
+          WHERE session_id=? AND role='user' AND created_at>=? LIMIT 1]], { session_id, since })[1] then
+          why = "waiting for an operation result in the inbox"
+        end
       end
     end
     if why then
