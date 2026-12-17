@@ -941,6 +941,18 @@ function M.list_models(id, opts)
 
   -- The catalogue is a network read: a caller that may not wait answers "not known here" instead
   -- (nil, not an empty list - "not read yet" and "this provider lists nothing" are different facts).
+  if opts.local_store then
+    local store = provider.pi_provider and pi_store()
+    local profile = store and store[provider.pi_provider]
+    local known = {provider.default_model}
+    for _, entry in pairs(type(profile)=='table' and profile.models or {}) do
+      if type(entry)=='table' and type(entry.id)=='string' and entry.api==provider.transport then
+        known[#known+1] = entry.id
+      end
+    end
+    table.sort(known)
+    return known
+  end
   if opts.cached then return nil end
 
   local models = {}

@@ -32,7 +32,7 @@ local REQUEST = box .. '/1795402546196179687-2690687-00000000000000000000.json'
 local function deploy_waiting(waiting)
   if waiting then
     local text = json.encode({ verb = 'deploy', target_commit = '8082b42e11112222333344445555666677778888',
-      queued_at = os.time(), reason = 'the fix Victor is waiting for' })
+      queued_at = host.now(), reason = 'the fix Victor is waiting for' })
     ok(host.write_file(REQUEST, text), 'the request is in the box')
   else
     host.exec("rm -f '" .. REQUEST .. "'", "", 30)
@@ -40,13 +40,18 @@ local function deploy_waiting(waiting)
 end
 
 -- Loaded with the node's own users/nodes replaced: this row is about dispatch, not about authority.
+local real_nodes = original('lua/core/nodes.lua')
 local function with_stubs(fn)
   dofile = function(path)
     if path == 'lua/core/users.lua' then
       return { find = function() return { role = 'master' } end,
         is_master = function(role) return role == 'master' end }
     end
-    if path == 'lua/core/nodes.lua' then return { is_master = function() return true end } end
+    if path == 'lua/core/nodes.lua' then
+      return { is_master = function() return true end,
+        OPERATION_AWAIT_MAX_MS = real_nodes.OPERATION_AWAIT_MAX_MS,
+        RELAY_PEER_BUDGET_MS = real_nodes.RELAY_PEER_BUDGET_MS }
+    end
     if path == 'lua/core/agent.lua' then
       return { new = function()
         return { run = function(self) self.turn_refused = refused_text; return refused_text end }
@@ -136,7 +141,11 @@ host.enqueue_completion = was_enqueue
 local held = completions.status('child-held', 'owner')
 ok(held and held.state == 'ready', 'the settlement is waiting in ready: ' .. tostring(held and held.state))
 
+local real_now = host.now
+local start = math.floor(real_now())
+host.now = function() return start end
 deploy_waiting(true)
+host.now = function() return start + 30 end
 local before = row_changes()
 completions.tick(api)
 local first = row_changes() - before
@@ -144,15 +153,32 @@ ok(first == 1, 'the first waiting tick records the sentence on that one row (row
 local noted = completions.status('child-held', 'owner')
 ok(tostring(noted.detail or ''):find('deploy_waiting', 1, true) ~= nil,
   'and the row says why: ' .. tostring(noted.detail))
+ok(noted.detail:find('asked 30s ago', 1, true), 'the original reminder records an age')
 local changed_later = 0
-for _ = 1, 3 do
+for _, elapsed in ipairs({65, -5, 125}) do
+  host.now = function() return start + elapsed end
   local mark = row_changes()
   completions.tick(api)
   changed_later = changed_later + (row_changes() - mark)
 end
+host.now = real_now
 ok(changed_later == 0, 'and no later waiting tick writes it again (rows written by three ticks: ' .. changed_later .. ')')
+ok(completions.status('child-held', 'owner').detail == noted.detail, 'elapsed time alone preserves the original reminder')
 ok(completions.status('child-held', 'owner').state == 'ready', 'the row is still waiting, not dispatched')
 deploy_waiting(false)
+REQUEST = REQUEST:gsub('00000000000000000000%.json$', '00000000000000000001.json')
+deploy_waiting(true)
+local mark = row_changes()
+completions.tick(api)
+local replaced = completions.status('child-held', 'owner').detail
+ok(row_changes() - mark == 1 and replaced:sub(1, #noted.detail) == noted.detail,
+  'a new request for the same target appends a reminder without losing the first')
+ok(replaced:find('00000000000000000001', #noted.detail + 1, true), 'the new reminder names the new request')
+deploy_waiting(false)
+local held_before = enqueued
+for _ = 1, 4 do completions.tick(api) end
+ok(enqueued == held_before + 1 and completions.status('child-held', 'owner').state == 'accepted',
+  'the held settlement is admitted exactly once after both requests clear')
 
 print('completion deploy wait ok (' .. checks .. ' checks: held while a deploy waits, delivered once after it, a refused run is not a delivery, a waiting tick writes once)')
 

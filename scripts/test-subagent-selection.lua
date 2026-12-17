@@ -5,6 +5,11 @@ local checks = 0
 local function check(ok, label) assert(ok, label); checks=checks+1 end
 local route = 'opencode-go'
 local mock_provider = {
+  list_models=function(id,opts)
+    if not opts then return {'live-only'} end
+    assert(id==route and opts.cached,'discovery must use the selected route without network')
+    return {'gpt-6.2-sol','blocked','unsupported','gpt-6.2-sol'}
+  end,
   active=function() return {id=route} end,
   settings=function() return {model='gpt-6.1-sol'} end,
   unservable=function(model) if model=='unsupported' then return 'model_provider_incompatible' end end,
@@ -28,6 +33,35 @@ end
 local api=dofile('lua/core/subagents.lua')
 local ctx={user_id='selection-owner',role='master',session_id='parent',run_id='parent-run',model='gpt-6.1-sol',reasoning='xhigh'}
 local profile={model='gpt-6.1-sol',reasoning='low',provider='opencode-go',approved_models={'alternate','unsupported'}}
+local sol=assert(api.selection({model='gpt-6.2-sol'},ctx,profile))
+check(sol.model=='gpt-6.2-sol','provider models allowed without per-model grants')
+check(api.selection({model='live-only'},ctx,profile)~=nil,'live provider model when cache is cold')
+local denied={model='blocked',approved_models={'blocked'}}
+for _,args in ipairs({{model='blocked'}, {}}) do
+  local result,why=api.selection(args,ctx,denied)
+  check(not result and why=='model_blocked:blocked','block beats explicit and profile selections')
+end
+local inherited,why=api.selection({},{model='blocked'},{})
+check(not inherited and why=='model_blocked:blocked','block beats inheritance')
+local held=api.holds(ctx).budget.models
+check(held['gpt-6.2-sol'] and not held.blocked and not held.unsupported,'delegation follows route and deny list')
+local locked=api.narrow({budget={model='gpt-6.2-sol'}},ctx)
+check(locked and locked.budget.model=='gpt-6.2-sol','provider sibling may be selected by a budget lock')
+check(not api.narrow({budget={model='blocked'}},ctx),'a budget lock cannot restore a blocked model')
+local listed=api.control({action='profiles'},ctx)
+local seen=0
+for _,item in ipairs(listed.profiles) do
+  if item.effective_models then
+    local n=0
+    for _,name in ipairs(item.effective_models) do
+      check(name~='blocked' and name~='unsupported','discovery excludes unavailable models')
+      if name=='gpt-6.2-sol' then n=n+1 end
+    end
+    check(n==1,'each profile advertises Sol once')
+    seen=seen+1
+  end
+end
+check(seen>0,'profile discovery exercised')
 local selected=assert(api.selection({},ctx,profile))
 check(selected.model=='gpt-6.1-sol' and selected.reasoning=='low' and selected.provider=='opencode-go','omitted all selects Sol LOW')
 selected=assert(api.selection({model='alternate',reasoning='high',provider='opencode-go'},ctx,profile))
