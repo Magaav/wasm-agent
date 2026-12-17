@@ -297,6 +297,13 @@ contains(tostring((again_result or {}).detail), "already names", "because the ch
 eq(origin_main(), again_before, "and main did not move again")
 eq((again.journal.linux or {}).state, "already_present", "the journal says it was already published")
 
+behaviour.channel_fails = "components"
+local reuse_ok, reuse_error = land.impl.linux(channel_run("linuxReuseMissingComponents"), { signer = "local" })
+behaviour.channel_fails = ""
+eq(reuse_ok, false, "an existing index is not reusable if the released components fail verification")
+eq((reuse_error or {}).error, "linux_channel_component_release_incomplete", "the reuse refusal names the component gate")
+eq(origin_main(), again_before, "the reuse refusal leaves main unchanged")
+
 -- -------- the routed signer: the bundle is built here and the SUMS ARE SIGNED ON THE NODE (the same helper the
 -- `sign` step uses), so a cut with `--signer <node>` still publishes the channel.
 fresh_fixture()
