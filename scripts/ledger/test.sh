@@ -102,6 +102,24 @@ key_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_runner_code "$1" | sha25
 rows_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_row_keys "$1" ); }
 same() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
 
+# The diagnostic reads explicit snapshots, including legacy records with no environment.
+compare_row=lua:scripts/test-example.lua
+prior="$work/prior.rec"; current="$work/current.rec"
+printf 'name\t%s\ni\tX:runner\told\ni\tX:bin\tbin\ni\tT0:leaf\tf:?\ni\tT0:prior-only\tf:a\n' "$compare_row" > "$prior"
+printf 'name\t%s\ni\tX:runner\tnew\ni\tX:bin\tbin\ni\tT0:leaf\tf:?\ni\tT0:current-only\tf:b\n' "$compare_row" > "$current"
+comparison() { WA_LEDGER_STORE="$work/comparison-store" "$L" compare-lua "$prior" "$current"; }
+out=$(comparison); same 'comparison exit denotes report completion' 0 "$?"
+same 'comparison is report-only and missing or unreadable inputs stay unknown' \
+  "$(printf 'ledger: input comparison for "%s" (report only; not a reuse verdict)\nunknown\t"T0:current-only"\nunknown\t"T0:leaf"\nunknown\t"T0:prior-only"\nsame\t"X:bin"\nunknown\t"X:env"\nunknown\t"X:row"\nchanged\t"X:runner"' "$compare_row")" "$out"
+printf 'i\tX:env\tprior-fingerprint\n' >> "$prior"
+printf 'i\tX:env\tcurrent-fingerprint\n' >> "$current"
+same 'environment fingerprints differ without printing values' $'changed\t"X:env"' "$(comparison | grep 'X:env')"
+same 'comparison does not create a ledger store' 1 "$(test -e "$work/comparison-store"; echo "$?")"
+printf 'i\tX:env\tduplicate\n' >> "$current"
+same 'comparison refuses duplicate input keys' 2 "$(comparison >/dev/null 2>&1; echo "$?")"
+printf 'name\t%s\n' lua:scripts/test-other.lua > "$current"
+same 'comparison refuses different Lua rows' 2 "$(comparison >/dev/null 2>&1; echo "$?")"
+
 # Compare a traced retry to a fresh execution. The leaf is read only by a child;
 # the mode is a declared input, not something file tracing can discover.
 shadow="$base/shadow"; mkdir -p "$shadow"; cd "$shadow" || exit 1
