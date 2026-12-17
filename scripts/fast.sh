@@ -1701,13 +1701,15 @@ if command -v node >/dev/null 2>&1; then
   # dropped, weakened or merged away - 202 before, 202 after - and each row builds its OWN fixture repository and ledger
   # (scripts/lib/landing-queue-fixture.mjs), so the pool above runs them in parallel and they share nothing: the slowest
   # row is landing-queue-ship at 18 s and the eight together are ~25 s of wall clock at load < 8.
-  check landing-queue node scripts/test-landing-queue.mjs
-  check landing-queue-delta node scripts/test-landing-queue-delta.mjs
-  check landing-queue-recovery node scripts/test-landing-queue-recovery.mjs
-  check landing-queue-deploy node scripts/test-landing-queue-deploy.mjs
-  check landing-queue-ship node scripts/test-landing-queue-ship.mjs
-  check landing-queue-train node scripts/test-landing-queue-train.mjs
+  # Start the long independent fixtures early so narrow four-worker plans can overlap
+  # lane with recovery and ship. Preserve the same rows, isolation and final drain.
   check landing-queue-lane node scripts/test-landing-queue-lane.mjs
+  check landing-queue-recovery node scripts/test-landing-queue-recovery.mjs
+  check landing-queue-ship node scripts/test-landing-queue-ship.mjs
+  check landing-queue node scripts/test-landing-queue.mjs
+  check landing-queue-train node scripts/test-landing-queue-train.mjs
+  check landing-queue-delta node scripts/test-landing-queue-delta.mjs
+  check landing-queue-deploy node scripts/test-landing-queue-deploy.mjs
   # THE QUEUE'S RE-EXEC SNAPSHOT CAN START (15/12): every local import the queue reaches is in `landing-paths --code`.
   # Unwired until 15/12, so three missed imports (02/12, 11/12, 15/12) were each found by a 45-minute proof instead.
   check prove-budget node scripts/test-prove-budget.mjs

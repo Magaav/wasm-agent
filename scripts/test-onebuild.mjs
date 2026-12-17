@@ -241,11 +241,16 @@ let TREE_A_MOVED = TREE_A;
   // The per-landing publish's own target dir (scripts/landing-queue.mjs PUBLISH_TARGET_DIR, 30/11): keyed by purpose,
   // not by a tree, so no live tree owns it - and #189's cross build failed mid-compile when a ship check's sweep
   // deleted it. It is kept like deploy-<commit>; the cap still evicts it by age.
+  const releaseCache = path.join(TARGET_ROOT, 'release-cut', 'release', 'deps');
+  fs.mkdirSync(releaseCache, {recursive: true});
+  fs.writeFileSync(path.join(releaseCache, 'fixture.rlib'), 'dependency');
   const publishDir = path.join(TARGET_ROOT, 'publish-node');
   fs.mkdirSync(path.join(publishDir, 'release'), {recursive: true});
   fs.writeFileSync(path.join(publishDir, 'release', 'wa'), 'built\n');
   const r = bash(`. "${RESOLVER}"; wa_build_sweep`, {WA_BUILD_THIS_TREE: HOME});
   check('the sweep ran', r.status === 0, r.err);
+  check('idle release-cut dependencies survive the next worktree sweep',
+    fs.existsSync(path.join(releaseCache, 'fixture.rlib')));
   check('the publish target dir survives the sweep (no tree owns it, by design)', fs.existsSync(path.join(publishDir, 'release', 'wa')));
   for (const [label, dir] of [['an old-layout island', oldIsland], ['the pre-one-root deploy cache', path.join(ROOT, 'build-cache')],
     ['rust/target beside a checkout', path.join(TREE_B, 'rust', 'target')], ['rust/target-ops beside a checkout', path.join(TREE_B, 'rust', 'target-ops')]]) {

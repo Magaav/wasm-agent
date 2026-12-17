@@ -516,7 +516,23 @@ fast_binary_build() {
   fi
   local status=$?
   if [ "$status" != 0 ]; then
-    FAST_BIN_WHY="$FAST_BIN_WHY; cargo build failed: $(tail -1 "$log" 2>/dev/null | cut -c1-160)"
+    # Cargo ends offline cache misses with generic help. Keep the cause and recovery
+    # together on the refusal line the factory reports. Never fetch during a proof.
+    local detail
+    detail=$(awk '
+      { sub(/\r$/, "") }
+      /^error: (no matching package named .* found|failed to download )/ { cause = $0 }
+      cause && /^required by package / { requester = $4; gsub(/`/, "", requester) }
+      END {
+        if (cause) printf "%s%s", substr(cause, 1, 160), requester ? " required by " requester : ""
+      }
+    ' "$log")
+    if [ -n "$detail" ]; then
+      detail="$detail (offline). On the build host run cargo fetch --locked --manifest-path rust/Cargo.toml then retry"
+    else
+      detail=$(tail -1 "$log" 2>/dev/null | cut -c1-160)
+    fi
+    FAST_BIN_WHY="$FAST_BIN_WHY; cargo build failed: $detail"
     [ "$log" != /dev/null ] && echo "fast: build log $log"
     return 1
   fi

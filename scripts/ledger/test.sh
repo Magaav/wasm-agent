@@ -101,6 +101,30 @@ printf '%s\n' '#!/usr/bin/env bash' '# what this runner is' 'go() { echo run; }'
 key_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_runner_code "$1" | sha256sum | cut -d' ' -f1 ); }
 rows_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_row_keys "$1" ); }
 same() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
+
+# Compare a traced retry to a fresh execution. The leaf is read only by a child;
+# the mode is a declared input, not something file tracing can discover.
+shadow="$base/shadow"; mkdir -p "$shadow"; cd "$shadow" || exit 1
+echo 'bash child.sh' > parent.sh
+echo 'test "$(cat leaf)" = green || exit 17; test "$ROW_MODE" = normal || exit 18' > child.sh
+echo green > leaf
+shadow_case() {
+  local ROW_MODE=$1 want=$2 status=$3 label=$4 fresh cached out
+  export ROW_MODE
+  bash parent.sh; fresh=$?
+  out=$("$L" run --tree "$shadow" --name shadow --input "mode=$ROW_MODE" -- bash parent.sh 2>&1); cached=$?
+  same "$label: fresh / retry / reuse" "$status/$status/ledger: $want shadow" "$fresh/$cached/${out%% - *}"
+}
+shadow_case normal MISS 0 cold
+shadow_case normal HIT 0 warm
+expect MISS 'independent row starts cold' "$shadow" control -- cat parent.sh
+echo red > leaf
+shadow_case normal MISS 17 'transitive leaf changed'
+expect HIT 'independent row stays green after leaf changed' "$shadow" control -- cat parent.sh
+echo green > leaf
+shadow_case normal HIT 0 'restored leaf'
+shadow_case strict MISS 18 'declared environment changed'
+
 differ() { checks=$((checks + 1)); if [ "$2" != "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
 # Failed proof -> fix A, break B, leave C alone. The plan stays intact.
 (
