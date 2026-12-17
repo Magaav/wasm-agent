@@ -103,6 +103,17 @@ local function queue_json(repo, args)
   return value
 end
 
+local function seconds(value)
+  local n = tonumber(value)
+  return n and n >= 0 and n < math.huge and n or nil
+end
+
+local function label(value)
+  if type(value) ~= "string" then return nil end
+  local text = trim(value:gsub("%s+", " "))
+  return text ~= "" and text or nil
+end
+
 local function median(list)
   if #list == 0 then return nil end
   table.sort(list)
@@ -119,23 +130,22 @@ local function refusal_reason(detail)
   return trim(detail:match("^([^:]+)") or detail):sub(1, 60)
 end
 
--- SHIP, from the queue's history: every attempt (one queue id) that was granted in the window, its time from
--- grant to verdict, and how it ended.
+-- SHIP, from the queue's history: attempts in the window and measured enqueue-to-verdict times.
 function M.ship(history, status, now)
   local attempts = {}
   for _, row in ipairs(history or {}) do
     local id = row.queue_id
     if id then
       local a = attempts[id] or { id = id, branch = row.branch }
-      if row.action == "enqueued" then a.enqueued = row.at end
-      if row.action == "granted" then a.granted = row.at end
+      if row.action == "enqueued" then a.enqueued = seconds(row.at) end
+      if row.action == "granted" then a.granted = seconds(row.at) end
       -- Where the attempt's seconds went (scripts/landing-queue.mjs logs one 'phases' row per outcome).
       if row.action == "phases" then
         local ok, p = pcall(json.decode, row.detail or "")
         if ok and type(p) == "table" then a.phases = p end
       end
       if row.action == "landed" or row.action == "refused" or row.action == "abandoned" then
-        a.ended, a.verdict, a.detail = row.at, row.action, row.detail
+        a.ended, a.verdict, a.detail = seconds(row.at), row.action, row.detail
       end
       attempts[id] = a
     end
@@ -145,10 +155,12 @@ function M.ship(history, status, now)
   local last_landed, last_refused
   for _, a in pairs(attempts) do
     local start = a.enqueued or a.granted
-    if start and start >= since and a.verdict then
+    if start and start >= since and a.ended and a.verdict then
       out.attempts = out.attempts + 1
       out[a.verdict] = (out[a.verdict] or 0) + 1
-      out.minutes[#out.minutes + 1] = (a.ended - start) / 60
+      if a.enqueued and a.ended >= a.enqueued then
+        out.minutes[#out.minutes + 1] = (a.ended - a.enqueued) / 60
+      end
       if a.verdict == "refused" then
         local why = refusal_reason(a.detail)
         out.reasons[why] = (out.reasons[why] or 0) + 1
@@ -157,22 +169,25 @@ function M.ship(history, status, now)
       if a.verdict == "landed" and (not last_landed or a.ended > last_landed.ended) then last_landed = a end
       if a.verdict == "landed" and a.phases then
         for name, s in pairs(a.phases) do
-          out.phase_samples = out.phase_samples or {}
-          out.phase_samples[name] = out.phase_samples[name] or {}
-          table.insert(out.phase_samples[name], tonumber(s) or 0)
+          local sample = seconds(s)
+          if type(name) == "string" and sample then
+            out.phase_samples = out.phase_samples or {}
+            out.phase_samples[name] = out.phase_samples[name] or {}
+            table.insert(out.phase_samples[name], sample)
+          end
         end
       end
     end
   end
   local first, last = nil, nil
   for _, a in pairs(attempts) do
-    local start = a.enqueued or a.granted
-    if start and start >= since and a.verdict then
+    local start = a.enqueued
+    if start and start >= since and a.ended and a.ended >= start and a.verdict then
       first = math.min(first or start, start)
       last = math.max(last or a.ended, a.ended)
     end
   end
-  local hours = (first and last and last > first) and (last - first) / 3600 or nil
+  local hours = (#out.minutes == out.attempts and first and last and last > first) and (last - first) / 3600 or nil
   out.per_hour = hours and hours > 0 and out.landed / hours or nil
   out.median_minutes = median(out.minutes)
   -- The median seconds of each phase over the landed attempts that recorded one.
@@ -184,13 +199,27 @@ function M.ship(history, status, now)
   out.last_landed = last_landed and { branch = last_landed.branch, at = last_landed.ended, id = last_landed.id } or nil
   out.last_refused = last_refused and { branch = last_refused.branch, at = last_refused.ended, id = last_refused.id,
     why = refusal_reason(last_refused.detail) } or nil
-  local holder = status and status.holder
-  if type(holder) == "table" then
-    local since_at = tonumber(holder.granted_at or holder.since or holder.at)
-    out.running = { branch = holder.branch, id = holder.id or holder.queue_id, since = since_at }
-    if since_at and now - since_at > M.STUCK_AFTER_S then out.stuck = out.running end
+  if type(status) == "table" then
+    local holder, recovery, dirt = status.holder, status.recovery, status.canonical_dirt
+    if type(holder) == "table" then
+      -- started_at is the queue's grant timestamp, not the start of any inner phase.
+      local since_at = seconds(holder.started_at or holder.granted_at or holder.since)
+      out.running = { branch = holder.branch, id = holder.id or holder.queue_id, since = since_at,
+        owner = label(holder.owner), kind = label(holder.kind), phase = label(holder.phase), lease_held = holder.lease_held }
+      out.blocker = label(holder.blocker) or label(holder.reason)
+      if not out.blocker and holder.lease_held == false then out.blocker = "lease not held" end
+      if since_at and holder.lease_held ~= false and now - since_at > M.STUCK_AFTER_S then out.stuck = out.running end
+    elseif status.verdict == "free" then
+      out.queue_free = true
+    end
+    if not out.blocker and type(recovery) == "table" and recovery.action == "refused" then
+      out.blocker = label(recovery.reason) or label(recovery.code)
+    end
+    if not out.blocker and out.queue_free and type(dirt) == "table" and dirt.dirty == true then
+      out.blocker = "canonical checkout dirty"
+    end
+    if type(status.waiting) == "table" then out.waiting = #status.waiting end
   end
-  out.waiting = type(status and status.waiting) == "table" and #status.waiting or 0
   -- (The per-landing publish line left the ship lane on 30/11: a ship publishes nothing. The release lane's
   -- artifacts are their own line - M.artifacts.)
   out.minutes = nil
@@ -207,8 +236,15 @@ function M.release(data, now)
   if not newest then return { measured = false }, { measured = false } end
   local ok, journal = pcall(json.decode, M.read(dir .. "/" .. newest .. "/journal.json") or "")
   if not ok or type(journal) ~= "table" then return { measured = false, run = newest }, { measured = false } end
-  local gate_s = 0
-  for _, check in ipairs(type(journal.gate) == "table" and journal.gate or {}) do gate_s = gate_s + (tonumber(check.seconds) or 0) end
+  local gate_s
+  if type(journal.gate) == "table" and #journal.gate > 0 then
+    gate_s = 0
+    for _, check in ipairs(journal.gate) do
+      local elapsed = type(check) == "table" and seconds(check.seconds)
+      if not elapsed then gate_s = nil; break end
+      gate_s = gate_s + elapsed
+    end
+  end
   local release = { measured = true, run = newest, at = tonumber(journal.created_at), gate_s = gate_s,
     commit = tostring(journal.base or ""):sub(1, 12), finished = journal.finished_at or journal.done_at }
   -- GO -> PUBLISHED, from the ONE owner (lua/core/release_measure.lua): the number this lane's line has always
@@ -406,9 +442,16 @@ function M.render(report)
       for name, s in pairs(ship.phases) do if not seen[name] then parts[#parts + 1] = name .. " " .. math.floor(s + 0.5) .. "s" end end
       out[#out + 1] = "         median landed attempt: " .. table.concat(parts, ", ") .. " (the publish runs beside the train)"
     end
-    local now_line = ship.running and ("running #" .. tostring(ship.running.id) .. " " .. tostring(ship.running.branch)
-      .. " since " .. brt(ship.running.since)) or "queue free"
-    out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or 0) .. " waiting"
+    local r = ship.running
+    local now_line = ship.queue_free and "queue free" or "queue state unknown"
+    if r then
+      now_line = "holder #" .. tostring(r.id or "?") .. " " .. tostring(r.branch or "?")
+        .. (r.kind and (" (" .. r.kind .. ")") or "")
+        .. "; phase " .. (r.phase or "unknown") .. "; owner " .. (r.owner or "unknown")
+        .. (r.since and ("; granted " .. brt(r.since)) or "")
+    end
+    out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or "?") .. " waiting"
+      .. (ship.blocker and ("; blocker: " .. ship.blocker:sub(1, 140)) or "")
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
       .. (ship.stuck and ("; STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since)) or "")
   end
@@ -454,8 +497,8 @@ function M.render(report)
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
     or string.format("deploy   not measured (target %d s)", t.deploy.seconds)
   local release = L.release or {}
-  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s, go->published %s (target cut->published %d min)  %s",
-    release.run, release.commit, release.gate_s,
+  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %s, go->published %s (target cut->published %d min)  %s",
+    release.run, release.commit, release.gate_s and (release.gate_s .. " s") or "not measured",
     release.published_s and (release.published_s .. " s") or "not measured", t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
   local art = report.artifacts

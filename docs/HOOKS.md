@@ -124,7 +124,7 @@ transcript, a credential or a whole tool result.
 | `SubagentStop` | a child settled (completed/failed/cancelled/unknown) | `subagent_id`, `profile`, `state`, `settled` | context, systemMessage |
 | `Notification` | a fact for the reader that is not the answer | `kind`, `text_len`, `notice_id`/`state` | context, systemMessage |
 | `SelfWake` | a due self-wake is claimed, before its turn | `wake_id`, `reason`, `due_at`, `attempts`, `event` | block (+`reschedule_seconds`), systemMessage |
-| `PreDeploy` | a deploy request is about to be written for the sentinel | `commit`, `installed_commit`, `reason`, `sentinel` | block, systemMessage |
+| `PreDeploy` | a source deploy passes local checks, before backup and sentinel admission | `commit`, `installed_commit`, `reason`, `sentinel` | block, systemMessage |
 | `PostDeploy` | the sentinel named a durable request | `request`, `commit`, `queued=true`, `installed=false`, `stopped` | context, systemMessage |
 | `ComponentInstall` | a component is about to be installed, enabled or upgraded | `component`, `action`, `artifact` | block, systemMessage |
 | `ComponentSwap` | an upgrade switched to the new instance | `component`, `state` | context, systemMessage |
