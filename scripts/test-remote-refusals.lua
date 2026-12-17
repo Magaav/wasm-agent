@@ -194,7 +194,7 @@ check(r.error=='not_peer_operator' and r.reason=='unknown_caller' and count.send
 check(count.lookup==1,'a cached false is re-read once, fresh, before refusing')
 check(has(r.hint,'pinned operator of phone') and r.peer_operators[1]=='admin-node' and has(r.source,'nothing was sent'),'fail-fast names the operators and its source')
 check(type(r.online_nodes)=='table' and #r.online_nodes>1 and has(r.next,'operator_of_peer: true'),'online nodes and the next step')
-nodes.find=function(sel) if sel=='signer' then return self_peer end return real_find(sel) end
+nodes.find=function(sel,id_only) if sel=='signer' or (id_only and sel==self_peer.node_id) then return self_peer end return real_find(sel,id_only) end
 relay_script={{status=200,body={ok=true,status=200,body='{"error":"forbidden_role"}'}}}
 r=at_dispatch(tools,memory,{node='signer',capability='bash',command='id'},'master',ctx)
 check(r.error=='remote_refused' and r.reason=='forbidden_role' and has(r.next,'hint') and type(r.online_nodes)=='table','peer refusal through the tool teaches')
