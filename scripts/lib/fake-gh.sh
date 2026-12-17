@@ -14,7 +14,7 @@
 #   export FAKE_GH_STATE="$T/gh"        # one directory per tag, holding the uploaded assets
 #
 # FAKE_GH_FAIL picks the way it misbehaves: `auth` (signed out), `publish`/`create`/`upload` (the upload is
-# refused), `readback` (the archive is dropped after a "successful" upload, so the effect is not there).
+# refused), `readback` (archive dropped), or a listing fault (`wrong_size`, `prefix_size`, `swapped_sizes`).
 wa_fake_gh_install() { # <bin-dir>
   local bin=${1:?wa_fake_gh_install needs the directory to write the fake into}
   mkdir -p "$bin" || return 1
@@ -35,11 +35,25 @@ case "$sub" in
       *" --json "*)
         printf '{"assets":['
         first=1
+        archives=("$STATE/$tag"/*.tar.gz)
         for f in "$STATE/$tag"/*; do
           [ -f "$f" ] || continue
           [ "$first" = 1 ] || printf ','
           first=0
-          printf '{"name":"%s","size":%s}' "$(basename "$f")" "$(wc -c < "$f" | tr -d ' ')"
+          size=$(wc -c < "$f" | tr -d ' ')
+          if [[ "$f" = *.tar.gz ]]; then
+            case "$FAIL" in
+              wrong_size) size=$((size + 1)) ;;
+              prefix_size) size="${size}0" ;;
+              swapped_sizes)
+                if [ "${#archives[@]}" = 2 ]; then
+                  other=${archives[0]}
+                  [ "$f" != "$other" ] || other=${archives[1]}
+                  size=$(wc -c < "$other" | tr -d ' ')
+                fi ;;
+            esac
+          fi
+          printf '{"name":"%s","size":%s}' "$(basename "$f")" "$size"
         done
         printf ']}\n' ;;
       *) printf 'title:\t%s\ntag:\t%s\n' "$tag" "$tag" ;;
@@ -59,10 +73,10 @@ case "$sub" in
     exit 0 ;;
   download)
     [ -d "$STATE/$tag" ] || exit 1
-    pattern=; dir=.
+    patterns=(); dir=.
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --pattern) pattern=$2; shift 2 ;;
+        --pattern) patterns+=("$2"); shift 2 ;;
         --dir) dir=$2; shift 2 ;;
         --repo) shift 2 ;;
         *) shift ;;
@@ -71,11 +85,27 @@ case "$sub" in
     mkdir -p "$dir"; found=1
     for f in "$STATE/$tag"/*; do
       [ -e "$f" ] || continue
-      case "$(basename "$f")" in $pattern) cp -f "$f" "$dir/"; found=0 ;; esac
+      for pattern in "${patterns[@]}"; do
+        case "${f##*/}" in $pattern) cp -f "$f" "$dir/" || exit 1; found=0; break ;; esac
+      done
     done
     exit $found ;;
   *) exit 1 ;;
 esac
 GH
   chmod +x "$bin/gh"
+}
+
+# Seed a release and the matching lock in a fixture tree before it commits.
+wa_fake_gh_seed_components() {
+  local tree=$1 state=$2 scratch sha release
+  scratch=$(mktemp -d "$state/components.XXXXXX") || return 1
+  printf 'fixture wasm\n' > "$scratch/fixture.wasm" || return 1
+  printf '{}\n' > "$scratch/fixture.json" || return 1
+  sha=$(sha256sum "$scratch/fixture.wasm") || return 1
+  printf 'fixture %s %s\n' "${sha%% *}" "$(wc -c < "$scratch/fixture.wasm")" > "$scratch/components.lock" || return 1
+  cp "$scratch/components.lock" "$tree/components.lock" || return 1
+  sha=$(sha256sum "$tree/components.lock") || return 1
+  release="$state/components-${sha:0:12}"
+  mkdir -p "$release" && mv "$scratch"/* "$release/" && rmdir "$scratch"
 }

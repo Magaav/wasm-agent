@@ -44,12 +44,13 @@
 #                    another node (`wa factory release --signer <node>`): that node signs, then --upload-only finishes
 #   --upload-only    do not build: verify the signed sums this directory already holds, upload, write the entry
 #                    (the second half of a deferred signature; it refuses an unsigned directory)
+#   --verify-components-only  check the released component set without building or publishing (factory reuse)
 #
 # Exit codes: 0 published (or built, with --no-publish); 1 a named refusal, printed as `linux-channel: <name>`.
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 REPO="Magaav/wasm-agent"
-commit=; tree="$ROOT"; tag=; targets=; out=; index=; reason=; check=0; publish=1; build_only=0; upload_only=0; binaries=
+commit=; tree="$ROOT"; tag=; targets=; out=; index=; reason=; check=0; publish=1; build_only=0; upload_only=0; components_only=0; binaries=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --commit)  [ "$#" -ge 2 ] || { echo 'linux-channel: commit_value_required' >&2; exit 1; }; commit=$2; shift 2 ;;
@@ -64,11 +65,13 @@ while [ "$#" -gt 0 ]; do
     --no-publish) publish=0; shift ;;
     --build-only) build_only=1; shift ;;
     --upload-only) upload_only=1; shift ;;
-    -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --verify-components-only) components_only=1; shift ;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "linux-channel: unknown_option: $1" >&2; exit 1 ;;
   esac
 done
 
+[ "$upload_only" = 1 ] && [ "$publish" = 0 ] && { echo 'linux-channel: modes_conflict: --upload-only requires publication' >&2; exit 1; }
 [ "$build_only" = 1 ] && [ "$upload_only" = 1 ] && { echo 'linux-channel: modes_conflict: --build-only and --upload-only are two halves of one run; pick the half that is missing' >&2; exit 1; }
 
 say()  { printf 'linux-channel: %s\n' "$*" >&2; }
@@ -85,6 +88,24 @@ commit=$(git -C "$tree" rev-parse --verify -q "$commit^{commit}") || fail "commi
 [ "$commit" = "$head_sha" ] || fail "commit_not_checked_out: build the channel from a checkout of $commit (HEAD is $head_sha)"
 [ -z "$(git -C "$tree" status --porcelain --untracked-files=no)" ] || fail 'source_dirty: commit before publishing a channel entry: the entry is the trust root for the bytes this tree would build'
 short=$(printf '%.12s' "$commit")
+
+verify_components() {
+  command -v gh >/dev/null 2>&1 || fail 'gh_missing: component verification requires the GitHub CLI'
+  . "$ROOT/scripts/lib/release-completeness.sh" || fail 'release_completeness_lib_missing'
+  wa_release_verify_components "$tree" "$commit" "$REPO" \
+    || fail 'component_release_incomplete: released components could not be verified'
+}
+
+if [ "$components_only" = 1 ]; then
+  if [ "$check" = 1 ]; then
+    say "would verify released components for $commit"
+    exit 0
+  fi
+  [ "$publish" = 1 ] && [ "$build_only" = 0 ] && [ "$upload_only" = 0 ] \
+    || fail 'modes_conflict: --verify-components-only is a separate online check'
+  verify_components
+  exit 0
+fi
 
 # THE VERSION IS THE TREE'S, not a second number decided here: the tag is `v` + the first line of `VERSION`.
 if [ -z "$tag" ]; then
@@ -228,7 +249,11 @@ sign_sums() {
 
 upload_and_index() {
   command -v gh >/dev/null 2>&1 || fail 'gh_missing: install the GitHub CLI (asked before the build; gh disappeared since)'
-  local notes asset size listing
+  command -v node >/dev/null 2>&1 || fail 'node_missing: asset validation and index writing require node'
+  # The builder never receives --publish. Gate here, including clobber/resume
+  # and the upload half of a deferred signature, before any remote mutation.
+  verify_components
+  local notes listing expected file
   notes="Linux prebuilt node bundle(s) for the public installer channel, source commit $commit.
 Install a node on a fresh Linux machine - one command, no checkout and no toolchain:
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | sh
@@ -245,22 +270,26 @@ reason: ${reason:-none stated}"
   fi
   # THE EFFECT, NOT THE COMMAND: ask the release what it carries and hold it to the bytes measured here.
   listing=$(gh release view "$tag" --repo "$REPO" --json assets 2>/dev/null) || fail "publish_not_readback: gh release view $tag answered nothing after the upload"
-  for asset in $assets; do
-    size=$(printf '%s\n' "$rows" | awk -F'\t' -v a="$asset" '$4 == a { print $5; exit }')
-    case "$listing" in
-      *"\"name\":\"$asset\""*) ;;
-      *) fail "publish_not_readback: $tag does not list $asset after the upload: $(printf '%s' "$listing" | head -c 300)" ;;
-    esac
-    case "$listing" in
-      *"\"size\":$size"*) ;;
-      *) say "note: $asset is on $tag but its listed size did not match $size (gh reports the asset size; check it by hand)" ;;
-    esac
-  done
+  expected=$(printf '%s' "$rows" | cut -f4,5; for file in "$sums" "$sums.sig"; do
+    printf '%s\t%s\n' "${file##*/}" "$(wc -c < "$file")"
+  done)
+  printf '%s' "$listing" | node -e '
+const fs = require("fs");
+const {assets} = JSON.parse(fs.readFileSync(0, "utf8"));
+if (!Array.isArray(assets)) throw new Error("missing assets array");
+for (const row of process.argv[1].split("\n")) {
+  const [name, bytes] = row.split("\t");
+  const matches = assets.filter(asset => asset?.name === name);
+  if (matches.length !== 1 || !Number.isSafeInteger(matches[0].size) || matches[0].size !== Number(bytes)) {
+    console.error(`${name}: expected one asset of ${bytes} bytes; found sizes ${JSON.stringify(matches.map(a => a.size))}`);
+    process.exitCode = 1;
+  }
+}
+' "$expected" || fail "publish_not_readback: $tag assets do not match the local files; index unchanged"
   say "published https://github.com/$REPO/releases/download/$tag"
 
   # ---- the index entry: one write for the whole cut --------------------------------------------------------
   local index_file="$index"
-  command -v node >/dev/null 2>&1 || fail 'node_missing: the index is written with node (as scripts/release-linux.sh does, so the Windows tree can write it too)'
   node - "$index_file" "$commit" "$short" "$tag" "$REPO" "${installer_sha:-}" "$rows" <<'JS' || fail "index_update_failed: $index_file"
 const fs = require('fs');
 const [file, commit, short, tag, repo, installer, rows] = process.argv.slice(2);

@@ -4777,6 +4777,19 @@ impl.linux = function(run, options)
   end
 
   if already then
+    -- Reusing the index must not bless a release with missing or changed components.
+    local command = "bash scripts/publish-linux-channel.sh --verify-components-only --tree " .. quote(slashes(tree)) ..
+      " --commit " .. quote(sha)
+    local checked = M.exec(command, slashes(tree), 300)
+    evidence(command_line("verify released components for channel reuse", command))
+    evidence((checked.stdout or "") .. (checked.stderr or ""))
+    if (checked.code or 1) ~= 0 then
+      local name, line = channel_refusal(tostring(checked.stderr or "") .. "\n" .. tostring(checked.stdout or ""))
+      return false, { error = "linux_channel_" .. tostring(name or "component_verification_failed"),
+        detail = "the existing channel for " .. short .. " cannot be reused without verified components",
+        observed = tostring(line or "the publisher answered nothing"),
+        next = "the verification evidence is in " .. M.evidence_path(run.id, "linux") }
+    end
     local passed, verdict = verify_live()
     if not passed then return false, verdict end
     run.journal.linux = { tag = tag, version = version_text, next_version = next_text, targets = targets,

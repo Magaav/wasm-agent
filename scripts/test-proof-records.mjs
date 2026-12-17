@@ -17,7 +17,7 @@ import path from 'node:path';
 import {spawn, spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
-import {proofRecords, proofRecordLine, proofWindows, proofStatusLine} from './lib/proof-records.mjs';
+import {doorProofRows, proofRecords, proofRecordLine, proofWindows, proofStatusLine} from './lib/proof-records.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(REPO, 'scripts', 'landing-queue.mjs');
@@ -138,6 +138,13 @@ function branchWith(name, file, content) {
   return tree;
 }
 const prove = (name, tree, env = {}) => q(['prove', '--branch', name, '--worktree', tree, '--owner', SESSION], env);
+
+const recent = [{sha: 'a', verdict: 'red', seconds: 0, red: ['x']},
+  {sha: 'b', seconds: 27}, {sha: 'a', verdict: 'green', seconds: 99}];
+const projected = doorProofRows(recent, 'a');
+check('door preserves the newest verdict, including red, and only durations for other records',
+  projected[0] === recent[0] && JSON.stringify(projected.slice(1)) === '[{"seconds":27},{"seconds":99}]');
+check('missing SHA never borrows a verdict', doorProofRows(recent, 'c').every(row => !row.verdict));
 
 fixture();
 

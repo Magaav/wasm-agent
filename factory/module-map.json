@@ -27357,6 +27357,7 @@
         "features-registry",
         "install-guards",
         "instructions",
+        "linux-release-index-gate",
         "lua-tree-manifest",
         "one-release-path",
         "prompt-docs",
@@ -28406,6 +28407,7 @@
         "land-signing",
         "landing-queue",
         "landing-queue-delta",
+        "linux-release-index-gate",
         "lua-tree-manifest",
         "manifest-header",
         "node-binaries-lib-api",
@@ -28800,6 +28802,7 @@
         "features-registry",
         "install-guards",
         "instructions",
+        "linux-release-index-gate",
         "lua-tree-manifest",
         "one-release-path",
         "prompt-docs",
@@ -64868,6 +64871,17 @@
         "scripts/test-native-subscription.lua",
         "scripts/test-openai-sub.lua"
       ]
+    },
+    {
+      "id": "row-linux-release-index-gate-sh",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-linux-release-index-gate.sh"
+      ],
+      "checks": [
+        "linux-release-index-gate"
+      ],
+      "note": "Offline release index and clean-cache component install fixture, run by the fast path."
     }
   ]
 }

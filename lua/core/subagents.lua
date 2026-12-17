@@ -539,6 +539,45 @@ local function nodes_held(ctx)
   return set
 end
 
+-- The profile of a route a child may be placed on: the active one, or another route this node has a
+-- credential for. A child on its own route is its own SESSION's selection (lua/core/state.lua), so
+-- neither the caller's session nor the node default moves - which is what the old refusal protected.
+local function route_profile(route)
+  local active = provider.active()
+  if route == nil or route == "" or route == active.id then return active end
+  for _, item in ipairs(provider.providers and provider.providers() or {}) do
+    if item.id == route and (item.base_url or "") ~= "" and (item.api_key or "") ~= "" then return item end
+  end
+  return nil
+end
+
+-- Provider models are available without per-process grants. A block wins even over
+-- inheritance and explicit profile grants. Discovery and lock checks never perform HTTP.
+local function blocked_models()
+  return as_set(split_list(host.getenv('WASM_AGENT_SUBAGENT_BLOCKED_MODELS')))
+end
+
+local function model_candidates(route, caller, profile)
+  local names = {caller or ''}
+  for _, name in ipairs(provider.list_models and provider.list_models(route.id, {cached=true, local_store=true}) or {}) do
+    names[#names+1] = name
+  end
+  for _, name in ipairs(profile.approved_models or {}) do names[#names+1] = name end
+  return names
+end
+
+local function available_models(route, caller, profile)
+  local seen, blocked, result = {}, blocked_models(), {}
+  if not route then return result end
+  for _, name in ipairs(model_candidates(route, caller, profile)) do
+    if name ~= '' and not seen[name] and not blocked[name] then
+      seen[name] = true
+      if not provider.unservable(name, route) then result[#result+1] = name end
+    end
+  end
+  return result
+end
+
 -- THE BUDGET THIS CALLER ITSELF MAY SPEND, and the models it may run on. `nil` is "no bound here", so
 -- any positive number narrows it; a bound the caller does have is a ceiling for the child.
 local function budget_held(ctx)
@@ -546,18 +585,11 @@ local function budget_held(ctx)
   local limits = (child and type(child.limits) == 'table') and child.limits or {}
   local time = tonumber(limits.timeout_seconds)
   local tokens = tonumber(limits.max_tokens)
-  local models = {}
-  local own = tostring(ctx.model or '')
-  if own ~= '' then models[own] = true end
-  for _, name in ipairs(split_list(host.getenv('WASM_AGENT_SUBAGENT_MODELS'))) do models[name] = true end
-  if child then
-    for _, name in ipairs(type(child.approved_models) == 'table' and child.approved_models or {}) do
-      models[tostring(name)] = true
-    end
-    local profile = type(child.profile) == 'table' and child.profile or {}
-    for _, name in ipairs(type(profile.approved_models) == 'table' and profile.approved_models or {}) do
-      models[tostring(name)] = true
-    end
+  local profile = child and type(child.profile)=='table' and child.profile or {}
+  local route = provider.active()
+  local models = as_set(available_models(route, ctx.model or provider.settings().model, profile))
+  if child and child.approved_models then
+    for _, name in ipairs(available_models(route, ctx.model, child)) do models[name] = true end
   end
   return { time_seconds = (time and time > 0) and time or nil,
     tokens = (tokens and tokens > 0) and tokens or nil, models = models }
@@ -751,18 +783,6 @@ function M.locked(locks, preset, kind)
   return type(preset) == 'table' and preset[kind] == true
 end
 
-local function approved_model(profile, requested, caller_model)
-  if not requested or requested == "" then return true, nil end
-  if requested == caller_model then return true, nil end
-  for _, name in ipairs(profile.approved_models or {}) do
-    if name == requested then return true, nil end
-  end
-  for _, name in ipairs(split_list(host.getenv("WASM_AGENT_SUBAGENT_MODELS"))) do
-    if name == requested then return true, nil end
-  end
-  return false, "model_not_approved:" .. tostring(requested)
-end
-
 local function approved_reasoning(model, requested)
   if not requested or requested == "" or requested == "provider" then return true, nil end
   local reasoning = provider.reasoning(model)
@@ -773,18 +793,6 @@ local function approved_reasoning(model, requested)
     if level == requested then return true, nil end
   end
   return false, "reasoning_not_approved:" .. tostring(requested)
-end
-
--- The profile of a route a child may be placed on: the active one, or another route this node has a
--- credential for. A child on its own route is its own SESSION's selection (lua/core/state.lua), so
--- neither the caller's session nor the node default moves - which is what the old refusal protected.
-local function route_profile(route)
-  local active = provider.active()
-  if route == nil or route == "" or route == active.id then return active end
-  for _, item in ipairs(provider.providers and provider.providers() or {}) do
-    if item.id == route and (item.base_url or "") ~= "" and (item.api_key or "") ~= "" then return item end
-  end
-  return nil
 end
 
 -- Resolve omissions before placement serializes the request. This is also the
@@ -798,17 +806,23 @@ function M.selection(args, ctx, profile)
     return value
   end
   local model = choose(args.model, profile.model, caller_model)
-  local ok, problem = approved_model(profile, model, caller_model)
-  if not ok then return nil, problem end
+  if blocked_models()[model] then return nil, "model_blocked:" .. model end
   local route = choose(args.provider, profile.provider, provider.active().id)
   -- Providers are configured routes, not delegable capabilities: a route with no credential here is
   -- refused, and nothing is substituted. The node's own route is never changed to satisfy a child.
   local placed_on = route_profile(route)
   if not placed_on then return nil, "provider_route_unavailable:" .. tostring(route) end
-  problem = provider.unservable(model, placed_on)
+  local problem = provider.unservable(model, placed_on)
   if problem then return nil, problem end
+  if model ~= caller_model and not as_set(model_candidates(placed_on, caller_model, profile))[model] then
+    -- A dynamic route may have no local catalogue yet. Only an explicit override
+    -- requires the live list; inherited selections stay on the fast path.
+    if not provider.list_models or not as_set(provider.list_models(route) or {})[model] then
+      return nil, "model_not_approved:" .. model
+    end
+  end
   local reasoning = choose(args.reasoning, profile.reasoning, ctx.reasoning)
-  ok, problem = approved_reasoning(model, reasoning)
+  local ok, problem = approved_reasoning(model, reasoning)
   if not ok then return nil, problem end
   return {model=model, reasoning=reasoning, provider=route}
 end
@@ -1694,16 +1708,11 @@ function M.control(args, ctx)
           cost_budget = resolved.limits.max_cost_usd == nil and 'unlimited' or 'explicit',
         }
         local item=listed[#listed]
-        local candidates={ctx.model or provider.settings().model}
-        for _,name in ipairs(resolved.approved_models or {}) do candidates[#candidates+1]=name end
-        for _,name in ipairs(split_list(host.getenv('WASM_AGENT_SUBAGENT_MODELS'))) do candidates[#candidates+1]=name end
-        local seen={}
-        for _,name in ipairs(candidates) do
-          if name and name~='' and not seen[name] then
-            seen[name]=true;item.effective_models[#item.effective_models+1]=name
-            local info=provider.reasoning(name)
-            item.reasoning_choices[name]={supported=info.supported,levels=info.levels or {},provider_default_allowed=true}
-          end
+        local route=route_profile(resolved.provider)
+        item.effective_models=available_models(route,ctx.model or provider.settings().model,resolved)
+        for _,name in ipairs(item.effective_models) do
+          local info=provider.reasoning(name)
+          item.reasoning_choices[name]={supported=info.supported,levels=info.levels or {},provider_default_allowed=true}
         end
       else
         listed[#listed + 1] = { id = id, available = false, reason = refusal }

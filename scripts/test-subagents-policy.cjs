@@ -10,6 +10,7 @@ const system=/^(PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|TEMP|TMP|PROC
 const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>system.test(key))),
  HOME:root,USERPROFILE:root,LOCALAPPDATA:path.join(root,'LocalAppData'),APPDATA:path.join(root,'AppData'),
  WASM_AGENT_HOME:root,WASM_AGENT_LUA_ROOT:repo,WA_TEST_SUBAGENT_HOME:root,WA_TEST_SUBAGENT_TOKEN:token,
+ WA_GRAPH_COMPONENT:'1',WASM_AGENT_SUBAGENT_BLOCKED_MODELS:'deny-one, blocked , deny-three',
  WASM_AGENT_LLM_MODEL:'policy-fixture-unpriced',WASM_AGENT_LLM_BASE_URL:'http://127.0.0.1:1',WASM_AGENT_LLM_API_KEY:'fixture-only',
  HTTP_PROXY:'',HTTPS_PROXY:'',ALL_PROXY:'',NO_PROXY:'127.0.0.1,localhost,::1',
  WA_SCRIPT:path.join(repo,'scripts/test-subagents-profiles.lua')};

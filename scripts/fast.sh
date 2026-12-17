@@ -557,13 +557,9 @@ fails=0; envfails=0; skipped=0; ran=0; failed_rows=''
 # both travel in the JSON result (scripts/fast-result.mjs), so a reader never has to re-run the suite to
 # attribute a failure to a machine.
 version_of() { local out; out=$("$@" 2>&1 | head -1) || true; printf '%s' "${out:-absent}"; }
+component_sdk=$(wa_component_sdk) || exit 3
 wasi_sdk_version() {
-  local sdk="${WASI_SDK_PATH:-}" candidate
-  if [ -z "$sdk" ]; then
-    for candidate in "$HOME"/wasi-sdk* /opt/wasi-sdk*; do
-      [ -d "$candidate/share/wasi-sysroot" ] && sdk="$candidate"
-    done
-  fi
+  local sdk="$component_sdk"
   [ -n "$sdk" ] || { printf 'absent'; return; }
   if [ -f "$sdk/VERSION" ]; then head -1 "$sdk/VERSION" | tr -d '[:space:]'
   else basename "$sdk" | sed 's/^wasi-sdk-//'; fi
@@ -603,6 +599,7 @@ named_skips="$work/named-skips.tsv"; : > "$named_skips" 2>/dev/null || true
 printf 'node\t%s\nnode_sqlite\t%s\ncargo\t%s\nwasi_sdk\t%s\nlua\t%s\nroot\t%s\ncommit\t%s\nbranch\t%s\nbin\t%s\nbin_pinned\t%s\nbin_sha256\t%s\n' \
   "$node_version" "$node_sqlite" "$cargo_version" "$wasi_sdk" "$lua_version" "$ROOT" "$commit" "$branch" "${bin_resolved:-$bin}" "$bin" "${bin_sha:-unknown}" \
   > "$work/env.tsv" 2>/dev/null || true
+unset WA_REDS WA_RETRY
 record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first error or reason> [started_ms]
   # THE START, BESIDE THE DURATION (11/12). Without it a run's rows cannot be ordered by time, so "what did the run spend
   # AFTER the first red" - the number the stop-at-first-red change is worth - cannot be read from the record at all:
@@ -611,7 +608,13 @@ record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first 
   # `run_lua` runs in a `bash -c` worker, so the directory travels as an exported variable: a variable
   # that is merely set here is absent there, and every row would be written to `/` and lost.
   file="${RESULT_ROWS:-/nonexistent}/$(printf '%s' "$3" | sed 's#[^A-Za-z0-9._-]#_#g').row"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" \
+  if [ "$1" = fail ] && [ -n "${WA_REDS:-}" ]; then
+    case "$2" in
+      lua) wa_retry_red "lua:$3" ;;
+      checks) wa_retry_red "check:$3" ;;
+    esac || echo "fast: cannot remember failure of $3" >&2
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" "${9:-}" \
     > "$file" 2>/dev/null || true
 }
 # The FIRST line that looks like the failure, not the last line of the log: a suite's last line is often
@@ -646,7 +649,7 @@ export -f record_row first_error_of
 #  * The directory being inside the test's home is not decoration: `scripts/test-features-gate.lua` writes
 #    its own stubs into the component directory and refuses one outside its home, "never a node's component
 #    directory", so a shared directory would either be polluted by that test or wrongly skipped by it.
-#  * When the machine cannot build one (no cargo, no wasi-sdk, the docker fast path) the rows that need it
+#  * When the machine cannot build one (no cargo or the docker fast path) the rows that need it
 #    print `SKIP <test>: <reason>` and the reason names the command that would build it. A skip is counted
 #    as a skip, never as a pass.
 #
@@ -685,8 +688,7 @@ fast_components_prepare() {
     return 0
   fi
   log="$work/components.log"
-  # The sandbox's WASI_SDK, when it has one, travels in the environment; otherwise build-components.sh finds
-  # ~/wasi-sdk*. Cargo writes into the node's ONE build root, this tree's child of it (the same dir the
+  # Cargo writes into the node's ONE build root, this tree's child of it (the same dir the
   # rows' cargo tests use): a second target dir per worktree is what 13/11 left behind 73 of.
   # A timing file beside the build, so the summary can say what each component cost to compile.
   component_times="$work/component-times.tsv"; : > "$component_times" 2>/dev/null || true
@@ -695,10 +697,10 @@ fast_components_prepare() {
   # that touched no component. A tree whose compiled inputs were already built reads that set; a tree that builds
   # leaves its set for the next one. No key (an uncommitted compiled input) means: build, exactly as before.
   local store_key='' store_dir='' from_store=0
-  store_key=$(wa_build_store_key "$ROOT" components "$FAST_COMPONENT_NAMES" "${WASI_SDK_PATH:-}" 2>/dev/null) || store_key=''
+  store_key=$(wa_build_store_key "$ROOT" components "$FAST_COMPONENT_NAMES" "sdk-v2:$component_sdk" 2>/dev/null) || store_key=''
   if [ -n "$store_key" ] && store_dir=$(wa_build_store_get "$store_key" components); then
     from_store=1; comp_rc=0
-  elif WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
+  elif WASI_SDK="$component_sdk" WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
   if [ "$comp_rc" = 0 ]; then
     if [ "$from_store" = 1 ]; then
@@ -730,12 +732,16 @@ fast_components_prepare() {
       done < "$component_times"
     fi
   else
-    reason=$(last_line_of "$log")
-    echo "fast: components SKIPPED ($FAST_COMPONENT_NAMES): ${reason:-build-components.sh failed, see $log}"
-    echo "fast: rows that need one print SKIP with that reason; a skip is counted as a skip, not a pass"
+    # An attempted build failed. Running rows against an empty set turns
+    # one missing prerequisite into unrelated reds and expensive base replays.
+    # The exit trap removes the work directory, so include the diagnostic here.
+    echo "fast: component build failed (exit $comp_rc, $FAST_COMPONENT_NAMES); no rows started" >&2
+    tail -n 12 "$log" >&2
+    [ "$comp_rc" = 3 ] && return 3
+    return 1
   fi
 }
-fast_components_prepare
+fast_components_prepare || exit $?
 
 # ---- 1. Lua -----------------------------------------------------------------------------------------
 # The candidate rows come from the ONE inventory (scripts/lib/fast-rows.sh, wa_fast_row_candidates): the same
@@ -902,6 +908,13 @@ export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKI
 # THE LEDGER (06/12, WA_LEDGER=1; scripts/lib/fast-ledger.sh): a row that passed is not run again while everything
 # it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
 . "$ROOT/scripts/lib/fast-ledger.sh"
+if retry_gitdir=$(git rev-parse --absolute-git-dir) && wa_retry_prepare "$retry_gitdir" "$work" "$work/lua.list"; then
+  export -f wa_retry_red wa_retry_clear
+else
+  echo "fast: retry history unavailable, running without ledger reuse" >&2
+  unset WA_REDS WA_RETRY
+  WA_LEDGER=0
+fi
 wa_ledger_prepare "$bin" "$work" "$scratch_root"
 export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store wa_ledger_row_key
 mkdir -p "$FAST_WORK/logs"
@@ -929,7 +942,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
     if ledger_line=$(wa_ledger_check "lua:$f"); then
       printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
-      record_row pass lua "$f" 0 0 0 ''
+      record_row pass lua "$f" 0 0 0 '' '' hit
       printf '0\t0\t%s\t%s\tok\n' "$f" "$(printf '%s' "$ledger_line" | tr '\t' ' ' | cut -c1-160)"
       return
     fi
@@ -1441,7 +1454,7 @@ check_now() { name=$1; shift
     if ledger_line=$(wa_ledger_check "check:$name"); then
       ran=$((ran + 1))
       echo "fast: $name ok (0ms)"; echo "fast:   $ledger_line"
-      record_row pass checks "$name" 0 0 0 ''
+      record_row pass checks "$name" 0 0 0 '' '' hit
       return 0
     fi
     ledger_trace=$(wa_ledger_trace_file "check:$name")
@@ -2288,6 +2301,8 @@ check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 # commit's release published: expected status 0, got 8") with nobody's fast path seeing it - the avell case for
 # its first update. Stub channel, fixture repository, no network, no cargo: 235 checks, ~10 s measured (03/12).
 check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
+# Local Git and file assets: release bookkeeping resolves without hiding drift, and clean installs verify component pins.
+check linux-release-index-gate bash scripts/test-linux-release-index-gate.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.
@@ -2649,17 +2664,9 @@ else
   echo "fast: result SKIPPED (node is not on PATH, so scripts/fast-result.mjs cannot write the JSON)"
   skipped=$((skipped + 1))
 fi
-wa_ledger_summary() {
-  local start j answered ran
-  start=$(cat "${FAST_WORK:-}/ledger.start" 2>/dev/null) || return 0
-  j="${WA_LEDGER_STORE:-}/journal.tsv"
-  [ -f "$j" ] || return 0
-  { read -r answered; read -r ran; } < <(tail -n "+$(( ${start:-0} + 1 ))" "$j" 2>/dev/null | awk -F'\t' '
-    $2=="hit" {h++} $2=="miss"||$2=="why"||$2=="red" {r++} END {printf "%d\n%d\n", h+0, r+0}')
-  [ $(( ${answered:-0} + ${ran:-0} )) -gt 0 ] || return 0
-  printf 'fast: ledger: %s row(s) answered from the store, %s run
-' "${answered:-0}" "${ran:-0}"
-}
-wa_ledger_summary
+# Only this run's final row records count. A lookup and its store are one execution.
+awk -F'\t' '$2=="lua" || $2=="checks" {
+  if ($9=="hit") hits++; else if ($1=="skip") skips++; else fresh++
+} END {printf "fast: ledger: %d reused, %d fresh verdicts, %d skipped (Lua and checks)\n",hits,fresh,skips}' "$work/results.tsv"
 echo "$verdict_line"
 exit "$exit_code"

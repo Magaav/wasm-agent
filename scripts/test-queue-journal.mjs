@@ -56,6 +56,8 @@ eq(position(db, revert.id), 0, 'the revert is next');
 eq(position(db, second.id), 2, 'and the second submitter is behind both');
 eq(nextRequest(db).id, revert.id, 'the runner asks the same question and gets the revert');
 verdict(db, revert.id, {verdict: 'landed', cause: null, mainSha: 'd'.repeat(40)});
+eq(openRequests(db, 'c'.repeat(40)).length, 0, 'closed proof excluded by SHA');
+eq(openRequests(db, 'b'.repeat(40)).length, 1, 'only matching open proof');
 eq(openRequests(db).length, 2, 'a verdict closes the request');
 eq(position(db, first.id), 0, 'and the queue moves up by one');
 eq(nextRequest(db).id, first.id, 'the next request is the one that was behind it');
