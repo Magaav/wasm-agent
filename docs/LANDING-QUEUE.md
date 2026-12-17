@@ -430,6 +430,11 @@ landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d
                pushes only (round 1 of 3)
 ```
 
+Proof records keep the original ship-check plan in `planned_scope` and the observed scope in
+`actual_scope`. If fast reports `NOT NARROWED`, the Lua scope is `full`, not the requested
+narrow scope. The record and `history --proves` show the fallback reason. This does not imply
+that every contract check ran: check requests and first-red behavior are unchanged.
+
 - **Every file the branch changes is PARSED first, in seconds** (`scripts/parse-check.mjs`, the one owner of
   that list): the added and modified files of `origin/main...<branch>`, read from the branch's commit and never from
   the worktree, each handed to the parser the tree trusts - `luac -p` of Lua 5.4 (the version the host vendors, not

@@ -72,7 +72,13 @@ if [ -n "\${WA_SHIP_RESULT:-}" ]; then
   printf '%s' '{"schema":1,"runner":"scripts/fast.sh","env":{"commit":"stub"},"summary":{"checks":2,"passed":2,"failed":0,"skipped":0,"ok":true,"verdict":"fast path ok","exit_code":0,"elapsed_seconds":42},"checks":[{"name":"scripts/test-one.lua","section":"lua","status":"pass","ms":21000,"environment":false,"first_error":""},{"name":"instructions","section":"checks","status":"pass","ms":9000,"environment":false,"first_error":""}]}' > "\$WA_SHIP_RESULT"
 fi
 echo "ship-check: 1 Lua row(s) + core rows, 1 of 160 checks for 1 changed path(s)"
-echo "fast: narrowed by the landing plan (\${WA_FAST_ROWS:-no-rows-file}): 1 of 140 Lua rows; the never-dropped core rows are included, and every contract check below still runs"
+lua_rows=1
+if [ "\${STUB_MODE:-green}" = fallback ]; then
+  echo "fast: NOT NARROWED - the whole suite runs: a changed path has no row list that covers it" >&2
+  lua_rows=140
+else
+  echo "fast: narrowed by the landing plan (\${WA_FAST_ROWS:-no-rows-file}): 1 of 140 Lua rows; the never-dropped core rows are included, and every contract check below still runs"
+fi
 echo "fast: build times, measured in this run (1 build(s), slowest first; no gate - ARCHITECTURE.md, 'Modules over the monolith')"
 echo "fast:   crate     wa-core   3.5s   4 unit(s) compiled"
 case "\${STUB_MODE:-green}" in
@@ -89,7 +95,7 @@ case "\${STUB_MODE:-green}" in
         echo "SHIP-FAIL own-check (environment differs: red in this prove, GREEN in main-health on $(git rev-parse HEAD | cut -c1-12))"
         echo "fast path FAILED (1 of 2 checks, 0 skipped, 42s)"; exit 3 ;;
 esac
-echo "fast: lua 1/1 passed (0 excluded: scripts/fast-path.exclude)"
+echo "fast: lua $lua_rows/$lua_rows passed (0 excluded: scripts/fast-path.exclude)"
 echo "fast path ok (2 checks, 0 skipped, 42s)"
 exit 0
 `;
@@ -168,6 +174,24 @@ check('...the phase seconds the check wrote', greenRecord.phases && greenRecord.
 check('...and the seconds of the checks against the seconds of the Lua rows, from the runner\'s own result file',
   greenRecord.run && greenRecord.run.lua_ms === 21000 && greenRecord.run.checks_ms === 9000
   && greenRecord.run.wall_s === 42 && greenRecord.run.compiles_s === 3.5, JSON.stringify(greenRecord.run));
+
+check('a normal narrow prove records matching planned and actual scopes without a fallback reason',
+  greenRecord.planned_scope === 'plan narrow 1 row(s)' && greenRecord.actual_scope === 'narrow'
+  && greenRecord.fallback_reason === null, JSON.stringify(greenRecord));
+
+const fallbackTree = branchWith('change/fallback-proof', 'lua/core/fallback.lua', 'return 2\n');
+const fallback = prove('change/fallback-proof', fallbackTree, {STUB_MODE: 'fallback'});
+const [fallbackRecord] = recordsOf('change/fallback-proof');
+const fallbackReason = 'a changed path has no row list that covers it';
+check('a fast fallback preserves the planned scope but records the full Lua scope and exact reason', fallback.status === 0
+  && fallbackRecord?.planned_scope === 'plan narrow 1 row(s)' && fallbackRecord.actual_scope === 'full'
+  && fallbackRecord.narrowed === false && fallbackRecord.fallback_reason === fallbackReason
+  && fallbackRecord.rows_selected === 140 && fallbackRecord.rows_total === 140,
+  JSON.stringify(fallbackRecord) || fallback.stdout + fallback.stderr);
+const fallbackTable = q(['history', '--proves', '--limit', '10']);
+check('proof history shows the fallback and the original plan',
+  fallbackTable.stdout.split('\n').some(line => line.includes('change/fallback-proof')
+    && line.includes('140/140') && line.includes('fallback from plan narrow 1 row(s): ' + fallbackReason)), fallbackTable.stdout);
 
 const redTree = branchWith('change/red-proof', 'lua/core/red.lua', 'return 3\n');
 const red = prove('change/red-proof', redTree, {STUB_MODE: 'red'});
