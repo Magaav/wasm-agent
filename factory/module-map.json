@@ -26801,13 +26801,19 @@
       "id": "pipeline-factory-health",
       "kind": "shell",
       "paths": [
-        "scripts/factory-health.sh"
+        "scripts/factory-health.sh",
+        "scripts/factory-speed.py",
+        "scripts/lib/speed-journal.py",
+        "scripts/test-factory-speed.py",
+        "scripts/test-speed-journal.py"
       ],
       "checks": [
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
         "factory-health",
+        "factory-speed",
+        "speed-journal",
         "factory-locks",
         "fast-binary",
         "fast-pin",
