@@ -29620,7 +29620,9 @@
       "id": "pipeline-release-linux",
       "kind": "shell",
       "paths": [
-        "scripts/release-linux.sh"
+        "scripts/install-windows.ps1",
+        "scripts/release-linux.sh",
+        "scripts/stage-windows-client.py"
       ],
       "checks": [
         "cli-help",

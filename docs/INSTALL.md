@@ -223,8 +223,48 @@ That client behaviour is **gone from this file**, on purpose, and nothing else i
 - a client for a node elsewhere: `ssh <host> wa …` directly, or a published release's `wa` with
   `WA_REMOTE`-style configuration - the wrapper only ever saved typing.
 
-Windows keeps `scripts/install.ps1` as the legacy SSH-client installer until a Windows node bundle is
-published; the front door says so in its refusal rather than pretending to install a node there.
+## Windows x64: GitHub Latest client
+
+Once the first Windows-enabled release is promoted to GitHub Latest, paste this into CMD or PowerShell:
+
+```text
+powershell -nop -c "[Net.ServicePointManager]::SecurityProtocol=3072;iex ((New-Object Net.WebClient).DownloadString('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1'))"
+```
+
+This installs native x64 `wa.exe`, `wa-term.exe` and companion runtime files to
+`%LOCALAPPDATA%\WA-Client\bin`, appends that folder to your user PATH and needs no admin.
+Open a new terminal and run `wa --version`. ARM64 and 32-bit Windows are not supported.
+Close running WA programs before reinstalling. The installer verifies the archive before swapping
+files, keeps the prior files as a backup (the installer prints the location), and never touches
+`%USERPROFILE%\.wasm-agent`, an overridden state home, or an existing managed installation.
+It does not enroll, start a node, create tasks or services, or configure credentials. If another WA
+is earlier on PATH, use the full executable path printed by the installer. The checksum detects
+corruption or mismatched downloads; trust comes from GitHub release access and HTTPS, not the checksum.
+
+`install.sh`, the legacy `scripts/install.ps1` SSH installer, and the managed guest bootstrap are separate.
+
+### Attach Windows assets before promoting GitHub Latest
+
+From the release source tree, use an x64 candidate ZIP and its adjacent `.sha256` from either
+`scripts/package-windows.ps1` or `scripts/release-windows.sh`. Stage into a new directory using the
+full source commit the release tag points at. Staging verifies the candidate and writes assets locally;
+it never builds, uploads or changes the managed channel.
+
+```bash
+python3 scripts/stage-windows-client.py "$candidate_zip" "$release_commit" "$new_dir"
+```
+
+After reviewing and testing the staged assets, attach them to the **same prerelease tag as Linux**
+(not to a separate Windows tag). Publication is a distinct release-operator action:
+
+```bash
+gh release upload "$tag" --repo Magaav/wasm-agent \
+  "$new_dir/install-windows.ps1" "$new_dir/wa-windows-x64.zip" "$new_dir/wa-windows-x64.zip.sha256"
+```
+
+Confirm all three assets and their digests before promoting. The `release-linux.sh` Latest gate
+requires those exact asset names. If Linux already ran, attach Windows and rerun the Linux
+publication step to re-evaluate the gate. Do not repoint Latest to a Windows-only tag.
 
 ## The trust chain, end to end
 
