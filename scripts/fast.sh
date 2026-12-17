@@ -1937,6 +1937,7 @@ check fresh-install bash scripts/test-fresh-install.sh
 # `wa <verb> --help` IS A QUESTION AND RUNS NOTHING (Fable 23/11): every acting verb the tree declares, held to a
 # usage line, exit 0 and no other output - measured 09:30Z, `wa update --help` ran a local update. Hermetic, ~10 s.
 check cli-help bash scripts/test-cli-help.sh
+WA_BIN="$bin" check call-exit bash scripts/test-call-exit.sh
 # THE CHANNEL STEP END TO END (Fable 23/11): the real `wa factory release` linux step over the real
 # scripts/publish-linux-channel.sh AND the real scripts/release-linux.sh - the join no row had ever run, which is
 # why release F published nothing on its first real cut ("no built binary at .../rust/target/...", while the
