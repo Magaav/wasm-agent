@@ -36,6 +36,12 @@ SHORT="${COMMIT:0:12}"
 STARTED=$(date +%s)
 . "$ROOT/scripts/lib/node-binaries.sh" || fail 'node_binaries_lib_missing'
 
+. "$ROOT/scripts/lib/release-latest.sh" || fail 'release_latest_lib_missing'
+if gap=$(wa_release_latest_client_gap 2>/dev/null) && [ -n "$gap" ]; then
+  say "not_lua_only: $gap; the public clients must be cut"
+  exit 3
+fi
+
 KEY="$(wa_node_cover_key "$REPO" "$COMMIT")" || fail "cover_key_unavailable: $KEY"
 read -r _kind BINARY LUA <<<"$KEY"
 [ -n "$BINARY" ] && [ -n "$LUA" ] || fail "cover_key_unreadable: $KEY"
