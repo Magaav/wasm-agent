@@ -2353,10 +2353,13 @@ function landingPaths(root = SELF_ROOT) {
 // here, bounded (WA_LANDING_TRAIN_GATHER_S, default 180 s): a sibling has arrived once it has a row of its own -
 // waiting, or already ended (refused at the door, say). Past the bound it goes without the late ones, which keep their
 // place and land after it.
-async function gatherRiders(db, {id, branches}) {
+async function gatherRiders(db, {id, branches, handoffAt}) {
   if (!branches.length) return;
   const holder = db.prepare('SELECT created_at FROM queue WHERE id=?').get(id);
-  const since = (holder && holder.created_at ? holder.created_at : now()) - 120;
+  // A sibling can finish while this member is still proving at the static door.
+  const entered = holder?.created_at || now();
+  const since = Number.isSafeInteger(handoffAt) && handoffAt > 0 && handoffAt <= entered
+    ? handoffAt : entered - 120;
   const boundS = Number(process.env.WA_LANDING_TRAIN_GATHER_S || 180);
   const arrived = b => Boolean(db.prepare('SELECT 1 FROM queue WHERE branch=? AND id<>? AND created_at>=? LIMIT 1').get(b, id, since));
   let late = branches.filter(b => !arrived(b));
@@ -2823,7 +2826,7 @@ async function commandLand(options) {
     if (trainOff) say(`#${id} train-decision: off: ${trainOff}`);
     else if (aloneWhy) say(`#${id} train-decision: alone: ${aloneWhy}`);
     if (trainAllowed) {
-      await gatherRiders(db, {id, branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
+      await gatherRiders(db, {id, handoffAt: Number(options.trainHandoffAt), branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
       const skipped = [];
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
