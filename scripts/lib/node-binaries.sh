@@ -997,7 +997,7 @@ wa_node_verify_signature() {
 # size. Prints nothing on 0; the refusal (5 hash, 6 size, 2 not-this-commit/not-pinned, 7 no sha tool) on
 # stderr, so a caller can print it and stop.
 wa_node_verify_dir() {
-  local dir="$1" commit="$2" triple="$3" manifest pin want_sha want_bytes want_ssha want_sbytes got size
+  local dir="$1" commit="$2" triple="$3" manifest pin got size
   local short
   short="$(wa_node_release_tag "$commit")" || { printf 'node_commit_invalid: %s is not a 40-hex commit id\n' "$commit" >&2; return 2; }
   short="${short#node-}"
@@ -1021,10 +1021,15 @@ wa_node_verify_dir() {
       "$triple" "$manifest" "$(awk '!/=/ && NF >= 5 && $1 !~ /^#/ {printf "%s ", $1}' "$manifest")" >&2
     return 2
   fi
-  read -r want_sha want_bytes want_ssha want_sbytes <<< "$pin"
-  for pair in "wa-$triple-$short:$want_sha:$want_bytes" "wa-sentinel-$triple-$short:$want_ssha:$want_sbytes"; do
-    local file="${pair%%:*}" rest="${pair#*:}"
-    local sha="${rest%%:*}" bytes="${rest##*:}"
+  # The same member order drives both transfer and verification, including
+  # optional terminal and supervisor pins on newer releases.
+  local -a fields
+  local file sha bytes column=1
+  read -r -a fields <<< "$(awk -v t="$triple" '$1==t {print;exit}' "$manifest")"
+  for file in $(wa_node_bundle_members "$dir" "$triple" "$short"); do
+    sha="${fields[column]}"
+    bytes="${fields[column+1]}"
+    column=$((column+2))
     [ -f "$dir/$file" ] || { printf 'node_binary_missing: %s\n' "$dir/$file" >&2; return 2; }
     got="$(wa_node_sha256 "$dir/$file")" || { printf 'node_sha256_unavailable: no sha256sum or shasum\n' >&2; return 7; }
     if [ "$got" != "$sha" ]; then
@@ -1064,6 +1069,27 @@ wa_node_cache_entry() {
   printf '%s/%s/%s\n' "$1" "${short#node-}" "$3"
 }
 
+# Only after signature verification. Reuse individual same-target files by
+# signed digest, then verify the complete staged set before activation.
+wa_node_reuse_member() {
+  local cache="$1" triple="$2" dir="$3" file="$4" want prev old src
+  want="$(awk -v f="$file" '$2==f {print $1; exit}' "$dir/SHA256SUMS" 2>/dev/null)" || return 1
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || return 1
+  for prev in "$cache"/*/"$triple"; do
+    [ -f "$prev/.complete" ] || continue
+    old="${prev%/*}"; old="${old##*/}"
+    [[ "$old" =~ ^[0-9a-f]{12}$ ]] || continue
+    src="$prev/${file%-*}-$old"
+    [ -f "$src" ] && [ ! -L "$src" ] || continue
+    awk -v f="${src##*/}" -v h="$want" '$2==f && $1==h {found=1} END{exit !found}' "$prev/SHA256SUMS" 2>/dev/null || continue
+    [ "$(wa_node_sha256 "$src" 2>/dev/null)" = "$want" ] || continue
+    cp "$src" "$dir/$file" || return 1
+    printf 'node: reused %s from %s (signed sha256 match)\n' "$file" "$old" >&2
+    return 0
+  done
+  return 1
+}
+
 # <repo> <commit> <triple> <cache_root> -> the cached directory (0) after fetching and verifying it.
 # 8 when nothing is reachable; 2/5/6/7 are refusals and a caller must stop. The `.complete` marker is
 # written last, so a fetch interrupted anywhere above leaves no directory a later deploy reads as a hit.
@@ -1086,7 +1112,7 @@ wa_node_binary_download() {
     local cached_sha cached_want
     cached_sha="$(wa_node_sha256 "$entry/wa-$triple-$short" 2>/dev/null)"
     cached_want="$(awk '{print $3}' "$entry/.complete" 2>/dev/null)"
-    if [ -n "$cached_sha" ] && [ "$cached_sha" = "$cached_want" ]; then
+    if [ -n "$cached_sha" ] && [ "$cached_sha" = "$cached_want" ] && wa_node_verify_dir "$entry" "$commit" "$triple" >/dev/null 2>&1; then
       for file in $(wa_node_bundle_members "$entry" "$triple" "$short"); do
         [ -f "$entry/$file" ] || continue
         [ -x "$entry/$file" ] || chmod +x "$entry/$file" 2>/dev/null || true
@@ -1129,6 +1155,7 @@ wa_node_binary_download() {
   fi
   [ -z "$out" ] || printf '%s\n' "$out" >&2
   for file in $(wa_node_bundle_members "$tmp" "$triple" "$short"); do
+    wa_node_reuse_member "$cache_root" "$triple" "$tmp" "$file" && continue
     if ! out="$(wa_node_fetch_asset "$repo" "$tag" "$file" "$tmp" "${WA_NODE_BINARIES_URL:-}" 2>&1)"; then
       rm -rf "$tmp"
       printf 'node_binary_missing: %s pins %s but the release does not carry it (%s)\n' "$tag" "$file" "$out" >&2
@@ -1414,6 +1441,7 @@ wa_node_release_digest_search() { # <repo> <commit> <triple> <cache_root> [insta
     # cannot be read and the member list collapses to wa + wa-sentinel - the program the manifest pins is never
     # fetched, and the staging refuses the set one line later (node_binary_missing .../wa-term).
     for file in $(wa_node_bundle_members "$tmp" "$triple" "$short"); do
+      wa_node_reuse_member "$cache_root" "$triple" "$tmp" "$file" && continue
       if ! out="$(wa_node_fetch_asset "$repo" "$tag" "$file" "$tmp" "$(wa_node_tag_base "$tag")" 2>&1)"; then
         rm -rf "$tmp"
         printf 'node_binary_missing: %s pins %s but the release does not carry it (%s)\n' "$tag" "$file" "$out" >&2
