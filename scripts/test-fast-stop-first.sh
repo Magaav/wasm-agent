@@ -48,6 +48,49 @@ ok 'the prove door arms the switch (narrow plan)' "$(grep -q 'WA_FAST_STOP=first
 ok 'the prove door arms the switch (full plan)' "$(grep -q 'WA_FAST_STOP=first-red WA_FAST_RESULT' scripts/ship-check.sh && echo 1)"
 ok 'health does NOT arm it: its job is the whole tree' "$(! grep -q 'WA_FAST_STOP' scripts/main-health.sh && echo 1)"
 
+# Exercise the shipped reporting code on tiny TSVs, not a nested fast run.
+report_body=$(awk '
+  /^lua_total=/ {take=1}
+  /^envleft=/ {take=0}
+  /^ran=.*lua_total/ || /^echo "fast: lua .*passed/ {print}
+  /^probe_row=/ || /^if .*\[ "\$fails" = 0 \]/ {take=1}
+  /^# The holes in those passes/ || /^# ---- the machine-readable result/ {take=0}
+  take {print}
+' scripts/fast.sh)
+probe=scripts/test-fast-row-environment.lua
+report_fixture() (
+  work=$WORK/report
+  mkdir -p "$work/logs" || exit 2
+  printf '%s\n' "$@" > "$work/lua.tsv"
+  cut -f3 "$work/lua.tsv" > "$work/lua.list"
+  printf '%s\n' "$marker" > "$work/logs/${probe##*/}.out"
+  ran=0 fails=0 skipped=0 elapsed=0
+  wa_fast_row_skips() { :; }
+  last_line_of() { tail -n 1 "$1"; }
+  eval "$report_body"
+  printf 'ran=%s fails=%s skipped=%s exit=%s\n' "$ran" "$fails" "$skipped" "$exit_code"
+)
+probe_ok=$(printf '0\t1\t%s\tfast row environment ok\tok' "$probe")
+probe_stop=$(printf '0\t0\t%s\tstopped\tnotrun' "$probe")
+fresh=$'0\t2\tfresh.lua\tok\tok'
+reused=$'0\t0\treused.lua\tsaved pass\tok'
+red=$'1\t2\tglobals.lua\tfailed\tcode'
+report=$(marker='fast row environment ok' report_fixture "$fresh" "$reused" "$probe_ok")
+ok 'fresh, reused and confirmed probe verdicts count as passes' \
+  "$(grep -q 'lua 3/3 passed' <<< "$report" && grep -qx 'ran=3 fails=0 skipped=0 exit=0' <<< "$report" && echo 1)"
+report=$(marker='' report_fixture "$red" "$probe_stop" "$reused" $'0\t0\tlater.lua\tstopped\tnotrun')
+ok 'first red excludes stopped rows from passes and checks, without a secondary probe failure' \
+  "$(grep -q 'lua 1/4 passed' <<< "$report" && grep -qx 'ran=2 fails=1 skipped=2 exit=1' <<< "$report" && ! grep -q 'FAIL fast-row-environment' <<< "$report" && echo 1)"
+report=$(marker='' report_fixture "$probe_stop")
+ok 'a stopped probe without a recorded red still fails closed' \
+  "$(grep -qx 'ran=0 fails=0 skipped=1 exit=1' <<< "$report" && ! grep -q 'FAIL fast-row-environment' <<< "$report" && echo 1)"
+report=$(marker='' report_fixture "$probe_ok")
+ok 'a successful probe exit without the marker is a hard failure' \
+  "$(grep -q 'passed without confirming' <<< "$report" && grep -qx 'ran=1 fails=1 skipped=0 exit=1' <<< "$report" && echo 1)"
+report=$(marker='' report_fixture "$fresh")
+ok 'an absent probe is still a hard failure' \
+  "$(grep -q 'never ran, so nothing checked' <<< "$report" && grep -qx 'ran=1 fails=1 skipped=0 exit=1' <<< "$report" && echo 1)"
+
 # Exercise the shipped scheduling helpers without starting fast.sh, building wa or running Lua.
 for helper in wa_fast_lua_prioritize wa_fast_lua_save_failures fast_now_ms; do
   body=$(awk -v name="$helper" 'index($0, name "() {")==1 {i=1} i{print} i&&/^}$/{exit}' scripts/fast.sh)
