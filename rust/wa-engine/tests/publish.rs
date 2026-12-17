@@ -33,7 +33,10 @@ fn a_second_publish_uploads_nothing() {
     assert_eq!(first.uploaded, vec!["outbox".to_string()], "the first publish uploads the module");
     let target = publish::channel_path(&channel, "outbox", &impl_digest);
     assert_eq!(std::fs::read(&target).unwrap(), b"wasm bytes for outbox", "and the channel holds exactly those bytes");
-    let second = publish::publish(&map(), &lock, &store, &channel, None).unwrap();
+    let missing = dir.join("missing");
+    std::fs::write(&missing, "obsolete\n").unwrap();
+    let second = publish::publish_with_missing(&map(), &lock, &store, &channel, None, Some(&missing)).unwrap();
+    assert_eq!(std::fs::read_to_string(missing).unwrap(), "");
     assert!(second.uploaded.is_empty(), "a second publish of the same lock uploads nothing: {:?}", second.uploaded);
     assert_eq!(second.already, vec!["outbox".to_string()], "it says what the channel already had");
     let _ = std::fs::remove_dir_all(&dir);
@@ -49,7 +52,9 @@ fn a_lock_naming_a_module_nobody_built_is_refused_before_any_copy() {
     store.put_over("artifacts", &built, b"built").unwrap();
     // outbox has an artifact, tz does not: the refusal must come before outbox is copied.
     let lock = lock_of(vec![entry("outbox", &built), entry("tz", &"3".repeat(64))]);
-    let why = format!("{:?}", publish::publish(&map(), &lock, &store, &channel, None).err());
+    let missing = dir.join("missing");
+    let why = format!("{:?}", publish::publish_with_missing(&map(), &lock, &store, &channel, None, Some(&missing)).err());
+    assert_eq!(std::fs::read_to_string(&missing).unwrap(), "tz\n");
     assert!(why.contains("tz"), "the module without an artifact is named: {why}");
     assert!(why.contains("nothing was uploaded"), "and the refusal says so: {why}");
     assert!(!publish::channel_path(&channel, "outbox", &built).exists(), "nothing was copied, not even the module that could be");

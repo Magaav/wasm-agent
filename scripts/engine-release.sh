@@ -67,12 +67,22 @@ overlay_pinned() {
 }
 overlay_pinned || fail pinned "the pinned bytes could not be copied"
 
-publish() { "$engine" publish "${store[@]}" --tree . --lock "$out/lock.json" --channel "$root/channel" --source "$out/components" > "$out/publish.txt" 2>&1; }
+publish() { "$engine" publish "${store[@]}" --tree . --lock "$out/lock.json" --channel "$root/channel" --source "$out/components" --missing-out "$out/missing-components" > "$out/publish.txt" 2>&1; }
 t=$(ms)
 if ! publish; then
   say publish_needs_build "$(tail -n 1 "$out/publish.txt" | cut -c1-160)"
+  # Only a missing artifact calls for compilation. Never pass an empty list
+  # to build-components.sh, where no arguments means every component.
+  [ -s "$out/missing-components" ] || fail publish "$(tail -1 "$out/publish.txt")"
+  components=()
+  while IFS= read -r name; do
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && -f "rust/components/$name/Cargo.toml" ]] || fail component "invalid component $name"
+    components+=("$name")
+  done < "$out/missing-components"
+  [ "${#components[@]}" -gt 0 ] || fail component "empty component selection"
+  say build_components "${components[*]}"
   b=$(ms)
-  WA_COMPONENTS_DIR="$out/components" bash scripts/build-components.sh > "$out/build-components.log" 2>&1 \
+  WA_COMPONENTS_DIR="$out/components" bash scripts/build-components.sh "${components[@]}" > "$out/build-components.log" 2>&1 \
     || fail components-build "$(tail -n 2 "$out/build-components.log" | tr '\n' ' ' | cut -c1-200)"
   say components_build_ms $(( $(ms) - b ))
   overlay_pinned || fail pinned "the pinned bytes could not be copied over the build"

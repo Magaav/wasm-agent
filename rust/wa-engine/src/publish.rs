@@ -77,6 +77,18 @@ pub fn artifact_bytes(store: &Store, source: Option<&Path>, id: &str, impl_diges
 /// Publish a lock into a channel. Two passes on purpose: every artifact a lock needs is found first, and only then is
 /// anything copied - a refusal leaves the channel exactly as it was.
 pub fn publish(map: &Map, lock: &Lock, store: &Store, channel: &Path, source: Option<&Path>) -> Result<Report> {
+    publish_with_missing(map, lock, store, channel, source, None)
+}
+
+/// Emit required component IDs for the release builder without parsing a human diagnostic.
+/// Clear previous results before probing so unrelated errors cannot request a stale rebuild.
+pub fn publish_with_missing(
+    map: &Map, lock: &Lock, store: &Store, channel: &Path, source: Option<&Path>, missing: Option<&Path>,
+) -> Result<Report> {
+    if let Some(path) = missing {
+        fs::write(path, "")?;
+    }
+    let mut required = Vec::new();
     let mut report = Report::default();
     let mut planned: Vec<(String, String, PathBuf)> = Vec::new();
     for entry in &lock.modules {
@@ -96,6 +108,7 @@ pub fn publish(map: &Map, lock: &Lock, store: &Store, channel: &Path, source: Op
             None => {
                 let named = format!("{} ({})", entry.id, &entry.impl_digest[..12.min(entry.impl_digest.len())]);
                 if requirement == Requirement::Required {
+                    required.push(entry.id.as_str());
                     report.missing.push(named);
                 } else {
                     report.optional_missing.push(named);
@@ -104,6 +117,9 @@ pub fn publish(map: &Map, lock: &Lock, store: &Store, channel: &Path, source: Op
         }
     }
     if !report.missing.is_empty() {
+        if let Some(path) = missing {
+            fs::write(path, format!("{}\n", required.join("\n")))?;
+        }
         bail!(
             "publish: no artifact for {} - nothing was uploaded, and a channel may not hold a module nobody built",
             report.missing.join(", ")
