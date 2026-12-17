@@ -55,6 +55,11 @@ class Journal:
             raise ValueError('speed job snapshot digest mismatch')
         return manifest, bundle
 
+    def pending(self):
+        with closing(self.connect()) as db:
+            return [row[0] for row in db.execute(
+                'SELECT id FROM jobs WHERE verdict IS NULL ORDER BY rowid')]
+
     def status(self):
         with closing(self.connect()) as db:
             db.row_factory = sqlite3.Row

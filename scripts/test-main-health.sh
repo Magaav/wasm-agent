@@ -43,7 +43,7 @@ export CARGO_TARGET_DIR=$work/target MAIN_HEALTH_TEST_ARGS=$work/speed-args
 # as a binary stamped with the SUITE's commit rather than the fixture's, so the board was handed nothing and
 # this row failed inside the suite while passing alone. The switches that could make it accept a stale tree
 # binary are cleared for the same reason.
-unset WA_BIN WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD
+unset WA_BIN WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD WA_HEALTH_SPEED_MODE
 mkdir -p "$HOME" "$WASM_AGENT_HOME" "$TMPDIR" "$work/missions"
 # THE FIXTURE'S OWN MISSIONS ROOT AND SUITE LOCK, pinned rather than inherited. MEASURED 23/11, in this
 # mission's own end-to-end run: with WA_SUITE_LOCK exported by the caller, the fixture main-health this row
@@ -285,6 +285,14 @@ fi
 ok
 grep -qF 'another build replaced it while this run measured' <<< "$out" || fail "main-health does not name why the binary was refused: $out"
 ok
+# An unopenable queue must never leave a green shared receipt.
+mkdir "$WA_MISSIONS_ROOT/speed-jobs.sqlite3"
+out=$(WA_HEALTH_SPEED_MODE=deferred MAIN_HEALTH_FIXTURE_VERDICT=green bash "$script" --repo "$repo" --out "$json" 2>&1); rc=$?
+[ "$rc" = 2 ] || fail "deferred enqueue failure exited $rc: $out"
+jq -e '.ok == false and .not_judged_because == "speed_enqueue" and (.performance == null)' "$json" >/dev/null || fail "enqueue failure left a receipt"
+ok
+rmdir "$WA_MISSIONS_ROOT/speed-jobs.sqlite3"
+
 # Still one tree after every run above: reused, never piled up.
 [ "$(git -C "$repo" worktree list | grep -c "main-health") " = "1 " ] || fail "health runs piled up trees: $(git -C "$repo" worktree list)"
 ok
