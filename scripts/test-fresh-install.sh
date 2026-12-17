@@ -141,7 +141,8 @@ SH
   [ "$tamper" = evil-name ] && members="$members wa-x/../../.bashrc"
   case " $missing " in *" no-wa-term "*) ;; *) printf 'members=%s\n' "$members" >> "$dir/bundle.manifest" || return 1 ;; esac
   [ "$tamper" = member ] && printf 'tampered after the sums were taken\n' >> "$dir/ui/index.html"
-  tar -C "$(dirname "$dir")" -czf "$dir.tar.gz" "$(basename "$dir")" || return 1
+  # The fixture installs from local files, so use fast compression for its archives.
+  tar -C "$(dirname "$dir")" -cf - "$(basename "$dir")" | gzip -1 > "$dir.tar.gz" || return 1
   sha256sum "$dir/bundle.manifest" | cut -d' ' -f1
 }
 

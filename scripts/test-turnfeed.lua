@@ -629,6 +629,10 @@ for back = 0, #newest - 1 do
     "a capped read keeps the NEWEST notes, oldest first (position " .. back .. " from the end)")
 end
 
+check(core.is_quiet({ hurt = 'No harness friction worth tracking.' }), 'do not rank the standard no-friction reply')
+check(core.is_quiet({ hurt = 'No harness friction identified.', focus = 'None.' }), 'no friction identified is quiet')
+check(not core.is_quiet({ hurt = 'No harness friction except for a missed wake.' }), 'retain qualified complaints')
+check(not core.is_quiet({ hurt = 'No harness friction identified.', focus = 'Show the missing id.' }), 'retain a specific focus')
 local loud, quiet_count = core.split_quiet(every)
 check(quiet_count >= 1, "the one-line 'nothing hurt' note is counted as quiet")
 eq(#loud + quiet_count, #every, "and every note is either ranked or counted, never dropped")

@@ -183,7 +183,7 @@ wa_fast_binary_checks() {
 # scripts/lib/canonical-checkout.sh, which the rule already covers, and its own script, which is automatic.
 # `<checks>|<paths>|<why>`, the same shape as `wa_fast_row_map` on purpose - a reader who has read one rule knows
 # how to read the other. `paths` is a space separated list of shell globs (a directory matches nothing: name the
-# files) or the single token `@landing-paths`, and the check's own script is added either way by
+# files) or a queue token (`@landing-paths` or `@queue-code`), and the check's own script is added either way by
 # `wa_fast_checks_for`, so it does not have to be repeated here; what those paths IMPORT and what they and these
 # checks SPAWN is added the same way.
 #
@@ -194,8 +194,12 @@ wa_fast_binary_checks() {
 # hop of what the queue's own code and these checks SPAWN (ship-check.sh, scripts/lib/fast-rows.sh and
 # lib/ship-select.mjs, low-priority.sh, no-progress-watchdog.sh, ...): read the file for the path names it uses, never
 # typed. An answer the token cannot get makes the group RUN.
+# @queue-code: these split checks run the checkout's queue against PRIVATE repositories. The scripts the queue
+# spawns there (even fast.sh and ship-check.sh) are fixture data. Only the queue's snapshot closure and each
+# check's own script/imports, including the shared fixture, come from here. Delta and deploy also read this tree.
 wa_fast_check_map() {
   cat <<'MAP'
+landing-queue-lane landing-queue-recovery landing-queue-ship landing-queue-train landing-queue-prove landing-queue-seat|@queue-code|The queue snapshot and the isolated repositories these checks create
 release-tree|factory/release-tree.sh factory/test-release-tree.sh|The release tree's precondition command and its own test: a change to either runs that test and nothing else, the factory's x.sh -> test-x.sh rule.
 landing-queue prove-budget queue-code-closure land-free-parallel land-free-owner-ended land-free-requeue land-free-machine-review land-free-flaky queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind land-free-fleet-train land-free-fleet-cap land-free-fleet-remote|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
 windows-compile|rust/Cargo.toml rust/Cargo.lock rust/*/Cargo.toml rust/*/build.rs rust/*/src/*.rs rust/*/src/*/*.rs rust/*/src/*/*/*.rs rust/*/src/bin/*.rs rust/wa-window/Dockerfile.windows scripts/test-windows-compile.sh|Whether main still compiles for Windows: any Rust source, manifest or lock can move a platform-specific item (a Linux-only module called without its cfg, a unix-only crate), so the row answers to the Rust tree, the image that compiles it and its own script
@@ -221,7 +225,7 @@ wa_fast_check_imports() {
         [ -f "$p" ] || continue
         case "$seen" in *" $p "*) continue ;; esac
         seen="$seen$p "; next="$next $p"; printf '%s\n' "$p"
-      done <<< "$(grep -ohE "(from|import|require\()[[:space:]]*['\"]\.[^'\"]*['\"]" "$f" 2>/dev/null | sed -E "s/^[^'\"]*['\"]//; s/['\"]$//")"
+      done <<< "$(grep -ohE "(from|import|import[[:space:]]*\(|require\()[[:space:]]*['\"]\.[^'\"]*['\"]" "$f" 2>/dev/null | sed -E "s/^[^'\"]*['\"]//; s/['\"]$//")"
     done
     frontier="$next"; depth=$((depth + 1))
   done
@@ -287,7 +291,7 @@ wa_fast_queue_code() {
   command -v node >/dev/null 2>&1 || return 1
   local listed
   listed=$(node scripts/landing-queue.mjs landing-paths --code 2>/dev/null) || return 1
-  [ -n "$listed" ] || return 1
+  grep -qxF scripts/landing-queue.mjs <<< "$listed" || return 1
   printf '%s\n' "$listed" | sed '/^$/d'
 }
 
@@ -307,7 +311,8 @@ wa_fast_check_spawns() {
 }
 
 # <path>... -> THE CHECK SELECTION of a narrowed run, one `<decision><TAB><check><TAB><why>` line per check this
-# table has an answer for:
+# table has an answer for. Optional fourth field: `fixture` for skips safe even on the ship's Rust-to-Lua
+# projection (only scripts matter), `fallback` for a conservative run that proves no path is covered.
 #
 #   run   <check>  <why>   a core check; a ruled check this diff reaches (its paths, what they import, or the
 #                          check's own script); a check whose own script changed
@@ -325,6 +330,8 @@ wa_fast_checks_for() {
     return 2
   fi
   local paths=" $* " c checks patterns why f hit expanded code closure spawns checkscripts reached via script own decided
+  local queue_code
+  queue_code=$(wa_fast_queue_code) || queue_code=""
   for c in $(wa_fast_core_checks); do
     printf 'run\t%s\tcore: a contract over the whole tree, seconds, and no path maps to it\n' "$c"
   done
@@ -332,14 +339,16 @@ wa_fast_checks_for() {
     [ -n "$checks" ] || continue
     expanded=""; code=""; reached=""; via=""; spawns=""; checkscripts=""
     case "$patterns" in
+      @queue-code)
+        expanded="$queue_code"
+        [ -n "$expanded" ] || reached=fallback
+        # Neither the snapshot nor the import walk can see a deleted dependency.
+        for f in "$@"; do case "$f" in scripts/*) [ -f "$f" ] || reached=fallback ;; esac; done ;;
       @*)
-        # A TOKEN IS A QUESTION FOR ANOTHER OWNER. @landing-paths is the queue's own list (wa_fast_queue_paths); an
-        # answer that cannot be read makes the group RUN, never vanish - a narrowing may not turn an unreadable rule
-        # into a silent drop.
-        if [ "$patterns" = @landing-paths ] && expanded=$(wa_fast_queue_paths) && [ -n "$expanded" ]; then
-          code=$(wa_fast_queue_code) || code=""
+        if [ "$patterns" = @landing-paths ] && expanded=$(wa_fast_queue_paths) && [ -n "$expanded" ] && [ -n "$queue_code" ]; then
+          code="$queue_code"
         else
-          reached=1; via="the rule's own list could not be read here ($patterns)"
+          reached=fallback
         fi ;;
       *)
         # THE RULE'S OWN GLOBS, expanded against the tree.
@@ -348,10 +357,13 @@ wa_fast_checks_for() {
     if [ -z "$reached" ]; then
       # ...AND WHAT THOSE PATHS REACH: their imports (JS, transitively) and what they and these checks SPAWN, one hop
       # of non-comment path names each - the shell scripts a check runs, and the ones the queue's own code runs.
-      closure=$(wa_fast_check_imports $expanded)
-      spawns=$(wa_fast_check_spawns $code)
-      for c in $checks; do script=$(wa_fast_check_script "$c"); [ -n "$script" ] && checkscripts="$checkscripts $script"; done
-      spawns="$spawns $(wa_fast_check_spawns $checkscripts)"
+      closure=""
+      if [ "$patterns" != @queue-code ]; then
+        closure=$(wa_fast_check_imports $expanded)
+        spawns=$(wa_fast_check_spawns $code)
+        for c in $checks; do script=$(wa_fast_check_script "$c"); [ -n "$script" ] && checkscripts="$checkscripts $script"; done
+        spawns="$spawns $(wa_fast_check_spawns $checkscripts)"
+      fi
       for f in $expanded $closure $spawns; do
         case "$paths" in *" $f "*) reached=1; via="$f"; break ;; esac
       done
@@ -365,10 +377,15 @@ wa_fast_checks_for() {
       own=$(wa_fast_check_imports "$script")
       decided=""
       for f in "$script" $own; do case "$paths" in *" $f "*) decided="$f"; break ;; esac; done
-      if [ -n "$reached" ]; then
+      # Each isolated script imports the shared fixture. An unreadable import walk cannot justify a skip.
+      if [ "$reached" = fallback ] || { [ "$patterns" = @queue-code ] && [ -z "$own" ]; }; then
+        printf 'run\t%s\tcould not read dependencies for %s\tfallback\n' "$c" "$patterns"
+      elif [ -n "$reached" ]; then
         printf 'run\t%s\t%s (this change reaches %s)\n' "$c" "$why" "$via"
       elif [ -n "$decided" ]; then
         printf 'run\t%s\tthis round changed its own file %s\n' "$c" "$decided"
+      elif [ "$patterns" = @queue-code ]; then
+        printf 'skip\t%s\tthis change reaches neither the queue snapshot nor the fixture code\tfixture\n' "$c"
       else
         printf 'skip\t%s\t%s - and this change reaches none of the files it tests, or what those import\n' "$c" "$why"
       fi
@@ -384,7 +401,7 @@ wa_fast_check_reached_by() {
   [ -n "${1:-}" ] || return 1
   ruled=$(wa_fast_ruled_checks)
   [ -n "$ruled" ] || return 1
-  wa_fast_checks_for "$1" 2>/dev/null | awk -F'	' '$1 == "run" { print $2 }' \
+  wa_fast_checks_for "$1" 2>/dev/null | awk -F'	' '$1 == "run" && $4 != "fallback" { print $2 }' \
     | grep -xF -f <(printf '%s
 ' "$ruled") || true
 }
@@ -393,14 +410,9 @@ wa_fast_check_reached_by() {
 # from the runner (every `check <name>` line) minus the two lists, so it cannot drift - it is the worklist of the
 # next conversion, and a reader can see how much of the runner is still unconditional.
 wa_fast_unruled_checks() {
-  local name
-  {
-    awk '$1 ~ /^#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && $(i + 1) ~ /^[A-Za-z0-9._-]+$/) print $(i + 1) }' scripts/fast.sh
-  } | sort -u | while IFS= read -r name; do
-    grep -qxF -- "$name" <<< "$(wa_fast_core_checks)" && continue
-    grep -qxF -- "$name" <<< "$(wa_fast_ruled_checks)" && continue
-    printf '%s\n' "$name"
-  done
+  awk '$1 ~ /^#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && $(i + 1) ~ /^[A-Za-z0-9._-]+$/) print $(i + 1) }' scripts/fast.sh | sort -u |
+    awk 'FILENAME == ARGV[1] { excluded[$0] = 1; next } !($0 in excluded)' \
+      <(wa_fast_core_checks; wa_fast_ruled_checks) -
 }
 
 # The rows this tree's fast path would run, one repo-relative path per line, cwd = the tree root: every

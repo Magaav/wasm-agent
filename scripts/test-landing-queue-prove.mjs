@@ -39,7 +39,7 @@ async function proveLane() {
     // acquire refuses a canonical tree that is behind it (recoverUnpushed, 'diverged').
     git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
   };
-  const STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan ${STUB_PLAN:-narrow 1 row(s)}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\necho "${WA_SHIP_BASE_NAME:-}" >> "${STUB_SHIP_BASES:-/dev/null}"\nif [ "${STUB_PROVE_RED:-0}" = 1 ]; then printf "lua\\tscripts/test-prove-red.lua\\n" >> "${WA_SHIP_FAILED:-/dev/null}"; echo "FAIL scripts/test-prove-red.lua"; exit 1; fi\necho "stub ship-check green"; exit 0\n';
+  const STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "$PWD" >> "${STUB_SHIP_PLANS:-/dev/null}"; echo "plan ${STUB_PLAN:-narrow 1 row(s)}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\necho "${WA_SHIP_BASE_NAME:-}" >> "${STUB_SHIP_BASES:-/dev/null}"\nif [ "${STUB_PROVE_RED:-0}" = 1 ]; then printf "lua\\tscripts/test-prove-red.lua\\n" >> "${WA_SHIP_FAILED:-/dev/null}"; echo "FAIL scripts/test-prove-red.lua"; exit 1; fi\necho "stub ship-check green"; exit 0\n';
   const prove = (name, tree, env = {}) => spawnSync(process.execPath, [CLI, 'prove', '--branch', name, '--worktree', tree, '--owner', SESSION, '--repo', CANONICAL],
     {encoding: 'utf8', env: {...ENV, ...env}, timeout: 180000});
   const runsOf = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
@@ -142,7 +142,8 @@ async function proveLane() {
   moveMain('docs/prove-main.md', '# main moved before the proof\n', 'fixture: main moves before the worker proves');
   const beforeProve = git(CANONICAL, 'rev-parse', 'change/prove').trim();
   const bases = path.join(WORK, 'prove-bases');
-  const proved = prove('change/prove', TREE, {STUB_SHIP_RUNS: runs, STUB_SHIP_BASES: bases});
+  const plans = path.join(WORK, 'prove-plans');
+  const proved = prove('change/prove', TREE, {STUB_SHIP_RUNS: runs, STUB_SHIP_BASES: bases, STUB_SHIP_PLANS: plans});
   const provedOut = proved.stdout + proved.stderr;
   check('prove merges the main the branch would land on into the branch (job 1a)',
     proved.status === 0 && /merged origin\/main [0-9a-f]{12} into the branch at [0-9a-f]{12}[^\n]*\(job 1a\)/.test(provedOut)
@@ -162,7 +163,7 @@ async function proveLane() {
   check('...and records the proof for the merged tree (job 1d: the tree sha, written by the run)',
     /green in \d+s on origin\/main [0-9a-f]{12} \+ the branch/.test(provedOut)
     && qJson(['history', '--limit', '40']).some(e => { try { const f = JSON.parse(e.detail); return e.action === 'worker-proven' && f.branch === 'change/prove' && f.merged && f.base && f.digest; } catch { return false; } }), provedOut);
-  const landed = q(['land', '--branch', 'change/prove', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs}});
+  const landed = q(['land', '--branch', 'change/prove', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs, STUB_SHIP_PLANS: plans}});
   const landedOut = landed.stdout + landed.stderr;
   const landedId = rowIdOf(landedOut);
   const phases = qJson(['history', '--limit', '40']).filter(e => e.action === 'phases' && e.queue_id === landedId).map(e => { try { return JSON.parse(e.detail); } catch { return {}; } });
@@ -170,6 +171,8 @@ async function proveLane() {
     landed.status === 0 && /the worker proved [0-9a-f]{12} in its own tree/.test(landedOut) && /merges and pushes only/.test(landedOut)
     && !/retest required/.test(landedOut) && runsOf(runs).length === 1, landedOut);
   check('...and its phases row spends nothing on checks', phases.length > 0 && phases.every(p => !Number(p.checks)), JSON.stringify(phases));
+  check('...and an already proven merge does not plan again in the shared static tree',
+    runsOf(plans).length === 1 && fs.realpathSync(runsOf(plans)[0]) === fs.realpathSync(TREE), JSON.stringify(runsOf(plans)));
 
   // (1e) DERIVED FILES FOLLOW THE MERGE (factory-root 15/12): 8 proofs that day went red on a generated file
   // (lua/core/refusal_codes.lua, the module map) that was right on each side and stale only on the merged tree. The
@@ -247,12 +250,15 @@ async function proveLane() {
   check('(the fixture proves a third branch)', prove('change/prove-upstream', TREE3, {STUB_SHIP_RUNS: runs3}).status === 0);
   const provenTree = git(CANONICAL, 'rev-parse', 'change/prove-upstream').trim();
   moveMain('lua/core/prove-upstream-main.lua', 'return 4\n', 'fixture: main moves after the proof');
-  const upLand = q(['land', '--branch', 'change/prove-upstream', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs3}});
+  const plans3 = path.join(WORK, 'door-plans-3');
+  const upLand = q(['land', '--branch', 'change/prove-upstream', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs3, STUB_SHIP_PLANS: plans3}});
   const upOut = upLand.stdout + upLand.stderr;
   check('main moving under a proof re-proves it, in a proof tree, for what moved (job 3)',
     upLand.status === 0 && /was proven, and main moved since/.test(upOut)
     && new RegExp('the diff is from ' + provenTree.slice(0, 12) + ', where it was last proven').test(upOut)
     && runsOf(runs3).length === 2 && /door-proof-tree$/.test(runsOf(runs3)[1]), upOut + JSON.stringify(runsOf(runs3)));
+  check('...a changed input on main forces a fresh plan despite a green for this exact branch tip',
+    runsOf(plans3).length === 1 && path.basename(runsOf(plans3)[0]) === 'static-tree', JSON.stringify(runsOf(plans3)));
   check('...and that landing spends the lease on the merge and the push only', !/retest required/.test(upOut), upOut);
 
   // (amendment 01/12 16:00Z) The off-lease line's red-row re-run is in the SLOT's base tree: measured 16:00Z, an

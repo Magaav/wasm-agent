@@ -472,7 +472,8 @@ node --input-type=module -e "
   const touched = pick([process.argv[1]]);
   const lost = queue.filter(n => !touched.includes(n));
   if (lost.length) { console.error('a ship touching the queue does not plan: ' + lost.join(', ')); process.exit(1); }
-" ok
+" "$ENTRY" || fail "ship selector disagrees with the queue plan"
+ok
 # ---- 10. A ROW THE CHANGE DELETED IS DROPPED, NOT REFUSED (measured 11/12) ------------------------------
 # The plan is DERIVED from a change's paths, and every table it derives from can outlive a file: a row this change
 # deleted is still in factory/module-map.json and in the base, and scripts/fast-path.exclude can still name it.
