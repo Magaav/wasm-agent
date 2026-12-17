@@ -49,6 +49,22 @@ LUAC="$(commit_with lua/core/factory_door.lua '-- probe')"
 out="$(run --commit "$LUAC")"; rc=$?
 ok $([ $rc = 0 ] && has "$out" "lua_only: $TAG" && has "$out" "0 component bytes" && echo 0 || echo 1) "a one-Lua-file commit over a published host program is lua_only (rc=$rc): $out"
 
+# Put each script edit below the Lua tip: published host coverage can
+# predate wiring already on main, even when the latest commit is pure Lua.
+for path in scripts/install-windows.ps1 scripts/stage-windows-client.py scripts/publish-linux-channel.sh scripts/install.sh scripts/test-linux-channel.sh; do
+  probe='# probe'
+  [ "$path" != scripts/install-windows.ps1 ] || probe=$'# probe\r'
+  WIRINGC="$(commit_with "$path" "$probe")"
+  git -C "$REPO" checkout -q --detach "$WIRINGC"
+  TIP="$(commit_with lua/core/factory_door.lua '-- probe')"
+  out="$(run --commit "$TIP")"; rc=$?
+  if [ "$path" = scripts/test-linux-channel.sh ]; then
+    ok $([ $rc = 0 ] && has "$out" "lua_only: $TAG" && echo 0 || echo 1) "unrelated test keeps the Lua-only optimization (rc=$rc): $out"
+  else
+    ok $([ $rc = 3 ] && has "$out" "not_lua_only: public installer/release wiring" && echo 0 || echo 1) "$path needs a compiled cut (rc=$rc): $out"
+  fi
+done
+
 host="$(git -C "$REPO" ls-tree -r --name-only "$BASE" -- rust/wa-host/src | grep '\.rs$' | head -1)"
 RUSTC="$(commit_with "$host" '// probe')"
 out="$(run --commit "$RUSTC")"; rc=$?
@@ -62,8 +78,9 @@ ok $([ $rc = 3 ] && has "$out" "not_lua_only" && echo 0 || echo 1) "a moved comp
 after="$(cd "$REPO" && git status --porcelain | wc -l)"
 ok $([ "$before" = "$after" ] && [ ! -e "$REPO/.git/wa-factory/artifacts.tsv" ] && echo 0 || echo 1) "it is a question: nothing is written in the repository"
 
-# It names no publisher: the cut is the one release path.
-ok $(grep -vE '^[[:space:]]*#' "$S/release-lua-only.sh" | grep -qE 'publish-(lua-tree|node-binaries|artifacts-branch|linux-channel)\.sh|release-linux\.sh|gh release' && echo 1 || echo 0) "it runs no publisher and no gh release"
+# The cut is the one release path. Ignore the git diff pathspec continuations:
+# those are filenames to compare, not commands to run.
+ok $(grep -vE '^[[:space:]]*#|^[[:space:]]+scripts/.*\\$' "$S/release-lua-only.sh" | grep -qE 'publish-(lua-tree|node-binaries|artifacts-branch|linux-channel)\.sh|release-linux\.sh|gh release' && echo 1 || echo 0) "it runs no publisher and no gh release"
 
 if [ "$failed" -gt 0 ]; then printf 'release lua only: %s of %s checks FAILED\n' "$failed" "$checks"; exit 1; fi
 printf 'release lua only ok (%s checks)\n' "$checks"
