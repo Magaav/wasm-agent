@@ -705,7 +705,9 @@ elseif command == "call" then
     local ok, decoded = pcall(json.decode, args[4])
     if ok and type(decoded) == "table" then payload = decoded end
   end
-  print(json.encode(nodes.remote_call(args[2], args[3], payload)))
+  local result = nodes.remote_call(args[2], args[3], payload)
+  print(json.encode(result))
+  if type(result) == "table" and result.error == "mesh_refused" then os.exit(1) end
 elseif command == "watch" then
   -- Follow a session on another node, read-only (docs/SESSION-WATCH.md). The body is the module's: this
   -- is the dispatch only, and it is next to `call` because it is the same signed peer path.
