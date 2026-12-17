@@ -1339,25 +1339,64 @@ function M.run(options)
     end
     facts = M.facts(options)
   end
-  -- A commit the caller names (a remote master asking for one exact landed commit, `remote_update`).
-  -- Asked here, after every other precondition and immediately before the request is written, because
-  -- "install X" must not become "install whatever the tree happens to be at": the answer says which
-  -- commit the gate will build, and a tree that moved in between is a refusal, not a different install.
-  if options.expected_commit and tostring(options.expected_commit) ~= '' then
-    local head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
-    if head == '' or head:sub(1, #tostring(options.expected_commit)) ~= tostring(options.expected_commit) then
-      return {
-        ok = false, status = "source_moved", error = "source_moved", tree = facts.tree,
-        observed = "the tree is at " .. (head ~= "" and head:sub(1, 12) or "an unknown commit") .. " and the request names " ..
-          tostring(options.expected_commit):sub(1, 12) .. "; nothing was queued.",
-        message = "the runtime source moved before the deploy request was written, so nothing was queued.",
-        next = "ask again: the install must name the commit the gate will build",
-        installed_commit = facts.installed_commit, candidate = facts.candidate,
-      }
+  -- An exact remote request must still name the same HEAD after the hook and backup.
+  -- Check before either side effect and again immediately before asking Sentinel.
+  local expected = tostring(options.expected_commit or '')
+  local function source_moved(head, target)
+    return {
+      ok = false, status = "source_moved", error = "source_moved", tree = facts.tree,
+      observed = "the tree is at " .. (head ~= "" and head:sub(1, 12) or "an unknown commit") .. " and the request names " ..
+        target:sub(1, 12) .. "; nothing was queued.",
+      message = "the runtime source moved before the deploy request was written, so nothing was queued.",
+      next = "ask again: the install must name the commit the gate will build",
+      installed_commit = facts.installed_commit, candidate = facts.candidate,
+    }
+  end
+  local exact_head
+  if expected ~= '' then
+    exact_head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
+    if exact_head == '' or exact_head:sub(1, #expected) ~= expected then
+      return source_moved(exact_head, expected)
     end
   end
   local verdict = decorate(M.verdict(facts, options), facts)
   if verdict.status ~= "queue" then
+    return verdict
+  end
+
+  local reason = trim(options.reason or "")
+  if reason == "" then
+    reason = reason_for(facts)
+  else
+    reason = "/update: " .. reason
+  end
+  local session_id = trim(options.session_id)
+  local command = M.request_command(facts, reason, {
+    session_id = session_id,
+    prompt = M.CONTINUATION_PROMPT,
+  }, options.force == true)
+  -- WHOSE REQUEST THIS IS. `wa-sentinel request` refuses to act for a child task
+  -- (`sentinel_coordinator_only`), and the node's host stamps `WASM_AGENT_PROVENANCE=child` on every
+  -- shell it runs on behalf of an inbound peer call. For most paths that is exactly right: a peer's
+  -- shell is a child, and a child may not replace the supervisor. A remote update is not that: it was
+  -- admitted as a *signed master request* by the binding/roster before this line ran
+  -- (`lua/core/remote_update.lua`, master-only, audited), and the sentinel's own door is the only
+  -- thing that can perform it. So the marker is cleared for THIS ONE COMMAND, never for the node's
+  -- environment, and only when the caller passed `signed_request` - which only the `update`
+  -- capability does. Every local agent subprocess, every hook and every other shell keeps the marker:
+  -- `remote_update.lua` is reachable only through that capability, and the refusal for a child shell
+  -- is unchanged.
+  if options.signed_request then command = "WASM_AGENT_PROVENANCE= " .. command end
+  -- Run the veto once, before the costly backup. Sentinel still owns final atomic admission.
+  local pre_deploy = hooks.fire('PreDeploy', { commit = exact_head or facts.tree_commit, reason = reason,
+    installed_commit = facts.installed_commit, sentinel = facts.sentinel },
+    { session_id = session_id, cwd = facts.tree })
+  if pre_deploy.blocked then
+    verdict.ok, verdict.queued, verdict.status = false, nil, "hook_refused"
+    verdict.error = "deploy_refused_by_hook"
+    verdict.observed = tostring(pre_deploy.blocked_by) .. ': ' .. tostring(pre_deploy.reason)
+    verdict.message = "a configured hook refused the deploy request, so nothing was backed up or queued."
+    verdict.next = "change the hook, or deploy by hand: " .. command
     return verdict
   end
 
@@ -1394,48 +1433,21 @@ function M.run(options)
     end
   end
 
-  local reason = trim(options.reason or "")
-  if reason == "" then
-    reason = reason_for(facts)
-  else
-    reason = "/update: " .. reason
-  end
-  local session_id = trim(options.session_id)
-  local command = M.request_command(facts, reason, {
-    session_id = session_id,
-    prompt = M.CONTINUATION_PROMPT,
-  }, options.force == true)
-  -- WHOSE REQUEST THIS IS. `wa-sentinel request` refuses to act for a child task
-  -- (`sentinel_coordinator_only`), and the node's host stamps `WASM_AGENT_PROVENANCE=child` on every
-  -- shell it runs on behalf of an inbound peer call. For most paths that is exactly right: a peer's
-  -- shell is a child, and a child may not replace the supervisor. A remote update is not that: it was
-  -- admitted as a *signed master request* by the binding/roster before this line ran
-  -- (`lua/core/remote_update.lua`, master-only, audited), and the sentinel's own door is the only
-  -- thing that can perform it. So the marker is cleared for THIS ONE COMMAND, never for the node's
-  -- environment, and only when the caller passed `signed_request` - which only the `update`
-  -- capability does. Every local agent subprocess, every hook and every other shell keeps the marker:
-  -- `remote_update.lua` is reachable only through that capability, and the refusal for a child shell
-  -- is unchanged.
-  if options.signed_request then command = "WASM_AGENT_PROVENANCE= " .. command end
-  -- `PreDeploy`: the request is about to be written into the sentinel's drop-box, which is the last
-  -- moment a refusal costs nothing (the backup is taken, nothing is installed). A hook cannot verify
-  -- the install and is not asked to; it can say "not from this machine, not now".
-  local pre_deploy = hooks.fire('PreDeploy', { commit = facts.commit, reason = reason,
-    installed_commit = facts.installed_commit, sentinel = facts.sentinel },
-    { session_id = session_id, cwd = facts.tree })
-  if pre_deploy.blocked then
-    verdict.ok, verdict.queued, verdict.status = false, nil, "hook_refused"
-    verdict.error = "deploy_refused_by_hook"
-    verdict.observed = tostring(pre_deploy.blocked_by) .. ': ' .. tostring(pre_deploy.reason)
-    verdict.message = "a configured hook refused the deploy request, so nothing was queued."
-    verdict.next = "change the hook, or deploy by hand: " .. command
-    return verdict
-  end
   -- The box as it was before the call: a request file that appears during it is this call's request,
   -- whether or not the sentinel says so on stdout (measured on `work`, 11/11: exit 0, no line, and the
   -- refusal that followed could not say why).
   local box_before = M.request_box(facts)
   say("asking the sentinel to queue the deploy")
+  if exact_head then
+    local head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
+    if head ~= exact_head then
+      local refused = source_moved(head, exact_head)
+      refused.backup = verdict.backup
+      refused.backup_skipped = verdict.backup_skipped
+      refused.backup_skipped_message = verdict.backup_skipped_message
+      return refused
+    end
+  end
   local result = shell(command)
   if not result then
     verdict.ok, verdict.queued, verdict.status = false, nil, "sentinel_unreachable"

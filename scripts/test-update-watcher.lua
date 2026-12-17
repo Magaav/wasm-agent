@@ -27,6 +27,7 @@ local tree = home .. "/tree"
 local vfs, issued, alive = {}, {}, {}
 local verified_lock = true
 local inventory_verified = true
+local head
 local request_answer   -- nil: the stub sentinel accepts. A table: a scripted answer.
 
 local function escaped(text)
@@ -58,7 +59,18 @@ local real_host = host
 -- host resolves `dofile` through `host.read_file`: a stub whose file system is an empty table would
 -- make the module unloadable (`lua_root_unreadable`) - and the checks would then run against the
 -- embedded copy, passing while proving nothing about the file under test.
+local real_dofile = dofile
+local pre_deploy, hook_calls = nil, 0
+dofile = function(path)
+  if path ~= "lua/core/hooks.lua" then return real_dofile(path) end
+  return { fire = function(event, payload)
+    if event ~= "PreDeploy" then return {} end
+    hook_calls = hook_calls + 1
+    return pre_deploy and pre_deploy(payload) or {}
+  end }
+end
 local update = dofile("lua/core/update.lua")
+dofile = real_dofile
 local json = dofile("lua/vendor/json.lua")
 
 host = {
@@ -93,6 +105,7 @@ host = {
     end
     local dir = command:match("^ls %-1 %-%- '(.*)' 2>/dev/null$")
     if dir then return wrapper(0, listing(dir), "") end
+    if head and command:find("rev-parse HEAD", 1, true) then return wrapper(0, head, "") end
     if command:find("request deploy", 1, true) then
       if request_answer then return request_answer() end
       return wrapper(0, "  requested deploy: " .. sentinel_dir .. "/requests/1700000000-99.json\n", "")
@@ -284,16 +297,39 @@ ok(queued("/health") == 0 and queued(sentinel .. "' status") == 0,"preflight nev
 verified_lock = true
 local said = {}
 local saved_backup = update.backup_module
+local backup_calls = 0
 update.backup_module = function()
   return { run = function(label, opts)
+    backup_calls = backup_calls + 1
     for index = 1, 3 do opts.progress(index, 3, "/store/dir/store" .. index .. ".db") end
     return { ok = true, dir = "fixture:/backups/pre-update", stores = { {}, {}, {} }, skipped = {} }
   end }
 end
+local function backed_update(commit)
+  issued, hook_calls = {}, 0
+  return update.run({ install = install, sentinel_dir = sentinel_dir, skip_source_sync = true,
+    expected_commit = commit, reason = "the watcher test" })
+end
+pre_deploy = function() return { blocked = true, blocked_by = "fixture", reason = "not now" } end
+report = backed_update()
+ok(report.error == "deploy_refused_by_hook" and not report.queued, "hook veto is visible")
+ok(hook_calls == 1 and backup_calls == 0 and queued("request deploy") == 0,
+  "hook veto runs once and skips backup and enqueue")
+
+head = string.rep("a", 40)
+local expected = head
+pre_deploy = function() head = string.rep("b", 40); return {} end
+report = backed_update(expected)
+ok(report.error == "source_moved" and not report.queued, "HEAD moved by a hook refuses an exact update")
+ok(hook_calls == 1 and backup_calls == 1 and queued("request deploy") == 0,
+  "final exact HEAD check never replays the hook or enqueues another commit")
+head, pre_deploy, hook_calls, backup_calls = nil, nil, 0, 0
 issued = {}
 report = update.run({ install = install, sentinel_dir = sentinel_dir, skip_source_sync = true,
   reason = "the watcher test", progress = function(line) said[#said + 1] = line end })
 update.backup_module = saved_backup
+ok(hook_calls == 1 and backup_calls == 1 and queued("request deploy --if-no-pending") == 1,
+  "allowed deploy runs hook and backup once and retains atomic Sentinel admission")
 local spoken = table.concat(said, "\n")
 ok(report.queued == true, "the phase-line case queues a request", tostring(report.error) .. " " .. tostring(report.observed))
 ok(spoken:find("backup: store 1 of 3 (store1.db)", 1, true) ~= nil, "the backup says store 1 of 3 as it starts", spoken)
