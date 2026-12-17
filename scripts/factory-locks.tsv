@@ -36,3 +36,6 @@ mission-start	scripts/mission.sh	(flock -n on $LOCK)	<mission>/start.flock	one m
 fast-run	scripts/lib/scratch-home.sh	"$dir/lock"	<scratch>/wa-fast-*/lock	one fast.sh run (reclaim probe: wa_scratch_live, asked by the fast.sh reclaim loop)	-	per-run: -n
 fast-run	scripts/fast.sh	"$work/lock"	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n
 fast-run	scripts/fast.sh	flock -n 8	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n
+windows-publish-cache	scripts/publish-windows.sh	exec 9>"$CACHE/$VERSION.lock"	<home>/.wasm-agent/build/windows-publish/<commit>/<version>.lock	local Windows publisher, including --build-only	-	shared: serializes one commit/version on this build host through build and publication; not a landing lease lock
+windows-publish-cache	scripts/publish-windows.sh	flock -x 9	<home>/.wasm-agent/build/windows-publish/<commit>/<version>.lock	local Windows publisher, including --build-only	-	shared: serializes one commit/version on this build host through build and publication; not a landing lease lock
+windows-publish-channel	scripts/publish-windows.sh	flock -x 8	<remote release directory inode>	remote Windows publisher	-	shared: serializes Windows publications to this directory through descriptor readback or rollback; not a landing lease lock

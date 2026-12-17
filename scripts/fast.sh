@@ -2303,6 +2303,8 @@ check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
 # Local Git and file assets: release bookkeeping resolves without hiding drift, and clean installs verify component pins.
 check linux-release-index-gate bash scripts/test-linux-release-index-gate.sh
+# Stub Docker and transport; exercise the actual Windows publisher and its remote transaction offline.
+check publish-windows bash scripts/test-publish-windows.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.

@@ -63705,7 +63705,7 @@
         "scripts/test-land-windows.lua",
         "scripts/test-land-release.lua",
         "scripts/test-land-until.lua",
-        "scripts/test-publish-windows.sh"
+        "publish-windows"
       ],
       "note": "the Windows package pipeline: compile, Windows step, release round and staged-tree checks plus the offline publisher fixture"
     },
