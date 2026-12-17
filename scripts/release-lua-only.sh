@@ -11,7 +11,8 @@
 #
 #   release-lua-only.sh --commit <sha> [--repo DIR]
 #
-# Exit 0 and one `lua_only: ...` line (a published release holds this host program; components.lock unchanged), or
+# Exit 0 and one `lua_only: ...` line (a published release holds this host program; components.lock and public
+# installer/release wiring unchanged), or
 # `covered: ...` (a release holds this exact binary and Lua already). Exit 3 and a `not_lua_only: ...` line
 # otherwise: the cut keeps the compiled set. Exit 2: a question it could not answer (the cut keeps the compiled set).
 set -uo pipefail
@@ -24,7 +25,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) REPO="${2:-}"; shift 2 ;;
     --commit) COMMIT="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) fail "usage: unknown argument $1" ;;
   esac
 done
@@ -80,5 +81,20 @@ if [ "$(blob "$COVER_SOURCE")" != "$(blob "$COMMIT")" ]; then
   say "not_lua_only: components.lock moved since $COVER_TAG, so the components bundle is new and must be built"
   exit 3
 fi
-say "lua_only: $COVER_TAG holds the host program of $SHORT (compiled_inputs=${COMPILED:0:12}) and components.lock is unchanged: 0 component bytes, no node release ($(( $(date +%s) - STARTED )) s)"
+# These files affect the public Linux/Windows cut without changing the host
+# program. Compare to the node release that covers the compiled inputs, not
+# HEAD's parent (the wiring can already be on main for several commits).
+# Keep this list separate from the compiled digest and release outputs: test
+# fixtures and generated channel indexes don't require a new client cut.
+git -C "$REPO" diff --quiet --no-ext-diff "$COVER_SOURCE" "$COMMIT" -- \
+  scripts/install.sh scripts/linux/bootstrap.sh scripts/install-windows.ps1 \
+  scripts/publish-linux-channel.sh scripts/release-linux.sh \
+  scripts/publish-windows.sh scripts/release-windows.sh scripts/stage-windows-client.py \
+  scripts/lib/release-latest.sh
+case $? in
+  0) ;;
+  1) say "not_lua_only: public installer/release wiring changed since $COVER_TAG, so the public clients must be cut"; exit 3 ;;
+  *) fail "public_release_wiring_unreadable: cannot compare $COVER_TAG with $SHORT" ;;
+esac
+say "lua_only: $COVER_TAG holds the host program of $SHORT (compiled_inputs=${COMPILED:0:12}) and components.lock and public installer/release wiring are unchanged: 0 component bytes, no node release ($(( $(date +%s) - STARTED )) s)"
 exit 0
