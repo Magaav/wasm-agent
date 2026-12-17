@@ -5697,6 +5697,17 @@
       "note": "run by the fast.sh check fast-failed-evidence: changing it re-runs only that check"
     },
     {
+      "id": "row-fast-ledger-retry-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-fast-ledger-retry.sh"
+      ],
+      "checks": [
+        "ledger-contract"
+      ],
+      "note": "run by scripts/ledger/test.sh as part of the fast.sh ledger-contract check"
+    },
+    {
       "id": "row-fast-pin-sh",
       "kind": "test",
       "paths": [
