@@ -49,11 +49,23 @@ pub fn write_now(text: &str) -> io::Result<()> {
     // writes plain lines to whoever reads them, and an escape in front of its first line is a changed
     // answer, not a smoother frame: wrapping a pipe turned scripts/test-piped-start.mjs red and the
     // landing was reverted (2d209b2a5, 13/12). The bytes into a pipe are exactly what they were before.
-    let framed = if io::stdout().is_terminal() { synchronized(text) } else { text.to_string() };
+    let framed = frame_output(text, io::stdout().is_terminal(), cfg!(windows));
     let _guard = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout().lock();
     out.write_all(framed.as_bytes())?;
     out.flush()
+}
+
+fn frame_output(text: &str, terminal: bool, windows: bool) -> String {
+    if !terminal { return text.to_string(); }
+    // A Windows console can be a tty with VT processing off (cooked input).
+    // Don't inject DEC 2026 there or forward a pair from the Lua view.
+    if windows { return without_sync(text); }
+    synchronized(text)
+}
+
+fn without_sync(text: &str) -> String {
+    if text.contains("\x1b[?2026") { text.replace(SYNC_START, "").replace(SYNC_END, "") } else { text.to_string() }
 }
 
 /// DEC private mode 2026, synchronized output: between `SYNC_START` and `SYNC_END` the terminal holds
@@ -69,7 +81,7 @@ pub const SYNC_START: &str = "\x1b[?2026h";
 pub const SYNC_END: &str = "\x1b[?2026l";
 
 pub fn synchronized(text: &str) -> String {
-    let body = if text.contains("\x1b[?2026") { text.replace(SYNC_START, "").replace(SYNC_END, "") } else { text.to_string() };
+    let body = without_sync(text);
     let mut out = String::with_capacity(body.len() + SYNC_START.len() + SYNC_END.len());
     out.push_str(SYNC_START);
     out.push_str(&body);
@@ -80,6 +92,16 @@ pub fn synchronized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_console_omits_sync_controls_and_pipes_are_unchanged() {
+        assert_eq!(frame_output("welcome", true, true), "welcome");
+        let body = "\x1b[2Jwelcome";
+        let frame = format!("{SYNC_START}{body}{SYNC_END}");
+        assert_eq!(frame_output(&frame, true, true), body);
+        assert_eq!(frame_output(&frame, false, true), frame);
+        assert_eq!(frame_output(&frame, true, false), frame);
+    }
 
     #[test]
     fn every_write_is_one_synchronized_update() {
