@@ -1339,8 +1339,7 @@ function M.run(options)
     end
     facts = M.facts(options)
   end
-  -- An exact remote request must still name the same HEAD after the hook and backup.
-  -- Check before either side effect and again immediately before asking Sentinel.
+  -- An exact request must name HEAD before any hook or backup side effects.
   local expected = tostring(options.expected_commit or '')
   local function source_moved(head, target)
     return {
@@ -1362,6 +1361,17 @@ function M.run(options)
   local verdict = decorate(M.verdict(facts, options), facts)
   if verdict.status ~= "queue" then
     return verdict
+  end
+
+  -- Local facts carry Git's abbreviated HEAD. Pin the matching full HEAD before
+  -- the hook, without changing its payload or requiring a commit on paths with no Git facts.
+  local approved_head = exact_head
+  local observed_commit = facts.tree_commit
+  if not approved_head and observed_commit and observed_commit ~= '' then
+    approved_head = trim(git(facts.tree, 'rev-parse HEAD') or '')
+    if approved_head:sub(1, #observed_commit) ~= observed_commit then
+      return source_moved(approved_head, observed_commit)
+    end
   end
 
   local reason = trim(options.reason or "")
@@ -1438,10 +1448,10 @@ function M.run(options)
   -- refusal that followed could not say why).
   local box_before = M.request_box(facts)
   say("asking the sentinel to queue the deploy")
-  if exact_head then
+  if approved_head then
     local head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
-    if head ~= exact_head then
-      local refused = source_moved(head, exact_head)
+    if head ~= approved_head then
+      local refused = source_moved(head, approved_head)
       refused.backup = verdict.backup
       refused.backup_skipped = verdict.backup_skipped
       refused.backup_skipped_message = verdict.backup_skipped_message

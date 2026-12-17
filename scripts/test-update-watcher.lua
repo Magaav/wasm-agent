@@ -80,7 +80,10 @@ host = {
   paths = function()
     return { home = home, config = home .. "/.wasm-agent", data = home, cache = home .. "/cache", temp = home }
   end,
-  getenv = function(name) return os.getenv(name) end,
+  getenv = function(name)
+    if name == "WASM_AGENT_PROVENANCE" then return nil end -- this fixture models a coordinator
+    return os.getenv(name)
+  end,
   now = function() return os.time() end,
   read_file = function(path) return vfs[path] end,
   write_file = function(path, text) vfs[path] = text; return true end,
@@ -106,6 +109,7 @@ host = {
     local dir = command:match("^ls %-1 %-%- '(.*)' 2>/dev/null$")
     if dir then return wrapper(0, listing(dir), "") end
     if head and command:find("rev-parse HEAD", 1, true) then return wrapper(0, head, "") end
+    if head and command:find("rev-parse --short HEAD", 1, true) then return wrapper(0, head:sub(1, 7), "") end
     if command:find("request deploy", 1, true) then
       if request_answer then return request_answer() end
       return wrapper(0, "  requested deploy: " .. sentinel_dir .. "/requests/1700000000-99.json\n", "")
@@ -298,9 +302,11 @@ verified_lock = true
 local said = {}
 local saved_backup = update.backup_module
 local backup_calls = 0
+local move_during_backup
 update.backup_module = function()
   return { run = function(label, opts)
     backup_calls = backup_calls + 1
+    if move_during_backup then head = move_during_backup end
     for index = 1, 3 do opts.progress(index, 3, "/store/dir/store" .. index .. ".db") end
     return { ok = true, dir = "fixture:/backups/pre-update", stores = { {}, {}, {} }, skipped = {} }
   end }
@@ -318,12 +324,27 @@ ok(hook_calls == 1 and backup_calls == 0 and queued("request deploy") == 0,
 
 head = string.rep("a", 40)
 local expected = head
+report = backed_update(string.rep("d", 40))
+ok(report.error == "source_moved" and not report.queued, "an exact request for another commit is refused")
+ok(hook_calls == 0 and backup_calls == 0 and queued("request deploy") == 0,
+  "initial exact check refuses before hook, backup, or enqueue")
 pre_deploy = function() head = string.rep("b", 40); return {} end
 report = backed_update(expected)
 ok(report.error == "source_moved" and not report.queued, "HEAD moved by a hook refuses an exact update")
 ok(hook_calls == 1 and backup_calls == 1 and queued("request deploy") == 0,
   "final exact HEAD check never replays the hook or enqueues another commit")
-head, pre_deploy, hook_calls, backup_calls = nil, nil, 0, 0
+head, backup_calls = expected, 0
+local approved
+pre_deploy = function(payload) approved = payload.commit; return {} end
+move_during_backup = string.rep("c", 40)
+report = backed_update()
+ok(approved == expected:sub(1, 7), "local hook receives the observed short commit")
+ok(report.error == "source_moved" and not report.queued and report.backup == "fixture:/backups/pre-update",
+  "HEAD moved during backup refuses a local update and reports the completed backup")
+ok(hook_calls == 1 and backup_calls == 1 and queued("request deploy") == 0,
+  "final local HEAD check never replays the hook or enqueues another commit")
+move_during_backup = nil
+head, pre_deploy, hook_calls, backup_calls = expected, nil, 0, 0
 issued = {}
 report = update.run({ install = install, sentinel_dir = sentinel_dir, skip_source_sync = true,
   reason = "the watcher test", progress = function(line) said[#said + 1] = line end })
@@ -343,10 +364,11 @@ for index, line in ipairs(said) do
   if line:find("^asking the sentinel") then asked_at = index end
 end
 ok(first_backup and asked_at and first_backup < asked_at, "the lines come in the order the phases run", spoken)
+head = nil
 said = {}
 report = update.run({ install = install, sentinel_dir = sentinel_dir, skip_source_sync = true, skip_backup = true,
   reason = "the watcher test" })
-ok(report.queued == true, "no progress callback: the same answer, no lines")
+ok(report.queued == true, "source path without Git facts or a progress callback still queues")
 
 print("update watcher decision ok (" .. checks .. " checks)")
 host = real_host
