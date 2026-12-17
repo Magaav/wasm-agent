@@ -1626,6 +1626,9 @@ if command -v node >/dev/null 2>&1; then
   check prove-tolerates-others bash scripts/test-prove-tolerates-others.sh
   check prove-environment-broken bash scripts/test-prove-environment-broken.sh
   check instructions node scripts/check-instructions.mjs
+  # Windows is a shipped platform (the paste-once guest installer): a change that stops main compiling for it is red
+  # here, not at a customer's install (15/12: two such changes reached main unseen). SKIP where Docker is absent.
+  check windows-compile bash scripts/test-windows-compile.sh
   check direct-workflow node scripts/test-direct-workflow-instructions.mjs
   # The mail wrapper's repairs of mail-mcp's API (cursor, account_id, limit range), through the real wrapper.
   check mcp-mail-repairs node scripts/test-mcp-mail-repairs.mjs
