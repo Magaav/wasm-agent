@@ -9,12 +9,13 @@
 //   2. admitRemoteProof - the lane, on the node that writes main, admits a request only on a proof whose signature
 //      verifies against the key the FLEET-KEY-SIGNED mesh roster carries for its node, and only when that node is a
 //      master there (`wa vault fleet verify-proof`: Roster::read_signed, never the unsigned rendezvous /nodes), and
-//      only for the exact tip the request names, green.
+//      only for the exact tip, base and plan the request names, green.
 //   3. casLand - the lane merges and moves main by COMPARE-AND-SWAP: `git push --force-with-lease=refs/heads/main:<the
 //      main it merged on>`. Two landings that race cannot lose one another: the loser is told main moved, re-merges on
 //      the new main and swaps again (bounded), and a merge conflict is a refusal, never a forced push.
 //
 // Every effect is a named result ({ok, why}); nothing here asks an operator for anything.
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -48,11 +49,19 @@ function runCommand(command, {cwd, env}) {
   });
 }
 
-/// Prove `tip` of `branch` on this node: {ok, refused?, why, record, envelope}. `node` is this node's name (it must be
+const exactBase = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+const exactPlan = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+/// Identity of the exact command and ordered tool requirements. The lane derives this from its own plan.
+export function proofPlanId(cmd, needs = ['cargo']) {
+  return createHash('sha256').update(JSON.stringify(['wa-remote-proof-plan-v1', cmd, needs])).digest('hex');
+}
+
+/// Prove `tip` of `branch` on this node with origin/main pinned to `base`: {ok, refused?, why, record, envelope}. `node` is this node's name (it must be
 /// the roster's own name for the signature to verify), `tree` its own checkout (cloned from `origin` when absent),
 /// `cmd` the proof command (exit 0 is green), `needs` the tools the proof needs on PATH, `env` this node's environment
 /// (its node key, policy, roster and rendezvous - what `wa vault fleet sign-proof` reads), `bin` the wa that signs.
-export async function proveOnNode({node, tree, origin, branch, tip, cmd, needs = ['cargo'], env = process.env, bin = ''} = {}) {
+export async function proveOnNode({node, tree, origin, branch, tip, base, cmd, needs = ['cargo'], env = process.env, bin = ''} = {}) {
   const missing = missingToolchain(needs, env);
   if (missing.length) {
     return {ok: false, refused: 'toolchain_missing', why: `toolchain_missing:${missing.join(',')} on ${node} (this proof needs ${needs.join(', ')}); nothing was proved`};
@@ -66,16 +75,20 @@ export async function proveOnNode({node, tree, origin, branch, tip, cmd, needs =
   if (f.status !== 0) return {ok: false, refused: 'fetch_failed', why: `fetch_failed: ${f.stderr.trim()}`};
   const fetched = git('rev-parse', `refs/remotes/origin/${branch}`).stdout.trim();
   if (fetched !== tip) return {ok: false, refused: 'tip_moved', why: `tip_moved: ${branch} is ${fetched.slice(0, 12)} on origin, the request is ${String(tip).slice(0, 12)}`};
+  if (!exactBase(base)) return {ok: false, refused: 'base_identity_missing', why: 'base_identity_missing: request needs a full base commit ID'};
+  const fetchedBase = git('rev-parse', 'refs/remotes/origin/main').stdout.trim();
+  if (fetchedBase !== base) return {ok: false, refused: 'base_moved', why: `base_moved: origin/main is ${fetchedBase}, the request is ${base}`};
+  if (typeof cmd !== 'string' || !cmd.trim()) return {ok: false, refused: 'plan_identity_missing', why: 'plan_identity_missing: proof needs a nonempty command'};
+  const plan = proofPlanId(cmd, needs);
   const co = git('checkout', '-q', '--force', '--detach', tip);
   if (co.status !== 0) return {ok: false, refused: 'checkout_failed', why: `checkout_failed: ${co.stderr.trim()}`};
   const head = git('rev-parse', 'HEAD').stdout.trim();
   const treeHash = git('rev-parse', 'HEAD^{tree}').stdout.trim();
-  const base = git('rev-parse', 'refs/remotes/origin/main').stdout.trim();
   const startedAt = Date.now();
   const run = await runCommand(cmd, {cwd: tree, env});
   const endedAt = Date.now();
   const record = {
-    kind: REMOTE_PROOF_KIND, v: 1, node, branch, tip: head, tree: treeHash, base,
+    kind: REMOTE_PROOF_KIND, v: 1, node, branch, tip: head, tree: treeHash, base, plan,
     verdict: run.code === 0 ? 'green' : 'red', exit: run.code,
     started_at: Math.floor(startedAt / 1000), ended_at: Math.floor(endedAt / 1000), seconds: Math.round((endedAt - startedAt) / 1000),
     cores: os.cpus().length, toolchain: needs, tail: run.out.trim().split('\n').slice(-3).join('\n').slice(0, 400),
@@ -92,9 +105,9 @@ export async function proveOnNode({node, tree, origin, branch, tip, cmd, needs =
   }
 }
 
-/// The lane's admission of a request on a remote proof: {ok, cause, why, record}. `verify` defaults to the wa that
-/// checks the signature against the signed mesh roster in `env`; the request is {branch, sha}.
-export function admitRemoteProof({envelope, request, env = process.env, bin = ''} = {}) {
+/// The lane's admission of a request on a remote proof: {ok, cause, why, record}. `bin` defaults to the wa that
+/// checks the signature against the signed mesh roster in `env`; the request is {branch, sha, base, plan}.
+export function admitRemoteProof({envelope, request = {}, env = process.env, bin = ''} = {}) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-remote-admit-'));
   try {
     const file = path.join(scratch, 'proof.json');
@@ -104,10 +117,22 @@ export function admitRemoteProof({envelope, request, env = process.env, bin = ''
     let record;
     try { record = JSON.parse(v.stdout.trim().split('\n').pop()); } catch { return {ok: false, cause: 'policy_refused', why: 'remote_proof_unverified: the verified record is not json'}; }
     if (record.kind !== REMOTE_PROOF_KIND) return {ok: false, cause: 'policy_refused', why: `remote_proof_kind: ${record.kind}`, record};
-    if (record.branch !== request.branch || record.tip !== request.sha) {
-      return {ok: false, cause: 'stale_sha', why: `remote_proof_stale: the proof is of ${record.branch}@${String(record.tip).slice(0, 12)}, the request is ${request.branch}@${String(request.sha).slice(0, 12)}`, record};
+    if (typeof request?.branch !== 'string' || !request.branch || !exactBase(request.sha) || record.branch !== request.branch || record.tip !== request.sha) {
+      return {ok: false, cause: 'stale_sha', why: `remote_proof_stale: the proof is of ${record.branch}@${String(record.tip).slice(0, 12)}, the request is ${request?.branch}@${String(request?.sha).slice(0, 12)}`, record};
     }
     if (record.verdict !== 'green') return {ok: false, cause: 'own_rows_red', why: `remote_proof_red: ${record.node} proved it ${record.verdict}`, record};
+    if (!exactBase(request.base) || !exactBase(record.base)) {
+      return {ok: false, cause: 'policy_refused', why: 'remote_proof_base_identity_missing: request and signed record need full base commit IDs', record};
+    }
+    if (record.base !== request.base) {
+      return {ok: false, cause: 'stale_sha', why: `remote_proof_base_mismatch: the proof base is ${record.base}, the request is ${request.base}`, record};
+    }
+    if (!exactPlan(request.plan) || !exactPlan(record.plan)) {
+      return {ok: false, cause: 'policy_refused', why: 'remote_proof_plan_identity_missing: request and signed record need proof plan IDs', record};
+    }
+    if (record.plan !== request.plan) {
+      return {ok: false, cause: 'policy_refused', why: `remote_proof_plan_mismatch: the proof plan is ${record.plan}, the request is ${request.plan}`, record};
+    }
     return {ok: true, cause: null, why: `admitted on ${record.node}'s signed proof of ${String(record.tip).slice(0, 12)} (${record.seconds}s)`, record};
   } finally {
     fs.rmSync(scratch, {recursive: true, force: true});
