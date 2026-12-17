@@ -252,6 +252,11 @@ release commit and asset digests before promoting an eligible version to Latest.
 The separate managed Windows step reuses the cached build and still publishes to the
 rendezvous channel. No manual ZIP staging or Windows-only tag is needed.
 
+If an older cut published Linux without the Windows client, `wa factory next`
+reports the missing assets and points to `wa factory release`. The normal cut
+uses main's next version, with the same release gates; it does not rewrite the
+existing Latest release. An unavailable GitHub response does not trigger a cut.
+
 ## The trust chain, end to end
 
 ```
