@@ -447,6 +447,36 @@ try {
     check(unstampedCargo.length === 0, `every cargo build/test of fast.sh in the run's target dir goes through fast_binary_stamped: ${unstampedCargo.map(([n]) => `scripts/fast.sh:${n}`).join(", ")}`);
   }
 
+  // Exercise the real refusal with a fixture resolver. No Cargo, shared build directory or remote.
+  {
+    const { repo, dir } = fixture();
+    writeFileSync(join(repo, "scripts", "lib", "build-target.sh"),
+      'wa_build_run() { echo "$BUILD_ERROR" >&2; return 101; }\n');
+    const refuse = (error) => run("bash", ["-c", `
+      ROOT=$PWD
+      . scripts/lib/fast-binary.sh
+      cargo() { return 99; }
+      FAST_BIN_WHY=stale
+      fast_binary_build || fast_binary_refuse
+    `], { cwd: repo, env: { ...process.env, TMPDIR: dir, CARGO_TARGET_DIR: dir, BUILD_ERROR: error } });
+    const fetch = "cargo fetch --locked --manifest-path rust/Cargo.toml";
+    const missing = refuse([
+      "error: no matching package named `ml-kem` found",
+      "location searched: crates.io index",
+      "required by package `wa-vault v0.1.0 (/fixture/rust/wa-vault)`",
+      "As a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures.",
+    ].join("\n"));
+    check(missing.code === 2 && missing.stdout.includes("fast: build log "), "offline failure retains the log and exit 2");
+    const first = missing.stderr.split("\n")[0];
+    check(first.includes("stale_binary") && first.includes("ml-kem") && first.includes("wa-vault") && first.includes(fetch),
+      `the factory sees the dependency, requester and locked recovery on one line: ${first}`);
+    const download = refuse("error: failed to download `hermit-abi v0.5.0`\n\nCaused by:\n  attempting to make an HTTP request, but --offline was specified");
+    check(download.stderr.includes("hermit-abi") && download.stderr.includes(fetch), "an uncached archive has the same recovery");
+    const other = refuse("error: could not compile wa-host");
+    check(other.stderr.includes("cargo build failed: error: could not compile wa-host") && !other.stderr.includes(fetch),
+      "an unrelated compiler failure retains its diagnostic without fetch advice");
+  }
+
   // 6. End to end: the real script's first line is the resolution, and it carries a verdict.
   {
     const result = run("bash", [join(ROOT, "scripts", "fast.sh"), "--binary"]);

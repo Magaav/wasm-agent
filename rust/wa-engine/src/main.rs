@@ -235,7 +235,10 @@ fn run() -> Result<(), Error> {
             let lock = wa_engine::lock::read(&lock_file).map_err(|error| Error::Bad(format!("{error:#}")))?;
             let store = Store::at(store_root);
             let started = std::time::Instant::now();
-            let report = wa_engine::publish::publish(&map, &lock, &store, &channel, Some(&source))
+            let missing = arg(&args, "--missing-out").map(PathBuf::from);
+            let report = wa_engine::publish::publish_with_missing(
+                &map, &lock, &store, &channel, Some(&source), missing.as_deref(),
+            )
                 .map_err(|error| Error::Bad(format!("{error:#}")))?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
