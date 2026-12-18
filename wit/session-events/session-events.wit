@@ -1,0 +1,12 @@
+package wa:session-events@0.3.0;
+
+interface journal {
+    /// A hint to read the next owner-scoped journal snapshot, never evidence.
+    enum session-event { snapshot, changed }
+    /// The host binds the session. Dropping the stream cancels observation.
+    subscribe: func() -> stream<session-event>;
+}
+
+world console {
+    import journal;
+}

@@ -6944,7 +6944,7 @@ pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static FOLLOW: std::cell::RefCell<Option<(String, crate::run_journal_read::Subscription)>> = const { std::cell::RefCell::new(None) };
+    static FOLLOW: std::cell::RefCell<Option<(String, crate::session_events::Events)>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
@@ -6966,15 +6966,16 @@ pub extern "C-unwind" fn run_journal_arm(l: *mut LuaState) -> c_int {
             slot.take();
             return "fallback";
         }
-        if let Some((current, sub)) = slot.as_ref() {
-            if current == &session { return if sub.take() { "changed" } else { "idle" }; }
+        if let Some((current, sub)) = slot.as_mut() {
+            if current == &session { return sub.lua_status(); }
         }
         slot.take();
         let Some(db) = std::env::var_os("WASM_AGENT_DB") else { return "fallback" };
-        let Ok(sub) = crate::run_journal_read::Subscription::with_wake(std::path::Path::new(&db), journal_wake)
+        let Ok(mut sub) = crate::session_events::Events::open(db.into(), journal_wake)
             else { return "fallback" };
+        let first = sub.lua_status();
         *slot = Some((session, sub));
-        "snapshot"
+        first
     });
     #[cfg(not(target_os = "linux"))]
     let status = "fallback";
