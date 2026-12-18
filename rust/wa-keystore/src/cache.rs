@@ -11,12 +11,20 @@ const LIMIT: usize = MAGIC.len() + MAX * ROW + 32;
 type Key = Zeroizing<[u8; 32]>;
 type Buffer = Zeroizing<Vec<u8>>;
 
-pub(super) trait Store {
+pub(crate) trait Store {
     fn load(&self, name: &str, limit: usize) -> Result<Option<Buffer>, Refusal>;
     fn save(&self, bytes: &[u8]) -> Result<(), Refusal>;
     fn remove(&self, name: &str) -> Result<(), Refusal>;
+    fn serial(&self, name: &str) -> Result<Option<i32>, Refusal>;
+    fn retire(&self, name: &str, serial: i32) -> Result<(), Refusal>;
 }
 impl Store for i32 {
+    fn serial(&self, name: &str) -> Result<Option<i32>, Refusal> {
+        search_in(*self, name)
+    }
+    fn retire(&self, _: &str, serial: i32) -> Result<(), Refusal> {
+        unlink_serial(*self, serial)
+    }
     fn load(&self, name: &str, limit: usize) -> Result<Option<Buffer>, Refusal> {
         read_payload(*self, name, limit)
     }
@@ -98,23 +106,15 @@ pub(super) fn access(
     let id = digest(&SHA256, canonical.as_os_str().as_bytes());
     let legacy = description(&canonical);
     let _guard = guard()?;
-    let mut bytes = Zeroizing::new(vec![0; LIMIT]);
-    let mut end = if let Some(existing) = store.load(NAME, LIMIT)? {
-        let end = validate(&existing)?;
-        bytes[..end].copy_from_slice(&existing[..end]);
-        end
-    } else {
-        bytes[..MAGIC.len()].copy_from_slice(MAGIC);
-        MAGIC.len()
-    };
-    let pos = (MAGIC.len()..end)
-        .step_by(ROW)
-        .find(|&p| &bytes[p..p + 32] == id.as_ref());
-    // Old entries remain authoritative and are never copied into the table.
+    let (mut bytes, mut end, pos) = table(store, id.as_ref())?;
+    // A crash after publishing an identical copy must not prevent opening.
     if let Some(old) = store.load(&legacy, 32)? {
         // A mixed-version writer could leave two candidates. Do not report
         // a successful lock while another key for the same path survives.
-        if pos.is_some() {
+        if let Some(p) = pos {
+            if old[..] == bytes[p + 32..p + ROW] && !matches!(action, Action::Forget) {
+                return extract(&old).map(Some);
+            }
             return Err(Refusal("cache_ambiguous"));
         }
         let key = extract(&old)?;
@@ -164,3 +164,89 @@ pub(super) fn access(
 #[cfg(test)]
 #[path = "cache_tests.rs"]
 mod tests;
+
+fn table(store: &impl Store, id: &[u8]) -> Result<(Buffer, usize, Option<usize>), Refusal> {
+    let mut bytes = Zeroizing::new(vec![0; LIMIT]);
+    let end = if let Some(existing) = store.load(NAME, LIMIT)? {
+        let end = validate(&existing)?;
+        bytes[..end].copy_from_slice(&existing[..end]);
+        end
+    } else {
+        bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+        MAGIC.len()
+    };
+    let pos = (MAGIC.len()..end)
+        .step_by(ROW)
+        .find(|&p| &bytes[p..p + 32] == id);
+    Ok((bytes, end, pos))
+}
+
+// Copy, never rotate: the same slot blob authenticates both sides of a crash.
+// Hold the ordinary cache writer lock through proof, publication and unlink.
+pub(crate) fn migrate(store: &impl Store, options: &crate::Options) -> Result<(), Refusal> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = options
+        .dir
+        .canonicalize()
+        .map_err(|_| Refusal("cache_path"))?;
+    // Legacy descriptions used lossy UTF-8; refuse ambiguous aliases.
+    if dir
+        .to_str()
+        .is_none_or(|s| s.contains(char::REPLACEMENT_CHARACTER))
+    {
+        return Err(Refusal("cache_path"));
+    }
+    let name = description(&dir);
+    let id = digest(&SHA256, dir.as_os_str().as_bytes());
+    let mut pinned = options.clone();
+    pinned.dir = dir;
+    let vault = crate::Keystore::unopened(&pinned);
+    let unverified = |_| Refusal("durable_root_unverified");
+    let verify = vault.migration_proof(&pinned).map_err(unverified)?;
+    let _guard = guard()?;
+    let (mut bytes, mut end, pos) = table(store, id.as_ref())?;
+    let serial = store.serial(&name)?;
+    let old = store.load(&name, 32)?;
+    if serial.is_some() != old.is_some() {
+        return Err(Refusal("legacy_changed"));
+    }
+    let row = pos.map(|p| &bytes[p + 32..p + ROW]);
+    let key = extract(
+        old.as_deref()
+            .map(Vec::as_slice)
+            .or(row)
+            .ok_or(Refusal("cache_missing"))?,
+    )?;
+    if row.is_some_and(|r| r != key.as_ref()) {
+        return Err(Refusal("cache_ambiguous"));
+    }
+    verify(&key).map_err(unverified)?;
+    let Some(serial) = serial else { return Ok(()) }; // verified v2-only retry
+    if pos.is_none() {
+        if end + ROW + 32 > LIMIT {
+            return Err(Refusal("cache_full"));
+        }
+        bytes[end..end + 32].copy_from_slice(id.as_ref());
+        bytes[end + 32..end + ROW].copy_from_slice(key.as_ref());
+        end += ROW;
+    }
+    let sum = digest(&SHA256, &bytes[..end]);
+    bytes[end..end + 32].copy_from_slice(sum.as_ref());
+    let payload = &bytes[..end + 32];
+    validate(payload)?;
+    if pos.is_none() {
+        store.save(payload)?;
+    }
+    verify(&key).map_err(unverified)?;
+    if store.load(NAME, LIMIT)?.as_deref().map(Vec::as_slice) != Some(payload) {
+        return Err(Refusal::not_read_back());
+    }
+    if store.load(&name, 32)? != old || store.serial(&name)? != Some(serial) {
+        return Err(Refusal("legacy_changed"));
+    }
+    store.retire(&name, serial)?;
+    if store.serial(&name)?.is_some() {
+        return Err(Refusal("cache_unlink"));
+    }
+    Ok(())
+}

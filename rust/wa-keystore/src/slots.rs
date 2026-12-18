@@ -559,7 +559,10 @@ impl Keystore {
     }
 
     fn open_passphrase_slot(&self, slot: &Slot, passphrase: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let blob = self.slot_blob(slot).map_err(Error::bad)?;
+        Self::decrypt_passphrase(&self.slot_blob(slot).map_err(Error::bad)?, passphrase)
+    }
+
+    fn decrypt_passphrase(blob: &[u8], passphrase: &str) -> Result<Zeroizing<Vec<u8>>> {
         if blob.len() < 16 + 1 {
             return Err(Error::bad("keystore_root_corrupt"));
         }
@@ -572,8 +575,11 @@ impl Keystore {
     }
 
     fn open_recovery_slot(&self, slot: &Slot, code: &str) -> Result<Zeroizing<Vec<u8>>> {
+        Self::decrypt_recovery(&self.slot_blob(slot).map_err(Error::bad)?, code)
+    }
+
+    fn decrypt_recovery(blob: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
         let code = parse_recovery(code)?;
-        let blob = self.slot_blob(slot).map_err(Error::bad)?;
         if blob.len() < 16 + 1 {
             return Err(Error::bad("keystore_root_corrupt"));
         }
@@ -930,4 +936,82 @@ fn locked_reason(
         ));
     }
     Error::bad(format!("vault_locked: no slot opened ({tried}); run wa vault unlock"))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Keystore {
+    /// Explicit migration only. Never open normally: that could bypass the
+    /// human slot or reseed the very key whose provenance we need to prove.
+    pub fn migrate_keyring(options: &Options) -> Result<()> {
+        crate::keyring::cache::migrate(&crate::keyring::user_keyring(), options)
+            .map_err(|r| Error::bad(format!("keyring_migration_refused:{}", r.name())))
+    }
+
+    // Run the expensive KDF outside the global lock. Bind the proof to
+    // precisely the bytes decrypted, and revalidate them under the lock.
+    pub(crate) fn migration_proof(
+        &self,
+        options: &Options,
+    ) -> Result<impl Fn(&[u8; 32]) -> Result<()> + '_> {
+        let refused = || Error::bad("durable_root_unverified");
+        let manifest = Manifest::read(&self.dir)?.ok_or_else(refused)?;
+        let mut slots = manifest
+            .slots
+            .iter()
+            .filter(|s| s.kind == SlotKind::Keyring);
+        let ring = slots.next().ok_or_else(refused)?.clone();
+        if slots.next().is_some() {
+            return Err(refused());
+        }
+        for slot in &manifest.slots {
+            let Ok(blob) = self.slot_blob(slot) else {
+                continue;
+            };
+            let candidate = match slot.kind {
+                SlotKind::Passphrase => options
+                    .passphrase
+                    .as_ref()
+                    .filter(|p| !p.is_empty())
+                    .and_then(|p| Self::decrypt_passphrase(&blob, p).ok()),
+                SlotKind::Recovery => options
+                    .recovery_code
+                    .as_ref()
+                    .and_then(|p| Self::decrypt_recovery(&blob, p).ok()),
+                _ => None,
+            };
+            let Some(root) = candidate else { continue };
+            let id = root_id(root.as_slice().try_into().map_err(|_| refused())?);
+            if manifest.root_id != id {
+                return Err(refused());
+            }
+            let human = slot.clone();
+            return Ok(move |key: &[u8; 32]| {
+                let current = Manifest::read(&self.dir)?.ok_or_else(refused)?;
+                let same =
+                    |s: &Slot, t: &Slot| s.kind == t.kind && s.id == t.id && s.file == t.file;
+                if current.root_id != id
+                    || current
+                        .slots
+                        .iter()
+                        .filter(|s| s.kind == SlotKind::Keyring)
+                        .count()
+                        != 1
+                    || !current.slots.iter().any(|s| same(s, &ring))
+                    || !current.slots.iter().any(|s| same(s, &human))
+                    || self.slot_blob(&human).map_err(Error::bad)? != blob
+                {
+                    return Err(refused());
+                }
+                let wrapped = self.slot_blob(&ring).map_err(Error::bad)?;
+                if seal::open_with(key, KDF_DOMAIN, &wrapped)? != root {
+                    return Err(refused());
+                }
+                Ok(())
+            });
+        }
+        Err(refused())
+    }
 }

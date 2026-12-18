@@ -296,13 +296,8 @@ pub struct Keystore {
 }
 
 impl Keystore {
-    /// Open (or prepare) the keystore. Does not create a root key; [`Keystore::ensure_root`] does.
-    pub fn open(options: &Options) -> Result<Self> {
-        std::fs::create_dir_all(&options.dir)
-            .map_err(|error| Error::bad(format!("keystore_dir: {error}")))?;
-        let scratch = options.scratch_default()?;
-        let options = scratch.as_ref().unwrap_or(options);
-        let mut keystore = Keystore {
+    fn unopened(options: &Options) -> Self {
+        Keystore {
             dir: options.dir.clone(),
             protection: options.requested.unwrap_or(Protection::PassphraseFile),
             passphrase: options.passphrase.clone(),
@@ -318,7 +313,16 @@ impl Keystore {
             creds_bin: options.test_creds.clone().unwrap_or_else(|| DEFAULT_CREDS_BIN.to_string()),
             #[cfg(not(test))]
             creds_bin: DEFAULT_CREDS_BIN.to_string(),
-        };
+        }
+    }
+
+    /// Open (or prepare) the keystore. Does not create a root key; [`Keystore::ensure_root`] does.
+    pub fn open(options: &Options) -> Result<Self> {
+        std::fs::create_dir_all(&options.dir)
+            .map_err(|error| Error::bad(format!("keystore_dir: {error}")))?;
+        let scratch = options.scratch_default()?;
+        let options = scratch.as_ref().unwrap_or(options);
+        let mut keystore = Self::unopened(options);
         if let Some(manifest) = slots::Manifest::read(&options.dir)? {
             if let Ok(blob) = std::fs::read(keystore.root_path()) {
                 if let Ok(on_disk) = Self::protection_for_file(options, &blob) {

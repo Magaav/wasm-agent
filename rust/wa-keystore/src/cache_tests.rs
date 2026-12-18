@@ -5,6 +5,12 @@ use Action::*;
 // Test-only file backend for ephemeral, synthetic bytes in a private directory.
 struct Fake(PathBuf);
 impl Store for Fake {
+    fn serial(&self, n: &str) -> Result<Option<i32>, Refusal> {
+        Ok(self.0.join(n).exists().then_some(1))
+    }
+    fn retire(&self, n: &str, _: i32) -> Result<(), Refusal> {
+        self.remove(n)
+    }
     fn load(&self, name: &str, _: usize) -> Result<Option<Buffer>, Refusal> {
         match fs::read(self.0.join(name)) {
             Ok(v) => Ok(Some(Zeroizing::new(v))),
@@ -136,5 +142,95 @@ fn ambiguous_lock_preserves_both_entries() {
         Err(Refusal("cache_ambiguous"))
     ));
     assert!(old.exists() && s.0.join(NAME).exists());
+    fs::remove_dir_all(s.0).unwrap();
+}
+
+struct Fault<'a>(&'a Fake, &'static str);
+impl Store for Fault<'_> {
+    fn load(&self, n: &str, l: usize) -> Result<Option<Buffer>, Refusal> {
+        self.0.load(n, l)
+    }
+    fn serial(&self, n: &str) -> Result<Option<i32>, Refusal> {
+        if self.1 == "replaced"
+            && self.0 .0.join(NAME).metadata().unwrap().len() > (MAGIC.len() + ROW + 32) as u64
+        {
+            return Ok(Some(2));
+        }
+        self.0.serial(n)
+    }
+    fn save(&self, b: &[u8]) -> Result<(), Refusal> {
+        match self.1 {
+            "quota" => Err(Refusal::from_errno(libc::EDQUOT)),
+            "dropped" => Ok(()),
+            _ => self.0.save(b),
+        }
+    }
+    fn remove(&self, _: &str) -> Result<(), Refusal> {
+        panic!("unexpected removal")
+    }
+    fn retire(&self, _: &str, _: i32) -> Result<(), Refusal> {
+        assert_eq!(self.1, "interrupted");
+        Err(Refusal("interrupted"))
+    }
+}
+
+#[test]
+fn migration_requires_independent_proof_and_resumes_after_publication() {
+    use crate::{seal, slots, Options, KDF_DOMAIN};
+    let s = scratch("migration");
+    let a = vault(&s, 0);
+    let b = vault(&s, 1);
+    let other = create(&s, &b);
+    let old = s.0.join(description(&a));
+    let key = [9; 32];
+    let root = [3; 32];
+    fs::write(&old, key).unwrap();
+    fs::write(
+        a.join("ring"),
+        seal::seal_with(&key, KDF_DOMAIN, &root).unwrap(),
+    )
+    .unwrap();
+    let manifest=format!("wa-keystore-slots v1\nroot_id\t{}\nslot\ta\tkeyring\tring\t0\t0\nslot\tb\tpassphrase\thuman\t0\t0\n",slots::root_id(&root));
+    fs::write(a.join(slots::MANIFEST_FILE), manifest).unwrap();
+    let proof = Options::new(&a).with_passphrase("synthetic");
+    let salt = [1; 16];
+    let human = seal::argon2id_key(b"synthetic", &salt).unwrap();
+    let enroll = |r: &[u8]| {
+        let mut blob = salt.to_vec();
+        blob.extend(seal::seal_with(&human, KDF_DOMAIN, r).unwrap());
+        fs::write(a.join("human"), blob).unwrap();
+    };
+    let before = fs::read(s.0.join(NAME)).unwrap();
+    assert!(migrate(&s, &proof).is_err());
+    enroll(&[4; 32]);
+    assert!(migrate(&s, &proof).is_err());
+    enroll(&root);
+    assert!(migrate(&s, &Options::new(&a).with_passphrase("wrong")).is_err());
+    assert_eq!(migrate(&Fault(&s, "quota"), &proof), Err(Refusal("edquot")));
+    assert_eq!(
+        migrate(&Fault(&s, "dropped"), &proof),
+        Err(Refusal::not_read_back())
+    );
+    assert!(fs::read(s.0.join(NAME)).unwrap() == before);
+    assert_eq!(
+        migrate(&Fault(&s, "replaced"), &proof),
+        Err(Refusal("legacy_changed"))
+    );
+    assert_eq!(
+        migrate(&Fault(&s, "interrupted"), &proof),
+        Err(Refusal("interrupted"))
+    );
+    assert!(fs::read(&old).unwrap() == key);
+    assert!(access(&s, &a, Read).unwrap().unwrap()[..] == key);
+    assert!(access(&s, &a, Forget).is_err());
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| migrate(&s, &proof).unwrap());
+        }
+    });
+    assert!(!old.exists());
+    assert!(access(&s, &a, Read).unwrap().unwrap()[..] == key);
+    access(&s, &a, Forget).unwrap();
+    assert!(access(&s, &b, Read).unwrap().unwrap() == other);
     fs::remove_dir_all(s.0).unwrap();
 }

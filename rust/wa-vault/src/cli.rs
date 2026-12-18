@@ -60,6 +60,18 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             }
             unlock_command(&options, true)
         }
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        "migrate-keyring" => {
+            let base = wa_keystore::Options::new(vault_dir(&options)?);
+            let proof = if options.has("--recovery-code") {
+                base.with_recovery_code(read_secret(&options, "recovery code", false)?.as_str())
+            } else {
+                base.with_passphrase(read_secret(&options, "passphrase", false)?.as_str())
+            };
+            wa_keystore::Keystore::migrate_keyring(&proof).map_err(keystore_error)?;
+            println!("keyring v2 verified");
+            Ok(())
+        }
         "lock" => lock_command(&options),
         "slot" => slot_command(&options),
         "reinit" => reinit_command(&options),
@@ -545,6 +557,7 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
                               survived (never a value; does not unlock or create anything)
   init [--no-recovery]        create a vault: keyring + tpm2 (where available) + a recovery
                               code printed ONCE; --no-recovery requires another durable slot
+  migrate-keyring [--recovery-code] [--stdin]  Verify human recovery and migrate this Linux vault
   unlock [--recovery-code] [--stdin]
                               open with a passphrase (or recovery code) from the terminal or
                               stdin and re-seed the keyring slot

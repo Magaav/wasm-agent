@@ -121,7 +121,7 @@ pub(crate) fn user_keyring() -> i32 {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "cache.rs"]
-mod cache;
+pub(crate) mod cache;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 /// Read the wrapping key for `dir` from `ring`, creating it when it is absent.
@@ -200,9 +200,14 @@ fn release(ring: i32, name: &str) {
     let Ok(Some(serial)) = search_in(ring, name) else {
         return;
     };
+    let _ = unlink_serial(ring, serial);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn unlink_serial(ring: i32, serial: i32) -> Result<(), Refusal> {
     // SAFETY: `keyctl(UNLINK, serial, ring, 0, 0)` takes the serial found above and the keyring it was
     // found in, and no pointers at all.
-    unsafe {
+    let result = unsafe {
         libc::syscall(
             SYS_KEYCTL,
             KEYCTL_UNLINK as libc::c_long,
@@ -210,10 +215,14 @@ fn release(ring: i32, name: &str) {
             ring as libc::c_long,
             0 as libc::c_long,
             0 as libc::c_long,
-        );
+        )
+    };
+    if result < 0 {
+        return Err(Refusal::from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
     }
     #[cfg(test)]
     wait_for_release(serial);
+    Ok(())
 }
 
 // UNLINK removes the link immediately but uid charges survive until kernel GC. Don't

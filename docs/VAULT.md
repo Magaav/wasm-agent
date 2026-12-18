@@ -417,9 +417,15 @@ Linux keeps new wrapping keys in **one user-keyring entry per node/uid**
 shared vault key. Each canonical vault directory has an independent random 32-byte wrapping
 key; roots, slot files, AEAD and durable recovery requirements are unchanged. `vault lock`
 removes only that directory's row, unlinking the entry if empty. Legacy `wa-keystore-v1:*`
-entries are read in place, never bulk removed or migrated. Do not mix old and new writers:
-old binaries cannot read v2. This does not release historical quota or guarantee space for
-the first allocation on an exhausted uid.
+entries are read in place. Stop old writers first: they cannot read v2. On Linux x86_64
+or aarch64, run `wa vault migrate-keyring` for one vault, supplying its enrolled passphrase
+(or use `--recovery-code` for an enrolled code; `--stdin` accepts one line). A keyring-only
+vault must enroll human recovery first. The command verifies both wraps against the same
+root, copies the key without changing the vault files, checks the entire cache readback,
+then unlinks only the verified legacy serial. No bulk cleanup. EDQUOT refuses migration
+without freeing the old key first. After interruption, identical copies still open but
+lock refuses: rerun migration with the same proof. Conflicting copies are never reconciled
+automatically.
 
 The v2 payload is `WAK2`, 1–128 fixed records (SHA-256 of canonical path bytes, wrapping key),
 then SHA-256 of the preceding bytes (8,228 bytes maximum). The checksum detects accidental
