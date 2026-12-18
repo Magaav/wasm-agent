@@ -54,6 +54,7 @@ pub mod host;
 /// The console's transcript handle: the same calls in process (default) or across the wire to the
 /// terminal program, over `wa-term-proto`: the wire is the only path.
 pub mod screen;
+mod frame_trace;
 pub mod http_transport;
 pub mod limits;
 // The runner itself, from its own crate (`ready-operations-slice-2.md`): the host no longer carries it.

@@ -281,6 +281,16 @@ synchronized update on a terminal).
   8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code` on every idle wait): an idle console went from
   20.8 wire calls a second to 1.4 (measured, console-stream-2 REPORT.md). `dirty` is read after the calls already
   sent are applied, so a write still in the pipe is never taken for "nothing to draw".
+- **Transient bands after multiline Enter.** Start just one chat with `WA_FRAME_TRACE=1 wa chat`;
+  omit the variable on the next launch to disable (default). Independent of wire tracing. First layout
+  creates `<home>/.wasm-agent/term-frame-<pid>.trace` exclusively (no overwrite; open failure disables).
+  Remove after inspection. At most 512 layout records per process, not triggered by input. `at_us` is
+  monotonic from trace start; `layout_us` measures assembly, not tty flush or desktop presentation.
+  Geometry includes editor height and previous/requested scroll bottoms (top 1; zero means no output).
+  `invalidate` means layout forced a redraw for a region change. `changed` is the transcript repaint
+  range, not a content diff. `blank` estimates whitespace-only rows among the first 256, before overlays,
+  excluding separate scrollbar writes. Ranges are inclusive, one-based; `-` none, `?` unrecognized paint.
+  No text, keys, paths, prompts or hashes. Timing and layout can still reveal activity; tracing adds I/O.
 - **The old wire for one release.** While the file `<home>/.wasm-agent/term-wire.reply` EXISTS when a console starts,
   it speaks the `reply` wire instead - one call, one answer, in turn, and the poll - exactly the path of protocol
   2. `touch` it and restart the chat to switch a bad stream wire off; remove it to come back. A file, like
