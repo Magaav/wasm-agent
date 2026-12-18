@@ -130,6 +130,14 @@ pub fn events(path: &Path, conversation: &str, run_id: i64, after: i64, limit: i
         .query_row("SELECT EXISTS(SELECT 1 FROM admissions WHERE owner='master' AND id=?1 AND conversation=?2)", params![run_id, conversation], |row| row.get(0))
         .map_err(query_error)?;
     if !mine { return Err("run_journal_not_this_session".into()); }
+    // A replaced or truncated journal cannot certify a previously displayed
+    // prefix. Never silently rewind and display another run's output twice.
+    if drawn.is_none() && after != 0 {
+        let found: bool = read.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND seq=?2)",
+            params![run_id, after], |row| row.get(0)).map_err(query_error)?;
+        if after < 0 || !found { return Err("run_journal_stale_cursor".into()); }
+    }
     let start = match drawn {
         Some(drawn) => Some(read.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1 AND json_extract(payload,'$.type')='checkpoint'
@@ -201,6 +209,16 @@ mod tests {
         let behind = events(&path, "s1", 1, 0, 100, Some(6)).unwrap();
         assert_eq!(behind["start_seq"], 0, "a checkpoint the console has not drawn is not a starting point");
         assert_eq!(behind["events"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stale_cursor_never_rewinds_or_discloses_another_run() {
+        let (_dir, path) = journal();
+        for after in [-1, 4, i64::MAX] {
+            assert_eq!(events(&path, "s1", 1, after, 10, None).unwrap_err(), "run_journal_stale_cursor");
+            assert_eq!(events(&path, "s2", 1, after, 10, None).unwrap_err(), "run_journal_not_this_session");
+        }
+        assert_eq!(events(&path, "s1", 1, 3, 10, None).unwrap()["events"], json!([]));
     }
 
     #[test]

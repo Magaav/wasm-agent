@@ -138,6 +138,31 @@ gone:step(draw, hooks)
 eq(#ended, count, "once")
 eq(next(gone.following), nil, "and nothing is left in following")
 
+-- A slow console has a backlog when the node exits or the run ages out.
+for _, reason in ipairs({"gone", "unlisted"}) do
+  local mod = dofile("lua/core/run_follow.lua")
+  mod.PAGE, mod.PAGES_PER_STEP = 2, 1
+  journal.node, journal.runs.tail, journal.events[81] = "alive", {{run_id=81,state="running"}}, {}
+  local f = mod.new("tail", {reader=reader})
+  local seen, ends = {}, 0
+  local function step()
+    return f:step(function(event) seen[#seen+1] = event.text end,
+      {ended=function(_, state) if state == "unknown" then ends = ends + 1 end end})
+  end
+  eq(step(), true, reason .. " initially live")
+  for i = 1, 5 do add(81, tostring(i)) end
+  if reason == "gone" then journal.node = "gone" else journal.runs.tail = {} end
+  eq(step(), true, reason .. " first page")
+  eq(#seen, 2, reason .. " bounded")
+  eq(step(), true, reason .. " next page")
+  eq(ends, 0, reason .. " no premature end")
+  eq(step(), false, reason .. " drained")
+  step()
+  eq(table.concat(seen), "12345", reason .. " exactly once")
+  eq(ends, 1, reason .. " single unknown end")
+end
+journal.node = "alive"
+
 -- 8. The first-sight race: the journal already holds the checkpoint of ledger row 6, the console has drawn row 5 only.
 journal.runs.s5 = { { run_id = 13, state = "running" } }
 add(13, "turn a"); add(13, nil, 5); add(13, "turn b"); add(13, nil, 6); add(13, "turn c")

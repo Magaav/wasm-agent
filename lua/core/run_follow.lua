@@ -84,6 +84,8 @@ local function pull(self, id, follow, draw)
     local first = follow.after == nil
     local got, page = pcall(self.reader.events, self.session_id, id, follow.after or 0, M.PAGE,
       first and (tonumber(self.drawn()) or 0) or nil)
+    if got and type(page) == "table" and (page.error == "run_journal_stale_cursor"
+        or page.error == "run_journal_not_this_session") then return nil end
     if not got or type(page) ~= "table" or page.error or type(page.events) ~= "table" then return false end
     if first then follow.after = tonumber(page.start_seq) or 0 end
     local events = page.events or {}
@@ -163,8 +165,8 @@ function Follower:step(draw, hooks)
       if follow then
         local before = follow.after
         local drained = pull(self, id, follow, draw)
-        if not drained then self.retry = true end
-        if node ~= "alive" then
+        if drained == false then self.retry = true end
+        if drained == nil or (drained and node ~= "alive") then
           finish(self, id, "unknown", hooks)
         elseif drained and not live(run.state) then
           finish(self, id, run.state, hooks)
@@ -173,7 +175,7 @@ function Follower:step(draw, hooks)
           -- Advisory only: silence in a readable, drained journal is not proof of failure
           -- (a slow provider or tool can be quiet). Never time queued or unreadable work,
           -- end the follow, settle effects, or dispatch anything because of this signal.
-          if run.state ~= "running" or not drained or not self.clock then
+          if node ~= "alive" or run.state ~= "running" or not drained or not self.clock then
             follow.quiet_since = nil
           else
             local now = self.clock()
@@ -192,8 +194,12 @@ function Follower:step(draw, hooks)
   -- what it wrote is drawn, then it ends as unknown - never left in `following`, never met again as new.
   for id, follow in pairs(self.following) do
     if not listed[id] then
-      pull(self, id, follow, draw)
-      finish(self, id, "unknown", hooks)
+      if pull(self, id, follow, draw) == false then
+        -- Even a disappearing run can have more than one step of durable tail.
+        busy, self.retry = true, true
+      else
+        finish(self, id, "unknown", hooks)
+      end
     end
   end
   return busy

@@ -573,6 +573,8 @@ round-boundary steering, not per-keystroke interruption.
   left `running` by a dead node is let go at once. The second answers one page of a run's events after a cursor
   for that session's own run only (`run_journal_not_this_session` otherwise); with `drawn` (first sight) it
   starts after the run's last checkpoint at or below that ledger seq and says where (`start_seq`).
+  A nonzero continuation cursor absent from that run is `run_journal_stale_cursor`; the console
+  ends the follow as unknown rather than rewinding and duplicating the answer.
   `transcript_card(ranges)` marks the DIFF BODY of a card in the NEXT write - `[{from, to}]`, inclusive
   line offsets of that write. The block is then a card: one blank row above and below it, never folded
   to three rows, drawn open up to `CARD_ROWS` (40) lines per range with ONE row counting what it hid
