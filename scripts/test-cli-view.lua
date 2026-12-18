@@ -633,6 +633,37 @@ tag_view:answered("a <b>bold</b> end <")
 ok(has(tag.text(), "a <b>bold</b> end <"), "ordinary angle brackets still stream, and a held tail is flushed: " .. tag.text())
 end
 
+-- Same split Markdown, different provider event contracts. Sample output
+-- before completion, not just the final transcript.
+for _, path in ipairs({ "summary", "reasoning_delta", "commentary_delta", "pending_delta", "late_final", "delta" }) do
+  local sink = recorder()
+  local v = view_lib.new({out=sink.out, live=false, now=function() return 7 end, limit=80})
+  v:run_started()
+  local kind = ({summary="reasoning", late_final="pending_delta"})[path] or path
+  local function piece(text)
+    v:event({type=kind, pending_id=kind ~= "delta" and "s" or nil, text=text, chars=#text})
+  end
+  piece("**Locat")
+  piece("ing binary**\n")
+  ok(has(sink.text(), "Locating binary") and not has(sink.text(), "**"), path .. " Markdown before close")
+  piece("Some ordinary prose arrives before ")
+  ok(has(sink.text(), "prose arrives before"), path .. " streams before newline")
+  piece("tail")
+  local full = "**Locating binary**\nSome ordinary prose arrives before tail"
+  if path == "summary" or path == "reasoning_delta" then
+    v:event({type="reasoning", complete=true, text=full})
+  elseif path == "late_final" or path == "delta" then
+    if path == "late_final" then v:event({type="delta", pending_id="s", text=full}) end
+    local note = "\n<turn>\n**focus** kept\n</turn>"
+    v:event({type="delta", text=note:sub(1,4)})
+    v:event({type="delta", text=note:sub(5)})
+    v:answered(full .. note)
+    ok(has(sink.text(), "<turn>") and has(sink.text(), "focus kept") and has(sink.text(), "</turn>"), path .. " final note")
+  else v:event({type="commentary", pending_id="s", text=full}) end
+  local _, copies = sink.text():gsub("Locating binary", "")
+  ok(copies == 1 and has(sink.text(), "tail"), path .. " settles once")
+end
+
 -- ---- the console -------------------------------------------------------------------
 
 local raw = recorder()
