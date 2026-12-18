@@ -57,7 +57,11 @@ try {
     if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $bin) }
     throw
   }
-  Write-Output "Installed to $bin. Open a new terminal and run wa --version."
+  # The persisted user PATH is not reloaded by the shell that invoked this script.
+  # Keep process-only entries; never write them back to the user's PATH.
+  $remaining = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ne $bin })
+  $env:Path = (@($bin) + $remaining) -join ';'
+  Write-Output "Installed to $bin. Run wa --version in this PowerShell session or a new terminal."
 } catch {
   Write-Error "WA install: $_" -ErrorAction Continue
   exit 1
