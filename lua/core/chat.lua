@@ -120,7 +120,9 @@ local function printer(view)
     elseif event.type == "reasoning" then
       -- Reasoning is model output and goes through the redactor for the same reason a tool's
       -- output does: it is text this process did not write and is about to print.
-      ready = { type = "reasoning", text = redact.text(tostring(event.text or "")) }
+      -- The view uses chars to distinguish a streamed piece from its settled copy.
+      ready = { type = "reasoning", text = redact.text(tostring(event.text or "")),
+        chars = event.chars, complete = event.complete, subscription_summary = event.subscription_summary }
     end
     -- THE TURN DRAWS ONLY WHILE ITS SESSION IS ON SCREEN (P0 turn-owns-its-session, 30/11). A session picked
     -- mid-turn moves the VIEW, never the turn: everything the turn writes still goes to its own session (the agent's
