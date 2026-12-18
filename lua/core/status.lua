@@ -342,8 +342,6 @@ end
 -- The providers `/status` reports: the configured ones (an unconfigured provider has nothing to say),
 -- the active one first.
 local function reported_providers(active)
-  -- The ChatGPT account panel must not mix in unrelated providers' cached windows.
-  if active == "openai-sub" then return { { id = active } } end
   local list = {}
   for _, item in ipairs(provider.providers()) do
     local configured = item.id == active or (type(item.api_key) == "string" and item.api_key ~= "")
@@ -470,6 +468,16 @@ function M.limit_rows(limits, opts)
   return rows
 end
 
+-- Even a fresh read can repeat a window whose reset has passed.
+local function live_windows(limits, now)
+  local valid, expired = {}, false
+  for key, entry in pairs(limits) do
+    local at = type(entry) == 'table' and reset_at(entry.resetsAt)
+    if at and at <= now then expired = true else valid[key] = entry end
+  end
+  return valid, expired
+end
+
 -- Answers the limits, a named problem, how old the reading is, and the door's state.
 --
 -- The read is the HOST's now (provider.limits asks `host.limits_start`/`limits_poll`), so this never
@@ -485,11 +493,8 @@ local function limits_of(id, opts)
     -- A reset invalidates only its own window, even inside the 30 s cache TTL.
     local expired = false
     if seen then
-      local valid = {}
-      for key, entry in pairs(seen.limits) do
-        local at = reset_at(entry.resetsAt)
-        if at and at <= host.now() then expired = true else valid[key] = entry end
-      end
+      local valid
+      valid, expired = live_windows(seen.limits, host.now())
       if expired then
         seen = next(valid) and { limits = valid, at = seen.at, generation = generation } or nil
       end
@@ -501,6 +506,9 @@ local function limits_of(id, opts)
     end
   end
   local limits, problem, age, state = provider.limits(id)
+  if id == "openai-sub" and type(limits) == "table" then
+    limits = live_windows(limits, host.now())
+  end
   if type(limits) == "table" and next(limits) ~= nil then
     M._limits[id] = { generation = generation, at = host.now() - (tonumber(age) or 0), limits = limits, problem = problem }
     return limits, problem, tonumber(age) or 0, state or "ready"
@@ -670,13 +678,15 @@ function M.session_lines(session_id, opts)
     --      (clip_cells(text, width - BOX_CHROME)); at 24 cells of bar the row measured 53 and the reset fell off a
     --      narrow panel - the exact shape this repo already recorded for the cost segment (55 cells, cut at 100
     --      columns, 23/11). A 16-cell bar costs nothing a reader used and keeps the reset inside 44 cells.
-    -- The block draws its OWN header (the provider line, then 'resets in'), so the page adds nothing here but
-    -- the lines it returns; the freshness line below stays where it was.
+    -- Keep the reset caption alongside the styled provider when it fits.
     local title = item.id .. (item.id == settings.provider and "  (in use)" or "")
     local block = M.limit_block(limits, { width = width_here, title = title, now = opts.now,
-      compact = item.id == "openai-sub" })
+      compact = true })
     local shown = #block - 1
     blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+    if shown > 0 and (not width_here or visible_cells(block[1]) <= width_here) then
+      blk[1] = blk[1] .. block[1]:sub(#title + 1)
+    end
     for i = 2, #block do blk[#blk + 1] = block[i] end
     if shown == 0 then
       -- Nothing to draw yet: say WHAT is happening, never "come back between runs" - the read is
