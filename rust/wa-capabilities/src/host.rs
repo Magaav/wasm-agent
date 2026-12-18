@@ -4298,6 +4298,7 @@ impl TypedLine {
 
 #[derive(Default)]
 struct ConsoleInput {
+    journal_wake: bool,
     lines: Vec<TypedLine>,
     /// Lines Lua took from `lines` but holds for later (`input_held`): still queued on screen.
     held: Vec<String>,
@@ -6941,6 +6942,46 @@ pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
     1
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static FOLLOW: std::cell::RefCell<Option<(String, crate::run_journal_read::Subscription)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn journal_wake() {
+    let (lock, wake) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.journal_wake = true;
+    wake.notify_all();
+}
+
+/// Arm before the first snapshot and consume only the preceding wake. Input
+/// and journal dirtiness are separate: taking a line cannot lose an event.
+pub extern "C-unwind" fn run_journal_arm(l: *mut LuaState) -> c_int {
+    #[cfg(target_os = "linux")]
+    let status = FOLLOW.with(|slot| {
+        let session = arg_string(l, 1).unwrap_or_default();
+        let mut slot = slot.borrow_mut();
+        if session.is_empty() || std::env::var("WA_JOURNAL_PUSH").as_deref() != Ok("1") {
+            slot.take();
+            return "fallback";
+        }
+        if let Some((current, sub)) = slot.as_ref() {
+            if current == &session { return if sub.take() { "changed" } else { "idle" }; }
+        }
+        slot.take();
+        let Some(db) = std::env::var_os("WASM_AGENT_DB") else { return "fallback" };
+        let Ok(sub) = crate::run_journal_read::Subscription::with_wake(std::path::Path::new(&db), journal_wake)
+            else { return "fallback" };
+        *slot = Some((session, sub));
+        "snapshot"
+    });
+    #[cfg(not(target_os = "linux"))]
+    let status = "fallback";
+    push_json(l, &json!({"status": status}));
+    1
+}
+
 /// `host.run_journal_runs(session)` -> JSON `{runs:[{run_id,state,updated_at}], node}` | `{error}`: the runs the
 /// node is running (or ran in the last two minutes) for this session, read from its run journal
 /// (`crate::run_journal_read`). A console follows them live (mission console-stream, end state 7). The answer is
@@ -7061,7 +7102,7 @@ fn wait_for_input(
     mut state: std::sync::MutexGuard<'static, ConsoleInput>,
     deadline: std::time::Instant,
 ) -> std::sync::MutexGuard<'static, ConsoleInput> {
-    while state.lines.is_empty() && !state.eof && !state.stop {
+    while state.lines.is_empty() && !state.eof && !state.stop && !state.journal_wake {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
@@ -7092,6 +7133,7 @@ pub extern "C-unwind" fn input_take(l: *mut LuaState) -> c_int {
         Err(poisoned) => poisoned.into_inner(),
     };
     let mut state = wait_for_input(wake, state, deadline);
+    state.journal_wake = false;
     let typed: Vec<TypedLine> = state.lines.drain(..).collect();
     // The kinds travel beside the texts, index for index: a caller older than this field sees
     // "lines" exactly as it always did, and one that reads "now" can tell a queued Enter from a
@@ -7130,6 +7172,8 @@ pub extern "C-unwind" fn input_take(l: *mut LuaState) -> c_int {
 /// answer than leaving one thread to die with the process it belongs to. A caller that stops and
 /// starts again gets its lines, never a second reader.
 pub fn restore_input() {
+    #[cfg(target_os = "linux")]
+    FOLLOW.with(|slot| slot.borrow_mut().take());
     let (lock, wake) = console_input();
     if let Ok(mut state) = lock.lock() {
         state.stop = true;

@@ -310,13 +310,21 @@ impl Subscription {
     /// Arm before snapshot. Consume the dirty bit BEFORE reading the next page,
     /// never after: a concurrent commit must leave another wake pending.
     pub fn new(db: &Path) -> notify::Result<Self> {
+        Self::with_wake(db, || {})
+    }
+
+    pub(crate) fn with_wake(db: &Path, wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
         use notify::Watcher;
         let (send, dirty) = std::sync::mpsc::sync_channel(1);
         let mut watch = notify::recommended_watcher(move |_| {
-            let _ = send.try_send(());
+            if send.try_send(()).is_ok() { wake(); }
         })?;
         watch.watch(&signal_path(db), notify::RecursiveMode::NonRecursive)?;
         Ok(Self { _watch: watch, dirty })
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.dirty.try_recv().is_ok()
     }
 
     #[cfg(test)]

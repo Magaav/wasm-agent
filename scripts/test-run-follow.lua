@@ -255,4 +255,29 @@ add(62, "retained evidence")
 eq(observe(), false, "does not reopen or replay the unknown run")
 eq(#reports, 1, "no second stall after unknown end")
 
+do
+  local follow = dofile('lua/core/run_follow.lua')
+  local signal, reads, drawn, ended = 'snapshot', 0, 0, 0
+  local reader = {
+    arm = function() return {status = signal} end,
+    runs = function()
+      reads = reads + 1
+      return {node='alive', runs={{run_id=12, state=reads == 1 and 'running' or 'completed'}}}
+    end,
+    events = function(_, _, after)
+      return {events=reads == 1 and {} or {{seq=1, payload={type='reply', text='answer'}}}}
+    end,
+  }
+  local f = follow.new('test', {reader=reader})
+  local function step()
+    return f:step(function() drawn = drawn + 1 end, {ended=function() ended = ended + 1 end})
+  end
+  assert(step())
+  signal = 'idle'
+  for _ = 1, 100 do assert(step()) end
+  assert(reads == 1 and drawn == 0)
+  signal = 'changed'
+  assert(not step() and not step())
+  assert(drawn == 1 and ended == 1)
+end
 print("PASS test-run-follow (" .. checks .. " checks)")

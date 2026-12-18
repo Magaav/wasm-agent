@@ -1213,6 +1213,10 @@ function M.run(argv)
   }
   local function follow_step()
     if not (view.editor and view.stdout) then return false end
+    if follower.session_id ~= tostring(agent.session_id) then
+      followed_reply = {}
+      follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
+    end
     return follower:step(function(event, mine, id)
       if event.type == "checkpoint" then return view:follow_checkpoint(agent.session_id, event.seq, mine) end
       if event.type == "reply" and id then followed_reply[id] = event.text or "" end
@@ -1261,7 +1265,7 @@ function M.run(argv)
       -- The third answer is WHEN THE HOST SAW THE LINE (cli_input:poll), nil on a host that cannot say:
       -- it travels with the line so the turn that runs it can record a keypress that may have happened
       -- long before this interpreter was free (change/chat-start-guard, item 3).
-      local line, eof, keypress_at = input:poll(following and run_follow.RUNNING_MS
+      local line, eof, keypress_at = input:poll(((follower.push and follower.retry) or (following and not follower.push)) and run_follow.RUNNING_MS
         or math.min(cli_input.WAIT_MS, cli_restart.CHECK_SECONDS * 1000))
       if line ~= nil then
         -- The reader's own line, into the transcript, before the input row is reused: the echo of

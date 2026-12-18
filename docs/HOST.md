@@ -563,6 +563,8 @@ round-boundary steering, not per-keystroke interruption.
   keystroke ended with, and `cli_view.accepted` hands its own rows here - when `said` is that line they
   replace the provisional ones in place and the answer is true (nothing else is written); otherwise the
   provisional rows are taken away and the answer is false, and the caller writes its rows as before.
+  `run_journal_arm(session)` arms an optional Linux input wake before reading. Its JSON status is
+  `snapshot`, `changed`, `idle` or `fallback`. Empty session drops it. No journal payload crosses the wake.
   `run_journal_runs(session)` and `run_journal_events(session, run_id, after, limit[, drawn])` read the
   node's run journal (`<db>.run-journal.sqlite`) read-only, one read transaction per call, so a console draws a
   turn the NODE runs for its session while it runs (console-stream end state 7, `lua/core/run_follow.lua`). The
@@ -969,6 +971,7 @@ rename_file          writes files
 resource             writes files
 run_cancelled        read-only
 run_journal_events   read-only
+run_journal_arm      device
 run_journal_runs     read-only
 run_state            read-only
 build_identity       read-only

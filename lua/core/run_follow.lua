@@ -49,6 +49,9 @@ local function host_reader()
     return nil
   end
   return {
+    arm = host.run_journal_arm and function(session_id)
+      return decode(host.run_journal_arm(session_id))
+    end,
     runs = function(session_id) return decode(host.run_journal_runs(session_id)) end,
     events = function(session_id, run_id, after, limit, drawn)
       return decode(host.run_journal_events(session_id, run_id, after, limit, drawn))
@@ -112,8 +115,17 @@ end
 function Follower:step(draw, hooks)
   hooks = hooks or {}
   if not self.reader or self.session_id == "" then return false end
+  if self.reader.arm then
+    local armed, signal = pcall(self.reader.arm, self.session_id)
+    self.push = armed and signal and (signal.status == "snapshot" or signal.status == "changed" or signal.status == "idle")
+    if self.push and signal.status == "idle" and not self.retry then
+      return next(self.following) ~= nil
+    end
+  end
+  self.retry = false
   local ok, answer = pcall(self.reader.runs, self.session_id)
   if not ok or type(answer) ~= "table" or answer.error or type(answer.runs) ~= "table" then
+    self.retry = true
     for _, follow in pairs(self.following) do follow.quiet_since = nil end
     return false
   end
@@ -139,6 +151,7 @@ function Follower:step(draw, hooks)
       if follow then
         local before = follow.after
         local drained = pull(self, id, follow, draw)
+        if not drained then self.retry = true end
         if node ~= "alive" then
           finish(self, id, "unknown", hooks)
         elseif drained and not live(run.state) then
