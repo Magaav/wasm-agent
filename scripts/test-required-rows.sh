@@ -136,12 +136,34 @@ tree_report="$( cd "$mapless" && bash -c '. scripts/lib/fast-rows.sh; wa_fast_re
 [ "$(kinds_of "$tree_report")" = full ] || fail "a bare tree did not report the whole suite: $tree_report"
 ok
 
+# Other tests remain in runner order even if there are no runnable Lua rows. Adding
+# a runnable row must neither hide those tests nor misclassify an excluded Lua file.
+mkdir -p "$mapless/factory"
+probe=example-input
+printf '%s\n' scripts/test-only.lua > "$mapless/scripts/fast-path.exclude"
+for file in scripts/test-only.lua scripts/test-only.sh factory/test-only.sh; do
+  printf '%s\n' "$probe" > "$mapless/$file"
+done
+printf 'check example bash factory/test-only.sh\n' > "$mapless/scripts/fast.sh"
+for pass in empty mixed; do
+  if [ "$pass" = mixed ]; then printf 'return true\n' > "$mapless/scripts/test-live.lua"; fi
+  report=$(cd "$mapless" && wa_fast_required_rows "$probe") || fail "$pass inventory: $report"
+  drivers=$(awk '{print $1, $3 == "only" ? $4 : $3}' <<< "$report")
+  [ "$drivers" = $'skip scripts/test-only.lua\nskip scripts/test-only.sh\nnone factory/test-only.sh' ] \
+    || fail "$pass inventory lost or reordered test drivers: $report"
+done
+ok
+
+
 # ---- 3. every rule is derived from the tree ---------------------------------------------------------------
 git ls-files > "$WORK/tracked" || fail "git ls-files failed in $ROOT"
-# the runtime's own matcher (`case`, so `*` crosses `/`), over the tracked files
-matching_files() { # <pattern> -> tracked files it matches
+# Read the tracked inventory once, not once per pattern. Keep the runner's
+# exact Bash case semantics (including * crossing /) and git's output order.
+tracked=()
+while IFS= read -r file; do tracked+=("$file"); done < "$WORK/tracked"
+matching_files() {
   local pat="$1" f
-  while IFS= read -r f; do case "$f" in $pat) printf '%s\n' "$f" ;; esac; done < "$WORK/tracked"
+  for f in "${tracked[@]}"; do case "$f" in $pat) printf '%s\n' "$f" ;; esac; done
 }
 named_paths() { # <file> -> repo-relative paths it names that exist HERE
   local p
