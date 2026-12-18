@@ -394,9 +394,25 @@ impl Keystore {
         if self.root.is_some() {
             return Ok(self.status());
         }
+        self.create_root(false)?;
+        Ok(self.status())
+    }
+
+    /// Create a fresh root with recovery enrolled before publishing a volatile primary.
+    pub fn create_with_recovery(&mut self) -> Result<Added> {
+        self.create_root(true)?.ok_or_else(|| Error::bad("keystore_recovery_missing"))
+    }
+
+    fn create_root(&mut self, recovery: bool) -> Result<Option<Added>> {
+        if self.root.is_some() {
+            return Err(Error::bad("vault_exists"));
+        }
         let root = generate_root()?;
         let mut note = None;
-        let blob = self.wrap_root(&root, &mut note)?;
+        // Without a fallback there is no reason to charge the uid's key quota
+        // before checking that a durable slot can be enrolled.
+        let defer = self.protection == Protection::KernelKeyring && self.passphrase.is_none();
+        let blob = if defer { None } else { Some(self.wrap_root(&root, &mut note)?) };
         if note.is_some() {
             // The wrap fell back to the passphrase file, so what this keystore reports from here on —
             // `status().protection`, the audit line, the next `wa vault status` of a new process that
@@ -404,14 +420,13 @@ impl Keystore {
             self.protection = Protection::PassphraseFile;
             self.note = note;
         }
-        write_0600(&self.root_path(), &blob)?;
         self.root = Some(root);
-        if self.auto_durable {
-            self.enroll_defaults(self.passphrase.clone())?;
-        } else {
-            self.manifest = Some(slots::Manifest::legacy(&self.dir, self.protection));
+        let result = self.publish_root(blob, recovery);
+        if result.is_err() {
+            self.root = None;
+            self.manifest = None;
         }
-        Ok(self.status())
+        result
     }
 
     /// The root key, for a caller that has to derive something of its own (the kernel's `kv` sealing,

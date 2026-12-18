@@ -143,8 +143,7 @@ fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
     let dir = temp("recovery");
     let ring = ring("recovery");
     let mut keystore = Keystore::open(&opts(&dir, ring, NO_CREDS)).expect("open");
-    keystore.ensure_root().expect("root");
-    let added = keystore.add_slot(SlotRequest::Recovery).expect("recovery slot");
+    let added = keystore.create_with_recovery().expect("recovery slot");
     let code = added.recovery_code.expect("the code, once").as_str().to_string();
     assert!(added.slot.id.starts_with("recovery-"));
     let keystore = std::sync::Arc::new(keystore);
@@ -213,7 +212,19 @@ fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
         Some(ring),
         Some(NO_CREDS),
     );
-    let keystore = open(&forced).expect("create keyring-only");
+    for options in [&forced, &opts(&dir, ring, NO_CREDS)] {
+        let mut fresh = Keystore::open(options).expect("prepare");
+        let error = fresh.ensure_root().unwrap_err();
+        assert!(error.reason().starts_with("vault_creation_refused_no_durable_slot:"));
+        assert!(fresh.root().is_err());
+        assert!(keyring::read_existing(&dir, ring).unwrap().is_none());
+        assert!(!dir.join(ROOT_FILE).exists() && !dir.join(MANIFEST_FILE).exists());
+    }
+    // Simulate a pre-slots vault without permitting new volatile-only roots.
+    let legacy = Keystore::open(&forced).expect("prepare legacy");
+    let blob = legacy.wrap_root(&generate_root().unwrap(), &mut None).unwrap();
+    write_0600(&dir.join(ROOT_FILE), &blob).unwrap();
+    let keystore = open(&forced).expect("open legacy keyring-only");
     assert!(!dir.join(MANIFEST_FILE).exists(), "a forced protection writes the one legacy file");
     assert_eq!(
         keystore.forget_keyring_key().unwrap_err().reason().split(':').next(),

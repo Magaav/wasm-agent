@@ -544,7 +544,7 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
   status                      where the vault is, its key slots and whether the keyring key
                               survived (never a value; does not unlock or create anything)
   init [--no-recovery]        create a vault: keyring + tpm2 (where available) + a recovery
-                              code printed ONCE
+                              code printed ONCE; --no-recovery requires another durable slot
   unlock [--recovery-code] [--stdin]
                               open with a passphrase (or recovery code) from the terminal or
                               stdin and re-seed the keyring slot
@@ -685,25 +685,31 @@ fn status_command(options: &Flags) -> Result<(), String> {
         );
     }
     println!("durable slots: {} (automatic: {})", inspection.durable, inspection.automatic_durable);
-    if inspection.durable == 0 {
-        println!(
-            "WARNING: only the volatile keyring slot protects this vault - the next reboot locks it for good. \
-             Run: wa vault slot add tpm2 (no human; where tpm2 is available) and wa vault slot add recovery"
-        );
-    }
-    if inspection.keyring_key == "lost" {
-        if inspection.automatic_durable > 0 {
-            println!("keyring: lost (reboot); the next open re-seeds it from an automatic slot");
-        } else if inspection.durable > 0 {
-            println!("LOCKED: vault_locked_after_reboot - run wa vault unlock (passphrase) or wa vault recover --recovery-code");
-        } else {
-            println!(
-                "LOCKED: vault_keyring_lost_no_durable_slot - the entries cannot be opened; \
-                 see wa vault reinit --i-understand-the-old-entries-are-lost"
-            );
-        }
+    if let Some(advice) = keyring_advice(&inspection.keyring_key, inspection.durable, inspection.automatic_durable) {
+        println!("{advice}");
     }
     Ok(())
+}
+
+fn keyring_advice(state: &str, durable: usize, automatic: usize) -> Option<&'static str> {
+    match (state, durable, automatic) {
+        ("lost", 0, _) => Some("LOCKED: vault_keyring_lost_no_durable_slot - the entries cannot be opened; see wa vault reinit --i-understand-the-old-entries-are-lost"),
+        ("lost", _, 0) => Some("LOCKED: vault_locked_after_reboot - use the enrolled passphrase (wa vault unlock) or recovery code (wa vault recover --recovery-code)"),
+        ("lost", _, _) => Some("keyring: lost; the next open will try automatic slots; re-seeding requires a successful open"),
+        ("present", 0, _) => Some("WARNING: only the volatile keyring slot protects this vault - the next reboot locks it for good. Run: wa vault slot add recovery"),
+        (_, 0, _) => Some("WARNING: no durable slot; check keyring access before rebooting"),
+        _ => None,
+    }
+}
+
+#[test]
+fn lost_key_status_does_not_suggest_adding_slots() {
+    let lost = keyring_advice("lost", 0, 0).unwrap();
+    assert!(lost.contains("reinit") && !lost.contains("slot add"));
+    assert!(keyring_advice("present", 0, 0).unwrap().contains("slot add recovery"));
+    assert!(!keyring_advice("lost", 1, 0).unwrap().contains("reinit"));
+    assert!(keyring_advice("lost", 1, 1).unwrap().contains("try automatic"));
+
 }
 
 /// Read a passphrase or recovery code: from stdin (`--stdin`, or whenever stdin is not a terminal), or
@@ -788,20 +794,13 @@ fn has_root(dir: &Path) -> bool {
 fn create_vault(options: &Flags, dir: &Path) -> Result<(), String> {
     let mut keystore =
         wa_keystore::Keystore::open(&wa_keystore::Options::from_env(dir)).map_err(keystore_error)?;
-    keystore.ensure_root().map_err(keystore_error)?;
     let recovery = if options.has("--no-recovery") {
+        keystore.ensure_root().map_err(keystore_error)?;
         None
     } else {
-        Some(keystore.add_slot(wa_keystore::SlotRequest::Recovery).map_err(keystore_error)?)
+        Some(keystore.create_with_recovery().map_err(keystore_error)?)
     };
-    if recovery.is_some() {
-        // The "created without a durable slot" note is stale once the recovery slot exists.
-        if let Some(note) = keystore.note().filter(|note| !note.contains("vault_created_without_durable_slot")) {
-            eprintln!("vault: {note}");
-        }
-    } else {
-        print_note(&keystore);
-    }
+    print_note(&keystore);
     println!("vault: {} created", dir.display());
     print_slots(&keystore);
     if let Some(added) = &recovery {

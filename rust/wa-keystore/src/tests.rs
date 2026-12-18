@@ -385,13 +385,13 @@ mod keyring_probe {
 
         // The half that must never weaken: no passphrase, same refusal, and nothing written.
         let strict_dir = temp("refused-ring-strict");
-        let mut strict = Keystore::open(
+        let strict = Keystore::open(
             &Options::new(&strict_dir).with_protection(Protection::KernelKeyring),
         )
         .expect("open")
         .with_ring(ring);
         assert_eq!(
-            strict.ensure_root().unwrap_err().reason(),
+            strict.wrap_root(&generate_root().unwrap(), &mut None).unwrap_err().reason(),
             "keystore_keyring_unavailable",
             "without a passphrase the answer stays exactly what it was"
         );
