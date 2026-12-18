@@ -9,9 +9,9 @@
 #
 #   1. WITH the tz component installed, the Lua core running inside the agent-core component gets the zone
 #      from it and `scripts/test-local-tz.lua` passes (`node local time zone ok`).
-#   2. WITHOUT it, the same run says `zone_source=tz_component_absent`. If the host still carried the
-#      library it would answer a zone here instead - this is the assertion that the host no longer links
-#      `wa-local-tz`.
+#   2. WITHOUT it, the same run exits 1 at the Lua assertion naming `zone_source=tz_component_absent`.
+#      If the host still carried the library it would answer a zone here instead - this is the assertion
+#      that the host no longer links `wa-local-tz`.
 #
 # Inputs, all optional and defaulted: WA_BIN (the node built from this tree), WA_CORE (agent-core.wasm),
 # WA_TZ (tz.wasm). Built by `cargo build --release -p wa-host` and `bash scripts/build-agent-core.sh` /
@@ -40,47 +40,56 @@ fi
 [ -f "$tz" ] || { say "tz-component: no tz.wasm at $tz (run bash scripts/build-components.sh tz)"; exit 1; }
 # The core component refuses a home that is not under the node's own scratch root, so the scratch lives
 # there - the same rule scripts/test-core-parity.sh obeys.
-root=$HOME/.wasm-agent/tmp/tz-component-$$
-mkdir -p "$root" || exit 1
+mkdir -p "$HOME/.wasm-agent/tmp" || exit 1
+root=$(mktemp -d "$HOME/.wasm-agent/tmp/tz-component.XXXXXXXX") || exit 1
 # STOP WHAT THIS ROW STARTS (orchestrator, 28/11: 388 orphaned wa-operations-supervisor processes came from a
 # worker's test runs). A node with no rendezvous spawns a supervisor of its own per home, and that supervisor
 # outlives the node by design - it is a service. A row that makes homes must therefore take their supervisors
 # with them, or every run leaves a process behind for ever.
 reap() {
-  for pid in $(ps -eo pid,cmd 2>/dev/null | grep 'wa-operations-supervisor' | grep -F -- "--rendezvous $root" \
+  for pid in $(ps -eo pid,cmd 2>/dev/null | grep 'wa-operations-supervisor' | grep -F -- "--rendezvous $root/" \
       | grep -v grep | awk '{print $1}'); do
     kill "$pid" 2>/dev/null || true
   done
   rm -rf "$root"
 }
 trap reap EXIT
-run() { # run <home> <out>
+run() { # run <home>, returning the actual exit status (including timeout)
   WASM_AGENT_LUA_ROOT="$ROOT" WASM_AGENT_HOME="$1" WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 \
-    env -u WA_COMPONENTS_DIR -u FAST_COMPONENT_SOURCE timeout 300 "$bin" --db "$1/t.db" --core-component "$core" "$ROOT/scripts/test-local-tz.lua" >"$2" 2>&1
-  echo $?
+    env -u WA_COMPONENTS_DIR -u FAST_COMPONENT_SOURCE timeout 300 "$bin" --db "$1/t.db" --core-component "$core" "$ROOT/scripts/test-local-tz.lua" >"$1.out" 2>"$1.err"
 }
+passed='node local time zone ok'
+# Lua abbreviates the source path; match the complete assertion without pinning its location.
+absent='lua error: .*:[0-9]+: the host must name the zone or say it cannot: zone_source=tz_component_absent'
 
-with=$root/with; mkdir -p "$with/.wasm-agent/components"
-cp "$tz" "$with/.wasm-agent/components/tz.wasm"
+with=$root/with
+components=$with/.wasm-agent/components
 # The pin and the manifest are what the loader checks before it will run a component at all.
-sha256sum "$tz" | awk '{print $1}' > "$with/.wasm-agent/components/tz.wasm.sha256"
-cp "$ROOT/rust/components/tz/manifest.json" "$with/.wasm-agent/components/tz.json"
-code=$(run "$with" "$root/with.out")
-if [ "$code" = 0 ] && grep -q 'node local time zone ok' "$root/with.out"; then
+if ! mkdir -p "$components" || ! cp "$tz" "$components/tz.wasm" ||
+   ! sha256sum "$components/tz.wasm" | awk '{print $1}' > "$components/tz.wasm.sha256" ||
+   ! cp "$ROOT/rust/components/tz/manifest.json" "$components/tz.json"; then
+  say "FAIL - could not install the tz component into the scratch home"
+  exit 1
+fi
+code=0
+run "$with" || code=$?
+if [ "$code" = 0 ] && grep -Fqx "$passed" "$with.out" && ! grep -Eqx "$absent" "$with.err"; then
   say "ok - with the tz component, the guest's host.local_tz is answered by it (test-local-tz green)"
 else
   say "FAIL - the guest could not get its zone from the tz component (exit $code):"
-  sed -e 's/^/     /' "$root/with.out" | head -8
+  sed -e 's/^/     /' "$with.out" "$with.err" | head -8
   fail=1
 fi
 
-without=$root/without; mkdir -p "$without"
-code=$(run "$without" "$root/without.out")
-if grep -q 'zone_source=tz_component_absent' "$root/without.out"; then
+without=$root/without
+mkdir -p "$without" || exit 1
+code=0
+run "$without" || code=$?
+if [ "$code" = 1 ] && grep -Eqx "$absent" "$without.err" && ! grep -Fqx "$passed" "$without.out"; then
   say "ok - without the component the node says tz_component_absent: nothing in the host answers it"
 else
-  say "FAIL - a node with no tz component answered a zone anyway (exit $code):"
-  sed -e 's/^/     /' "$root/without.out" | head -8
+  say "FAIL - expected the missing-tz Lua assertion and exit 1 (got exit $code):"
+  sed -e 's/^/     /' "$without.out" "$without.err" | head -8
   fail=1
 fi
 [ "$fail" = 0 ] && say "tz component: 2 checks, 0 failed"
