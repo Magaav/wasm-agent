@@ -19,7 +19,8 @@ use serde_json::{json, Map, Value};
 /// This list must equal `DIRECT_ONLY` in `lua/core/codemode.lua`; `scripts/test-codemode-parity.lua`
 /// asserts the two seams answer the same way for every name in it.
 pub const FORBIDDEN: &[&str] = &[
-    // a second sandbox inside the first would hide one effect stream behind another
+    // Both names open the same sandbox; neither can be a step inside it.
+    "run",
     "codemode",
     // the outer facades pin definitions into this session's loadout
     "tool_call",
@@ -236,6 +237,7 @@ pub fn js_name(name: &str) -> String {
 /// `scripts/test-codemode-parity.lua` asserts on the node's side and the fence test below asserts on
 /// this one. The sentences exist once: `direct_only_reason` is a lookup in this table.
 pub const DIRECT_ONLY: &[(&str, &str)] = &[
+    ("run", "it IS the code-mode door: wrapping a run call in a script makes the script call tools.run, and the same script then runs a second time - measured 28/11 as two sessions and two component opens for one call"),
     ("codemode", "a script does not nest: a second sandbox inside the first would hide one effect stream behind another"),
     ("tool_call", "the outer facade pins definitions into this session's loadout; a script calls await tools.<name>(args) directly instead"),
     ("tool_search", "the outer facade pins definitions into this session's loadout; searchTools answers the same question inside without changing it"),
