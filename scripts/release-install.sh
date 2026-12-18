@@ -176,18 +176,27 @@ fi
 [ -z "$PRE" ] || rm -rf "$PRE"
 
 say "fetching node-$SHORT for $TRIPLE into $CACHE (manifest, signature and every pin verified)"
-DIR=""
-if ! DIR="$(wa_node_binary_download "$REPO" "$COMMIT" "$TRIPLE" "$CACHE" 2>&1)"; then
-  RC=$?; EXACT_ERR="$DIR"; DIR=""
+# stdout is a pathname. Keep transfer diagnostics separate even on a cover retry.
+WORK="$(mktemp -d "$CACHE/.release.XXXXXXXX")" || fail "release_cache_unwritable: $CACHE"
+trap 'rm -rf "$WORK"' EXIT
+download() {
+  local rc=0
+  DIR="$(wa_node_binary_download "$REPO" "$1" "$TRIPLE" "$CACHE" 2>"$WORK/download.err")" || rc=$?
+  DOWNLOAD_ERR="$(cat "$WORK/download.err")"
+  if [ "$rc" != 0 ]; then return "$rc"; fi
+  [ -z "$DOWNLOAD_ERR" ] || printf '%s\n' "$DOWNLOAD_ERR" >&2
+}
+if ! download "$COMMIT"; then
+  EXACT_ERR="$DOWNLOAD_ERR"
   # THE ANSWER A TREE-LESS NODE OWES when no release names the commit it was asked for: one line that says
   # what is missing, why another commit's build is not a substitute here, and what the caller can do. A node
   # with no tree runs the binary's EMBEDDED Lua (its install has no lua-core to stage), so a cover is only
   # installable when that Lua is this commit's - a fact only a machine with the tree can compute.
   [ -n "$COVER_COMMIT" ] || fail "release_cover_needed: no release names $SHORT and this node has no tree to build it from; a cover (another commit's build) is only installable when its embedded Lua tree is $COMMIT's, so pass --cover-commit <40-hex> --lua-inputs <sha256> (the coordinator's wa_node_release_digest_search plus wa_lua_tree_digest). The release channel said: $EXACT_ERR"
   say "node-$SHORT is not published: taking the cover node-${COVER_COMMIT:0:12} (a build of $COVER_COMMIT, whose Lua tree must be $COMMIT's)"
-  DIR="$(wa_node_binary_download "$REPO" "$COVER_COMMIT" "$TRIPLE" "$CACHE" 2>&1)" || {
+  download "$COVER_COMMIT" || {
     RC=$?
-    fail "release_download_failed($RC): $DIR (after node-$SHORT: $EXACT_ERR)"
+    fail "release_download_failed($RC): $DOWNLOAD_ERR (after node-$SHORT: $EXACT_ERR)"
   }
   SOURCE_COMMIT="$COVER_COMMIT"
 fi
@@ -232,14 +241,27 @@ unset _asset _runtime
 # parts-commit.txt stamp - the stamp is what tells upgrade.sh which commit the files are, since a bundle has no
 # .git. Without them an upgrade here can only install the PROGRAM and leave another commit's scripts beside it,
 # which is the split measured on avell 02/12, so it refuses by name instead of doing it quietly.
-# FOLLOW-UP before any other node updates: the cut (scripts/publish-node-binaries.sh) must write parts/ and
-# parts-commit.txt into the release directory. This script already reads them; nothing else has to change.
+# A cache hit verifies binaries against the manifest, not the signature.
+# Reauthenticate the signed pins and never trust a previously unpacked tree.
 PARTS_DIR=""
-for _parts in "$DIR/parts" "$DIR"; do
-  if [ -f "$_parts/scripts/deploy-shipped.json" ] && [ -f "$_parts/parts-commit.txt" ]; then PARTS_DIR="$_parts"; break; fi
-done
-if [ -z "$PARTS_DIR" ] && [ "${WA_UPGRADE_PARTS_KEPT:-0}" != "1" ]; then
-  fail "release_parts_missing: $DIR carries no parts/ (scripts/deploy-shipped.json + parts-commit.txt), so this upgrade could install the program and leave another commit's scripts beside it - the split this mission exists to stop, and one no verifier could see before this change. The cut must bundle the commit's declared parts (scripts/publish-node-binaries.sh: parts/ + parts-commit.txt) before a tree-less node updates. Say WA_UPGRADE_PARTS_KEPT=1 to accept a program-only install, and verify-install will name every part that is another commit's."
+PARTS_ASSET="release-parts-$SOURCE_SHORT.tar"
+wa_release_verify_sums "$DIR" || fail "release_parts_signature_invalid: $DIR"
+signed_pin() { awk -v a="$1" '$2 == a || $2 == "*" a {print $1}' "$DIR/SHA256SUMS"; }
+PARTS_SHA="$(signed_pin "$PARTS_ASSET")"
+if [ -n "$PARTS_SHA" ]; then
+  MANIFEST="node-$SOURCE_SHORT.manifest"
+  [ "$(signed_pin "$MANIFEST")" = "$(wa_node_sha256 "$DIR/$MANIFEST")" ] || fail "release_manifest_mismatch: $MANIFEST"
+  if [ -f "$DIR/$PARTS_ASSET" ]; then
+    cp "$DIR/$PARTS_ASSET" "$WORK/$PARTS_ASSET" || fail "release_parts_unreadable: $PARTS_ASSET"
+  else
+    wa_node_fetch_asset "$REPO" "node-$SOURCE_SHORT" "$PARTS_ASSET" "$WORK" "${WA_NODE_BINARIES_URL:-}" || fail "release_parts_unavailable: $PARTS_ASSET"
+  fi
+  [ "$(wa_node_sha256 "$WORK/$PARTS_ASSET")" = "$PARTS_SHA" ] || fail "release_parts_mismatch: $PARTS_ASSET"
+  PARTS_DIR="$WORK/parts"
+  mkdir "$PARTS_DIR" && wa_node_parts_unpack "$WORK/$PARTS_ASSET" "$SOURCE_COMMIT" "$PARTS_DIR" || fail "release_parts_invalid: $PARTS_ASSET"
+  mv -f "$WORK/$PARTS_ASSET" "$DIR/$PARTS_ASSET" || fail "release_parts_cache_failed: $PARTS_ASSET"
+elif [ "${WA_UPGRADE_PARTS_KEPT:-0}" != 1 ]; then
+  fail "release_parts_missing: signed sums do not pin $PARTS_ASSET; publish the declared parts before updating a tree-less node"
 fi
 [ -z "$PARTS_DIR" ] || say "parts of $SOURCE_COMMIT: $PARTS_DIR (bundled with this release)"
 PARTS_ENV=()
