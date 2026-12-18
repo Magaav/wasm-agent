@@ -27,6 +27,7 @@ host.getenv = function(key)
   return real_getenv(key)
 end
 -- Retry backoff is a real sleep; a test that sleeps is a test nobody runs.
+local real_sleep = host.sleep
 host.sleep = function() end
 
 local json = dofile("lua/vendor/json.lua")
@@ -433,7 +434,9 @@ ok(began and began.pid == who.pid, "presence_begin records this process")
 local row = memory.presence(presence_session)
 ok(row and tonumber(row.pid) == who.pid, "the row names the pid")
 local before_beat = tonumber(row.heartbeat_at) or 0
-host.sleep(1100)
+-- The REAL sleep: the stub above made this a no-op, so the heartbeat (whole seconds) moved only when the run happened
+-- to cross a second boundary - measured red 1 in 4 on main a704a134e and 2 in 3 on the P3 branch, alone.
+real_sleep(1100)
 memory.presence_beat(presence_session)
 local beaten = memory.presence(presence_session)
 ok(tonumber(beaten.heartbeat_at) > before_beat, "a beat moves the heartbeat")

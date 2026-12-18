@@ -74,7 +74,7 @@ local ctx1 = { session_id = session, user_id = user, run_id = run1.run_id }
 local claimed = resources.begin(ctx1)
 eq(claimed.ok, true, "run 1 is admitted")
 
-local started = tools.dispatch(memory, "operation", { action = "start", command = command, timeout_seconds = 60 },
+local started = tools.supervise(memory, { action = "start", command = command, timeout_seconds = 60 },
   "master", ctx1)
 ok(type(started) == 'table' and type(started.operation_id) == 'string', "run 1 started a supervised operation")
 local id = type(started) == 'table' and started.operation_id or nil
@@ -83,7 +83,7 @@ if not id then
   os.exit(1)
 end
 -- The launch receipt does not echo the session; the operation's own record does. Read it back.
-local owned = tools.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx1)
+local owned = tools.supervise(memory, { action = "status", id = id }, "master", ctx1)
 eq(type(owned) == 'table' and owned.session, session,
   "the operation records the SESSION that asked, not only the run")
 
@@ -101,7 +101,7 @@ if resumed.ok ~= true then
 end
 
 -- The resumed turn can SEE what it left running. A list answers the session's own operations.
-local listed = tools.dispatch(memory, "operation", { action = "list" }, "master", ctx2)
+local listed = tools.supervise(memory, { action = "list" }, "master", ctx2)
 local items = type(listed) == 'table' and (listed.operations or listed) or {}
 local seen = false
 if type(items) == 'table' then
@@ -120,8 +120,7 @@ ok(seen, "the resumed run lists the operation its session left running")
 local awaited = nil
 local await_deadline = host.now() + 30
 while host.now() < await_deadline do
-  awaited = tools.dispatch(memory, "operation",
-    { action = "await", id = id, wait_for = "settled", wait_ms = 5000 }, "master", ctx2)
+  awaited = tools.supervise(memory, { action = "await", id = id, wait_for = "settled", wait_ms = 5000 }, "master", ctx2)
   if type(awaited) == 'table' and awaited.settled ~= false then break end
   host.sleep(0.1)
 end
@@ -133,8 +132,7 @@ ok(type(awaited) == 'table' and awaited.settled ~= false, "the awaited operation
 
 -- The result itself: its own stdout, read back through the operation, carrying the marker the command
 -- printed. That is the "the result survives" half of item 3.
-local page = tools.dispatch(memory, "operation",
-  { action = "read", id = id, stream = "stdout", offset = 0, limit = 4096 }, "master", ctx2)
+local page = tools.supervise(memory, { action = "read", id = id, stream = "stdout", offset = 0, limit = 4096 }, "master", ctx2)
 local text = type(page) == 'table' and tostring(page.content or "") or ""
 ok(text:find("survived-turn-marker", 1, true) ~= nil,
   "the operation's own output is readable after the turn that started it ended (got: " .. text:sub(1, 120) .. ")")
@@ -148,7 +146,7 @@ if not memory.session("survives-session-other") then
   memory.start_session("", "survives", { id = "survives-session-other", user_id = user, node_id = "" })
 end
 resources.begin(ctx3)
-local foreign = tools.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx3)
+local foreign = tools.supervise(memory, { action = "status", id = id }, "master", ctx3)
 eq(type(foreign) == 'table' and foreign.error, "operation_not_yours",
   "another session still may not read it")
 resources.finish(ctx3)

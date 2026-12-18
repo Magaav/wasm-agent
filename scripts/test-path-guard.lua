@@ -142,7 +142,7 @@ end
 -- start nothing.
 local literal = 'rm -rf "' .. (home ~= '' and home or '/') .. '"'
 local via_bash = tools.dispatch(memory, 'bash', { command = literal }, 'master', ctx)
-local via_operation = tools.dispatch(memory, 'operation', { action = 'start', command = literal }, 'master', ctx)
+local via_operation = tools.supervise(memory, { action = 'start', command = literal }, 'master', ctx)
 check(via_bash.blocked_by == 'path_guard', 'the bash tool refuses the literal home: ' .. json.encode(via_bash):sub(1, 200))
 check(via_operation.blocked_by == 'path_guard', 'operation start refuses it too: ' .. json.encode(via_operation):sub(1, 200))
 check(via_operation.operation_id == nil, 'and no operation was launched for it')
@@ -152,12 +152,11 @@ eq(via_operation.error, via_bash.error, 'operation start answers the same refusa
 if home ~= '' then
   local made = tools.dispatch(memory, 'bash', { command = 'printf survives > "$HOME/keep-op.txt"' }, 'master', ctx)
   check(made.ok == true, 'a marker file exists inside HOME before the operation tries to delete it')
-  local expanded_op = tools.dispatch(memory, 'operation',
-    { action = 'start', command = 'H="$HOME"; rm -rf "$H"; echo after' }, 'master', ctx)
+  local expanded_op = tools.supervise(memory, { action = 'start', command = 'H="$HOME"; rm -rf "$H"; echo after' }, 'master', ctx)
   check(type(expanded_op.operation_id) == 'string', 'the expanded form is admitted as an operation: ' .. json.encode(expanded_op):sub(1, 200))
   if expanded_op.operation_id then
-    tools.dispatch(memory, 'operation', { action = 'await', id = expanded_op.operation_id, wait_for = 'settled' }, 'master', ctx)
-    local err = tools.dispatch(memory, 'operation', { action = 'read', id = expanded_op.operation_id, stream = 'stderr', offset = 0, limit = 4096 }, 'master', ctx)
+    tools.supervise(memory, { action = 'await', id = expanded_op.operation_id, wait_for = 'settled' }, 'master', ctx)
+    local err = tools.supervise(memory, { action = 'read', id = expanded_op.operation_id, stream = 'stderr', offset = 0, limit = 4096 }, 'master', ctx)
     local said_op = tostring(type(err) == 'table' and err.content or '')
     check(said_op:find('path_guard', 1, true) ~= nil, 'the operation\'s shell refused it by name: ' .. said_op:sub(1, 200))
     check(host.read_file(home .. '/keep-op.txt') ~= nil, 'the file inside HOME survived the refused operation')
@@ -166,20 +165,20 @@ if home ~= '' then
 end
 -- The guard is a fence, not a wall: a scratch directory this test made (mktemp + marker) is deleted
 -- through `operation start` exactly as `bash` may delete it.
-local scratch = tools.dispatch(memory, 'operation', { action = 'start',
+local scratch = tools.supervise(memory, { action = 'start',
   command = 'T=$(mktemp -d); printf x > "$T/marker"; rm -rf "$T"; if [ -e "$T" ]; then echo kept; else echo gone; fi' }, 'master', ctx)
 check(type(scratch.operation_id) == 'string', 'a scratch delete is admitted as an operation')
 if scratch.operation_id then
-  tools.dispatch(memory, 'operation', { action = 'await', id = scratch.operation_id, wait_for = 'settled' }, 'master', ctx)
-  local page = tools.dispatch(memory, 'operation', { action = 'read', id = scratch.operation_id, stream = 'stdout', offset = 0, limit = 4096 }, 'master', ctx)
+  tools.supervise(memory, { action = 'await', id = scratch.operation_id, wait_for = 'settled' }, 'master', ctx)
+  local page = tools.supervise(memory, { action = 'read', id = scratch.operation_id, stream = 'stdout', offset = 0, limit = 4096 }, 'master', ctx)
   check(tostring(type(page) == 'table' and page.content or ''):find('gone', 1, true) ~= nil,
     'a mktemp scratch directory with a marker is still deletable through operation start: ' .. json.encode(page):sub(1, 200))
 end
 -- An ordinary operation is untouched by the guard, and carries no prelude bytes.
-local plain_op = tools.dispatch(memory, 'operation', { action = 'start', command = 'echo operation-guard-ok' }, 'master', ctx)
+local plain_op = tools.supervise(memory, { action = 'start', command = 'echo operation-guard-ok' }, 'master', ctx)
 if type(plain_op.operation_id) == 'string' then
-  tools.dispatch(memory, 'operation', { action = 'await', id = plain_op.operation_id, wait_for = 'settled' }, 'master', ctx)
-  local page = tools.dispatch(memory, 'operation', { action = 'read', id = plain_op.operation_id, stream = 'stdout', offset = 0, limit = 4096 }, 'master', ctx)
+  tools.supervise(memory, { action = 'await', id = plain_op.operation_id, wait_for = 'settled' }, 'master', ctx)
+  local page = tools.supervise(memory, { action = 'read', id = plain_op.operation_id, stream = 'stdout', offset = 0, limit = 4096 }, 'master', ctx)
   local text = tostring(type(page) == 'table' and page.content or '')
   check(text:find('operation-guard-ok', 1, true) ~= nil, 'an ordinary operation still runs: ' .. text:sub(1, 160))
   check(text:find('__wa_path_guard', 1, true) == nil, 'and a command that deletes nothing carries no prelude')

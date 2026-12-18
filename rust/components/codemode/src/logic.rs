@@ -353,7 +353,11 @@ pub fn interpret(catalogue: &Catalogue, target: &str, name: &str, args: Option<&
                 // A keyword search that matched nothing is the NODE's answer, not the seam's: its
                 // sentence names the command-line program the word means and the path it lives at
                 // (`keyword_miss`), which is a PATH lookup a sandbox cannot make.
-                if ok && keyword_miss(&params, &value).is_some() {
+                // Named misses need the node's retirement guidance. Hand back the whole
+                // batch so mixed hits and misses use the same scoped lookup in order.
+                if ok && (keyword_miss(&params, &value).is_some()
+                    || value.as_array().is_some_and(|rows| rows.iter().any(named_miss)))
+                {
                     return Guest::Host;
                 }
                 Guest::Answered(value, ok)
@@ -361,9 +365,10 @@ pub fn interpret(catalogue: &Catalogue, target: &str, name: &str, args: Option<&
             "describeTool" => {
                 let params = parse_params(args);
                 match describe_tool(catalogue, &params) {
-                    Some(value) => Guest::Answered(value, true),
+                    Some(value) if !named_miss(&value) => Guest::Answered(value, true),
                     // `describeTool("showCall")` is the presentation's own help, which the loop owns.
-                    None => Guest::Host,
+                    // For a miss, the loop also owns any retirement guidance.
+                    _ => Guest::Host,
                 }
             }
             _ if HOST_GLOBALS.contains(&name) => Guest::Host,
@@ -375,6 +380,10 @@ pub fn interpret(catalogue: &Catalogue, target: &str, name: &str, args: Option<&
         None => ToolAdmittance::Fenced(catalogue.fenced(name).map(|outside| outside.route.clone())),
     };
     Guest::Tool(ToolCall { name: name.to_string(), args: args.map(str::to_string), admittance })
+}
+
+fn named_miss(value: &Value) -> bool {
+    value.get("error").and_then(Value::as_str) == Some("unknown_tool")
 }
 
 /// The guest's argument list: `undefined` and `""` are "no arguments", which is `[]`.

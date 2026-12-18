@@ -603,6 +603,10 @@ function M.is_quiet(note)
     if not says_none then return false end
   end
   local hurt = first_words(note.hurt)
+  -- Match whole stock replies, not "no harness friction except ...".
+  local stock = hurt:gsub('[%s%p]+$', '')
+  if stock == 'no harness friction' or stock == 'no harness friction identified'
+    or stock == 'no harness friction worth tracking' then return true end
   return hurt:match("^nothing[%s%p]*$") ~= nil or hurt:match("^nothing%p") ~= nil
     or hurt:match("^nothing%s+[^%a]") ~= nil or hurt:match("^nothing%s+hurt") ~= nil
     or hurt:match("^nothing%s+in%s+this%s+turn") ~= nil or hurt:match("^nothing%s+this%s+turn") ~= nil

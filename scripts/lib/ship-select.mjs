@@ -30,7 +30,7 @@ import {fileURLToPath} from 'node:url';
 // The tree this selector ships FROM (scripts/lib/ship-select.mjs -> the root): the one that holds the check rules.
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/** <paths> -> {ruled, reached}: every check scripts/lib/fast-rows.sh has a ROW for, and the reason a check this
+/** <paths> -> {ruled, reached, fixtureSkips}: every check scripts/lib/fast-rows.sh has a ROW for, and the reason a check this
  *  diff reaches was reached (a `<decision> <check> <why>` line, wa_fast_checks_for). null when the rules cannot
  *  be read - an old checkout, a machine without bash - and `select` then runs EVERY check: a selector that
  *  narrowed on a table it could not read would narrow to nothing. */
@@ -38,14 +38,15 @@ export function checkRules(paths) {
   try {
     const out = execFileSync('bash', ['-c', '. scripts/lib/fast-rows.sh >/dev/null 2>&1 || exit 3; wa_fast_checks_for "$@"',
       'fast-rows', ...paths], {cwd: REPO, encoding: 'utf8', timeout: 300000, maxBuffer: 8 << 20});
-    const ruled = new Set(), reached = new Map();
+    const ruled = new Set(), reached = new Map(), fixtureSkips = new Set();
     for (const line of String(out).split('\n')) {
-      const [decision, name, why] = line.split('\t');
+      const [decision, name, why, scope] = line.split('\t');
       if (!name) continue;
       ruled.add(name);
       if (decision === 'run') reached.set(name, why || 'reached by this diff');
+      if (decision === 'skip' && scope === 'fixture') fixtureSkips.add(name);
     }
-    return {ruled, reached};
+    return {ruled, reached, fixtureSkips};
   } catch { return null; }
 }
 
@@ -143,13 +144,18 @@ export function select({fastText, changed, required = '', root = '.', read = p =
   // narrows fast.sh rows and leaves the evidence rows untouched, by construction rather than by a list here.
   // THE SWITCH WITHOUT A PLAN FILE (09/12): required-rows.sh is the one authority. Its engine branch is what was
   // replayed and measured (the whole-node filter, the rules' Lua rows kept); this takes the checks it named, plus CORE.
-  if (engine && engine.fromRequired) {
-    for (const n of CORE) mark(n, 'core');
-    const set = new Set(all);
-    for (const line of required.split('\n')) { const n = line.trim(); if (set.has(n)) mark(n, 'required-rows.sh (engine) selected it'); }
-    return {names: all.filter((n) => why.has(n)), why};
-  }
   if (engine) {
+    // Apply the runner's explicit fixture skips before counting checks. Don't apply every
+    // skip: the ship sees Rust projected onto Lua paths, unlike the runner (windows-compile).
+    const effective = () => {
+      for (const n of rules.fixtureSkips) why.delete(n);
+      return {names: all.filter(n => why.has(n)), why};
+    };
+    if (engine.fromRequired) {
+      for (const n of CORE) mark(n, 'core');
+      for (const line of required.split('\n')) mark(line.trim(), 'required-rows.sh (engine) selected it');
+      return effective();
+    }
     const modules = new Map((engine.map.modules || []).map((module) => [module.id, module]));
     const patternsOf = (module) => [...(module.paths || []), ...(module.wit || []), ...(module.tests || [])].map(toRegExp);
     let refused = "";
@@ -160,7 +166,7 @@ export function select({fastText, changed, required = '', root = '.', read = p =
     if (refused) { for (const n of all) mark(n, refused); return {names: all, why}; }
     for (const n of CORE) mark(n, "core");
     for (const id of engine.modules || []) for (const name of modules.get(id).checks || []) mark(name, "module " + id + " declares it");
-    return {names: all.filter((n) => why.has(n)), why};
+    return effective();
   }
   for (const n of CORE) mark(n, 'core');
   for (const [name, reason] of rules.reached) mark(name, reason);

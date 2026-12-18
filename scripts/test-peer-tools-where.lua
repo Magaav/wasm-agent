@@ -11,6 +11,10 @@
 --   3. the offline answer is ONE short true sentence, plus the other node only when it is true;
 --   4. the call is bounded: the recheck asks two cheap facts and never the peer's catalogue, so a mark
 --      older than RETRY against a black-holed peer answers in well under a second and a half.
+-- P3 (mission peer-is-local, Victor 16/12): a peer's tool keeps its OWN name, listed once with the nodes that serve
+-- it, and is called there as tools.at("<node>").<name>(args). The peer_<node>__<tool> spelling, its old-spelling
+-- resolution (change 1, second half) and the collision of two tools under one advertised name (change 1, first half)
+-- went with it: a call names its node, so two peers' tools under one name are two calls, not a collision.
 local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua');memory.setup()
 local checks=0
@@ -95,8 +99,15 @@ local function cache_peer(name)
 end
 local function listed_names(text)
   local found={}
-  for token in tostring(text):gmatch('peer_[%w_]+') do found[#found+1]=token end
+  for token in tostring(text):gmatch('mcp_colmeio_cloud_[%w_]+') do found[#found+1]=token end
   return found
+end
+local OWN='mcp_colmeio-cloud_search'   -- the peer's own name; the printed one is its bindable form
+local function where_is()
+  local peer=select(1,federation.tool_on('work',OWN))
+  if not peer or federation.expired(peer) then return nil end
+  local state=federation.peer_state(peer)
+  return {peer=tostring(peer.name),state=state.state,expired=state.expired==true}
 end
 local function lookup()
   return codemode.lookup(tools.all('master',ctx,memory),function() return {status='allowed'} end,
@@ -109,7 +120,7 @@ local index_online,catalog=index()
 local peer_names={}
 for _,item in ipairs(catalog) do
   local name=item['function'].name
-  if name:sub(1,5)=='peer_' then peer_names[#peer_names+1]=name end
+  if tostring(item['function'].description):find('[on work]',1,true)==1 then peer_names[#peer_names+1]=name end
 end
 check(#peer_names==2,'the peer tools are offered: '..json.encode(peer_names))
 check(index_online:find('- work: ',1,true)~=nil,'the group label is the peer itself (<peer>: <tool>): '..index_online)
@@ -127,8 +138,8 @@ end
 local target
 for _,name in ipairs(printed) do if name:find('search',1,true) and not target then target=name end end
 check(target~=nil,'the search tool is advertised under a bindable name: '..json.encode(printed))
-local probe=run('var r={}; try{ r.t=typeof tools["'..target..'"]; }catch(e){ r.t=String(e.message).slice(0,90); } return r.t;')
-check(tostring(probe.value):find('function',1,true)~=nil,'the printed name is a member of tools: '..json.encode(probe):sub(1,300))
+local probe=run('var r={}; try{ r.t=typeof tools.at("work")["'..target..'"]; }catch(e){ r.t=String(e.message).slice(0,90); } return r.t;')
+check(tostring(probe.value):find('function',1,true)~=nil,'the printed name is a member of tools.at("work"): '..json.encode(probe):sub(1,300))
 -- ONE CALL, from the advertised form, reaches the peer's tool with the arguments the index gave.
 local function work_line(text)
   for line in tostring(text):gmatch("[^\n]+") do
@@ -138,9 +149,9 @@ local function work_line(text)
 end
 local group_online=work_line(index_online)
 check(group_online~=nil,'the peer\'s group line is found in the index: '..tostring(group_online))
-local called=run('return await tools.'..target..'({q:"x"});')
+local called=run('return await tools.at("work").'..target..'({q:"x"});')
 check(called.ok and tostring(called.value):find('ran_on',1,true)~=nil,'the advertised form runs it in one call: '..json.encode(called):sub(1,400))
-local placement=federation.placement(target)
+local placement=where_is()
 check(placement and placement.peer=='work' and placement.state=='online' and placement.expired==false,
   'the one owner says where it lives: '..json.encode(placement))
 local plan_online=select(1,list_plan())
@@ -169,7 +180,7 @@ check(federation.expired(entry)==false,'a fresh offline mark does not expire its
 
 -- One call learns it, at once, without a probe and without spending the relay hold.
 local started=host.now()
-local offline=federation.call(target,{q='x'})
+local offline=federation.call_at('work',OWN,{q='x'})
 local took=host.now()-started
 check(offline.ok~=true and tostring(offline.error)=='peer_offline:work','a call answers offline by name: '..json.encode(offline))
 check(offline.peer=='work' and offline.state=='offline' and offline.online==false,'the answer carries the peer and its state')
@@ -177,12 +188,12 @@ check(offline.effect=='none','nothing ran, so nothing is owed: '..tostring(offli
 check(took<1,'it answers at once, in '..tostring(took)..' s')
 check(call_calls==0,'the call never reached the peer: no probe, no relay hold')
 -- From a script, the same one call.
-local scripted=run('return await tools.'..target..'({q:"x"});')
+local scripted=run('return await tools.at("work").'..target..'({q:"x"});')
 check(json.encode(scripted):find('peer_offline:work',1,true)~=nil,
   'a script learns it in one call too: '..json.encode(scripted):sub(1,400))
 
 -- ---------------------------------------------------------------- ONE SHORT TRUE SENTENCE (change 3)
-check(tostring(offline.message)=='work is offline since 1 min ago: peer_work__mcp_colmeio_cloud_search did not run, nothing was sent.',
+check(tostring(offline.message)=='work is offline since 1 min ago: tools.at("work").mcp_colmeio_cloud_search did not run, nothing was sent.',
   'the offline answer is one sentence, with the peer, the age, the tool AS CALLED and that nothing was sent: '
   ..tostring(offline.message))
 -- ONE SPELLING EVERYWHERE: the peer's own tool name has a hyphen in it (mcp_colmeio-cloud_search); that is not a
@@ -190,11 +201,11 @@ check(tostring(offline.message)=='work is offline since 1 min ago: peer_work__mc
 -- only one in the words and in the machine fields.
 check(not json.encode(offline):find('mcp_colmeio-cloud_search',1,true),
   'the peer\'s own hyphenated spelling appears nowhere in the answer: '..json.encode(offline))
-check(offline.tool=='peer_work__mcp_colmeio_cloud_search','and the answer\'s own tool field is that same name: '
+check(offline.tool=='tools.at("work").mcp_colmeio_cloud_search','and the answer\'s own tool field is that same spelling: '
   ..tostring(offline.tool))
 check(offline.headline==nil and offline.next==nil,'and it is said ONCE: no headline, no next: '..json.encode(offline))
 check(not tostring(offline.message):find('Do not look for',1,true),'and nothing false about other nodes')
-check(select(2,tostring(offline.message):gsub('%.',''))==1,'one sentence: exactly one full stop, at the end: '
+check(select(2,tostring(offline.message):gsub('%.%s',''))==0 and tostring(offline.message):sub(-1)=='.','one sentence: no full stop inside, one at the end: '
   ..tostring(offline.message))
 local offline_bytes=#json.encode(offline)
 -- The answer this replaced carried the same fact three times (headline, message, next) and one false
@@ -218,7 +229,7 @@ for _,shape in ipairs({'not_attached','unknown'}) do
   federation.RETRY=-1  -- the mark is older than RETRY: the recheck runs
   call_calls=0
   local began=host.now()
-  local refused=federation.call(target,{q='x'})
+  local refused=federation.call_at('work',OWN,{q='x'})
   local spent=host.now()-began
   federation.RETRY=60
   check(spent<1.5,'a black-holed peer ('..shape..') answers in '..string.format('%.2f',spent)..' s, not the relay hold')
@@ -238,12 +249,12 @@ reachable_answer=true
 local calls_before=call_calls
 local catalogs_before=catalog_calls
 federation.RETRY=-1
-local recovered=federation.call(target,{q='y'})
+local recovered=federation.call_at('work',OWN,{q='y'})
 federation.RETRY=60
 check(recovered.ok and call_calls==calls_before+1,
   'a peer that came back runs the call in one call: '..json.encode(recovered):sub(1,300))
 check(catalog_calls==catalogs_before,'and it cost no catalogue question - the recheck is bounded (change 4)')
-local promoted=federation.placement(target)
+local promoted=where_is()
 check(promoted and promoted.state=='online','the peer is written back as online: '..json.encode(promoted))
 
 -- ---------------------------------------------------------------- the same connector elsewhere, only when TRUE
@@ -253,80 +264,23 @@ check(promoted and promoted.state=='online','the peer is written back as online:
 mirror=true
 online=false
 federation.refresh()
-local mirrored=federation.call(target,{q='x'})
-check(tostring(mirrored.message):find('The same connector is on nextcloud: peer_nextcloud__mcp_colmeio_cloud_search.',1,true)~=nil,
+local mirrored=federation.call_at('work',OWN,{q='x'})
+check(tostring(mirrored.message):find('The same connector is on nextcloud: tools.at("nextcloud").mcp_colmeio_cloud_search.',1,true)~=nil,
   'the offline answer names the other node that holds this tool, with the name to call: '..tostring(mirrored.message))
 check(mirrored.alternative and mirrored.alternative.peer=='nextcloud'
-  and mirrored.alternative.tool=='peer_nextcloud__mcp_colmeio_cloud_search','and says it as data too')
+  and mirrored.alternative.tool=='tools.at("nextcloud").mcp_colmeio_cloud_search','and says it as data too')
 mirror=false
 unbound=false
 federation.refresh()
-local alone=federation.call(target,{q='x'})
+local alone=federation.call_at('work',OWN,{q='x'})
 check(not tostring(alone.message):find('same connector',1,true),'with no such node, no such line: '..tostring(alone.message))
 check(alone.alternative==nil,'and no alternative at all')
 
--- ---------------------------------------------------------------- the OLD SPELLING (change 1)
--- A saved spell or a transcript from before the name rule changed says `peer_work__mcp_colmeio-cloud_search`.
--- It still resolves, on a call and on `select:`, and the answer names the new spelling once.
-local old_name='peer_work__mcp_colmeio-cloud_search'
-check(federation.old_name('work','mcp_colmeio-cloud_search')==old_name,'the old rule produced that name')
-check(federation.local_name('work','mcp_colmeio-cloud_search')==target,'the new rule produces the advertised one')
-check(federation.renamed(old_name)==target,'the one owner says what to call it now')
-check(federation.renamed(target)==nil,'and says nothing about a name that is already current')
-online=true
-federation.refresh()
-local before_old=call_calls
-local via_old=federation.call(old_name,{q='legacy'})
-check(via_old.ok and call_calls==before_old+1,'the old spelling still runs the tool: '..json.encode(via_old):sub(1,300))
-check(via_old.renamed_to==target,'and the answer names the spelling to use from now on, once: '..json.encode(via_old):sub(1,300))
-local current=federation.call(target,{q='now'})
-check(current.ok and current.renamed_to==nil,'a current name is never answered with a note')
-local described=lookup().describe(old_name)
-check(described and described.name==target and described.renamed_from==old_name,
-  'select:/describeTool resolves the old spelling and answers the new name: '..json.encode(described):sub(1,300))
-check((lookup().discover({'select:'..old_name}))[1].name==target,
-  'searchTools("select:<old>") resolves it too')
-
--- ---------------------------------------------------------------- TWO TOOLS, ONE NAME (change 1)
--- `sanitize` maps every character outside `[%w_]` to `_`, so a peer's `mcp_colmeio_cloud_search` (underscore)
--- and `mcp_colmeio-cloud_search` (hyphen) become ONE advertised name. Neither is silently shadowed by the
--- other: both are listed, the index says which name collides, and a call or a select by that name is refused
--- BY NAME with both tools in the answer.
-TOOLS[#TOOLS+1]={name='mcp_colmeio_cloud_search',description='MCP colmeio-cloud / search: the other one',
-  parameters={type='object',properties={q={type='string'}}},effect='read'}
-CONNECTORS[1].tools[#CONNECTORS[1].tools+1]={name='mcp_colmeio_cloud_search',approval='read'}
-CONNECTORS[1].tool_count=3
-federation.refresh()
-local clash_catalog=select(2,index())
-local bearers=0
-for _,item in ipairs(clash_catalog) do if item['function'].name==target then bearers=bearers+1 end end
-check(bearers==2,'both tools are listed under the one name, neither shadowed: '..bearers)
-local clash_index=index()
-check(clash_index:find('[name collision: '..target..' stands for more than one tool]',1,true)~=nil,
-  'the index says the name is a collision, in one clause: '..clash_index)
-local seen_marks=0
-for _,item in ipairs(clash_catalog) do
-  if item['function'].name==target and tostring(item['function'].description):find('[name collision: ',1,true) then
-    seen_marks=seen_marks+1
-  end
-end
-check(seen_marks==2,'both catalogue entries say which name they collide with: '..seen_marks)
-local clash=federation.call(target,{q='x'})
-check(clash.ok~=true and tostring(clash.error)=='federation_name_collision:'..target,
-  'a call by the contested name is refused by name: '..json.encode(clash))
-check(type(clash.candidates)=='table' and #clash.candidates==2,'and the refusal names both tools: '..json.encode(clash.candidates))
-check(tostring(clash.candidates[1]):find('work: mcp_colmeio%-',1)~=nil and clash.effect=='none','nothing ran')
-local clash_select=lookup().describe(target)
-check(clash_select and clash_select.error=='federation_name_collision','select: refuses the contested name too: '
-  ..json.encode(clash_select))
-check(#(clash_select.candidates or {})==2,'with both candidates: '..json.encode(clash_select.candidates))
--- Take the rival away again: a name with one owner resolves, and the collision is gone from the index.
-TOOLS[#TOOLS]=nil
-CONNECTORS[1].tools[#CONNECTORS[1].tools]=nil
-CONNECTORS[1].tool_count=2
-federation.refresh()
-check(select(2,index())~=clash_catalog,'the catalogue changed back')
-check(federation.call(target,{q='x'}).ok==true,'and the name resolves again')
+-- ---------------------------------------------------------------- the OLD SPELLING and TWO TOOLS, ONE NAME (change 1)
+-- Retired with the peer_<node>__<tool> names (P3). An old spelling is refused by name with the one that works.
+local old_answer=tools.dispatch(memory,'peer_work__mcp_colmeio_cloud_search',{q='x'},'master',ctx)
+check(tostring(old_answer.error):find('tools.at("work").mcp_colmeio_cloud_search',1,true)~=nil and old_answer.effect=='none',
+  'the retired spelling is refused by name, naming tools.at: '..json.encode(old_answer):sub(1,300))
 
 -- ---------------------------------------------------------------- A KEPT CATALOGUE EXPIRES (change 2)
 -- Still bound, and this node has not heard from it for NINE DAYS: one line in the person's list, and its
@@ -348,7 +302,7 @@ local aged_fold=fold_of(aged_plan,'work')
 check(aged_fold and aged_fold.label:find('^work %(offline 9 days%): 2 tools, not listed$')~=nil,
   'the person\'s list folds it to one line: '..tostring(aged_fold and aged_fold.label))
 check(aged_fold and #aged_fold.rows==0,'and lists none of its names')
-local aged_call=federation.call(target,{q='x'})
+local aged_call=federation.call_at('work',OWN,{q='x'})
 check(tostring(aged_call.error)=='peer_offline:work','and a call still answers the same one sentence: '..tostring(aged_call.message))
 host.now=real_now
 federation.refresh()
@@ -363,7 +317,7 @@ mirror=true
 online=false
 federation.refresh()
 check(cache_peer('work')==nil,'a node that left the roster drops out at the next refresh')
-check(federation.placement(target)==nil,'and its tools are not names any more')
+check(where_is()==nil,'and its tools are not names any more')
 check(#federation.cached_peers()==1 and federation.cached_peers()[1]=='nextcloud',
   'the peer that is still bound is still named: '..json.encode(federation.cached_peers()))
 check(fold_of(select(1,list_plan()),'work')==nil,'and the person\'s list has no row for it')
@@ -371,7 +325,7 @@ mirror=false
 unbound=false
 online=true
 federation.refresh()
-check(cache_peer('work')~=nil and federation.placement(target)~=nil,'and it comes back at the next refresh that names it')
+check(cache_peer('work')~=nil and where_is()~=nil,'and it comes back at the next refresh that names it')
 -- A ROSTER THAT NAMES NO OTHER NODE IS NOT A REMOVAL: it is a read that did not happen. Nothing is dropped.
 local named_roster=nodes.list
 nodes.list=function() return {{node_id='self',name='here',local_node=true,online=true}} end

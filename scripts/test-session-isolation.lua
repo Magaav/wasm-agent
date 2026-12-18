@@ -97,7 +97,7 @@ local command = shell:find("cmd", 1, true) and ("ping -n 8 127.0.0.1 >" .. null_
 -- ---- finding 2: the operation tool is the owning session's -------------------------------
 
 -- A starts a supervised operation. Its record carries the session that asked.
-local started = tools.dispatch(memory, "operation", { action = "start", command = command, timeout_seconds = 60 },
+local started = tools.supervise(memory, { action = "start", command = command, timeout_seconds = 60 },
   "master", ctx_a)
 ok(type(started) == 'table' and type(started.operation_id) == 'string', "session A started an operation")
 local id = type(started) == 'table' and started.operation_id or nil
@@ -116,9 +116,9 @@ local function listed(value, operation_id)
   end
   return false
 end
-local mine = tools.dispatch(memory, "operation", { action = "list" }, "master", ctx_a)
+local mine = tools.supervise(memory, { action = "list" }, "master", ctx_a)
 ok(listed(mine, id), "A's own operation is in A's list")
-local theirs = tools.dispatch(memory, "operation", { action = "list" }, "master", ctx_b)
+local theirs = tools.supervise(memory, { action = "list" }, "master", ctx_b)
 ok(not listed(theirs, id), "B's list does not contain A's operation")
 
 -- ITEM 1 (round 5): A's OWN FAILED OPERATION STAYS IN A's LIST.
@@ -126,15 +126,14 @@ ok(not listed(theirs, id), "B's list does not contain A's operation")
 -- `split_elsewhere` skipped every settled row before it asked whose it was, so a caller's own failed
 -- operation vanished from its own `list` the instant it settled - the one row a caller most needs to
 -- read back. Settlement narrows the COUNT (a settled operation is running nowhere), never the list.
-local broken = tools.dispatch(memory, "operation", { action = "start", command = "exit 3",
+local broken = tools.supervise(memory, { action = "start", command = "exit 3",
   timeout_seconds = 60, background = false }, "master", ctx_a) or {}
 ok(type(broken.operation_id) == 'string', "A starts an operation whose command fails")
 if type(broken.operation_id) == 'string' then
-  local settled_failure = tools.dispatch(memory, "operation",
-    { action = "wait", id = broken.operation_id, wait_ms = 30000 }, "master", ctx_a) or {}
+  local settled_failure = tools.supervise(memory, { action = "wait", id = broken.operation_id, wait_ms = 30000 }, "master", ctx_a) or {}
   eq(settled_failure.state, "failed", "the command really failed, and the record says so")
   ok(settled_failure.settled == true, "and the operation is settled: the row is history, not work")
-  local after = tools.dispatch(memory, "operation", { action = "list" }, "master", ctx_a) or {}
+  local after = tools.supervise(memory, { action = "list" }, "master", ctx_a) or {}
   ok(listed(after, broken.operation_id), "A's own settled FAILED operation is still in A's list")
   local row
   for _, entry in ipairs(after.operations or {}) do
@@ -142,7 +141,7 @@ if type(broken.operation_id) == 'string' then
   end
   eq(type(row) == 'table' and row.state, "failed", "and the row still says how it ended")
   -- Settlement narrows the COUNT only: B is told nothing is running elsewhere because of A's history.
-  local b_after = tools.dispatch(memory, "operation", { action = "list" }, "master", ctx_b) or {}
+  local b_after = tools.supervise(memory, { action = "list" }, "master", ctx_b) or {}
   ok(not listed(b_after, broken.operation_id), "B still cannot see it: it is A's, settled or not")
   -- The Fleet View announces it as an incident - WITH ITS OWN ID. The incident read `entry.id`, and an
   -- operation row has never carried one: a real failure was printed as "operation ? settled as failed".
@@ -166,14 +165,14 @@ local actions = { { "status", {} }, { "read", { stream = "stdout", limit = 64 } 
 for _, action in ipairs(actions) do
   local request = { action = action[1], id = id }
   for key, value in pairs(action[2]) do request[key] = value end
-  local answer = tools.dispatch(memory, "operation", request, "master", ctx_b) or {}
+  local answer = tools.supervise(memory, request, "master", ctx_b) or {}
   eq(answer.error, "operation_not_yours", "B's " .. action[1] .. " of A's operation is refused by name")
 end
 -- A itself can do all of it: the refusal is about whose it is, not about the operation.
-local state = tools.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx_a) or {}
+local state = tools.supervise(memory, { action = "status", id = id, wait_ms = 0 }, "master", ctx_a) or {}
 eq(state.operation_id, id, "A can read its own operation")
 ok(state.session == "iso-session-a", "and the record says which session owns it: " .. tostring(state.session))
-local page = tools.dispatch(memory, "operation", { action = "read", id = id, stream = "stdout", limit = 64 },
+local page = tools.supervise(memory, { action = "read", id = id, stream = "stdout", limit = 64 },
   "master", ctx_a) or {}
 eq(page.operation_id, id, "and can read its own output")
 
@@ -181,7 +180,7 @@ eq(page.operation_id, id, "and can read its own output")
 -- The node scope exists, and a MODEL CALL cannot take it any more (item 7, round 2): the operator role is
 -- not the grant, a surface or the operator's own mark is. What it reaches, once granted, is item 7's
 -- section below.
-local node_refused = tools.dispatch(memory, "operation", { action = "status", id = id, scope = "node" }, "master", ctx_b) or {}
+local node_refused = tools.supervise(memory, { action = "status", id = id, scope = "node" }, "master", ctx_b) or {}
 eq(node_refused.error, "scope_node_forbidden", "a model call does not get the node scope, even on an id it can name")
 -- ... and only the operator's role gets it.
 local grant, refusal = scope_lib.grant(nil, { scope = "node" }, ctx_b, "guest", "guest", "operation")
@@ -280,7 +279,7 @@ local long = shell:find("cmd", 1, true) and ("ping -n 40 127.0.0.1 >" .. null_de
   or ("sleep 30 >" .. null_device .. " 2>&1")
 local refusal = nil
 for index = 1, 7 do
-  local answer = tools.dispatch(memory, "operation", { action = "start", command = long, timeout_seconds = 120 },
+  local answer = tools.supervise(memory, { action = "start", command = long, timeout_seconds = 120 },
     "master", ctx_a) or {}
   if type(answer.operation_id) == 'string' then
     held[#held + 1] = answer.operation_id
@@ -294,7 +293,7 @@ ok(refusal ~= nil, "and was refused before it took every slot on the node")
 ok(refusal ~= nil and refusal:find("operation_capacity_shared", 1, true) ~= nil,
   "the refusal names the session's share, not the node: " .. tostring(refusal))
 for _, operation in ipairs(held) do
-  tools.dispatch(memory, "operation", { action = "cancel", id = operation }, "master", ctx_a)
+  tools.supervise(memory, { action = "cancel", id = operation }, "master", ctx_a)
 end
 
 -- ---- finding 10: forget needs an owner, not an id -----------------------------------------
@@ -314,7 +313,7 @@ local owner_delete = tools.dispatch(memory, "forget", { id = fact_id }, "master"
 eq(owner_delete.forgotten, true, "the operator's delete goes through")
 
 -- A's call ends; nothing of it is left for anyone.
-local cancelled = tools.dispatch(memory, "operation", { action = "cancel", id = id }, "master", ctx_a) or {}
+local cancelled = tools.supervise(memory, { action = "cancel", id = id }, "master", ctx_a) or {}
 ok(cancelled.operation_id == id, "A cancels its own operation")
 
 -- ---- item 1: forget's allow answer can be NO ----------------------------------------------------
@@ -347,7 +346,7 @@ local wsid = memory.start_session("", "isolation-worktree", { id = "iso-worktree
 ok(wsid == "iso-worktree-session", "a session to own a worktree exists")
 memory.set_session_worktree(wsid, worktree)
 local ctx_w = { session_id = wsid, user_id = "master" }
-local in_tree = tools.dispatch(memory, "operation", { action = "start", command = command, timeout_seconds = 60 }, "master", ctx_w) or {}
+local in_tree = tools.supervise(memory, { action = "start", command = command, timeout_seconds = 60 }, "master", ctx_w) or {}
 ok(type(in_tree.operation_id) == 'string', "a long bash in the session's worktree started (item 2)")
 local function plain(path) return tostring(path or ""):gsub("\\", "/"):gsub("/+$", "") end
 eq(plain(in_tree.cwd), plain(worktree), "and the record names the RESOLVED worktree, not an empty cwd")
@@ -357,7 +356,7 @@ ok(fence.ok == true and type(fence.operations) == 'table' and #fence.operations 
 local fence_rows = fence.operations or {}
 eq(fence_rows[1] and fence_rows[1].operation_id, in_tree.operation_id, "and the row is the operation that is running")
 if type(in_tree.operation_id) == 'string' then
-  tools.dispatch(memory, "operation", { action = "cancel", id = in_tree.operation_id }, "master", ctx_w)
+  tools.supervise(memory, { action = "cancel", id = in_tree.operation_id }, "master", ctx_w)
 end
 
 -- ---- item 3: two runs in ONE process are two runs ------------------------------------------
@@ -397,12 +396,12 @@ end
 local long_command = shell:find("cmd", 1, true) and ("ping -n 40 127.0.0.1 >" .. null_device)
   or ("sleep 30 >" .. null_device .. " 2>&1")
 -- Nothing of this test's own is left running: the count below is about what THIS section starts.
-tools.dispatch(memory, "operation", { action = "cancel", id = id }, "master", ctx_a)
+tools.supervise(memory, { action = "cancel", id = id }, "master", ctx_a)
 local ctx_c = { session_id = "iso-session-c", user_id = "master" }
 local ctx_d = { session_id = "iso-session-d", user_id = "master" }
 local held_c = {}
 for _ = 1, 7 do
-  local answer = tools.dispatch(memory, "operation", { action = "start", command = long_command, timeout_seconds = 120 }, "master", ctx_c) or {}
+  local answer = tools.supervise(memory, { action = "start", command = long_command, timeout_seconds = 120 }, "master", ctx_c) or {}
   if answer.operation_id then held_c[#held_c + 1] = answer.operation_id
   else
     ok(tostring(answer.error or ""):find("operation_capacity_shared", 1, true) ~= nil,
@@ -414,13 +413,13 @@ eq(#held_c, 6, "one session takes its whole share - six of the node's eight slot
 -- A second session is NOT refused: its start is admitted and waits behind the reserve.
 local held_d = {}
 for _ = 1, 2 do
-  local answer = tools.dispatch(memory, "operation", { action = "start", command = long_command, timeout_seconds = 120 }, "master", ctx_d) or {}
+  local answer = tools.supervise(memory, { action = "start", command = long_command, timeout_seconds = 120 }, "master", ctx_d) or {}
   if answer.operation_id then held_d[#held_d + 1] = answer.operation_id else break end
 end
 eq(#held_d, 2, "a second session's starts are admitted, not refused: " .. #held_d)
 local queued_d = nil
 for _ = 1, 60 do
-  local status = tools.dispatch(memory, "operation", { action = "status", id = held_d[1], wait_ms = 0 }, "master", ctx_d) or {}
+  local status = tools.supervise(memory, { action = "status", id = held_d[1], wait_ms = 0 }, "master", ctx_d) or {}
   if status.state == "queued" then queued_d = status break end
   if status.state == "running" or status.settled == true then break end
   host.sleep(50)
@@ -443,15 +442,15 @@ end
 ok(control_ran ~= nil, "and it RUNS while the workloads wait: "
   .. json.encode(control_ran or {}):sub(1, 300))
 -- ...and a workload still is not, and a MODEL cannot mark itself as control.
-local after_control = tools.dispatch(memory, "operation", { action = "start", command = long_command, timeout_seconds = 120, control = true }, "master", ctx_c) or {}
+local after_control = tools.supervise(memory, { action = "start", command = long_command, timeout_seconds = 120, control = true }, "master", ctx_c) or {}
 eq(after_control.operation_id, nil, "a model-supplied control flag does not make a workload a control call")
 ok(tostring(after_control.error or ""):find("operation_capacity", 1, true) ~= nil,
   "and the refusal is a capacity one: " .. tostring(after_control.error))
 for _, operation_id in ipairs(held_c) do
-  tools.dispatch(memory, "operation", { action = "cancel", id = operation_id }, "master", ctx_c)
+  tools.supervise(memory, { action = "cancel", id = operation_id }, "master", ctx_c)
 end
 for _, operation_id in ipairs(held_d) do
-  tools.dispatch(memory, "operation", { action = "cancel", id = operation_id }, "master", ctx_d)
+  tools.supervise(memory, { action = "cancel", id = operation_id }, "master", ctx_d)
 end
 if type(control_start.operation_id) == 'string' then
   decode(host.operation("cancel", json.encode({ id = control_start.operation_id, owner = "mcp-read-session" })))
@@ -462,17 +461,17 @@ end
 -- Every session carries the operator's credential, so "operator role" was true of every model call: round
 -- 1's grant let any tool call reach every other session's operations. A surface names itself in its own
 -- ctx, which a model call cannot set, and the operator can mark one conversation mastermind.
-local model_ask = tools.dispatch(memory, "operation", { action = "list", scope = "node" }, "master", ctx_a) or {}
+local model_ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a) or {}
 eq(model_ask.error, "scope_node_forbidden", "a model call asking for the node scope is refused by name (item 7)")
 ok(tostring(model_ask.note or ""):find("/mastermind", 1, true) ~= nil,
   "and the refusal says how to get it: " .. tostring(model_ask.note))
 local marked, mark_why = memory.set_session_mastermind("iso-session-a", true, "master")
 eq(marked, true, "the operator can mark a conversation mastermind: " .. tostring(mark_why))
-local marked_ask = tools.dispatch(memory, "operation", { action = "list", scope = "node" }, "master", ctx_a) or {}
+local marked_ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a) or {}
 ok(marked_ask.error == nil and type(marked_ask.operations) == 'table',
   "and that conversation may hold the node scope: " .. tostring(marked_ask.error))
 memory.set_session_mastermind("iso-session-a", false, "master")
-local unmarked_ask = tools.dispatch(memory, "operation", { action = "list", scope = "node" }, "master", ctx_a) or {}
+local unmarked_ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a) or {}
 eq(unmarked_ask.error, "scope_node_forbidden", "unmarking takes it away again")
 -- The surfaces the node itself owns keep the scope, and they say which one they are.
 local fleet_grant = scope_lib.grant(memory, { scope = "node" }, { surface = "fleetview", session_id = "" }, "master", "", "fleetview")
@@ -489,18 +488,13 @@ for _, row in ipairs(memory.journal_since(0, 2000)) do
   if row.kind == "session_scope" and tostring(row.payload and row.payload.surface or "") == "fleetview" then audited = true end
 end
 ok(audited, "the Fleet View grant is written to the journal with its surface")
--- The tool schema offers the scope, and the sentence says who may use it.
+-- No tool offers the node scope any more: the `operation` tool is retired (mission peer-is-local P2), and the scope is
+-- the supervisor's, reached by the operator's own surfaces (Fleet View, the window) through the grant above.
 local operation_tool
--- The node's catalogue: since one-command-tool a master script's model is not offered `operation`, but the
--- tool, its scope and its audit are the node's and the operator's (lua/core/retired.lua WINDOW).
-local catalogue = tools.catalog('master') or {}
-for _, item in ipairs(catalogue) do
+for _, item in ipairs(tools.catalog('master') or {}) do
   if type(item) == 'table' and item['function'] and item['function'].name == 'operation' then operation_tool = item['function'] end
 end
-ok(operation_tool ~= nil and operation_tool.parameters and operation_tool.parameters.properties
-  and operation_tool.parameters.properties.scope ~= nil, "the operation tool's schema names the scope")
-ok(operation_tool ~= nil and tostring(operation_tool.parameters.properties.scope.description or ""):find("mastermind", 1, true) ~= nil,
-  "and says how a session gets it")
+ok(operation_tool == nil, "no tool in the catalogue is named operation")
 
 -- ---- item 8: a sessionless caller is not a node-wide caller --------------------------------
 --
@@ -554,16 +548,16 @@ for _, name in ipairs({ "ISOLATION_TEST_TOKEN", "ISOLATION_TEST_SECRET", "ISOLAT
 end
 ok(env_text:find("ISOLATION_TEST_PLAIN=", 1, true) ~= nil,
   "and a name no rule matches still arrives (the control)")
-local withheld_probe = tools.dispatch(memory, "operation", { action = "start", command = command, timeout_seconds = 60 }, "master", ctx_a) or {}
+local withheld_probe = tools.supervise(memory, { action = "start", command = command, timeout_seconds = 60 }, "master", ctx_a) or {}
 if type(withheld_probe.operation_id) == 'string' then
-  local state9 = tools.dispatch(memory, "operation", { action = "status", id = withheld_probe.operation_id, wait_ms = 0 }, "master", ctx_a) or {}
+  local state9 = tools.supervise(memory, { action = "status", id = withheld_probe.operation_id, wait_ms = 0 }, "master", ctx_a) or {}
   local names = state9.env_withheld or {}
   local named = false
   for _, entry in ipairs(type(names) == 'table' and names or {}) do if tostring(entry) == "GH_TOKEN" then named = true end end
   ok(named, "the operation record names GH_TOKEN as withheld: " .. json.encode(names))
   ok(tostring(state9.env_withheld_note or ""):find("tool_env_allow", 1, true) ~= nil,
     "and says where to allow it: " .. tostring(state9.env_withheld_note))
-  tools.dispatch(memory, "operation", { action = "cancel", id = withheld_probe.operation_id }, "master", ctx_a)
+  tools.supervise(memory, { action = "cancel", id = withheld_probe.operation_id }, "master", ctx_a)
 end
 end
 
@@ -572,17 +566,24 @@ end
 -- A peer call needs a signed caller on the mesh and nothing on this node fabricates one, so the branch was
 -- never exercised (round 1 said so). It is a named function now: called with a caller table it is the same
 -- code a verified peer reaches, and what it must do is derive the peer's SESSION from the caller.
-local peer_start = wa_peer_dispatch("operation", { action = "start", command = command, timeout_seconds = 60 },
+-- Since peer-is-local P2 a peer starts work the one way a local caller does: bash with wait_s:0 answers a handle
+-- (the retired operation tool's old-wire start can no longer start anything, so this case used to skip its checks).
+local peer_start = wa_peer_dispatch("bash", { command = command, timeout_seconds = 60, wait_s = 0 },
   { node_id = "iso-peer-node", role = "master" }, "master")
 ok(type(peer_start) == 'table', "a peer call dispatches: " .. json.encode(peer_start or {}):sub(1, 160))
+if type(peer_start) == 'table' and peer_start.operation_id == nil and type(peer_start.op) == 'string' then
+  peer_start.operation_id = peer_start.op
+end
+ok(type(peer_start) == 'table' and type(peer_start.operation_id) == 'string',
+  "the peer's long call answers a handle the isolation checks below read: " .. json.encode(peer_start or {}):sub(1, 200))
 if type(peer_start) == 'table' and type(peer_start.operation_id) == 'string' then
-  local peer_state = tools.dispatch(memory, "operation", { action = "status", id = peer_start.operation_id, wait_ms = 0 },
+  local peer_state = tools.supervise(memory, { action = "status", id = peer_start.operation_id, wait_ms = 0 },
     "master", { session_id = "peer:iso-peer-node", user_id = "master" }) or {}
   eq(peer_state.session, "peer:iso-peer-node", "the work a peer asks for belongs to that peer's own session")
-  local forged = wa_peer_dispatch("operation", { action = "list", session_id = "iso-session-a" },
-    { node_id = "iso-peer-node", role = "master" }, "master") or {}
+  local forged = wa_peer_handle({ action = "list", session_id = "iso-session-a" },
+    { node_id = "iso-peer-node", role = "master" }) or {}
   ok(not listed(forged, id), "a peer that names a session in its arguments cannot adopt it")
-  tools.dispatch(memory, "operation", { action = "cancel", id = peer_start.operation_id }, "master",
+  tools.supervise(memory, { action = "cancel", id = peer_start.operation_id }, "master",
     { session_id = "peer:iso-peer-node", user_id = "master" })
 end
 local peer_scope = wa_peer_dispatch("bash", { command = "echo hi", scope = "node" },
@@ -600,7 +601,7 @@ local fleetview = dofile('lua/core/fleetview.lua')
 ok(type(fleetview.node_operations) == 'function', 'the Fleet View exposes its node-operations read')
 local fv_ids = {}
 for _, who in ipairs({ ctx_a, ctx_b }) do
-  local started_one = tools.dispatch(memory, 'operation', { action = 'start', command = command, timeout_seconds = 60 },
+  local started_one = tools.supervise(memory, { action = 'start', command = command, timeout_seconds = 60 },
     'master', who) or {}
   if type(started_one.operation_id) == 'string' then fv_ids[#fv_ids + 1] = started_one.operation_id end
 end
@@ -637,7 +638,7 @@ ok(fv_audit_after > fv_audit_before, 'the Fleet View node-scope read wrote its o
   .. 'surface (' .. fv_audit_before .. ' -> ' .. fv_audit_after .. ')')
 for _, operation_id in ipairs(fv_ids) do
   for _, who in ipairs({ ctx_a, ctx_b }) do
-    tools.dispatch(memory, 'operation', { action = 'cancel', id = operation_id }, 'master', who)
+    tools.supervise(memory, { action = 'cancel', id = operation_id }, 'master', who)
   end
 end
 

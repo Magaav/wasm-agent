@@ -19,6 +19,8 @@ end
 local a,wa,ca=allocate('cwd-a')
 local b,wb,cb=allocate('cwd-b')
 local function dispatch(name,args,ctx) return tools.dispatch(memory,name,args,'master',ctx or ca) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(args,ctx) return tools.supervise(memory,args,'master',ctx or ca) end
 -- WHERE THE ATTRIBUTION LIVES (mission slim-tool-results). A command's answer carries what a caller acts
 -- on and no longer the launch directory, so those facts are read from the OPERATION RECORD, through the
 -- handle the answer does carry: `operation {action="status", id=r.operation_id}`. A value that already IS
@@ -35,7 +37,7 @@ local function attribution(r,ctx)
  if type(r.operation_id)~='string' or r.error~=nil then return r end
  -- The TOOL, not host.operation: the record belongs to the session that started the work, and the tool
  -- is what stamps that session (a raw host.operation call is a sessionless caller and is refused by name).
- local record=dispatch('operation',{action='status',id=r.operation_id},ctx or ca)
+ local record=supervise({action='status',id=r.operation_id},ctx or ca)
  if type(record)~='table' then return r end
  local out={};for key,value in pairs(r) do out[key]=value end
  for _,key in ipairs(ATTRIBUTION) do if out[key]==nil then out[key]=record[key] end end
@@ -67,7 +69,7 @@ local pwd=dofile('lua/core/platform.lua').os()=='windows' and 'pwd -W' or 'pwd -
 local function command(marker) return pwd..'; git rev-parse --show-toplevel; printf owned > '..marker end
 local first
 if host.getenv('WA_CWD_NEGATIVE_OPERATION')=='1' then
- local receipt=dispatch('operation',{action='start',command=pwd..'; git rev-parse --show-toplevel'})
+ local receipt=supervise({action='start',command=pwd..'; git rev-parse --show-toplevel'})
  local result=op('await',{id=receipt.operation_id})
  local actual=tostring(result.stdout):match('([^\r\n]+)')
  check(eq(actual,wa.worktree),'operation actual process must start in bound workspace: '..tostring(result.stdout))
@@ -85,9 +87,9 @@ local grouped=tools.start_parallel_bash({
 },memory,'master',ca)
 verify(op('await',{id=grouped['parallel-default'].operation_id}),wa,'parallel.txt')
 verify(op('await',{id=grouped['parallel-sub'].operation_id}),wa,'parallel-sub.txt','sub',wa.worktree..'/sub')
-local start=dispatch('operation',{action='start',command=command('background.txt')..'; sleep 3'})
+local start=supervise({action='start',command=command('background.txt')..'; sleep 3'})
 check(eq(start.effective_cwd,wa.worktree) and start.cwd_requested=='','explicit operation launch receipt attribution')
-local other=dispatch('operation',{action='start',command=command('other.txt')..'; sleep 3'},cb)
+local other=supervise({action='start',command=command('other.txt')..'; sleep 3'},cb)
 local relevant=op('relevant',{cwd=wa.worktree})
 local during=dispatch('bash',{command=command('during.txt')},cb)
 verify(during,wb,'during.txt',nil,nil,cb)
@@ -99,7 +101,7 @@ end
 check(seen,'unsettled operation fences its actual bound workspace')
 verify(op('await',{id=start.operation_id,wait_for='settled'}),wa,'background.txt')
 verify(op('await',{id=other.operation_id,wait_for='settled'}),wb,'other.txt')
-local explicit=dispatch('operation',{action='start',cwd='sub',command=command('operation-sub.txt')})
+local explicit=supervise({action='start',cwd='sub',command=command('operation-sub.txt')})
 verify(op('await',{id=explicit.operation_id}),wa,'operation-sub.txt','sub',wa.worktree..'/sub')
 -- Foreground adoption must index the process launch cwd as well.
 local adopted=dispatch('bash',{command=command('adopted.txt')..'; sleep 5 & exit 0'})
@@ -109,7 +111,7 @@ for _,entry in ipairs(op('relevant',{cwd=wa.worktree}).operations or {}) do if e
 check(seen,'foreground adopted operation fences actual workspace')
 op('cancel',{id=adopted.operation_id});op('await',{id=adopted.operation_id,wait_for='settled'})
 local c,wc,cc=allocate('cwd-release-fence')
-local held=dispatch('operation',{action='start',command='sleep 5'},cc)
+local held=supervise({action='start',command='sleep 5'},cc)
 local released,why=ws.release(memory,c,'master')
 check(not released and tostring(why):find('workspace_release_operation_unresolved:',1,true)==1,'actual workspace release fences unsettled launch: '..tostring(why))
 op('cancel',{id=held.operation_id});op('await',{id=held.operation_id,wait_for='settled'})
@@ -121,26 +123,26 @@ local function refuse(name,args,ctx,expected)
  check(result.error==expected,'visible admission refusal: '..json.encode(result))
  check(count()==before,'refused admission created no operation')
 end
-for _,name in ipairs({'bash','operation'}) do
+for _,name in ipairs({'bash'}) do
  refuse(name,{action='start',cwd='missing-launch',command='printf escaped > refused.txt',_launch_cwd={required=false}},ca,'session_workspace_unavailable: required launch directory is unavailable')
  refuse(name,{action='start',cwd=source,command='printf escaped > refused.txt'},ca,'workspace_cwd_outside_binding')
  refuse(name,{action='start',cwd='../',command='printf escaped > refused.txt'},ca,'workspace_cwd_outside_binding')
 end
-for _,name in ipairs({'bash','operation'}) do refuse(name,{action='start',command='printf escaped > refused.txt'},cc,'session_workspace_unavailable') end
+for _,name in ipairs({'bash'}) do refuse(name,{action='start',command='printf escaped > refused.txt'},cc,'session_workspace_unavailable') end
 local before_native=count()
 local native_missing=json.decode(host.exec('printf escaped > refused.txt',source..'/missing-native',10,json.encode({requested='',source='session_workspace',required=true})))
 check(tostring(native_missing.error):find('session_workspace_unavailable',1,true) and count()==before_native,'native admission cannot substitute a missing required cwd')
-local spoofed=dispatch('operation',{action='start',command=pwd..'; git rev-parse --show-toplevel',_launch_cwd={requested='spoof',source='node',required=false}})
+local spoofed=supervise({action='start',command=pwd..'; git rev-parse --show-toplevel',_launch_cwd={requested='spoof',source='node',required=false}})
 local spoof_state=op('await',{id=spoofed.operation_id})
 check(spoof_state.cwd_requested=='' and spoof_state.cwd_source=='session_workspace' and eq(spoof_state.effective_cwd,wa.worktree),'model-shaped internal provenance is overwritten by trusted dispatch')
 local unavailable=memory.start_session('','missing binding',{user_id='master',workspace_required=true})
 for _,state in ipairs({'failed','released'}) do
  memory.set_session_workspace(unavailable,{required=true,state=state,worktree=source})
- for _,name in ipairs({'bash','operation'}) do refuse(name,{action='start',command='printf escaped > refused.txt'},{session_id=unavailable,user_id='master'},'session_workspace_unavailable') end
+ for _,name in ipairs({'bash'}) do refuse(name,{action='start',command='printf escaped > refused.txt'},{session_id=unavailable,user_id='master'},'session_workspace_unavailable') end
 end
 local missing=memory.start_session('','missing directory',{user_id='master',workspace_required=true})
 memory.set_session_workspace(missing,{required=true,state='allocated',worktree=source..'/nonexistent'})
-for _,name in ipairs({'bash','operation'}) do refuse(name,{action='start',command='printf escaped > refused.txt'},{session_id=missing,user_id='master'},'session_workspace_unavailable') end
+for _,name in ipairs({'bash'}) do refuse(name,{action='start',command='printf escaped > refused.txt'},{session_id=missing,user_id='master'},'session_workspace_unavailable') end
 -- Exercise the same native dispatch through the real WASM VM (no Node runtime).
 local function nested(name,args,ctx)
  local result=dispatch('codemode',{code='text(await tools.'..name..'('..json.encode(args)..'));'},ctx)
@@ -161,7 +163,7 @@ local before_missing=count()
 local bad=dispatch('codemode',{code='text(await tools.bash({command:"echo forbidden"}));'},{session_id=unavailable,user_id='master'})
 check((bad.error=='session_workspace_unavailable' or not bad.ok) and count()==before_missing,'nested unavailable binding refused before execution')
 local profile={session_id=a,user_id='master',subagent={allowed={bash=true}}}
-check(dispatch('operation',{action='start',command='echo forbidden'},profile).error=='capability_not_in_profile:operation','profile ceiling unchanged')
+check(dispatch('operation',{action='start',command='echo forbidden'},profile).error==dofile('lua/core/retired.lua').text('operation'),'operation is refused by name before any profile ceiling (mission peer-is-local P2)')
 check(tools.dispatch(memory,'bash',{command='echo forbidden'},'guest',ca).error=='forbidden_for_role:guest','role ceiling unchanged')
 -- No command parsing: an intentional later shell cd changes behavior, not launcher attribution.
 local later=attribution(dispatch('bash',{command='cd sub && '..command('later.txt')}))

@@ -11,7 +11,7 @@
 -- record is written once the turn has begun, so a wait BEFORE it was invisible: measured on d7597689,
 -- 20.6 s of silence after Enter, and wa stalls reported a 0.0 s turn - every one of those waits was
 -- invisible to it. The keypress is its own row (kind=input, phase=submit: lua/core/chat.lua, stamped
--- with the host's clock from host.input_take), and a run is paired with the latest submit in its own
+-- with the host's clock from host.input_take), and a run is paired once with the latest submit in its own
 -- session at or before its start. A run with no such row (a wake, a sentinel, a scripted prompt) is
 -- still measured, from run/start, and says so: from_run counts them.
 --
@@ -89,7 +89,9 @@ function M.measure(opts)
             if kind == 'run' and tostring(row.phase) == 'start' then
               if not entry then entry = { run_id = run_id }; runs[run_id] = entry; order[#order + 1] = entry end
               entry.session = entry.session or tostring(row.session_id or '')
-              if not entry.at or at < entry.at then entry.at = at end
+              if not entry.at or at < entry.at or (at == entry.at and row.seq < entry.seq) then
+                entry.at, entry.seq = at, row.seq
+              end
             elseif kind == 'model_call' and tostring(row.phase) == 'start' then
               if not entry then entry = { run_id = run_id }; runs[run_id] = entry; order[#order + 1] = entry end
               entry.session = entry.session or tostring(row.session_id or '')
@@ -111,23 +113,24 @@ function M.measure(opts)
     if scanned > 200000 then complete = false; break end
   end
   for _, list in pairs(submits) do table.sort(list) end
-  -- The latest keypress in this run's own session at or before its start: the line that asked for it.
-  local function keypress_for(entry)
-    local list = submits[tostring(entry.session or '')]
-    if not list or #list == 0 then return nil end
-    local low, high, found = 1, #list, nil
-    while low <= high do
-      local mid = math.floor((low + high) / 2)
-      if list[mid] <= entry.at then found = list[mid]; low = mid + 1 else high = mid - 1 end
-    end
-    return found
-  end
-  -- The window's turns: a run whose start and first model call are both in it.
+  -- Consume submits in start order, not in reverse query or first-call order. Even
+  -- a cancelled run consumes its Enter; later self-wakes have no keypress of their own.
+  table.sort(order, function(a, b)
+    if a.at == b.at then return (a.seq or 0) < (b.seq or 0) end
+    return (a.at or math.huge) < (b.at or math.huge)
+  end)
+  local cursor_by_session = {}
   local turns = {}
   local from_keypress, from_run = 0, 0
   for _, entry in ipairs(order) do
+    local session = entry.session or ''
+    local list, pos = submits[session], cursor_by_session[session] or 1
+    local keypress
+    while entry.at and list and list[pos] and list[pos] <= entry.at do
+      keypress, pos = list[pos], pos + 1
+    end
+    cursor_by_session[session] = pos
     if entry.at and entry.call then
-      local keypress = keypress_for(entry)
       local start = keypress or entry.at
       if keypress then from_keypress = from_keypress + 1 else from_run = from_run + 1 end
       turns[#turns + 1] = { run_id = entry.run_id, at = entry.at, from = keypress and 'enter' or 'run',
