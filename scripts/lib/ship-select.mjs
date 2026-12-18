@@ -91,10 +91,15 @@ export const AREAS = [
 export function checksOf(fastText) {
   const out = new Map();
   for (const line of fastText.split('\n')) {
-    if (line.trim().startsWith('#')) continue;
-    const m = /(?:^|[\s;&|(])(?:check|check_alone) ([A-Za-z0-9._-]+) (.*)$/.exec(line);
+    // Keep the runner's command prefixes (including conditionals and env assignments),
+    // but not quoted prose like printf 'the check was not run'. Mask at equal width
+    // so the original arguments still give us quoted driver paths.
+    const code = line.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\.|(?:^|\s)#.*/g,
+      token => '@'.repeat(token.length));
+    const m = /(?:^|[\s;&|(])check(?:_alone)?\s+([\w.-]+)\s+/.exec(code);
     if (!m) continue;
-    const scripts = [...m[2].matchAll(/scripts\/[A-Za-z0-9._\/-]+\.(?:sh|mjs|js|lua|py|cjs)/g)].map(x => x[0]);
+    const args = line.slice(m.index + m[0].length);
+    const scripts = [...args.matchAll(/scripts\/[A-Za-z0-9._\/-]+\.(?:sh|mjs|js|lua|py|cjs)/g)].map(x => x[0]);
     const entry = out.get(m[1]) || new Set();
     for (const s of scripts) entry.add(s);
     out.set(m[1], entry);
