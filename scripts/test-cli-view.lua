@@ -511,6 +511,20 @@ local tint = view_lib.style("thinkingText")
 ok(not has(blue.text(), "\226\156\187") and not has(blue.text(), "Thinking\226\128\166"), "live: no mark, no title")
 ok(has(blue.text(), view_lib.style("dim") .. "plain words to read"), "and the thought in gray")
 
+for _, summary in ipairs({false, true}) do
+  for _, streamed in ipairs({false, true}) do
+    local sink = recorder()
+    local v = view_lib.new({out=sink.out, live=false, now=function() return 7 end, limit=80})
+    v:event({type="reasoning", text="Considering", subscription_summary=summary})
+    if streamed then
+      v:event({type="commentary_delta", pending_id="gap", text="Checking "})
+      v:event({type="commentary_delta", pending_id="gap", text="now"})
+    end
+    v:event({type="commentary", pending_id="gap", text="Checking now"})
+    ok(has(sink.text(), "Considering\n\nChecking now"), "one blank line before commentary: " .. string.format("%q", sink.text()))
+  end
+end
+
 -- ---- the commentary, as its own block, like the UI's ✦ commentary topic ----------------
 
 local said = recorder()
