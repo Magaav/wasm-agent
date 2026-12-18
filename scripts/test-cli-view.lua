@@ -1917,6 +1917,54 @@ do
     "trailing blank lines are not rows: a script's last newline is not a line")
 end
 
+-- Logical transcript rows between provider chunks, before either closing delimiter.
+do
+  local saved, rows, copied = {}, {}, nil
+  local function stub(name, fn) saved[name] = { host[name] }; host[name] = fn end
+  stub("transcript_write", function(text)
+    local body = ((rows[#rows] or "") .. text)
+    rows[#rows] = nil
+    for row in (body .. "\n"):gmatch("([^\n]*)\n") do rows[#rows + 1] = row end
+  end)
+  stub("transcript_rewrite", function(offset, row) rows[#rows + offset + 1] = row end)
+  stub("transcript_block", function() end)
+  stub("transcript_copy_first", function(text) copied = text end)
+  local view = view_lib.new({ live = true, stdout = true, limit = 100, out = function() end })
+  view.editor, view.editor_ready = true, true
+  view.screen = view_lib.screen_rows(24, true)
+  local function shown() return visible(table.concat(rows, "\n")) end
+  view:delta_piece("``")
+  view:delta_piece("`lua\r\nlocal x = 1\nret")
+  ok(has(shown(), "local x = 1") and not has(shown(), "ret"), "complete code before closing fence")
+  ok(has(table.concat(rows), "38;2;86;156;214"), "Lua keyword highlighted before close")
+  eq(copied, "local x = 1", "live copy excludes unfinished line")
+  view:delta_piece("urn x\n``")
+  view:delta_piece("`\n")
+  eq(copied, "local x = 1\nreturn x", "split fence updates copy once per body")
+  local markdown = dofile("lua/core/markdown.lua")
+  local replay = markdown.render("```lua\n" .. copied .. "\n```", { reflow = true, indent = "",
+    paint = function(text) return text end })
+  eq(shown(), replay, "streamed card matches replay without duplicate lines")
+  rows = {}
+  view:flow_end()
+  view:flow("say", "| A | B |\n|---|--")
+  view:flow("say", "-|\n| x | y |\n| wid")
+  ok(has(shown(), "x") and not has(shown(), "wid"), "first row before table end")
+  view:flow("say", "er | z |\n| last | q |")
+  eq(#rows, 5, "only one logical row appended on growth")
+  for _, row in ipairs(rows) do ok(has(row, "5,1"), "earlier rows grow too") end
+  view:failed("run_cancelled")
+  ok(has(shown(), "last") and has(shown(), "\1tc"), "cancel flushes partial row and closes table")
+  rows = {}
+  view:delta_piece("```js")
+  view:delta_piece("on\n{\n  \"a\": 1")
+  eq(copied, "{", "split JSON is not a JS run block")
+  view:failed("run_cancelled")
+  eq(copied, "{\n  \"a\": 1", "cancel updates copy with partial final line")
+  ok(has(shown(), "└─"), "cancel closes the card")
+  for name, value in pairs(saved) do host[name] = value[1] end
+end
+
 -- ---- #114: a fenced block gets a copy affordance, and a click copies it ---------------------------
 -- Operator, 11/11 ~11:25: fenced blocks in the CLI transcript (a ``` block, drawn as a card with its
 -- language on the title) get a copy icon in front of the title, and clicking it puts the block's
