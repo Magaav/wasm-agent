@@ -54,8 +54,14 @@ function classify(file) {
         !/\b(host|io|os|require|load|memory|tools|package|debug|_G|agent|setup|db|write|read)\b/.test(code)) {
       return {kind: 'behavioral-candidate', evidence: `single module and assertions: ${target[1]}; inspect dependencies`};
     }
-  } else if (file.endsWith('.sh') && /^if grep .*_component_absent.*without\.out/m.test(read(file))) {
-    return {kind: 'integration', evidence: 'checks the real node with a component withheld'};
+  } else if (file.endsWith('.sh')) {
+    // Both wrappers run the node twice. The refusal may be checked in Lua or on stderr,
+    // not necessarily by grepping stdout. This describes the driver, never a run's verdict.
+    const code = read(file).replace(/^\s*#.*$/gm, '');
+    const phases = new Set(Array.from(code.matchAll(/^(?:code=\$\()?run (?:"\$)?(with|without)\b/gm), m => m[1]));
+    if (phases.size === 2 && code.includes('"$bin" --db') && code.includes('_component_absent')) {
+      return {kind: 'integration', evidence: 'checks the real node with a component withheld'};
+    }
   }
   return {kind: 'unreviewed'};
 }
