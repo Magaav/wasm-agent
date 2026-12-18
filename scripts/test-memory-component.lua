@@ -9,14 +9,6 @@
 -- refusal checks still run - a skip is never counted as a pass.
 local json = dofile('lua/vendor/json.lua')
 
--- `host.memory` answers with JSON text, like every other capability in this tree; a stub in this file
--- may hand back a table instead, so both are accepted.
-local function decode(value)
-  if type(value) ~= 'string' then return value end
-  local ok, decoded = pcall(json.decode, value)
-  return ok and decoded or value
-end
-
 local checks, comparisons, skipped = 0, 0, 0
 local function check(value, label)
   checks = checks + 1
@@ -44,7 +36,7 @@ local ids = {}
 ids.deploy = native.remember('the deploy token lives in the vault', 'global', { 'deploy', 'secrets' })
 ids.monday = native.remember('the vault rotates every Monday at noon', 'global', { 'deploy' })
 ids.accent = native.remember('configuração do servidor fica em /etc', 'global', {})
-ids.guest = native.remember('guest note about vaults', 'user:guest', {})
+ids.guest = native.remember('guest note about the vault', 'user:guest', {})
 ids.reserve = native.remember('reserve a standby node for the migration', 'global', { 'ops' })
 ids.repeat_text = native.remember('the deploy token lives in the vault', 'global', { 'deploy', 'secrets' })
 check(ids.repeat_text == ids.deploy, 'the native store deduplicates the identical fact')
@@ -77,12 +69,12 @@ end
 -- component. The switch is resolved through `lua/core/features.lua` at every call, and two instances of
 -- the module share one `host.features` table - so the seam instance carries the module's own test seam
 -- (`M.seam_override`) instead of a host stub, and the module's own code decides what to do with it.
-local real_getenv, real_memory, real_log = host.getenv, host.memory, host.log
+local real_memory, real_log = host.memory, host.log
 local logged = {}
 -- The stubs stay installed until `restore()`: the module reads `host.log` when it falls back, which is
 -- after the module was loaded, so a stub removed too early would be invisible to it.
 local function seam_instance(memory_capability)
-  host.memory = memory_capability or real_memory
+  host.memory = memory_capability
   logged = {}
   host.log = function(line) logged[#logged + 1] = tostring(line) end
   local module = dofile('lua/core/memory.lua')
@@ -93,52 +85,60 @@ local function restore()
   host.memory, host.log = real_memory, real_log
 end
 
--- Where the built component is. `WA_MEMORY_COMPONENT_WASM` wins (the same development override the
--- agent core has), then a checkout build, then the workspace target dir.
-local artifact
-for _, candidate in ipairs({
-  host.getenv('WA_MEMORY_COMPONENT_WASM') or '',
-  'rust/components/memory/target/wasm32-wasip2/release/memory.wasm',
-  (host.getenv('CARGO_TARGET_DIR') or '') .. '/wasm32-wasip2/release/memory.wasm',
-}) do
-  if candidate ~= '' and host.path_kind(candidate) == 'file' then artifact = candidate break end
+-- The kernel checks the installed pin. The fast runner also supplies a development
+-- override, which bypasses that loader check: verify its sidecar before executing it.
+local override = host.getenv('WA_MEMORY_COMPONENT_WASM') or ''
+if override ~= '' and host.path_kind(override) == 'file' then
+  local pin = (host.read_file(override .. '.sha256') or ''):match('^%s*(%x+)%s*$')
+  local quoted = "'" .. override:gsub('\\', '/'):gsub("'", "'\\''") .. "'"
+  local digest = json.decode(host.exec('sha256sum < ' .. quoted, '', 60))
+  check(pin and #pin == 64 and digest.code == 0 and digest.stdout:match('^%x+') == pin,
+    'WA_MEMORY_COMPONENT_WASM must match its .sha256 pin: ' .. override)
 end
 
--- Is the component actually reachable from *this process*? `host.memory` reads the artifact named by
--- `WA_MEMORY_COMPONENT_WASM` or the pinned install in the components directory; the Lua stub above
--- cannot influence that, and a "parity" comparison between the native path and a fallback would pass
--- while proving nothing. So the probe decides, and an unreachable component is a reported SKIP.
-local seam, seam_log
-local reachable = nil
+-- Probe what this process actually loads, not a guessed Cargo output path.
+local seam, verify
 if type(real_memory) ~= 'function' then
   skip('parity', 'this binary has no host.memory capability')
 else
-  reachable = decode(real_memory(json.encode({ op = 'retention', older_than_seconds = 1 })))
-  if type(reachable) ~= 'table' or reachable.ok ~= true then
-    skip('parity', 'the memory component did not answer: ' .. tostring(type(reachable) == 'table' and reachable.error or reachable))
-    reachable = nil
+  local probe = json.decode(real_memory(json.encode({ op = 'retention', older_than_seconds = 1 })))
+  if tostring(probe.error):find('component_not_installed:', 1, true) then
+    skip('parity', 'the memory component did not answer: ' .. tostring(probe.error))
+  else
+    check(probe.ok == true and probe.op == 'retention' and probe.result ~= nil,
+      'memory component probe failed: ' .. tostring(probe.error))
+    -- Observe the real reply without supplying answers or duplicating the router. Validate
+    -- outside memory.lua's pcall: even a silent native bypass must fail the current case.
+    local calls, raw = 0, nil
+    seam = seam_instance(function(request)
+      calls = calls + 1
+      raw = real_memory(request)
+      return raw
+    end)
+    verify = function(op)
+      if op == 'native' then
+        assert(calls == 0, 'native reference unexpectedly called host.memory')
+        return
+      end
+      assert(calls == 1 and raw ~= nil, op .. ': expected one host.memory reply, got ' .. calls)
+      local reply = json.decode(raw)
+      assert(reply.op == op and reply.ok == true and reply.result ~= nil and #logged == 0,
+        op .. ': expected a successful WIT reply: ' .. tostring(reply.error or logged[1]))
+      calls, raw = 0, nil
+      return reply.result
+    end
   end
 end
 
-if reachable then
-  -- A second instance of the module with the seam on. `host.log` stays stubbed while the component is
-  -- exercised, so a silent fallback cannot pass as parity: the log is checked for fallback lines.
-  seam = seam_instance(real_memory)
-  seam_log = logged
-  local written = seam.remember('the component wrote this fact', 'global', { 'seam' })
-  check(type(written) == 'string' and #written == 36, 'the component answers remember with an id')
-  check(#native.recall('component wrote this fact', 5) == 1, 'a fact written through the seam is readable from the store')
-  seam.forget(written)
-  check(#seam_log == 0, 'no fallback was logged while the component answered: ' .. tostring(seam_log[1]))
+local function wit(op, fn, ...)
+  local value, reason = fn(...)
+  return value, reason, verify(op)
 end
 
 ------------------------------------------------------------------ parity
-local function encode(value) return json.encode(value) end
-
 local function same(label, native_value, seam_value)
-  comparisons = comparisons + 1
-  local ok_left, left = pcall(encode, native_value)
-  local ok_right, right = pcall(encode, seam_value)
+  local ok_left, left = pcall(json.encode, native_value)
+  local ok_right, right = pcall(json.encode, seam_value)
   if not ok_left then error('PARITY: ' .. label .. ': the native answer is not encodable: ' .. tostring(left)) end
   if not ok_right then error('PARITY: ' .. label .. ': the component answer is not encodable: ' .. tostring(right)) end
   if left ~= right then
@@ -150,16 +150,40 @@ end
 -- stored again through the other path must dedupe onto the row that is already there, which is the
 -- one thing that proves both compute `content_sha256` the same way.
 if seam then
-  local native_id = ids.reserve
-  local through_seam = seam.remember('reserve a standby node for the migration', 'global', { 'ops' })
-  same('remember deduplicates across paths', { id = native_id }, { id = through_seam })
+  local written, _, created = wit('remember', seam.remember, 'the component wrote this fact', 'global', { 'seam' })
+  check(created.written and created.id == written and type(written) == 'string' and #written == 36, 'the component answers remember with an id')
+  check(#native.recall('component wrote this fact', 5) == 1, 'a fact written through the seam is readable from the store')
+  check(wit('forget', seam.forget, written), 'the component retires its first fact')
+  local through_seam, _, stored = wit('remember', seam.remember, 'reserve a standby node for the migration', 'global', { 'ops' })
+  check(stored.written == false and stored.id == through_seam, 'a duplicate does not write again')
+  same('remember deduplicates across paths', ids.reserve, through_seam)
+  comparisons = comparisons + 1
 
-  -- Recall: an exact term, a conversational query (the any-term pass), a scope, an exclusion, an
+  -- Each read describes one input, run once against each production path. Compare the
+  -- ordered WIT rows as well as the values the production Lua router returns.
+  local benchmarks = {}
+  local function compare(op, label, read, project, bench)
+    local expected = read(native)
+    verify('native')
+    local actual, _, rows = wit(op, read, seam)
+    if project then expected, actual = project(expected), project(actual) end
+    same(label, expected, actual)
+    if op == 'sessions' then
+      -- WIT carries state, not presentation. No states requested is the empty string.
+      for _, row in ipairs(expected) do row.state_detail, row.state = nil, row.state or '' end
+    end
+    same(label .. ' (WIT)', expected, project and project(rows) or rows)
+    if bench then benchmarks[#benchmarks + 1] = { name = bench, op = op, read = read } end
+    comparisons = comparisons + 1
+    return actual
+  end
+
+  -- Recall compares full ordered rows (including bm25): an exact term, a conversational query (the any-term pass), a scope, an exclusion, an
   -- accented word, an underscore identifier, and a query with no terms at all.
   for _, case in ipairs({
-    { 'recall: exact term', text = 'vault', limit = 10 },
+    { 'recall: exact term', bench = 'recall (single term)', text = 'vault', limit = 10 },
     { 'recall: two terms, AND then OR', text = 'deploy token', limit = 10 },
-    { 'recall: conversational question', text = 'what did I ask you to remember about the vault', limit = 5 },
+    { 'recall: conversational question', bench = 'recall (conversational)', text = 'what did I ask you to remember about the vault', limit = 5 },
     { 'recall: accented term', text = 'configuração', limit = 5 },
     { 'recall: punctuation splits terms', text = 'configuração_do_servidor', limit = 5 },
     { 'recall: guest scope shared with global', text = 'vault', limit = 10, scope = 'user:guest' },
@@ -168,80 +192,83 @@ if seam then
     { 'recall: no terms', text = '   ...   ', limit = 10 },
     { 'recall: no match', text = 'nothingmatchesthis', limit = 10 },
   }) do
-    if case.exclusive then
-      same(case[1], native.recall(case.text, case.limit, case.scope, true), seam.recall(case.text, case.limit, case.scope, true))
+    local rows = compare('recall', case[1], function(m)
+      return m.recall(case.text, case.limit, case.scope, case.exclusive)
+    end, nil, case.bench)
+    if case.text == 'vault' and not case.scope then
+      check(#rows == math.min(2, case.limit), 'unscoped recall respects the limit')
+      for _, row in ipairs(rows) do check(row.scope == 'global', 'unscoped recall excludes guest facts') end
+    elseif case.exclusive then
+      check(#rows == 1 and rows[1].id == ids.guest, 'exclusive recall sees only the guest fact')
     elseif case.scope then
-      same(case[1], native.recall(case.text, case.limit, case.scope), seam.recall(case.text, case.limit, case.scope))
-    else
-      same(case[1], native.recall(case.text, case.limit), seam.recall(case.text, case.limit))
+      check(#rows == 3, 'shared recall sees the guest fact and both global matches')
     end
   end
-  -- The ranking order itself, not just the set: bm25 plus the recency bonus is the component's copy
-  -- of the native ORDER BY, and a different order is a different answer to a model.
-  local function order(rows)
-    local out = {}
-    for index, row in ipairs(rows) do out[index] = row.content end
-    return out
-  end
-  same('recall: ranking order', order(native.recall('vault', 10)), order(seam.recall('vault', 10)))
 
-  -- list (memories): all, one scope, and a limit.
-  local function without_rank(rows)
-    local out = {}
-    for index, row in ipairs(rows) do
-      out[index] = { id = row.id, scope = row.scope, content = row.content, tags = row.tags,
-                     source = row.source, created_at = row.created_at, updated_at = row.updated_at }
+  -- Only compare fields carried by both contracts (e.g. native list has no rank).
+  local function fields(names)
+    return function(rows)
+      local out = {}
+      for i, row in ipairs(rows) do
+        out[i] = {}
+        for key in names:gmatch('%S+') do out[i][key] = row[key] end
+      end
+      return out
     end
-    return out
   end
-  same('list: all facts', without_rank(native.memories(nil, 50)), without_rank(seam.memories(nil, 50)))
-  same('list: one scope', without_rank(native.memories('global', 3)), without_rank(seam.memories('global', 3)))
+  local without_rank = fields('id scope content tags source created_at updated_at')
+  compare('list', 'all facts', function(m) return m.memories(nil, 50) end, without_rank)
+  compare('list', 'one scope', function(m) return m.memories('global', 3) end, without_rank)
 
   -- search_messages: hits, order, the owning account and title.
-  local function hits(rows)
-    local out = {}
-    for index, row in ipairs(rows) do
-      out[index] = { id = row.id, session_id = row.session_id, seq = row.seq, role = row.role,
-                     content = row.content, tool_name = row.tool_name, ok = row.ok and 1 or 0,
-                     created_at = row.created_at, user_id = row.user_id, title = row.title }
-    end
-    return out
-  end
-  same('search_messages: hits', hits(native.search_messages('vault token', nil, 10)), hits(seam.search_messages('vault token', nil, 10)))
-  same('search_messages: one account', hits(native.search_messages('vault token', 'guest', 10)), hits(seam.search_messages('vault token', 'guest', 10)))
-  same('search_messages: no terms', hits(native.search_messages('...', nil, 10)), hits(seam.search_messages('...', nil, 10)))
+  local hits = fields('id session_id seq role content tool_name ok rank created_at user_id title')
+  compare('search_messages', 'hits', function(m) return m.search_messages('vault token', nil, 10) end, hits, 'search_messages')
+  compare('search_messages', 'one account', function(m) return m.search_messages('vault token', 'guest', 10) end, hits)
+  compare('search_messages', 'no terms', function(m) return m.search_messages('...', nil, 10) end, hits)
 
   -- sessions: the derived state and the readable detail, for a settled, an unfinished and a failed
   -- thread. `state_detail` is built by the same `detail_of` from the same last-message fields, which
   -- is what makes "failed" carry its recorded error and its redaction in both paths.
-  local function sessions(rows)
-    local out = {}
-    for index, row in ipairs(rows) do
-      out[index] = { id = row.id, user_id = row.user_id, title = row.title, message_count = row.message_count,
-                     state = row.state, state_detail = row.state_detail,
-                     started_at = row.started_at, updated_at = row.updated_at }
-    end
-    return out
-  end
-  same('sessions: states and details', sessions(native.list_sessions('master', 10, { states = true })), sessions(seam.list_sessions('master', 10, { states = true })))
-  same('sessions: without states', sessions(native.list_sessions('master', 10)), sessions(seam.list_sessions('master', 10)))
-  same('sessions: one account', sessions(native.list_sessions('guest', 10, { states = true })), sessions(seam.list_sessions('guest', 10, { states = true })))
+  local sessions = fields('id user_id title message_count state state_detail started_at updated_at')
+  compare('sessions', 'states and details', function(m) return m.list_sessions('master', 10, { states = true }) end, sessions, 'sessions (states)')
+  compare('sessions', 'without states', function(m) return m.list_sessions('master', 10) end, sessions)
+  compare('sessions', 'one account', function(m) return m.list_sessions('guest', 10, { states = true }) end, sessions)
 
   -- forget: the same fact, forgotten through each path, leaves the same store.
   local forgotten_native = native.remember('forget me from the native path', 'global', {})
-  local forgotten_seam = seam.remember('forget me from the component', 'global', {})
+  local forgotten_seam = wit('remember', seam.remember, 'forget me from the component', 'global', {})
   check(native.forget(forgotten_native) == true, 'native forget retires the row')
-  check(seam.forget(forgotten_native) == false, 'a row the native path retired is already gone for the component')
-  check(seam.forget(forgotten_seam) == true, 'the component retires its own row')
+  check(wit('forget', seam.forget, forgotten_native) == false, 'a row the native path retired is already gone for the component')
+  check(wit('forget', seam.forget, forgotten_seam) == true, 'the component retires its own row')
   check(native.forget(forgotten_seam) == false, 'and the native path agrees it is gone')
 
   -- retention: the same refusal, and it deletes nothing on either path.
   local native_prune, native_reason = native.prune(30)
-  local seam_prune, seam_reason = seam.prune(30)
+  verify('native')
+  local seam_prune, seam_reason, plan = wit('retention', seam.prune, 30)
+  check(plan.refused == native_reason, 'WIT itself refuses retention')
   same('retention: the refusal', { prune = native_prune, reason = native_reason }, { prune = seam_prune, reason = seam_reason })
+  comparisons = comparisons + 1
 
-  -- Every comparison above ran against the component, not against a quiet fallback.
-  check(#seam_log == 0, 'no comparison fell back to the native path: ' .. tostring(seam_log[1]))
+  -- Reuse the parity inputs. Keep verification outside each timed interval so a
+  -- fallback can't be reported as component latency, even during the warmup.
+  local function bench(read, store, op)
+    local samples = {}
+    for i = 0, 15 do
+      local started = host.monotonic_ms()
+      read(store)
+      local elapsed = host.monotonic_ms() - started
+      verify(op)
+      if i > 0 then samples[i] = elapsed end
+    end
+    table.sort(samples)
+    return samples[8]
+  end
+  for _, case in ipairs(benchmarks) do
+    local native_ms = bench(case.read, native, 'native')
+    local seam_ms = bench(case.read, seam, case.op)
+    print(string.format('bench %-24s native %5.1f ms   component %5.1f ms', case.name, native_ms, seam_ms))
+  end
   restore()
 end
 
@@ -249,69 +276,21 @@ end
 -- The host's own tests drive the refusals statement by statement (rust/wa-kernel-runtime/src/
 -- sql_host.rs); here the question is what the *caller* sees when the grant says no: a named refusal,
 -- never an empty store, and a fallback that still answers.
-if type(real_memory) == 'function' then
-  local refused = seam_instance(function() return { ok = false, error = 'sql_policy_refused:sql_read_out_of_scope' } end)
-  local rows = refused.recall('vault', 5)
-  same('a refused component call falls back to the native answer', native.recall('vault', 5), rows)
-  local noted = false
-  for _, line in ipairs(logged) do
-    if tostring(line):find('sql_policy_refused', 1, true) and tostring(line):find('recall', 1, true) then noted = true end
-  end
-  check(noted, 'the refusal is logged with its reason: ' .. tostring(logged[1]))
-  restore()
-
-  -- A wedged component (the host names it `component_wedged`) and a missing capability take the same
-  -- path: the native answer, one line of reason.
-  local wedged = seam_instance(function() return { ok = false, error = 'component_wedged:recall:interrupt' } end)
-  same('a wedged component falls back to the native answer', native.recall('vault token', 3), wedged.recall('vault token', 3))
-  check(#logged == 1 and tostring(logged[1]):find('component_wedged', 1, true) ~= nil, 'the wedge is logged once with its reason: ' .. tostring(logged[1]))
-
-  -- One line per (operation, reason), not one per call: a wedged component must be visible, and a
-  -- log flooded on every recall is not.
-  wedged.recall('vault', 3)
+for _, case in ipairs({
+  { reason = 'sql_policy_refused:sql_read_out_of_scope', text = 'vault', limit = 5 },
+  { reason = 'component_wedged:recall:interrupt', text = 'vault token', limit = 3 },
+  { reason = 'component_capability_missing', text = 'vault', limit = 3, missing = true },
+}) do
+  local capability
+  if not case.missing then capability = function() return { ok = false, error = case.reason } end end
+  local fallback = seam_instance(capability)
+  same(case.reason, native.recall(case.text, case.limit), fallback.recall(case.text, case.limit))
+  check(#logged == 1 and logged[1]:find(case.reason, 1, true) and logged[1]:find('recall', 1, true),
+    'fallback must name recall and ' .. case.reason .. ': ' .. tostring(logged[1]))
+  fallback.recall('vault', 3)
   check(#logged == 1, 'the fallback reason is logged once, not on every call')
   restore()
-
-  local bare = seam_instance(nil)
-  host.memory = nil
-  local bare_module = dofile('lua/core/memory.lua')
-  restore()
-  same('a binary without the capability falls back', native.recall('vault', 3), bare_module.recall('vault', 3))
-  bare = nil
 end
 
------------------------------------------------------------------- latency
--- What the seam costs. Native: the SQL directly on this interpreter's connection. Component: a
--- component instantiation, a scoped connection, the same statements, and the answer across the
--- boundary. Medians of 15 recalls of the same store, milliseconds.
-if seam then
-  local function median(values)
-    table.sort(values)
-    return values[math.floor(#values / 2) + 1]
-  end
-  local function bench(fn)
-    fn() -- warm
-    local samples = {}
-    for index = 1, 15 do
-      local started = host.monotonic_ms()
-      fn()
-      samples[index] = host.monotonic_ms() - started
-    end
-    return median(samples)
-  end
-  for _, case in ipairs({
-    { name = 'recall (single term)', native = function() return native.recall('vault', 10) end, seam = function() return seam.recall('vault', 10) end },
-    { name = 'recall (conversational)', native = function() return native.recall('what did I ask you to remember about the vault', 5) end,
-      seam = function() return seam.recall('what did I ask you to remember about the vault', 5) end },
-    { name = 'search_messages', native = function() return native.search_messages('vault token', nil, 10) end,
-      seam = function() return seam.search_messages('vault token', nil, 10) end },
-    { name = 'sessions (states)', native = function() return native.list_sessions('master', 10, { states = true }) end,
-      seam = function() return seam.list_sessions('master', 10, { states = true }) end },
-  }) do
-    local native_ms, seam_ms = bench(case.native), bench(case.seam)
-    print(string.format('bench %-24s native %5.1f ms   component %5.1f ms', case.name, native_ms, seam_ms))
-  end
-end
-
-local parity = (artifact and seam) and 'ran' or 'SKIPPED'
+local parity = seam and 'ran' or 'SKIPPED'
 print(string.format('memory seam: %d checks, %d parity comparisons (%s), %d skipped', checks, comparisons, parity, skipped))
