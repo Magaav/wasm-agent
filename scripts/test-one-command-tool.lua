@@ -48,6 +48,12 @@ local function value_of(result)
 end
 local ONLY = host.getenv('WA_ONE_COMMAND_ONLY') or ''
 local function part(n) return ONLY == '' or ONLY:find(tostring(n), 1, true) ~= nil end
+if ONLY ~= '' then
+  local skipped = {}
+  for n = 1, 7 do if not part(n) then skipped[#skipped + 1] = n end end
+  if #skipped == 7 then refuse('WA_ONE_COMMAND_ONLY selected no parts (expected 1-7)') end
+  if #skipped > 0 then print('SKIP parts ' .. table.concat(skipped, ',') .. ': WA_ONE_COMMAND_ONLY=' .. ONLY) end
+end
 
 -- 1. A 90 s COMMAND: one wait, one result, zero polls.
 if part(1) then
@@ -126,7 +132,9 @@ if part(3) then
     return answer
   end
   local command = "printf 'alpha\\nbeta\\n'; echo warn >&2; sleep 3; echo omega"
-  local function table_of(dispatch, tool, params, scope, node)
+  -- Start both sides before collecting either. Keep the real sleeps and the peer's one-second hold:
+  -- the early read still belongs to each launch, while all four commands can run concurrently.
+  local function start_table(dispatch, tool, params, scope, node)
     local opts = { scope = scope, ctx = ctx }
     local h = pending.invoke(dispatch, opts, tool, params, json.encode(params), 0, nil, node)
     -- The command prints 'alpha\n' first and then sleeps 3 s. A read issued the instant the handle exists can land
@@ -138,19 +146,22 @@ if part(3) then
       if type(early) == 'table' and tonumber(early.next_offset or 0) >= 6 then break end
       if host.sleep then host.sleep(50) end
     end
-    local done = pending.wait(dispatch, opts, h.op)
-    local page = pending.read(dispatch, opts, h.op, { offset = 6, limit = 5 })
-    local err = pending.read(dispatch, opts, h.op, { stream = 'stderr' })
-    local again = pending.cancel(dispatch, opts, h.op)
-    local failing = pending.invoke(dispatch, opts, tool, (function()
-      local copy = {} for k, v in pairs(params) do copy[k] = v end
-      copy.command = 'echo out; echo bad >&2; sleep 2; exit 3' return copy end)(), '{}', 0, nil, node)
-    local failed_entry = pending.wait(dispatch, opts, failing.op)
-    local thrown = pending.thrown(opts, failed_entry)
-    return { handle = h, early = early, done = done, page = page, err = err, again = again, thrown = thrown }
+    local copy = {} for k, v in pairs(params) do copy[k] = v end
+    copy.command = 'echo out; echo bad >&2; sleep 2; exit 3'
+    local failing = pending.invoke(dispatch, opts, tool, copy, '{}', 0, nil, node)
+    return function()
+      local done = pending.wait(dispatch, opts, h.op)
+      local page = pending.read(dispatch, opts, h.op, { offset = 6, limit = 5 })
+      local err = pending.read(dispatch, opts, h.op, { stream = 'stderr' })
+      local again = pending.cancel(dispatch, opts, h.op)
+      local failed_entry = pending.wait(dispatch, opts, failing.op)
+      local thrown = pending.thrown(opts, failed_entry)
+      return { handle = h, early = early, done = done, page = page, err = err, again = again, thrown = thrown }
+    end
   end
-  local here = table_of(locally, 'bash', { command = command }, 'oct-local-scope')
-  local there = table_of(relay, 'bash', { command = command }, 'oct-peer-scope', 'oct-scratch-peer')
+  local collect_here = start_table(locally, 'bash', { command = command }, 'oct-local-scope')
+  local collect_there = start_table(relay, 'bash', { command = command }, 'oct-peer-scope', 'oct-scratch-peer')
+  local here, there = collect_here(), collect_there()
   check(here.handle.state == 'pending' and there.handle.state == 'pending',
     '3: both calls answer a handle: ' .. json.encode({ here.handle.state, there.handle.state }))
   check(there.handle.node ~= nil, '3: the peer handle names its node')
@@ -251,15 +262,18 @@ if part(7) then
   local function locally(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
   local opts = { scope = 'oct-bounds', ctx = ctx }
   local quiet = pending.invoke(locally, opts, 'bash', { command = 'sleep 60' }, '{}', 0)
-  local real_getenv = host.getenv
+  -- The quiet clock starts after the first pass and is checked only between passes. Scale both
+  -- on this fixture's copy: 100 ms passes, 200 ms of real silence, not two 5 s passes.
+  local real_getenv, real_pass = host.getenv, pending.BLOCK_PASS_MS
+  pending.BLOCK_PASS_MS = 100
   host.getenv = function(key)
-    if key == 'WASM_AGENT_CODEMODE_WAIT_FULL_MS' then return '100' end
+    if key == 'WASM_AGENT_CODEMODE_WAIT_FULL_MS' then return '10' end
     if key == 'WASM_AGENT_CODEMODE_WAIT_ANSWERS' then return '2' end
     return real_getenv(key)
   end
   local t0 = os.time()
   local ok, err = pcall(pending.wait, locally, opts, quiet.op)
-  host.getenv = real_getenv
+  host.getenv, pending.BLOCK_PASS_MS = real_getenv, real_pass
   check(not ok and has(tostring(err), pending.WAIT_BOUND_CODE), '7: an op that never moves ends the blocking wait by name: ' .. tostring(err):sub(1, 200))
   check(os.time() - t0 < 30, '7: at the quiet bound, not at the op\'s end: ' .. (os.time() - t0) .. ' s')
   local real_cancel = host.run_cancelled
