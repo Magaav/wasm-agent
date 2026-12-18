@@ -502,7 +502,7 @@ wa_fast_keep_row() { # <row name> <log> [scratch home] -> prints the evidence di
     # TOOLCHAINS AND CACHES ARE NOT EVIDENCE (golden path 12/12): a check row's scratch home can hold a seeded copy of
     # the toolchain, and each failing row kept 6.8 GB of it - four reds filled a 68 GB box and every later row failed
     # on disk_cap, read as the branch's reds.
-    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' \
+    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='.wa-test-vault-passphrase' --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' \
         --exclude='./.rustup' --exclude='./.cargo' --exclude='./.cache' --exclude='./.npm' --exclude='./.bun' --exclude='./.gradle' \
         --exclude='./wa-seed-*' -cf - . 2>/dev/null ) \
       | ( cd "$dir/home" && tar -xf - 2>/dev/null )
@@ -511,7 +511,11 @@ wa_fast_keep_row() { # <row name> <log> [scratch home] -> prints the evidence di
     while IFS= read -r named; do
       named=${named#*kept*: }; named=${named%% *}
       [ -n "$named" ] && [ -d "$named" ] || continue
-      cp -a "$named" "$dir/kept-$(basename "$named")" 2>/dev/null
+      [ ! -L "$named" ] || continue
+      # Immediate evidence precedes EXIT: other rows still need the run secret.
+      mkdir -p "$dir/kept-$(basename "$named")" &&
+        tar -C "$named" --exclude='.wa-test-vault-passphrase' -cf - . 2>/dev/null |
+        tar -C "$dir/kept-$(basename "$named")" -xf - 2>/dev/null
     done < <(grep -oE '(kept for diagnosis|scratch kept[^:]*): [^ ]+' "$log" 2>/dev/null)
   fi
   printf 'row\t%s\ncommit\t%s\nbin\t%s\nbin_sha256\t%s\nat\t%s\n' "$name" "$(cd "$ROOT" && git rev-parse HEAD 2>/dev/null)" \
@@ -538,7 +542,7 @@ wa_fast_row_failure_lines() { # <log> [max]
     | tr '\t' ' ' | awk '!seen[$0]++' | head -n "$max" | cut -c1-300
 }
 export -f wa_fast_row_failure_line wa_fast_row_failure_lines wa_fast_row_logs 2>/dev/null || true
-trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; [ -n "${FAST_LUA_TREE_DIR:-}" ] && chmod -R u+w "$FAST_LUA_TREE_DIR" 2>/dev/null; rm -rf "$work" "${FAST_LUA_TREE_DIR:-$work}"' EXIT
+trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; rm -f -- "$work/.wa-test-vault-passphrase" && wa_fast_keep_failed_logs; [ -n "${FAST_LUA_TREE_DIR:-}" ] && chmod -R u+w "$FAST_LUA_TREE_DIR" 2>/dev/null; rm -rf "$work" "${FAST_LUA_TREE_DIR:-$work}"' EXIT
 # THE LIVE HOME GUARD (wa-always-opens item 5, 30/11): beside the whole run, a watch that names any row process
 # opening the operator's live stores; after it, the report fails the run by name for one and reaps what outlived its
 # row. Measured 30/11: Victor could not open wa during a suite, and 12 test workers outlived their runs by hours.
@@ -897,6 +901,11 @@ fi
 # just proved is outside the operator store and outside the tree under test.
 mkdir -p "$work/tmp" 2>/dev/null || true
 export TMPDIR="$work/tmp" GATE_ROOT="$work"
+# A fresh, per-run sealed-file backend for nested scratch homes, including Rust subprocesses.
+if [[ $(uname -s) == Linux ]]; then
+  export WA_TEST_VAULT_ROOT="$work"
+  (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$WA_TEST_VAULT_ROOT/.wa-test-vault-passphrase") || exit 1
+fi
 # THE ROW'S FALLBACK SCRATCH ROOT, EXPORTED (measured 01/12, mission main-health-fixture-and-home). Ten rows
 # default their scratch to `${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-<name>-$$}` - "beside the tree" -
 # and a health node's tree IS inside the operator store (~/.wasm-agent/main-health/tree), so on main-health
@@ -1660,6 +1669,7 @@ WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
 # A LIVE RUN HOLDS ITS SCRATCH (mission a-live-run-holds-its-scratch): the one "is this scratch live"
 # question, the sweeper asking it, and the record naming a binary that outlives the run.
 check scratch-live bash scripts/test-fast-scratch-live.sh
+check vault-scratch bash scripts/test-vault-scratch.sh
 check health-judges bash scripts/test-health-judges-a-finished-run.sh
 # ONE KEY DECIDES COVER, SKIP AND INSTALL (mission embedded-key-is-one-set).
 check embedded-key bash scripts/test-embedded-key-is-one-set.sh

@@ -559,7 +559,10 @@ impl Keystore {
     }
 
     fn open_passphrase_slot(&self, slot: &Slot, passphrase: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let blob = self.slot_blob(slot).map_err(Error::bad)?;
+        Self::decrypt_passphrase(&self.slot_blob(slot).map_err(Error::bad)?, passphrase)
+    }
+
+    fn decrypt_passphrase(blob: &[u8], passphrase: &str) -> Result<Zeroizing<Vec<u8>>> {
         if blob.len() < 16 + 1 {
             return Err(Error::bad("keystore_root_corrupt"));
         }
@@ -572,8 +575,11 @@ impl Keystore {
     }
 
     fn open_recovery_slot(&self, slot: &Slot, code: &str) -> Result<Zeroizing<Vec<u8>>> {
+        Self::decrypt_recovery(&self.slot_blob(slot).map_err(Error::bad)?, code)
+    }
+
+    fn decrypt_recovery(blob: &[u8], code: &str) -> Result<Zeroizing<Vec<u8>>> {
         let code = parse_recovery(code)?;
-        let blob = self.slot_blob(slot).map_err(Error::bad)?;
         if blob.len() < 16 + 1 {
             return Err(Error::bad("keystore_root_corrupt"));
         }
@@ -653,11 +659,15 @@ impl Keystore {
     /// process holds.
     pub fn add_slot(&mut self, request: SlotRequest) -> Result<Added> {
         self.root()?;
+        let mut manifest = self.manifest.clone().ok_or_else(|| Error::bad("keystore_root_missing"))?;
+        let added = self.stage_slot(&mut manifest, request)?;
+        manifest.write(&self.dir)?;
+        self.manifest = Some(manifest);
+        Ok(added)
+    }
+
+    fn stage_slot(&self, manifest: &mut Manifest, request: SlotRequest) -> Result<Added> {
         let kind = request.kind();
-        let mut manifest = match self.manifest.clone() {
-            Some(manifest) => manifest,
-            None => return Err(Error::bad("keystore_root_missing")),
-        };
         if kind == SlotKind::Keyring && manifest.slots.iter().any(|slot| slot.kind == SlotKind::Keyring) {
             return Err(Error::bad("slot_exists:keyring"));
         }
@@ -706,8 +716,6 @@ impl Keystore {
         if manifest.root_id.is_empty() {
             manifest.root_id = root_id(self.root()?);
         }
-        manifest.write(&self.dir)?;
-        self.manifest = Some(manifest);
         Ok(Added { slot, recovery_code })
     }
 
@@ -741,36 +749,48 @@ impl Keystore {
         Ok(slot)
     }
 
-    /// After a new root was written to `root-key.wrap`, enroll what a NEW vault gets with no human: a
-    /// `tpm2` slot where this host round-trips one, and a `passphrase` slot when a passphrase was supplied
-    /// and the primary is the keyring. Always writes the manifest.
-    pub(crate) fn enroll_defaults(&mut self, passphrase: Option<Zeroizing<String>>) -> Result<()> {
-        let primary = SlotKind::from_protection(self.protection);
+    pub(crate) fn publish_root(&mut self, blob: Option<Vec<u8>>, recovery: bool) -> Result<Option<Added>> {
+        let keyring = self.protection == Protection::KernelKeyring;
         let mut manifest = Manifest::legacy(&self.dir, self.protection);
         manifest.slots[0].created = now();
         manifest.root_id = root_id(self.root()?);
-        manifest.write(&self.dir)?;
-        self.manifest = Some(manifest);
-        match creds::available(&self.creds_bin, SlotKind::Tpm2) {
-            Ok(()) => {
-                if let Err(error) = self.add_slot(SlotRequest::Tpm2) {
-                    self.add_note(format!("tpm2_slot_not_enrolled:{}", error.reason()));
+        if self.auto_durable {
+            match creds::available(&self.creds_bin, SlotKind::Tpm2) {
+                Ok(()) => {
+                    if let Err(error) = self.stage_slot(&mut manifest, SlotRequest::Tpm2) {
+                        self.add_note(format!("tpm2_slot_not_enrolled:{}", error.reason()));
+                    }
                 }
-            }
-            Err(reason) => self.add_note(format!("tpm2_slot_not_enrolled:{reason}")),
-        }
-        if primary == SlotKind::Keyring {
-            if let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) {
-                self.add_slot(SlotRequest::Passphrase(passphrase))?;
+                Err(reason) => self.add_note(format!("tpm2_slot_not_enrolled:{reason}")),
             }
         }
-        if self.manifest.as_ref().map(Manifest::durable_count).unwrap_or(0) == 0 {
-            self.add_note(
-                "vault_created_without_durable_slot: a reboot will lock it; run wa vault slot add recovery"
-                    .to_string(),
-            );
+        if keyring {
+            if let Some(passphrase) = self.passphrase.clone().filter(|value| !value.is_empty()) {
+                self.stage_slot(&mut manifest, SlotRequest::Passphrase(passphrase))?;
+            }
         }
-        Ok(())
+        let added = recovery.then(|| self.stage_slot(&mut manifest, SlotRequest::Recovery)).transpose()?;
+        if manifest.durable_count() == 0 {
+            return Err(Error::bad("vault_creation_refused_no_durable_slot: run wa vault init and save the recovery code, or configure a passphrase"));
+        }
+        let blob = match blob {
+            Some(blob) => blob,
+            None => self.wrap_root(self.root()?, &mut None)?,
+        };
+        // Commit durable protection first. A missing volatile cache can be re-seeded.
+        if !keyring {
+            write_atomic(&self.root_path(), &blob)?;
+        }
+        if keyring || recovery || self.auto_durable {
+            manifest.write(&self.dir)?;
+        }
+        self.manifest = Some(manifest);
+        if keyring {
+            if let Err(error) = write_atomic(&self.root_path(), &blob) {
+                self.add_note(format!("keyring_cache_not_written:{}", error.reason()));
+            }
+        }
+        Ok(added)
     }
 
     /// Drop this vault's keyring key: `wa vault lock`, and exactly what a reboot does. Refused when no
@@ -782,7 +802,7 @@ impl Keystore {
         }
         #[cfg(target_os = "linux")]
         {
-            Ok(crate::keyring::forget(&self.dir, self.keyring()))
+            crate::keyring::forget(&self.dir, self.keyring()).map_err(Error::from)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -916,4 +936,82 @@ fn locked_reason(
         ));
     }
     Error::bad(format!("vault_locked: no slot opened ({tried}); run wa vault unlock"))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Keystore {
+    /// Explicit migration only. Never open normally: that could bypass the
+    /// human slot or reseed the very key whose provenance we need to prove.
+    pub fn migrate_keyring(options: &Options) -> Result<()> {
+        crate::keyring::cache::migrate(&crate::keyring::user_keyring(), options)
+            .map_err(|r| Error::bad(format!("keyring_migration_refused:{}", r.name())))
+    }
+
+    // Run the expensive KDF outside the global lock. Bind the proof to
+    // precisely the bytes decrypted, and revalidate them under the lock.
+    pub(crate) fn migration_proof(
+        &self,
+        options: &Options,
+    ) -> Result<impl Fn(&[u8; 32]) -> Result<()> + '_> {
+        let refused = || Error::bad("durable_root_unverified");
+        let manifest = Manifest::read(&self.dir)?.ok_or_else(refused)?;
+        let mut slots = manifest
+            .slots
+            .iter()
+            .filter(|s| s.kind == SlotKind::Keyring);
+        let ring = slots.next().ok_or_else(refused)?.clone();
+        if slots.next().is_some() {
+            return Err(refused());
+        }
+        for slot in &manifest.slots {
+            let Ok(blob) = self.slot_blob(slot) else {
+                continue;
+            };
+            let candidate = match slot.kind {
+                SlotKind::Passphrase => options
+                    .passphrase
+                    .as_ref()
+                    .filter(|p| !p.is_empty())
+                    .and_then(|p| Self::decrypt_passphrase(&blob, p).ok()),
+                SlotKind::Recovery => options
+                    .recovery_code
+                    .as_ref()
+                    .and_then(|p| Self::decrypt_recovery(&blob, p).ok()),
+                _ => None,
+            };
+            let Some(root) = candidate else { continue };
+            let id = root_id(root.as_slice().try_into().map_err(|_| refused())?);
+            if manifest.root_id != id {
+                return Err(refused());
+            }
+            let human = slot.clone();
+            return Ok(move |key: &[u8; 32]| {
+                let current = Manifest::read(&self.dir)?.ok_or_else(refused)?;
+                let same =
+                    |s: &Slot, t: &Slot| s.kind == t.kind && s.id == t.id && s.file == t.file;
+                if current.root_id != id
+                    || current
+                        .slots
+                        .iter()
+                        .filter(|s| s.kind == SlotKind::Keyring)
+                        .count()
+                        != 1
+                    || !current.slots.iter().any(|s| same(s, &ring))
+                    || !current.slots.iter().any(|s| same(s, &human))
+                    || self.slot_blob(&human).map_err(Error::bad)? != blob
+                {
+                    return Err(refused());
+                }
+                let wrapped = self.slot_blob(&ring).map_err(Error::bad)?;
+                if seal::open_with(key, KDF_DOMAIN, &wrapped)? != root {
+                    return Err(refused());
+                }
+                Ok(())
+            });
+        }
+        Err(refused())
+    }
 }

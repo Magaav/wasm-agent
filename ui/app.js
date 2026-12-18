@@ -5408,7 +5408,7 @@ let draftGeneration = 0;
 
 function snapshotDraft() {
   return {
-    text: input.value,
+    text: isVaultLine(input.value) ? "" : input.value,
     // The attachment objects are treated as immutable once created (a chip is
     // removed, never edited in place), so a shallow copy is a real snapshot and
     // a deep clone would only copy base64 for nothing.
@@ -5565,11 +5565,12 @@ let steeringPending=false;
 const STEERING_NOTICE_MS=2500;
 function steeringNotice(message) { chatShell.warning.setNotice('steering',message,STEERING_NOTICE_MS); }
 async function steerActiveRun(textOverride, options = {}) {
-  const text=typeof textOverride==='string'?textOverride.trim():input.value.trim(), thread=chatSession, node=activeNode, epoch=conversationEpoch, account=session;
+  const raw = typeof textOverride === 'string' ? textOverride : input.value;
+  const text=raw.trim(), thread=chatSession, node=activeNode, epoch=conversationEpoch, account=session;
   const generation=options.draftGeneration ?? draftGeneration;
   const files=(options.files ?? attachments).slice();
   const viewing=()=>chatSession===thread && activeNode===node && conversationEpoch===epoch && session===account;
-  if(isVaultLine(text)){vaultFromComposer(text);return;}
+  if (isVaultLine(raw)) { vaultFromComposer(raw); return; }
   if(!composerBusy() || !thread || !text || steeringPending)return;
   // Steering reuses the composer's own intake, so it must carry every representation that intake
   // can produce: text files inline into the prompt, images ride beside it exactly as a normal turn's
@@ -5625,6 +5626,8 @@ chatShell.addEventListener("chat-send", (event) => {
     cancelActiveRun();
     return;
   }
+  // The shell trims chat messages; a vault value needs the original input.
+  if (isVaultLine(input.value)) { vaultFromComposer(input.value); return; }
   if (!text && attachments.length === 0) return;
   commandMenu.close();
   // A command typed in full is the command even when the list is closed. Enter submits the form,
@@ -5719,6 +5722,7 @@ input.addEventListener("keydown", (event) => {
   if (key === "key-accelerated-enter") {
     event.preventDefault();
     if (composerBusy()) steerActiveRun();
+    else if (isVaultLine(input.value)) vaultFromComposer(input.value);
     else if (input.value.trim() || attachments.length) send(input.value.trim());
     return;
   }
@@ -6029,11 +6033,11 @@ async function storeVaultKey(name, value) {
     const response = await apiFetch("vault/key", {
       method: "POST",
       headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ name, value }),
+      body: JSON.stringify({ name, value, session_id: rendererTask?.session_id || chatSession }),
     });
     const result = await response.json();
     if (result && result.ok) {
-      vaultNotice(`/vault — ${result.replaced ? "replaced" : "stored"} ${result.name} as ${result.path} (0600). The agent uses it by name; its value is redacted in every output.`, "current");
+      vaultNotice(`/vault — ${result.replaced ? "replaced" : "stored"} string/${result.name}: ${result.mask}.`, "current");
     } else {
       vaultNotice("/vault — not stored: " + String((result && (result.note || result.error)) || "no answer"), "refused");
     }
@@ -6044,13 +6048,13 @@ async function storeVaultKey(name, value) {
   }
 }
 function vaultFromComposer(text) {
-  const match = String(text).trim().match(/^\/vault(?:\s+(\S+))?(?:\s+([\s\S]+))?$/);
+  const match = String(text).trimStart().match(/^\/vault(?:\s+([^\s:]+))?(?:(?::|\s+)([\s\S]*))?$/);
   input.value = "";
   draftNow = snapshotDraft();
   clearDraft();
   autosize();
   commandMenu.close();
-  if (match && match[1] && match[2]) void storeVaultKey(match[1], match[2].trim());
+  if (match && match[1] && match[2]) void storeVaultKey(match[1], match[2]);
   else openVault(match && match[1] ? match[1] : "");
 }
 function openVault(name) {
@@ -6064,7 +6068,7 @@ function openVault(name) {
   title.textContent = "Store a key";
   const note = document.createElement("span");
   note.className = "usage-note";
-  note.textContent = "Saved as ~/.wasm-agent/keys/<name>.key on the node. The agent can use it by name; it never sees the value.";
+  note.textContent = "Sealed as string/<name> in the node vault. Only masked metadata is returned.";
   const nameInput = document.createElement("input");
   nameInput.placeholder = "name (e.g. github)";
   nameInput.autocomplete = "off";
@@ -6091,7 +6095,7 @@ function openVault(name) {
   dialog.addEventListener("cancel", close);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const keyName = nameInput.value.trim(), value = valueInput.value.trim();
+    const keyName = nameInput.value.trim(), value = valueInput.value;
     if (!keyName || !value) { note.textContent = "Both a name and a value are needed."; return; }
     save.disabled = true;
     const result = await storeVaultKey(keyName, value);
