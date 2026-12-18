@@ -1947,6 +1947,18 @@ do
   eq(shown(), replay, "streamed card matches replay without duplicate lines")
   rows = {}
   view:flow_end()
+  local stream = view_lib.new({ live = true, stdout = true, limit = 100, out = function() end })
+  stream.editor, stream.editor_ready, stream.screen = true, true, view_lib.screen_rows(24, true)
+  stream:flow("say", "| A | B |\n|:--:|--")
+  stream:flow("say", ":|\n| a | b |\n| c")
+  stream:flow("say", " | d |\n")
+  eq(shown(), markdown.render("| A | B |\n|:--:|--:|\n| a | b |\n| c | d |", { reflow = true }):match("^(.*)\n"),
+    "fixed-width split rows match aligned replay without the foot")
+  stream:flow("say", "| wider | z |")
+  stream:failed("run_cancelled")
+  local aligned = markdown.render("| A | B |\n|:--:|--:|\n| a | b |\n| c | d |\n| wider | z |", { reflow = true })
+  ok(has(shown(), aligned), "cancel reflows the partial final row with replay alignment")
+  rows = {}
   view:flow("say", "| A | B |\n|---|--")
   view:flow("say", "-|\n| x | y |\n| wid")
   ok(has(shown(), "x") and not has(shown(), "wid"), "first row before table end")

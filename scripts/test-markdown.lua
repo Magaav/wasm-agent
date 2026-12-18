@@ -346,6 +346,15 @@ do
   -- and the cells as text. The box comes from the host, at the width the frame has now.
   local markers = select(2, text:gsub("\1t", ""))
   ok(markers == 5, "reflow: a table hands over its five rows (top rule, header, rule, body, bottom rule), got " .. markers)
+  local cache, calls = {}, 0
+  local opts = { paint = function(s) calls = calls + 1; return s end }
+  md.table_content({ { "head" } }, {}, opts, cache)
+  calls = 0
+  local delta, changed = md.table_content({ { "x" } }, {}, opts, cache)
+  ok(not changed and #delta == 2 and calls == 1, "fixed widths paint only the new row and return it with the foot")
+  local grown = md.table_content({ { "wide", "new" } }, {}, opts, cache)
+  ok(table.concat(grown, "\n") == md.render("|head|\n|---|\n|x|\n|wide|new|", { reflow = true }),
+    "an extra column repads cached rows like replay")
   ok(has(text, "\1to\1") and has(text, "\1th\1") and has(text, "\1tm\1") and has(text, "\1tb\1") and has(text, "\1tc\1"),
     "reflow: each row says which part of the box it is")
   -- The header row names its column's alignment and its natural width, then the cell: `\1th\1l\11\1a`.
