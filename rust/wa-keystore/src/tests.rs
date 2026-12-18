@@ -269,50 +269,14 @@ fn a_keyring_refusal_is_a_note_with_a_passphrase_and_a_refusal_without_one() {
 mod keyring_probe {
     use super::*;
 
-    /// The `add_key`/`keyctl` calls this test makes itself, so it can own a keyring it is allowed to
-    /// break: a REFUSED keyring is the only way to get a real refusal out of the kernel without spending
-    /// the machine's key quota on 200 junk entries.
-    fn sys_add(kind: &str, name: &str, payload: &[u8], ring: i32) -> (i64, i32) {
-        use std::ffi::CString;
-        let kind = CString::new(kind).expect("static");
-        let name = CString::new(name).expect("test name");
-        let serial = unsafe {
-            libc::syscall(
-                248 as libc::c_long,
-                kind.as_ptr() as libc::c_long,
-                name.as_ptr() as libc::c_long,
-                payload.as_ptr() as libc::c_long,
-                payload.len() as libc::c_long,
-                ring as libc::c_long,
-            )
-        };
-        (serial, std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-    }
-
-    fn sys_keyctl(op: i32, arg: i32) -> i64 {
-        unsafe {
-            libc::syscall(
-                250 as libc::c_long,
-                op as libc::c_long,
-                arg as libc::c_long,
-                0 as libc::c_long,
-                0 as libc::c_long,
-                0 as libc::c_long,
-            )
-        }
-    }
-
-    /// A keyring that answers a real refusal: a private one, invalidated. When the machine's own key budget
-    /// is already spent (the state wa-desktop was measured in, 200/200) the private keyring cannot be made
-    /// and the user keyring refuses for the same reason — either way the caller gets a refusing ring.
+    /// Invalidate a real ring to force a kernel refusal, but never leave its link on the
+    /// session keyring or fall back to the user's ring. Process exit bounds the charge.
     fn refused_ring() -> i32 {
-        let name = format!("wa-keystore-test-ring-{}", std::process::id());
-        let (serial, _) = sys_add("keyring", &name, b"", -3); // KEY_SPEC_SESSION_KEYRING
-        if serial >= 0 {
-            sys_keyctl(21, serial as i32); // KEYCTL_INVALIDATE
-            return serial as i32;
-        }
-        keyring::user_keyring()
+        let ring = keyring::private_ring(&format!("wa-keystore-test-ring-{}", std::process::id()));
+        // SAFETY: KEYCTL_INVALIDATE takes the owned ring serial and no pointers.
+        let result = unsafe { libc::syscall(libc::SYS_keyctl, 21, ring, 0, 0, 0) };
+        assert_eq!(result, 0, "invalidate private ring: {}", std::io::Error::last_os_error());
+        ring
     }
 
     /// The probe must leave nothing charged behind. This is the defect that spent the uid's 200-key quota

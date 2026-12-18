@@ -106,8 +106,7 @@ impl Home {
             // be answered by the real one. Measured on a node in 11/11 (speed.log): a test call went
             // to the operator's provider and nothing said so.
             .env_remove("WASM_AGENT_VAULT_URL")
-            .env_remove("WASM_AGENT_VAULT_DIR")
-            .env_remove("WASM_AGENT_VAULT_KEYSTORE");
+            .env_remove("WASM_AGENT_VAULT_DIR");
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -183,9 +182,7 @@ fn a_vault_round_trip_through_the_wa_binary() {
     let status = home.run(&["vault", "status"], &[]);
     status.ok();
     assert!(
-        status.stdout.contains("protection: dpapi")
-            || status.stdout.contains("protection: keyring")
-            || status.stdout.contains("protection: passphrase"),
+        status.stdout.contains("protection: passphrase"),
         "a node must say how its root key is protected: {:?}",
         status.stdout
     );

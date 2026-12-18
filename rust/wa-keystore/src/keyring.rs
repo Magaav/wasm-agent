@@ -346,8 +346,8 @@ pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> bool {
 /// DROP wrapping keys - a simulated reboot - without touching the user keyring a live vault uses. Gone when
 /// the test process exits.
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn private_ring(name: &str) -> Option<i32> {
-    let name = CString::new(name).ok()?;
+pub(crate) fn private_ring(name: &str) -> i32 {
+    let name = CString::new(name).expect("test description");
     let kind = CString::new("keyring").expect("static");
     // SAFETY: as `add_in`, with an empty payload (a keyring takes none); -2 is KEY_SPEC_PROCESS_KEYRING.
     let serial = unsafe {
@@ -360,5 +360,29 @@ pub(crate) fn private_ring(name: &str) -> Option<i32> {
             -2 as libc::c_long,
         )
     };
-    (serial >= 0).then_some(serial as i32)
+    if serial < 0 {
+        let error = std::io::Error::last_os_error();
+        panic!("{}", private_ring_failure(error));
+    }
+    serial as i32
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn private_ring_failure(error: std::io::Error) -> String {
+    let reason = Refusal::from_errno(error.raw_os_error().unwrap_or(0));
+    let hint = if reason.name() == "edquot" {
+        "; inspect the uid's charged keys/bytes in /proc/key-users and kernel.keys.maxkeys/maxbytes; retry on an isolated uid with headroom"
+    } else {
+        ""
+    };
+    format!("private_ring: add_key(keyring, @p): {} ({error}){hint}", reason.name())
+}
+
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn private_ring_quota_diagnostic() {
+    let quota = private_ring_failure(std::io::Error::from_raw_os_error(libc::EDQUOT));
+    assert!(quota.contains("edquot") && quota.contains("/proc/key-users"));
+    let denied = private_ring_failure(std::io::Error::from_raw_os_error(libc::EPERM));
+    assert!(denied.contains("eperm") && !denied.contains("/proc/key-users"));
 }

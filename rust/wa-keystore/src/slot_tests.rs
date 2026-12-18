@@ -23,7 +23,6 @@ fn temp(name: &str) -> PathBuf {
 
 fn ring(name: &str) -> i32 {
     keyring::private_ring(&format!("wa-slot-test-{name}-{}", std::process::id()))
-        .expect("a private keyring for the test")
 }
 
 fn opts(dir: &Path, ring: i32, creds: &str) -> Options {

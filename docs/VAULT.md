@@ -418,9 +418,13 @@ probe is released (`KEYCTL_UNLINK`), never merely invalidated: `KEYCTL_INVALIDAT
 (the entry is listed as `I--Q---` for hours), and 199/200 charged keys is a machine where `add_key` answers
 EDQUOT. A real refusal is a value, not a dead end: with a passphrase configured the keystore takes the
 sealed file and says so once (`vault: keystore_keyring_refused:edquot, using the passphrase file`); with no
-passphrase the answer is the refusal it always was (`keystore_keyring_unavailable`). Tests do not spend the
-machine's keyring budget: a row pins `WASM_AGENT_VAULT_KEYSTORE=passphrase` when its subject is the
-sealed file, and the keyring's own decisions are proved in `wa-keystore`'s tests.
+passphrase the answer is the refusal it always was (`keystore_keyring_unavailable`). Tests must not leave permanent charges:
+a row pins `WASM_AGENT_VAULT_KEYSTORE=passphrase` when its subject is the
+sealed file. A passphrase alone does **not** pin it. Private slot and refusal rings are linked to the
+process, not the session. The CLI slot row needs cross-process user keys and locks both scratch vaults
+on exit. All real rings still need uid quota: for EDQUOT inspect the last two fields of the uid's
+`/proc/key-users` row (keys and bytes charged/limit); retry under an isolated uid with headroom.
+A failed allocation is not evidence that kernel coverage passed.
 
 ### Key slots: the root key survives a reboot
 

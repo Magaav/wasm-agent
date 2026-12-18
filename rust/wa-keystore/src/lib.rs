@@ -588,6 +588,16 @@ fn default_protection(dir: &Path) -> Protection {
 /// what it was before this note existed: the passphrase path, and the `keystore_passphrase_missing`
 /// refusal that names what is absent. Never weaker, only louder.
 fn resolve_protection(options: &Options) -> (Protection, Option<String>) {
+    // A forced choice never depends on availability. Don't allocate even a temporary
+    // user-ring probe for a sealed-file fixture (or a forced private-ring test).
+    if let Some(requested) = options.requested {
+        return (requested, None);
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(ring) = options.test_ring {
+        let available = keyring::available_in(&options.dir, ring).map_err(|error| error.name());
+        return resolve_protection_with(options, available);
+    }
     #[cfg(windows)]
     {
         resolve_protection_with(options, Ok(()))

@@ -66,6 +66,16 @@ out() { cat "$OUT/$n-$1.out" "$OUT/$n-$1.err"; }
 fail() { echo "FAIL vault-slots: $*" >&2; for f in "$OUT"/$n-*; do echo "--- $f" >&2; cat "$f" >&2; done; exit 1; }
 
 if ! wa init init; then
+  # Automatic protection may report a missing fallback passphrase on probe refusal.
+  # Don't classify exhausted shared quota as a machine with no kernel support.
+  if grep -Eq 'keystore_keyring_unavailable|keystore_passphrase_missing|edquot' "$OUT/$n-init.err"; then
+    echo "vault-slots: inspect uid $UID in /proc/key-users (charged keys/bytes), kernel.keys.maxkeys and kernel.keys.maxbytes; retry with quota headroom" >&2
+    if grep -qi edquot "$OUT/$n-init.err" || awk -v uid="$UID:" '
+      $1 == uid { for (i=4; i<=5; i++) { split($i, q, "/"); if (q[2]+0 > 0 && q[1]+0 >= q[2]+0) full=1 } }
+      END { exit !full }' /proc/key-users; then
+      fail "kernel key quota exhausted"
+    fi
+  fi
   if grep -q keystore_keyring_unavailable "$OUT/$n-init.err"; then
     echo "SKIP vault-slots: no kernel keyring for this uid" >&2
     exit 77
@@ -144,7 +154,17 @@ if grep -rqF -e "$CODE" -e "${CODE//-/}" -e "$PASS" -e "$CANARY" "$V"; then fail
 if command -v keyctl >/dev/null 2>&1; then
   V="$SCRATCH/old/vault"
   mkdir -p "$V"
-  WASM_AGENT_VAULT_KEYSTORE=keyring wa old-set set k --stdin < <(printf %s "$CANARY") || fail "keyring-only set"
+  # New roots must be durable. Prove the refusal, then model the pre-slots layout
+  # from a real wrapped root, removing only this fixture's recovery material.
+  if WASM_AGENT_VAULT_KEYSTORE=keyring wa volatile init --no-recovery; then fail "volatile root created"; fi
+  out volatile | grep -q vault_creation_refused_no_durable_slot || fail "volatile refusal not named"
+  [ ! -e "$V/root-key.wrap" ] && [ ! -e "$V/root-key.slots" ] || fail "volatile root published"
+  WASM_AGENT_VAULT_KEYSTORE=keyring wa legacy init || fail "legacy seed init"
+  grep -q $'^slot keyring\tkeyring' "$OUT/$n-legacy.out" || fail "legacy seed missing keyring"
+  wa old-set set k --stdin < <(printf %s "$CANARY") || fail "legacy set"
+  rm -- "$V/root-key.slots" "$V"/slot-recovery-*.wrap
+  wa old-reveal reveal k || fail "legacy root did not open"
+  [ "$(head -1 "$OUT/$n-old-reveal.out")" = "$CANARY" ] || fail "wrong legacy value"
   wa old-status status || fail "status"
   out old-status | grep -q '^WARNING: only the volatile keyring slot' || fail "no loud warning for a keyring-only vault"
   if wa old-lock lock; then fail "lock dropped the only slot"; fi
