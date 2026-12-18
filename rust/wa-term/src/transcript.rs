@@ -187,10 +187,10 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     /// `None` while no pill was drawn.
     pill_row: Option<(usize, usize)>,
     /// The reader's line drawn AT ENTER by the input side, before the turn takes it (mission
-    /// console-stream phase 2): `(block index, the line as typed)`. The turn ADOPTS it
+    /// console-stream phase 2): `(block index, the line as typed, layout width)`. The turn ADOPTS it
     /// (`request_adopt`) - replaces the provisional rows in place with its own - so the line is on
     /// screen in the first frame after Enter and is never drawn twice.
-    pending_request: Option<(usize, String)> }
+    pending_request: Option<(usize, String, usize)> }
 
 impl Default for Transcript {
     fn default() -> Self {
@@ -556,7 +556,7 @@ impl Transcript {
             self.blocks.remove(0);
             if !self.counts.is_empty() { self.counts.remove(0); }
             self.focus = self.focus.and_then(|f| f.checked_sub(1));
-            self.pending_request = self.pending_request.take().and_then(|(at, said)| at.checked_sub(1).map(|at| (at, said)));
+            self.pending_request = self.pending_request.take().and_then(|(at, said, width)| at.checked_sub(1).map(|at| (at, said, width)));
         }
     }
 
@@ -579,9 +579,11 @@ impl Transcript {
     /// turn's own `accepted` would put it, in the provisional shape of `request_rows`. The turn adopts it.
     pub fn request_pending(&mut self, said: &str, width: usize) {
         self.block(false);
-        let at = self.blocks.len().saturating_sub(1);
         self.write_marked(&request_rows(said, width), true);
-        self.pending_request = Some((at, said.to_string()));
+        // write can evict the oldest block. Record the position AFTER that eviction,
+        // just before the empty answer block write_marked appends.
+        let at = self.blocks.len() - 2;
+        self.pending_request = Some((at, said.to_string(), width));
     }
 
     /// The turn's `accepted`: when the line drawn at Enter is THIS line, its rows are replaced in place
@@ -589,7 +591,7 @@ impl Transcript {
     /// writes nothing more. Any other line (a masked `/vault`, a line from elsewhere) takes the
     /// provisional rows away and answers false, so the turn writes its own: never two copies.
     pub fn request_adopt(&mut self, said: &str, rows: &str) -> bool {
-        let Some((at, pending)) = self.pending_request.take() else { return false };
+        let Some((at, pending, _)) = self.pending_request.take() else { return false };
         let Some(block) = self.blocks.get_mut(at) else { return false };
         if !block.request { return false }
         let same = pending == said;
@@ -1143,6 +1145,16 @@ impl Transcript {
     /// used to shift the whole conversation down a row for two seconds, twice per copy).
     pub fn view_at(&mut self, width: usize, height: usize, now: std::time::Instant) -> Vec<String> {
         let (width, height) = (width.max(1), height.max(1));
+        // The provisional bubble is already word-wrapped. On resize rebuild it from
+        // the draft, not from those old breaks, before measuring the pin and bar.
+        if let Some((at, said, laid_out)) = &mut self.pending_request {
+            if *laid_out != width {
+                let rows = request_rows(said, width).replace('\r', "");
+                self.blocks[*at].lines = rows.split_terminator('\n').map(str::to_string).collect();
+                if let Some(count) = self.counts.get_mut(*at) { *count = None; }
+                *laid_out = width;
+            }
+        }
         // THE NOTICE IS AN OVERLAY (item 5, 28/11): a balloon - title, dividers, the words - drawn OVER
         // the region's top rows. It used to take rows of its own, which pushed the whole chat down for
         // its two seconds and pulled it back up after (the owner, copying text). Now the chat is laid
@@ -3939,6 +3951,16 @@ mod request_at_enter {
             out.push(c);
         }
         out
+    }
+
+    #[test]
+    fn pending_survives_history_eviction_at_enter() {
+        let mut t = Transcript::default();
+        t.write(&"old\n".repeat(MAX_LINES));
+        t.request_pending("inspect", 80);
+        assert!(t.request_adopt("inspect", "accepted\n"));
+        let frame = plain(&t.render(80, 12));
+        assert!(frame.contains("accepted") && !frame.contains("inspect"));
     }
 
     #[test]
