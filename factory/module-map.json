@@ -63171,7 +63171,8 @@
       "id": "test-module-map-check-names",
       "kind": "test",
       "paths": [
-        "scripts/test-module-map-check-names.mjs"
+        "scripts/test-module-map-check-names.mjs",
+        "scripts/lib/suite-coverage.mjs"
       ],
       "checks": [
         "module-map-check-names"
