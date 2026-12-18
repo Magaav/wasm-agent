@@ -330,6 +330,30 @@ ok
 [ -n "$(wa_fast_unruled_checks)" ] || fail "every check of the runner is ruled: the remainder is empty, so this list is not being derived"
 ok
 
+# The same specifier in different directories is not the same dependency.
+# Keep breadth-first order across files, deduplicate on resolved paths, and stop at hop three.
+mkdir -p "$WORK/imports/left" "$WORK/imports/right"
+(
+  cd "$WORK/imports" || exit 1
+  echo "import './child'; require('../shared'); import 'node:fs'" > left/main
+  echo 'export {x} from "./child"; import("../shared"); import "./absent"' > right/main
+  echo "import '../second'" > left/child
+  echo "import '../left/child'" > right/child
+  echo "import './third'" > second
+  echo "import './fourth'" > third
+  touch shared fourth
+  wa_fast_check_imports left/main missing right/main
+) > "$WORK/imports.out" || fail 'import scan failed'
+printf '%s\n' left/child shared right/child second third > "$WORK/imports.expected"
+diff -u "$WORK/imports.expected" "$WORK/imports.out" || fail 'wrong import order, base or depth'
+ok
+# A failed scan must not leave a valid-looking snapshot that authorizes skips.
+if ( wa_fast_check_imports() { return 2; }; wa_fast_check_snapshot ) > "$WORK/incomplete"; then
+  fail 'dependency scan failure allowed a narrowed plan'
+fi
+ok
+
+
 # 1. THE PLAN OF A 1-PATH LUA SHIP HAS NO landing-queue AND NO queue-* CHECK.
 # All of these diffs are questions about the same tree. Compare the public
 # single-query entry once, then reuse its production discovery for the batch.
