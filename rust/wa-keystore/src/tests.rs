@@ -7,6 +7,30 @@
 use super::*;
 use std::path::PathBuf;
 
+#[test]
+fn scratch_selection_respects_final_options_without_kernel_calls() {
+    let root = temp("scratch");
+    let dir = root.join("vault");
+    std::fs::create_dir(&dir).unwrap();
+    let mut options = Options::new(&dir);
+    assert!(options.scratch_default().unwrap().is_none());
+    options.scratch_root = Some(root.clone());
+    for choice in [Protection::KernelKeyring, Protection::Dpapi, Protection::PassphraseFile] {
+        assert!(options.clone().with_protection(choice).scratch_default().unwrap().is_none());
+    }
+    let supplied = options.clone().with_passphrase("caller").scratch_default().unwrap().unwrap();
+    assert_eq!(supplied.requested, Some(Protection::PassphraseFile));
+    assert!(supplied.passphrase.unwrap().as_str() == "caller");
+    assert_eq!(options.scratch_default().unwrap_err().reason(), "scratch_passphrase_missing");
+    std::fs::write(root.join(".wa-test-vault-passphrase"), "a".repeat(64)).unwrap();
+    let selected = options.scratch_default().unwrap().unwrap();
+    assert_eq!(selected.requested, Some(Protection::PassphraseFile));
+    assert!(selected.passphrase.is_some());
+    options.dir = root.clone();
+    assert_eq!(options.scratch_default().unwrap_err().reason(), "outside_scratch_vault_root");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A fresh directory under the OS temp dir. Every test gets its own so nothing is shared, and nothing
 /// is ever written near a node home.
 fn temp(name: &str) -> PathBuf {
