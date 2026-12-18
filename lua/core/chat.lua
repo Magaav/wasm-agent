@@ -1666,12 +1666,12 @@ function M.run(argv)
       -- (bullets, no history) of the same balloon every other command uses.
       local name, value = keys.parse(line)
       if not name or name == "" then
-        local stored = keys.names()
+        local stored = keys.control({action="list"}).names or {}
         ui.say("usage: /vault <name>:<value> or /vault --list|--show|--add|--update|--remove [name]   (stored: " .. (#stored > 0 and table.concat(stored, ", ") or "none") .. ")")
       else
         if not value or value == "" then
           value = ui.ask(balloon.page({ title = "Key " .. name, input = "secret",
-            lines = { "Stored as " .. keys.path(name) .. " (0600). The agent uses it by name; its value is redacted everywhere." },
+            lines = { "Stored sealed as string/" .. name },
             placeholder = "value" }))
         end
         if not value or value == "" then
@@ -1680,8 +1680,7 @@ function M.run(argv)
           local result = keys.set(name, value)
           value = nil
           if result.ok then
-            ui.say(string.format("  %s %s - %s (0600). Use it as \"$(cat %s)\"; its value is redacted in every output.",
-              result.replaced and "replaced" or "stored", name, result.path, result.path))
+            ui.say((result.replaced and "  replaced " or "  stored ") .. "string/" .. name .. ":" .. keys.MASK)
           else
             ui.say("  vault: " .. result.error .. (result.note and (" - " .. result.note) or ""))
           end

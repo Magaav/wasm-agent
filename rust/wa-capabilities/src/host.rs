@@ -1689,6 +1689,16 @@ pub extern "C-unwind" fn rename_file(l: *mut LuaState) -> c_int {
     1
 }
 
+/// Trusted operator UI; not registered as a model tool.
+pub extern "C-unwind" fn vault_string_control(l: *mut LuaState) -> c_int {
+    let reply = arg_string(l, 1)
+        .and_then(|body| serde_json::from_str(&body).ok())
+        .ok_or_else(|| "invalid_request".to_string())
+        .and_then(|request| wa_vault::cli::control_string(&request));
+    push_json(l, &reply.unwrap_or_else(|error| json!({"error":error})));
+    1
+}
+
 /// host.remove_file(path) -> one boolean: the file is gone (true), or it could not be removed (false). This
 /// adds no reach a caller did not already have - `write_file(path, "")` truncates any regular file the node
 /// may write - and it is what lets the audit spool's flusher clear the private file it took, instead of

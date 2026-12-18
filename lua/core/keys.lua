@@ -1,19 +1,4 @@
--- `/vault <name> <value>`: a key the agent can *use* in a command without ever *seeing* it.
---
--- One file per key, `~/.wasm-agent/keys/<name>.key`, mode 0600 (the host writes every `*.key`
--- private, see `secret_file` in rust/wa-capabilities/src/host.rs). The agent is told the names and the path,
--- never a value, and uses one by reference - `curl -H "Authorization: Bearer $(cat ~/.wasm-agent/keys/github.key)"`
--- - so the value goes from the file into the child process and nowhere else.
---
--- Reading one back is not prevented (the agent's shell runs as the same user), it is made useless:
--- every value stored here is an exact-value secret for `redact.lua`, so a `cat`, an `env` dump or a
--- verbose curl that echoes it has the value replaced before the result is stored, shown, journalled
--- or sent to the provider. The shape rules there also mask any output of a call that names a `.key`.
---
--- The value itself never passes through anything that remembers: not the transcript (the CLI echoes
--- `/vault <name> xxxx[...value_masked]`), not the editor's history (terminal_editor.rs skips `/vault ` lines), not
--- steering (a slash line is never steered), not a model turn. The window posts it to `/vault/key`
--- from a password field; its composer refuses to send a `/vault` line as a message.
+-- Sealed controls and legacy file references are separate. Never export sealed values.
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
 
@@ -39,97 +24,58 @@ function M.valid_name(name)
   return type(name) == "string" and #name <= M.MAX_NAME and name:match(M.NAME) ~= nil
 end
 
--- Store one key. Returns `{ok=true, name, path, replaced}` or `{error=code, note}`; never the value.
-function M.set(name, value)
-  if not M.valid_name(name) then
-    return { error = "invalid_key_name",
-      note = "a name is letters, digits, _ or -, starting with a letter or _, at most " .. M.MAX_NAME .. " characters" }
-  end
-  if type(value) ~= 'string' then return { error = 'key_value_required' } end
-  if value:find('[\r\n]') then return { error = 'key_value_multiline', note = 'a key is one line' } end
-  if value:find('%c') then return { error = 'invalid_key_value' } end
-  value = value:gsub('^%s+', ''):gsub('%s+$', '')
-  if value == "" then return { error = "key_value_required", note = "usage: /vault <name> <value>" } end
-  if #value > M.MAX_VALUE then return { error = "key_value_too_long" } end
-  if #value < 4 then return { error = "key_value_too_short", note = "a vault key must be at least four bytes" } end
-  local path = M.path(name)
-  local replaced = type(host.read_file(path)) == "string"
-  if not host.write_file(path, value) then return { error = "key_write_failed", path = path } end
-  return { ok = true, name = name, path = path, replaced = replaced }
-end
-
 function M.top_level(record)
-  return type(record) == 'table' and record.parent_session_id == nil and record.objective ~= 'subagent'
+  return type(record) == 'table' and record.parent_session_id == nil and record.kind ~= 'child'
+    and record.objective ~= 'subagent' and record.objective ~= 'remote'
 end
 
--- Master window only. Legacy list and implicit upsert keep their reply fields.
+local function valid_id(name)
+  return type(name) == 'string' and #name <= 48 and name:match('^[%w_.%-]+$') and name ~= '.' and name ~= '..'
+end
+
 function M.control(request)
-  local action, name = request.action, request.name
-  if request.list == true or action == 'list' then
-    local names, items = M.names(), {}
-    for i, key in ipairs(names) do items[i] = {name=key, mask=M.MASK} end
-    return {ok=true, names=names, items=items, dir=M.dir()}
-  end
-  local result
-  if action == nil or action == 'set' then
-    result = M.set(name, request.value)
-  else
-    if not M.valid_name(name) then return {error='invalid_key_name'} end
-    local exists = type(host.read_file(M.path(name))) == 'string'
-    if action == 'add' or action == 'create' then
-      if exists then return {error='key_already_exists'} end
-      result = M.set(name, request.value)
-    elseif action == 'get' or action == 'update' or action == 'remove' or action == 'delete' then
-      if not exists then return {error='key_not_found'} end
-      if action == 'update' then
-        result = M.set(name, request.value)
-      elseif action == 'get' then
-        result = {ok=true, name=name}
-      else
-        if request.confirm ~= name then return {error='confirmation_required'} end
-        if not host.remove_file or not host.remove_file(M.path(name)) then return {error='key_removal_failed'} end
-        result = {ok=true, name=name, removed=true}
-      end
-    else
-      return {error='invalid_action'}
-    end
-  end
-  if result.ok and not result.removed then result.mask = M.MASK end
-  result.names = M.names()
+  if request.action == nil then request.action = request.list == true and 'list' or 'set' end
+  if request.action ~= 'list' and not valid_id(request.name) then return {error='invalid_key_name'} end
+  local ok, result = pcall(function() return json.decode(host.vault_string_control(json.encode(request))) end)
+  if not ok or type(result) ~= 'table' then return {error='vault_unavailable'} end
+  if result.ok and request.action == 'list' then
+    result.items = {}
+    for i, key in ipairs(result.names) do result.items[i] = {name=key, mask=M.MASK} end
+  elseif result.ok and not result.removed then result.mask = M.MASK end
   return result
 end
 
--- Operator-only CLI. Never parse a value from a management command. Recheck
--- after the prompt so a concurrent replacement is not silently overwritten.
+function M.set(name, value)
+  return M.control({action='set', name=name, value=value})
+end
+
 function M.manage(line, ask)
   local action, name = line:match('^/vault%s+%-%-(%a+)%s+(%S+)%s*$')
   if line:match('^/vault%s+%-%-list%s*$') then
-    local rows = {}
-    for _, item in ipairs(M.control({list=true}).items) do rows[#rows+1] = item.name .. ':' .. item.mask end
+    local rows, result = {}, M.control({list=true})
+    if not result.ok then return result.error end
+    for _, item in ipairs(result.items) do rows[#rows+1] = item.name .. ':' .. item.mask end
     return #rows > 0 and table.concat(rows, ', ') or 'none'
   end
-  if action == 'show' and M.valid_name(name) then
-    return M.control({action='get', name=name}).ok and name .. ':' .. M.MASK or 'key not found'
-  end
-  if not M.valid_name(name) or (action ~= 'add' and action ~= 'update' and action ~= 'remove') then
+  if not valid_id(name) or not ({show=true,add=true,update=true,remove=true})[action] then
     return 'usage: /vault --list or /vault --show|--add|--update|--remove <name>'
   end
-  local path = M.path(name)
-  local before = host.read_file(path)
-  if action == 'add' and before ~= nil then return 'key already exists' end
-  if action ~= 'add' and before == nil then return 'key not found' end
+  local before = M.control({action='get',name=name})
+  if not before.ok and before.error ~= 'key_not_found' then return before.error end
+  if action == 'add' and before.ok then return 'key already exists' end
+  if action ~= 'add' and not before.ok then return 'key not found' end
+  if action == 'show' then return name .. ':' .. M.MASK end
   local removing = action == 'remove'
-  local answer = ask({ title = action .. ' key ' .. name, input = 'secret',
-    lines = { removing and 'Type the key name to confirm removal.' or 'Enter the value here, never in a tool argument.' },
-    placeholder = removing and 'key name' or 'value' })
+  local answer = ask({title=action .. ' string/' .. name, input='secret',
+    lines={removing and 'Type the key name to confirm removal.' or 'Enter the value privately.'},
+    placeholder=removing and 'key name' or 'value'})
   if not answer or answer == '' or (removing and answer ~= name) then return 'cancelled' end
-  if host.read_file(path) ~= before then return 'key changed; retry' end
-  if removing then
-    if not host.remove_file or not host.remove_file(path) then return 'key removal failed' end
-    return 'removed ' .. name
-  end
-  local result = M.set(name, answer)
+  local request = {action=action, name=name, expected=before.version or 0}
+  if removing then request.confirm = answer else request.value = answer end
+  local result = M.control(request)
+  if result.error == 'key_changed' then return 'key changed; retry' end
   if not result.ok then return result.error end
+  if removing then return 'removed ' .. name end
   return (result.replaced and 'updated ' or 'added ') .. name
 end
 
@@ -174,7 +120,7 @@ end
 function M.masked(line)
   local name, value = M.parse(line)
   if not name then return line end
-  if not M.valid_name(name) then return '/vault ' .. M.MASK end
+  if not valid_id(name) then return '/vault ' .. M.MASK end
   return "/vault " .. name .. ((value and value ~= "") and " " .. M.MASK or "")
 end
 

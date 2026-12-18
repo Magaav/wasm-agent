@@ -6029,11 +6029,11 @@ async function storeVaultKey(name, value) {
     const response = await apiFetch("vault/key", {
       method: "POST",
       headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ name, value }),
+      body: JSON.stringify({ name, value, session_id: rendererTask?.session_id || chatSession }),
     });
     const result = await response.json();
     if (result && result.ok) {
-      vaultNotice(`/vault — ${result.replaced ? "replaced" : "stored"} ${result.name} as ${result.path} (0600). The agent uses it by name; its value is redacted in every output.`, "current");
+      vaultNotice(`/vault — ${result.replaced ? "replaced" : "stored"} string/${result.name}: ${result.mask}.`, "current");
     } else {
       vaultNotice("/vault — not stored: " + String((result && (result.note || result.error)) || "no answer"), "refused");
     }
@@ -6044,7 +6044,7 @@ async function storeVaultKey(name, value) {
   }
 }
 function vaultFromComposer(text) {
-  const match = String(text).trim().match(/^\/vault(?:\s+(\S+))?(?:\s+([\s\S]+))?$/);
+  const match = String(text).trim().match(/^\/vault(?:\s+([^\s:]+))?(?:(?::|\s+)([\s\S]*))?$/);
   input.value = "";
   draftNow = snapshotDraft();
   clearDraft();
@@ -6064,7 +6064,7 @@ function openVault(name) {
   title.textContent = "Store a key";
   const note = document.createElement("span");
   note.className = "usage-note";
-  note.textContent = "Saved as ~/.wasm-agent/keys/<name>.key on the node. The agent can use it by name; it never sees the value.";
+  note.textContent = "Sealed as string/<name> in the node vault. Only masked metadata is returned.";
   const nameInput = document.createElement("input");
   nameInput.placeholder = "name (e.g. github)";
   nameInput.autocomplete = "off";
@@ -6091,7 +6091,7 @@ function openVault(name) {
   dialog.addEventListener("cancel", close);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const keyName = nameInput.value.trim(), value = valueInput.value.trim();
+    const keyName = nameInput.value.trim(), value = valueInput.value;
     if (!keyName || !value) { note.textContent = "Both a name and a value are needed."; return; }
     save.disabled = true;
     const result = await storeVaultKey(keyName, value);

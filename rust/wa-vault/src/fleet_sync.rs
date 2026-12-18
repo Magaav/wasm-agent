@@ -724,6 +724,53 @@ fn check_string(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Operator metadata only. Never route a string through a reveal or file API.
+pub(crate) fn string_control(vault: &mut Vault, actor: &Actor, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    vault.authorize_admin(actor)?;
+    let action = request["action"].as_str().ok_or("invalid_action")?;
+    let mut reply = json!({"ok":true});
+    if action != "list" {
+        let id = request["name"].as_str().ok_or("invalid_key_name")?;
+        let name = string_entry_name(id)?;
+        let meta = vault.get_meta(&name);
+        if meta.as_ref().is_some_and(|m| m.kind != Kind::Secret) {
+            return Err("string_entry_unavailable".into());
+        }
+        let version = meta.map(|m| m.version);
+        if let Some(expected) = request.get("expected") {
+            if expected.as_u64() != Some(version.unwrap_or_default() as u64) {
+                return Err("key_changed".into());
+            }
+        }
+        reply["name"] = json!(id);
+        match action {
+            "add" | "create" if version.is_some() => return Err("key_already_exists".into()),
+            "get" | "update" | "remove" | "delete" if version.is_none() => return Err("key_not_found".into()),
+            "get" => reply["version"] = json!(version),
+            "remove" | "delete" => {
+                if request["confirm"].as_str() != Some(id) { return Err("confirmation_required".into()); }
+                vault.delete(&name, actor)?;
+                reply["removed"] = json!(true);
+            }
+            "add" | "create" | "update" | "set" => {
+                let value = request["value"].as_str().ok_or("key_value_required")?;
+                check_string(value.as_bytes())?;
+                let meta = vault.set(&name, Kind::Secret, value.as_bytes(), actor)?;
+                reply["version"] = json!(meta.version);
+                reply["replaced"] = json!(version.is_some());
+            }
+            _ => return Err("invalid_action".into()),
+        }
+    }
+    let names: Vec<_> = vault.list().into_iter().filter_map(|(name, meta)| {
+        let id = name.strip_prefix("string/")?;
+        (meta.kind == Kind::Secret && string_entry_name(id).is_ok()).then(|| id.to_owned())
+    }).collect();
+    reply["names"] = json!(names);
+    Ok(reply)
+}
+
 /// Return one signed, hybrid-only envelope. The caller handles private delivery.
 pub fn share_string(
     vault: &mut Vault, roster: &Roster, me: &NodeKey, id: &str, peer: &str, actor: &Actor, now_ms: i64,
@@ -883,7 +930,12 @@ mod tests {
         let actor = Actor::Kernel;
         let name = string_entry_name("sample").unwrap();
         let value = format!("  {PLANTED}\nλ  ");
-        p.sender.set(&name, Kind::Secret, value.as_bytes(), &actor).unwrap();
+        use serde_json::json;
+        let add = json!({"action":"add","name":"sample","value":value});
+        assert!(string_control(&mut p.sender, &Actor::Component("model".into()), &add).is_err());
+        let reply = string_control(&mut p.sender, &actor, &add).unwrap();
+        assert!(!reply.to_string().contains(PLANTED));
+        assert!(string_control(&mut p.sender, &actor, &add).is_err());
         let send = |p: &mut Pair, who: &Actor| share_string(&mut p.sender, &p.from, &a, "sample", "openclaw", who, 10);
         assert!(send(&mut p, &Actor::Component("model".into())).is_err());
         p.from.signed = false;
@@ -908,7 +960,15 @@ mod tests {
         p.receiver.delete(&name, &actor).unwrap();
         receive(&mut p, &text).unwrap();
         assert!(p.receiver.value_matches(&name, value.as_bytes()));
-        p.receiver.delete(&name, &actor).unwrap();
+        let get = json!({"action":"get","name":"sample"});
+        let reply = string_control(&mut p.receiver, &actor, &get).unwrap();
+        assert_eq!(reply["names"], json!(["sample"]));
+        assert!(!reply.to_string().contains(PLANTED));
+        let update = json!({"action":"update","name":"sample","expected":1,"value":"x"});
+        string_control(&mut p.receiver, &actor, &update).unwrap();
+        assert!(string_control(&mut p.receiver, &actor, &update).is_err());
+        let delete = json!({"action":"delete","name":"sample","confirm":"sample"});
+        string_control(&mut p.receiver, &actor, &delete).unwrap();
         assert_eq!(receive(&mut p, &text).unwrap_err(), "string_bundle_replay");
         assert!(p.receiver.get_meta(&name).is_none());
         for vault in [&p.sender, &p.receiver] {

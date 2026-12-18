@@ -174,34 +174,32 @@ Node management is master-only and local-target-only. Open a remote node's own U
 there is no secret relay to whatever node the picker happens to select. Node/account changes
 invalidate the panel's action scope. Guest/child inference has no admin enrollment authority.
 
-## Keys the agent uses but never sees: `/vault <name> <value>`
+## Private strings: `/vault`
 
-Provider credentials live in wa-vault, behind proxy routes. Any other key a task needs (a GitHub
-token, a service API key) is stored with `/vault`, in the CLI or the window:
+In a top-level operator chat, `/vault --add github` and `/vault --update github` prompt
+privately. `/vault --list` and `/vault --show github` show names and a fixed mask only.
+`/vault --remove github` requires retyping the name. Removal is local, not revocation.
+`/vault github` prompts for an upsert, as does the window's password dialog (master only).
+Inline `/vault github:value` and `/vault github value` are also accepted. Use private input
+rather than inline syntax for significant whitespace. Never put values in tool arguments.
 
-- `/vault github ghp_...` in the CLI, or `/vault github` to type the value in a secret panel;
-  `/vault` in the window opens a dialog with a password field (`POST /vault/key`, master only).
-- The value is written to `~/.wasm-agent/keys/<name>.key`, mode 0600 (`lua/core/keys.lua`;
-  `WASM_AGENT_KEYS_DIR` moves the store).
-- The model is told the names and the path, never a value, and uses a key by reference:
-  `curl -H "Authorization: Bearer $(cat ~/.wasm-agent/keys/github.key)" ...`.
-- `/vault --add github` and `/vault --update github` prompt privately and refuse an existing or
-  missing name respectively. `/vault --remove github` requires retyping the name. Removal deletes
-  the local file, not the credential at its provider. In code mode `tools.vault.add("github")`,
-  `.update("github")` and `.remove("github")` return an operator command, not a completed change.
-- New values must be at least four bytes. Existing shorter values are still masked in output.
-- In code mode `tools.vault.key("github")` constructs a frozen reference with `name`, `ref`
-  (`vault:github`) and `value` (`xxxx[...value_masked]`). It does not check existence, retrieve a
-  secret or grant script access. Do not put a secret in a script or tool argument.
-- Every stored value is an exact-value secret for `lua/core/redact.lua`: a tool result that carries
-  it (a `cat`, an `env` dump, a verbose curl) is redacted before it is stored, shown or sent.
-- The line itself never reaches a model turn, the transcript (the CLI echoes `/vault <name> xxxx[...value_masked]`),
-  the editor's history, steering, or the window's saved draft.
+These controls store nonempty UTF-8 strings without NUL as Rust vault `string/<id>` entries.
+IDs are 1–48 ASCII letters, digits, dots, underscores or hyphens, except `.` and `..`.
+No file fallback, plaintext show, or shell destination exists for sealed strings. Legacy `.key`
+files, their exact-value redaction and their existing references are separate and unchanged;
+creating or removing a sealed entry does not change a same-named file. Code-mode references
+are masked handles, not authorization to read a value.
 
-This is not wa-vault's isolation: the agent's shell runs as the same user and *can* read the file.
-The redaction is exact-value, so the value as stored never reaches a transcript or a provider; a
-transformed copy (base64, split, reversed) would not be recognised, and a command can still send
-the key wherever the command sends it. Keys that need real isolation belong behind a wa-vault route.
+For replication between signed-roster masters, pin the recipient's PQ key first. Explicitly
+create a private encrypted bundle, transfer it privately, and import on the named recipient:
+
+```
+wa vault fleet share-string github --to recipient --out transfer.json
+wa vault fleet import-string github transfer.json --from sender
+```
+
+Import requires the expected sender and ID, refuses existing entries and rejects replay even
+after deletion. No classical fallback. Serialize changes to a vault across processes.
 
 ## Connector tokens: mcp entries (`/login/mcp/<name>`, `/mcp/<name>/...`)
 
