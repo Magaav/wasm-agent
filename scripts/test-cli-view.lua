@@ -131,6 +131,11 @@ ok(view_lib.wants_live(env_of({ TERM = "xterm-256color" }), tty) == true, "a ter
 ok(view_lib.wants_live(env_of({ TERM = "xterm-256color" }), function() return false end) == false,
   "a pipe gets plain output even when TERM is set (wa chat | tee log)")
 ok(view_lib.wants_live(env_of({ ORCA_TERMINAL_HANDLE = "term_x" }), tty) == true, "Orca's terminal counts as one")
+local win_env = env_of({ OS = "Windows_NT" })
+ok(view_lib.wants_live(win_env, tty), "classic Windows console tries the shared editor without WT_SESSION")
+ok(not view_lib.wants_live(win_env, function() return false end), "Windows pipe stays plain")
+ok(not view_lib.wants_live(win_env, function() return nil end), "OS alone does not prove a console")
+ok(not view_lib.wants_live(env_of({ OS = "Windows_NT", WASM_AGENT_CLI_VIEW = "plain" }), tty), "Windows respects plain mode")
 ok(view_lib.wants_live(env_of({}), tty) == false, "no terminal means no escape sequences")
 ok(view_lib.wants_live(env_of({ TERM = "dumb" }), tty) == false, "a dumb terminal is not a terminal to paint")
 ok(view_lib.wants_live(env_of({ TERM = "xterm", NO_COLOR = "1" }), tty) == false, "NO_COLOR wins over everything")
