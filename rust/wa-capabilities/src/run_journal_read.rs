@@ -91,6 +91,9 @@ fn node_state(db: &Connection) -> &'static str {
     }
 }
 
+/// The local chat console is the master user (lua/core/chat.lua, USER). The
+/// scheduler stores user.id separately from conversation. Never take that
+/// authority from a Lua argument, even when checking a guessed run id.
 /// The runs of one conversation (a session id) that are queued or running, and those that changed in the
 /// last two minutes - so a follower that saw a run start also sees it end, and a console opened mid-run
 /// finds it - and whether the node that runs them is alive (`node`, see `node_state`).
@@ -99,7 +102,7 @@ pub fn runs(path: &Path, conversation: &str) -> Result<Value, String> {
     let read = db.transaction().map_err(query_error)?;
     let runs: Vec<Value> = {
         let mut statement = read.prepare(
-            "SELECT id, state, updated_at FROM admissions WHERE conversation=?1
+            "SELECT id, state, updated_at FROM admissions WHERE owner='master' AND conversation=?1
                AND (state IN ('queued','running') OR updated_at >= unixepoch() - 120) ORDER BY id")
             .map_err(query_error)?;
         let rows = statement.query_map(params![conversation], |row| {
@@ -124,7 +127,7 @@ pub fn events(path: &Path, conversation: &str, run_id: i64, after: i64, limit: i
     let mut db = open(path)?;
     let read = db.transaction().map_err(query_error)?;
     let mine: bool = read
-        .query_row("SELECT EXISTS(SELECT 1 FROM admissions WHERE id=?1 AND conversation=?2)", params![run_id, conversation], |row| row.get(0))
+        .query_row("SELECT EXISTS(SELECT 1 FROM admissions WHERE owner='master' AND id=?1 AND conversation=?2)", params![run_id, conversation], |row| row.get(0))
         .map_err(query_error)?;
     if !mine { return Err("run_journal_not_this_session".into()); }
     let start = match drawn {
@@ -198,6 +201,16 @@ mod tests {
         let behind = events(&path, "s1", 1, 0, 100, Some(6)).unwrap();
         assert_eq!(behind["start_seq"], 0, "a checkpoint the console has not drawn is not a starting point");
         assert_eq!(behind["events"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn same_conversation_different_owner_is_not_console_evidence() {
+        let (_dir, path) = journal();
+        Connection::open(&path).unwrap().execute(
+            "UPDATE admissions SET owner='other' WHERE id=1", []).unwrap();
+        assert_eq!(runs(&path, "s1").unwrap()["runs"], json!([]));
+        assert_eq!(events(&path, "s1", 1, 0, 10, Some(7)).unwrap_err(),
+                   "run_journal_not_this_session");
     }
 
     #[test]
