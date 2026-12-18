@@ -196,11 +196,15 @@ local function settle(opts)
     state.reads = (tonumber(state.reads) or 0) + 1
     if state.reads <= 2 then return false end
     state.op, state.reads = nil, nil
+    -- -1 is also the supervisor fallback. Keep its category, never stderr or paths.
+    local category = type(snapshot.error) == "string" and snapshot.error:match("^([a-z_][a-z0-9_]*)")
+    local code = tonumber(snapshot.code)
+    state.diagnostic = (category or "answer_unreadable"):sub(1, 64) .. (code and (" (code " .. code .. ")") or "")
     record_failure("answer_unreadable: " .. tostring(snapshot.code or snapshot.state or ""))
     return true
   end
   state.op, state.reads = nil, nil
-  state.reported = nil
+  state.reported, state.diagnostic = nil, nil
   if type(opts.apply) == "function" then
     local applied, why = pcall(opts.apply, payload)
     if not applied then record_failure("apply_failed: " .. tostring(why)) end
@@ -229,7 +233,7 @@ end
 
 -- Forget what is in flight and what has been reported. For tests, and for a caller whose session changed.
 function M.forget()
-  state.op, state.started, state.reported = nil, 0, nil
+  state.op, state.started, state.reported, state.diagnostic = nil, 0, nil, nil
 end
 
 return M
