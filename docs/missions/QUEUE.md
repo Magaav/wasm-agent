@@ -16,6 +16,7 @@ Order chosen 18/11: unblock missions first, then the vault, then the folder mode
 | 9 | change/python-codeact | queued (brief python-codeact.md) | Victor 18/11 "all the way": js + py peer run blocks, one WIT tool bridge, composition, locked libraries; after polish-1811 (same files) |
 | 10 | change/green-main | to brief | main has pre-existing failures (5 sentinel, 2 mesh relay, 6 Lua rows, stale ENVELOPE.md); every mission re-proves them |
 | 11 | project manifest, GitHub App token minting | later | after 5 proves the helper |
+| 12 | proof suite rebuild | in progress: change/suite-code-batch | Replace the deleted batch driver on native, one-shot and pooled cores; verify wa:codemode open/advance/finish and reject fallback. Inventory is not execution evidence. |
 
 Rules: one mission per area at a time (missions 1/3/4 touch the same Lua); max 3 on avell; launcher puts
 the toolchain on PATH, runs codemode from the mission dir, says "build here only".
