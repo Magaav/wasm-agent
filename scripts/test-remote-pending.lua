@@ -164,6 +164,40 @@ do
   check(seen['rp-scratch-peer:op-legacy-remote'] == 'cancel' and not seen['op-legacy-remote'], 'legacy cancellation uses peer')
   handle_owner.call = saved
 end
+-- A supervisor cancel returns a snapshot. After restart it can still read an
+-- operation without owning the process; a readable snapshot is not a stop.
+do
+  local saved = handle_owner.peer
+  local node, id = 'rp-scratch-peer', 'op-recovered-peer'
+  local opts = { scope = host.sha256(scope .. '-recovered-peer') }
+  assert(pending.save(opts.scope, { ops = { [id] = { op=id, tool='operation', kind='operation',
+    node=node, state='running', started_at=host.now() } } }))
+  local reply, calls = nil, 0
+  handle_owner.peer = function(where, args)
+    assert(where == node and args.id == id)
+    calls = calls + 1
+    if args.action == 'status' then return { operation_id=id, state='running', settled=false } end
+    assert(args.action == 'cancel')
+    reply.operation_id = id
+    return reply
+  end
+  for _, snapshot in ipairs({ { state='running', reattached=true }, { cancelled=false },
+      { error='operation_not_owned' }, { state='completed', settled=true } }) do
+    reply = snapshot
+    local before = calls
+    local answer = pending.cancel(nil, opts, id)
+    check(calls == before + 2 and answer.cancelled == false and answer.error ~= nil,
+      'a recovered peer snapshot is not proof of a stop: ' .. json.encode(answer))
+    check(pending.open(opts.scope).ops[id].state == 'running', 'wait can still reconcile the original handle')
+  end
+  local index = pending.open(opts.scope)
+  index.ops[id].tool = 'unknown_family'
+  assert(pending.save(opts.scope, index))
+  local before = calls
+  check(pending.cancel(nil, opts, id).cancelled == false and calls == before,
+    'a node alone cannot route a non-command cancel')
+  handle_owner.peer = saved
+end
 -- A pre-P3 peer bash was persisted as remote, with an unqualified lookup key.
 do
   local saved_peer = handle_owner.peer
@@ -182,9 +216,9 @@ do
       output_complete = true, owner = "peer-private", stdout_path = "/peer/stdout" }
   end
   local function no_dispatch() error("legacy wait must not dispatch") end
-  local function fixture(suffix, start_nothrow, cmd)
+  local function fixture(suffix, start_nothrow, cmd, tool)
     local key = host.sha256(scope .. "-legacy-exit-" .. suffix)
-    assert(pending.save(key, { ops = { [id] = { op = id, tool = "remote", kind = "operation",
+    assert(pending.save(key, { ops = { [id] = { op = id, tool = tool or "remote", kind = "operation",
       state = "running", scope = key, node = node, command = cmd, started_at = host.now(),
       nothrow = start_nothrow } } }))
     return { scope = key }
@@ -207,6 +241,10 @@ do
     "full peer result remains retained under the original key")
   check(pending.open(opts.scope).ops[id].tool == "remote", "legacy record is not relabelled")
   check(pending.thrown(opts, value, true) == nil, "wait nothrow suppresses a legacy exit")
+  local migrated = fixture("operation", false, command, "operation")
+  local failed = pending.wait(no_dispatch, migrated, id, {wait_s=0})
+  check(failed.owner == nil and pending.thrown(migrated, failed).code == 7,
+    "peer operation records share bash slimming and failure rules")
   local quiet = fixture("nothrow", true, command)
   local returned = pending.wait(no_dispatch, quiet, id, { wait_s = 0 })
   check(returned.code == 7 and pending.thrown(quiet, returned) == nil, "persisted start nothrow returns the legacy exit")
