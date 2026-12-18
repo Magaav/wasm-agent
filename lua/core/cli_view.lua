@@ -1520,6 +1520,7 @@ function METHODS:gap(blank)
 end
 
 function METHODS:write(text, mark)
+  if text ~= "" then self.after_thinking = nil end
   local count, only = trailing_newlines(text)
   if count then self.tail_nl = only and ((self.tail_nl or 0) + count) or count end
   -- Output - the transcript, a tool line, an answer - belongs in the region above the status and
@@ -2712,7 +2713,7 @@ function METHODS:flow(kind, text)
   if self.flow_kind ~= kind then
     self:flow_flush()
     self.flow_held = 0
-    if self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
+    if (kind == "say" and self.after_thinking) or self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
     self.flow_kind = kind
     text = kind ~= "say" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
     if text == "" then self.flow_kind = nil return end
@@ -2847,6 +2848,7 @@ end
 -- writer asks for its own gap.
 function METHODS:flow_end()
   self:flow_flush()
+  if self.flow_kind == "think" or self.flow_kind == "summary" then self.after_thinking = true end
   self.flow_kind, self.flow_held = nil, 0
 end
 
@@ -3546,6 +3548,7 @@ function METHODS:commentary_block(text)
   -- over the sentence a turn says between tool calls, and a live turn never showed it: the heading belongs to
   -- the legacy drawing, so it is deleted here - in the ONE renderer - rather than hidden behind a flag. The
   -- sentence itself stays, which is what the reader is reading.
+  if self.after_thinking and tostring(text or ""):match("%S") then self:gap(1) end
   self:topic_block(nil, nil, text, "commentaryText")
 end
 
