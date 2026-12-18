@@ -1105,6 +1105,8 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
   local encoded_body=json.encode(body)
   recovery.request_bytes=#encoded_body
   recovery.request_sha256=host.sha256 and host.sha256(encoded_body) or nil
+  -- Local metadata only (not a request header). A vault placeholder cannot identify a login.
+  local scope = credential.limit_scope
   local outcome = host.http_sse('POST', M.ENDPOINT, json.encode(headers), encoded_body,
     function(text)
       -- Cancellation and the deadline are checked here, on every line, because this is inside the
@@ -1126,7 +1128,7 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
       local ok, problem = pcall(line, text)
       if not ok then stopped_by = problem; error(problem, 0) end
       return not session.terminal()
-    end, math.max(1,math.ceil((timeout_ms-((host.monotonic_ms and host.monotonic_ms() or started)-started))/1000)))
+    end, math.max(1,math.ceil((timeout_ms-((host.monotonic_ms and host.monotonic_ms() or started)-started))/1000)), scope)
   if stopped_by then error(stopped_by, 0) end
   local decoded = json.decode(outcome)
   recovery.outcome=decoded
@@ -1310,7 +1312,7 @@ function M.limits()
   add_window(root.primary_window or root.primary or root.five_hour, 'rolling')
   add_window(root.secondary_window or root.secondary or root.weekly, 'weekly')
   add_window(root.tertiary_window or root.tertiary or root.monthly_window or root.monthly, 'monthly')
-  return limits
+  return limits, nil, credential.limit_scope
 end
 
 return M

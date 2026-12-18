@@ -990,11 +990,11 @@ function M.limits(provider_id)
   end
   if provider.id == openai_sub.id then
     if provider.api_key=="" then return {}, "sign in with /login", nil, "failed" end
-    local ok,limits=pcall(openai_sub.limits)
+    local ok,limits,_,scope=pcall(openai_sub.limits)
     if not ok or type(limits)~="table" or not next(limits) then
       return {}, "ChatGPT usage unavailable", nil, "failed"
     end
-    return limits,nil,0,"ready"
+    return limits,nil,0,"ready",scope
   end
   if provider.limits_from_replies then return dofile("lua/core/observed_limits.lua").read(provider.id) end
   local configured = provider.api_key ~= ""

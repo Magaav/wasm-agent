@@ -3103,6 +3103,12 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     };
     let status = response.status().as_u16();
     stream_control.received_headers();
+    // Publish before the first SSE line: Lua may be busy inside this call for minutes.
+    if status == 200 && url == "https://chatgpt.com/backend-api/codex/responses" {
+        if let Some(scope) = arg_string(l, 7) {
+            crate::limits::subscription::observe(&scope, response.headers(), epoch_seconds() as u64);
+        }
+    }
     let limit_headers = unified_limit_headers(response.headers());
     if status != 200 {
         let retry_after = retry_after_ms(response.headers());
@@ -5416,7 +5422,9 @@ fn console_reader() {
                                             // The panel opens the read now, off the turn, at once. The
                                             // URL is the host's to resolve; the snapshot names only the
                                             // provider.
-                                            let _ = crate::limits::start(&provider);
+                                            if provider != "openai-sub" {
+                                                let _ = crate::limits::start(&provider);
+                                            }
                                         }
                                         continue;
                                     }
@@ -6113,14 +6121,16 @@ fn spec_lines(spec: &Value) -> Vec<Value> {
 /// rows did not change, so an idle panel costs one `row_texts` call per tick and no frame.
 fn refresh_panel_limits(state: &mut ConsoleInput) {
     let Some((provider, _url, spec)) = state.panel_limits.clone() else { return };
-    if let Some(path) = std::env::var_os("WA_LIMITS_DEBUG").filter(|path| !path.is_empty()) {
+    if let Some(path) = std::env::var_os("WA_LIMITS_DEBUG").filter(|path| provider != "openai-sub" && !path.is_empty()) {
         use std::io::Write as _;
         if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(log, "[limits] tick provider={provider} poll={}", crate::limits::poll(&provider));
         }
     }
     if state.panel.is_none() { state.panel_limits = None; state.panel_lines.clear(); return }
-    let fresh = crate::limits::expand_rows(&spec, epoch_seconds() as u64);
+    // An open panel may span a new snapshot (including a login change).
+    let template = state.status_snapshot.as_ref().unwrap_or(&spec);
+    let fresh = crate::limits::expand_rows(template, epoch_seconds() as u64);
     // What the panel is SHOWING is the yardstick, not the spec: the spec keeps its marker (it is the
     // template this repaint reads), so comparing with it would repaint once and then never again
     // once the drawn rows were stored over it.

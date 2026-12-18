@@ -592,7 +592,7 @@ end
 
 -- --- the seam: a usable token ---------------------------------------------------------------
 local function token_of(credential, refreshed, adopted)
-  return { access = credential.access, account_id = credential.account_id,
+  return { access = credential.access, account_id = credential.account_id, limit_scope = M.limit_scope(credential),
            expires = credential.expires, generation = credential.generation or tostring(credential.obtained_at or "legacy"), refreshed = refreshed == true,
            adopted = adopted == true, fingerprint = fingerprint(credential.access),
            store = M.store_path() }
@@ -696,11 +696,19 @@ end
 -- --- status ---------------------------------------------------------------------------------
 -- Everything an operator needs and nothing a caller could spend. Safe to print: no access token,
 -- no refresh token, only fingerprints, timestamps and the lock's owner.
--- Selection and the status panel only need presence and the generation.
+-- The snapshot and native request must independently name the same login. A generation
+-- alone can collide across imported stores. Never serialize account IDs or bearer tokens.
+function M.limit_scope(credential)
+  if not credential.account_id or credential.account_id == '' then return nil end
+  local generation = credential.generation or tostring(credential.obtained_at or 'legacy')
+  if generation == 'legacy' then generation = host.sha256(credential.access) end
+  return host.sha256(json.encode({'codex-usage', generation, credential.account_id}))
+end
+
 function M.identity()
   local credential=read_store()
   if not credential then return {present=false,generation="absent"} end
-  return {present=true,generation=credential.generation or tostring(credential.obtained_at or "legacy")}
+  return {present=true,limit_scope=M.limit_scope(credential),generation=credential.generation or tostring(credential.obtained_at or "legacy")}
 end
 
 function M.status()
