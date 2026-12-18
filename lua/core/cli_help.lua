@@ -96,6 +96,7 @@ M.ACTING = {
     "usage: wa network role <node-id> master|guest | forget <node-id> | remove <node-id> | approve <node-id>",
     "  administrator-controlled changes to who this network is" } },
   { verb = "fleet", lines = {
+    "usage: wa fleet recovery-check --help   check signed snapshots offline; no trust changes",
     "usage: wa fleet push-roster <node> [--replace-key <hex>]   install this fleet's roster on a node, then verify it" } },
   { verb = "approve", lines = {
     "usage: wa approve [on|off|status|list|only|except|send|edit|reject|cancel]   the gate on outgoing drafts",
