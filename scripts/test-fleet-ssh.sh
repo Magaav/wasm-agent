@@ -14,8 +14,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${WA_VAULT_BIN:-$ROOT/rust/target/debug/wa-vault}
 SSHD=${WA_TEST_SSHD:-/usr/bin/sshd}
 [ -x "$BIN" ] || { echo "SKIP wa-vault binary missing: $BIN (cargo build --manifest-path rust/Cargo.toml -p wa-vault)"; exit 77; }
+if [ "${1:-}" != --strings-only ]; then
 [ -x "$SSHD" ] || { echo "SKIP sshd missing: $SSHD"; exit 77; }
 ssh -Q kex | grep -qx mlkem768x25519-sha256 || { echo "SKIP local ssh lacks mlkem768x25519-sha256"; exit 77; }
+fi
 command -v openssl >/dev/null || { echo "SKIP openssl missing (scratch node keys)"; exit 77; }
 
 S=$(mktemp -d "${TMPDIR:-/tmp}/wa-fleet-ssh.XXXXXX")
@@ -115,6 +117,27 @@ mallory() { WA_GRANT_POLICY="$S/policy-x.json" WASM_AGENT_MESH_ROSTER="$S/mesh-r
 # run <file> <cmd...>: stdout+stderr into <file>, appended to the all-output log; exit code returned.
 run() { local file=$1; shift; "$@" > "$file" 2>&1; local code=$?; cat "$file" >> "$OUT"; return $code; }
 fleet_audit() { grep '"fleet-share' "$1/audit.log" 2>/dev/null; }
+
+# Local transfer only: no ssh daemon or network needed.
+if [ "${1:-}" = --strings-only ]; then
+  set -eo pipefail
+  M="$S/string-a" M2="$S/string-b"
+  unset NODES
+  master2 fleet pq-key --out "$S/pq"
+  master fleet pq-pin "$S/pq"
+  printf '%s' synthetic-string-canary | master set string/sample --stdin > "$OUT"
+  master fleet share-string sample --to openclaw --out "$S/envelope" >> "$OUT"
+  master2 fleet import-string sample "$S/envelope" --from avell >> "$OUT"
+  master2 show string/sample >> "$OUT"
+  grep -q '^version: 1$' "$OUT"
+  if master2 fleet import-string sample "$S/envelope" --from avell >> "$OUT" 2>&1; then exit 1; fi
+  grep -q string_bundle_replay "$OUT"
+  master audit verify
+  master2 audit verify
+  if grep -Fq synthetic-string-canary "$OUT" "$S/envelope" "$M"/{audit.log,vault.json} "$M2"/{audit.log,vault.json}; then exit 1; fi
+  echo 'PASS local sealed string transfer, replay refusal and metadata-only output'
+  exit 0
+fi
 
 # ---- throwaway sshd ---------------------------------------------------------------------------------
 sshd_start() { # <name> <port> [extra config line]

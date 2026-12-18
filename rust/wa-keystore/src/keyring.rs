@@ -102,8 +102,7 @@ impl Refusal {
     }
 }
 
-/// The keyring entry name. One per keystore directory, so two vaults on one host do not share a
-/// wrapping key.
+/// Legacy per-directory name, retained for reads and for transient probe names.
 fn description(dir: &std::path::Path) -> String {
     use ring::digest;
     let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -120,21 +119,17 @@ pub(crate) fn user_keyring() -> i32 {
     KEY_SPEC_USER_KEYRING
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "cache.rs"]
+mod cache;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 /// Read the wrapping key for `dir` from `ring`, creating it when it is absent.
 pub(crate) fn wrapping_key_in(
     dir: &std::path::Path,
     ring: i32,
 ) -> Result<Zeroizing<[u8; 32]>, Refusal> {
-    let name = description(dir);
-    if let Some(key) = read_in(ring, &name)? {
-        return Ok(key);
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    ring::rand::SystemRandom::new().fill(key.as_mut()).map_err(|_| Refusal::entropy())?;
-    add_in(ring, &name, key.as_ref())?;
-    // Another process may have created the same entry between the search and the add; read it back so
-    // both processes end up on one key rather than one of them sealed under a key it no longer has.
-    read_in(ring, &name)?.ok_or_else(Refusal::not_read_back)
+    cache::access(&ring, dir, cache::Action::Create)?.ok_or_else(Refusal::not_read_back)
 }
 
 /// Read the wrapping key for `dir` from `ring` WITHOUT creating it. `Ok(None)` is the answer after a reboot:
@@ -145,17 +140,12 @@ pub(crate) fn read_existing(
     dir: &std::path::Path,
     ring: i32,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal> {
-    read_in(ring, &description(dir))
+    cache::access(&ring, dir, cache::Action::Read)
 }
 
-/// Unlink this vault's wrapping key from `ring` (`wa vault lock`; what a reboot does). `true` when an entry
-/// was there. Unlink, not invalidate, so the uid's key quota is given back.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn forget(dir: &std::path::Path, ring: i32) -> bool {
-    let name = description(dir);
-    let present = matches!(search_in(ring, &name), Ok(Some(_)));
-    release(ring, &name);
-    present
+pub(crate) fn forget(dir: &std::path::Path, ring: i32) -> Result<bool, Refusal> {
+    cache::access(&ring, dir, cache::Action::Forget).map(|key| key.is_some())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -222,6 +212,20 @@ fn release(ring: i32, name: &str) {
             0 as libc::c_long,
         );
     }
+    #[cfg(test)]
+    wait_for_release(serial);
+}
+
+// UNLINK removes the link immediately but uid charges survive until kernel GC. Don't
+// pass the fixture lock to the next test with our own unlinked keys still charged.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn wait_for_release(serial: i32) {
+    let prefix = format!("{serial:08x} ");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read_to_string("/proc/keys").unwrap_or_default().lines().any(|s| s.starts_with(&prefix)) {
+        assert!(std::time::Instant::now() < deadline, "fixture key still charged: {serial}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -254,18 +258,29 @@ fn search_in(ring: i32, name: &str) -> Result<Option<i32>, Refusal> {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_in(ring: i32, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal> {
+    let Some(bytes) = read_payload(ring, name, 32)? else { return Ok(None) };
+    let mut key = Zeroizing::new([0; 32]);
+    if bytes.len() != key.len() {
+        return Err(Refusal::bad_payload());
+    }
+    key.copy_from_slice(&bytes);
+    Ok(Some(key))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn read_payload(ring: i32, name: &str, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>, Refusal> {
     let Some(serial) = search_in(ring, name)? else {
         return Ok(None);
     };
-    let mut buffer = Zeroizing::new([0u8; 32]);
+    let mut buffer = Zeroizing::new(vec![0u8; limit]);
     // SAFETY: `keyctl(READ, serial, buf, buflen, 0)` writes at most `buflen` bytes into `buffer`,
-    // which is a live 32-byte array for the duration of the call.
+    // which is a live allocation for the duration of the call.
     let read = unsafe {
         libc::syscall(
             SYS_KEYCTL,
             KEYCTL_READ as libc::c_long,
             serial as libc::c_long,
-            buffer.as_mut().as_mut_ptr() as libc::c_long,
+            buffer.as_mut_ptr() as libc::c_long,
             buffer.len() as libc::c_long,
             0 as libc::c_long,
         )
@@ -273,10 +288,11 @@ fn read_in(ring: i32, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal
     if read < 0 {
         return Err(Refusal::from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
     }
-    if read != 32 {
+    if read as usize > limit {
         // A key of another length is not ours: refuse rather than derive from a truncated payload.
         return Err(Refusal::bad_payload());
     }
+    buffer.truncate(read as usize);
     Ok(Some(buffer))
 }
 
@@ -338,16 +354,33 @@ pub(crate) fn read_existing(
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> bool {
-    false
+pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> Result<bool, Refusal> {
+    Err(Refusal::unsupported())
+}
+
+/// Same inode as scripts/test-vault-slots.sh, independent of each row's HOME/TMPDIR.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn fixture_lock() -> std::fs::File {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    // SAFETY: geteuid has no arguments or failure case.
+    let uid = unsafe { libc::geteuid() };
+    let path = format!("/tmp/wa-vault-fixtures-{uid}");
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "fixture directory: {e}");
+    }
+    let file = std::fs::File::options().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path).expect("fixture directory");
+    assert_eq!(file.metadata().unwrap().uid(), uid);
+    file.lock().expect("serialize kernel fixtures");
+    file
 }
 
 /// Test-only: a private keyring (a `keyring`-type key in this process's keyring), so a test can create and
 /// DROP wrapping keys - a simulated reboot - without touching the user keyring a live vault uses. Gone when
 /// the test process exits.
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn private_ring(name: &str) -> Option<i32> {
-    let name = CString::new(name).ok()?;
+pub(crate) fn private_ring(name: &str) -> i32 {
+    let name = CString::new(name).expect("test description");
     let kind = CString::new("keyring").expect("static");
     // SAFETY: as `add_in`, with an empty payload (a keyring takes none); -2 is KEY_SPEC_PROCESS_KEYRING.
     let serial = unsafe {
@@ -360,5 +393,29 @@ pub(crate) fn private_ring(name: &str) -> Option<i32> {
             -2 as libc::c_long,
         )
     };
-    (serial >= 0).then_some(serial as i32)
+    if serial < 0 {
+        let error = std::io::Error::last_os_error();
+        panic!("{}", private_ring_failure(error));
+    }
+    serial as i32
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn private_ring_failure(error: std::io::Error) -> String {
+    let reason = Refusal::from_errno(error.raw_os_error().unwrap_or(0));
+    let hint = if reason.name() == "edquot" {
+        "; inspect the uid's charged keys/bytes in /proc/key-users and kernel.keys.maxkeys/maxbytes; retry on an isolated uid with headroom"
+    } else {
+        ""
+    };
+    format!("private_ring: add_key(keyring, @p): {} ({error}){hint}", reason.name())
+}
+
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn private_ring_quota_diagnostic() {
+    let quota = private_ring_failure(std::io::Error::from_raw_os_error(libc::EDQUOT));
+    assert!(quota.contains("edquot") && quota.contains("/proc/key-users"));
+    let denied = private_ring_failure(std::io::Error::from_raw_os_error(libc::EPERM));
+    assert!(denied.contains("eperm") && !denied.contains("/proc/key-users"));
 }

@@ -61,6 +61,9 @@ pub struct Registry {
     /// (`fleet pq-pin`): what a `share --to` it encapsulates to, beside its roster X25519 key.
     #[serde(default)]
     pub pq_keys: BTreeMap<String, PqPin>,
+    /// Highest accepted string share per entry; survives deletion of the replica.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub string_imports: BTreeMap<String, i64>,
 }
 
 /// A pinned receiver ML-KEM-768 key: valid only while the roster still carries `node_key` for it.

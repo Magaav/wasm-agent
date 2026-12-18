@@ -7,6 +7,30 @@
 use super::*;
 use std::path::PathBuf;
 
+#[test]
+fn scratch_selection_respects_final_options_without_kernel_calls() {
+    let root = temp("scratch");
+    let dir = root.join("vault");
+    std::fs::create_dir(&dir).unwrap();
+    let mut options = Options::new(&dir);
+    assert!(options.scratch_default().unwrap().is_none());
+    options.scratch_root = Some(root.clone());
+    for choice in [Protection::KernelKeyring, Protection::Dpapi, Protection::PassphraseFile] {
+        assert!(options.clone().with_protection(choice).scratch_default().unwrap().is_none());
+    }
+    let supplied = options.clone().with_passphrase("caller").scratch_default().unwrap().unwrap();
+    assert_eq!(supplied.requested, Some(Protection::PassphraseFile));
+    assert!(supplied.passphrase.unwrap().as_str() == "caller");
+    assert_eq!(options.scratch_default().unwrap_err().reason(), "scratch_passphrase_missing");
+    std::fs::write(root.join(".wa-test-vault-passphrase"), "a".repeat(64)).unwrap();
+    let selected = options.scratch_default().unwrap().unwrap();
+    assert_eq!(selected.requested, Some(Protection::PassphraseFile));
+    assert!(selected.passphrase.is_some());
+    options.dir = root.clone();
+    assert_eq!(options.scratch_default().unwrap_err().reason(), "outside_scratch_vault_root");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A fresh directory under the OS temp dir. Every test gets its own so nothing is shared, and nothing
 /// is ever written near a node home.
 fn temp(name: &str) -> PathBuf {
@@ -269,50 +293,14 @@ fn a_keyring_refusal_is_a_note_with_a_passphrase_and_a_refusal_without_one() {
 mod keyring_probe {
     use super::*;
 
-    /// The `add_key`/`keyctl` calls this test makes itself, so it can own a keyring it is allowed to
-    /// break: a REFUSED keyring is the only way to get a real refusal out of the kernel without spending
-    /// the machine's key quota on 200 junk entries.
-    fn sys_add(kind: &str, name: &str, payload: &[u8], ring: i32) -> (i64, i32) {
-        use std::ffi::CString;
-        let kind = CString::new(kind).expect("static");
-        let name = CString::new(name).expect("test name");
-        let serial = unsafe {
-            libc::syscall(
-                248 as libc::c_long,
-                kind.as_ptr() as libc::c_long,
-                name.as_ptr() as libc::c_long,
-                payload.as_ptr() as libc::c_long,
-                payload.len() as libc::c_long,
-                ring as libc::c_long,
-            )
-        };
-        (serial, std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-    }
-
-    fn sys_keyctl(op: i32, arg: i32) -> i64 {
-        unsafe {
-            libc::syscall(
-                250 as libc::c_long,
-                op as libc::c_long,
-                arg as libc::c_long,
-                0 as libc::c_long,
-                0 as libc::c_long,
-                0 as libc::c_long,
-            )
-        }
-    }
-
-    /// A keyring that answers a real refusal: a private one, invalidated. When the machine's own key budget
-    /// is already spent (the state wa-desktop was measured in, 200/200) the private keyring cannot be made
-    /// and the user keyring refuses for the same reason — either way the caller gets a refusing ring.
+    /// Invalidate a real ring to force a kernel refusal, but never leave its link on the
+    /// session keyring or fall back to the user's ring. Process exit bounds the charge.
     fn refused_ring() -> i32 {
-        let name = format!("wa-keystore-test-ring-{}", std::process::id());
-        let (serial, _) = sys_add("keyring", &name, b"", -3); // KEY_SPEC_SESSION_KEYRING
-        if serial >= 0 {
-            sys_keyctl(21, serial as i32); // KEYCTL_INVALIDATE
-            return serial as i32;
-        }
-        keyring::user_keyring()
+        let ring = keyring::private_ring(&format!("wa-keystore-test-ring-{}", std::process::id()));
+        // SAFETY: KEYCTL_INVALIDATE takes the owned ring serial and no pointers.
+        let result = unsafe { libc::syscall(libc::SYS_keyctl, 21, ring, 0, 0, 0) };
+        assert_eq!(result, 0, "invalidate private ring: {}", std::io::Error::last_os_error());
+        ring
     }
 
     /// The probe must leave nothing charged behind. This is the defect that spent the uid's 200-key quota
@@ -320,6 +308,7 @@ mod keyring_probe {
     /// keeps the quota, so `/proc/keys` showed the entry as `I--Q---` for hours.
     #[test]
     fn the_availability_probe_leaves_nothing_charged() {
+        let _lock = keyring::fixture_lock();
         let dirs: Vec<PathBuf> = (0..3).map(|i| temp(&format!("probe-{i}"))).collect();
         for dir in &dirs {
             // Either answer is a fact about this machine; what must not happen is an entry left behind.
@@ -354,6 +343,7 @@ mod keyring_probe {
     /// passphrase makes that the sealed file with one note; without one the refusal is unchanged.
     #[test]
     fn a_refused_keyring_seals_with_the_passphrase_file_and_says_why() {
+        let _lock = keyring::fixture_lock();
         let ring = refused_ring();
         let dir = temp("refused-ring");
         assert!(
@@ -385,17 +375,38 @@ mod keyring_probe {
 
         // The half that must never weaken: no passphrase, same refusal, and nothing written.
         let strict_dir = temp("refused-ring-strict");
-        let mut strict = Keystore::open(
+        let strict = Keystore::open(
             &Options::new(&strict_dir).with_protection(Protection::KernelKeyring),
         )
         .expect("open")
         .with_ring(ring);
         assert_eq!(
-            strict.ensure_root().unwrap_err().reason(),
+            strict.wrap_root(&generate_root().unwrap(), &mut None).unwrap_err().reason(),
             "keystore_keyring_unavailable",
             "without a passphrase the answer stays exactly what it was"
         );
         assert_eq!(strict.note(), None, "a refusal is an error, not a note");
         assert!(!strict_dir.join(ROOT_FILE).exists(), "nothing may be written without a keystore");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scratch_homes_reopen_without_a_kernel_wrapping_key() {
+    let root = temp("scratch-run");
+    std::fs::write(root.join(".wa-test-vault-passphrase"), "ab".repeat(32)).unwrap();
+    let mut options = Options::new(root.join("row/.wasm-agent/vault")).with_auto_durable(true);
+    options.scratch_root = Some(root.clone());
+    let mut store = Keystore::open(&options).unwrap();
+    assert_eq!(store.protection(), Protection::PassphraseFile);
+    store.ensure_root().unwrap();
+    assert_eq!(store.root().unwrap().as_slice(), Keystore::open(&options).unwrap().root().unwrap().as_slice());
+    assert!(keyring::read_existing(&options.dir, keyring::user_keyring()).unwrap().is_none());
+    let outside = temp("scratch-outside");
+    std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+    options.dir = root.join("escape");
+    assert_eq!(Keystore::open(&options).err().unwrap().reason(), "outside_scratch_vault_root");
+    assert!(!outside.join(ROOT_FILE).exists());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir(outside).unwrap();
 }

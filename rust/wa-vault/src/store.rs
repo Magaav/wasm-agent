@@ -18,6 +18,9 @@ pub const DOC_FILE: &str = "vault.json";
 pub const AUDIT_FILE: &str = "audit.log";
 
 pub trait Store: Send + Sync {
+    fn begin_commit(&self, _head: &str) -> Result<Option<std::fs::File>, String> {
+        Ok(None)
+    }
     /// The document, or `None` for a vault that has never been written.
     fn load(&self) -> Result<Option<Vec<u8>>, String>;
     fn save(&self, bytes: &[u8]) -> Result<(), String>;
@@ -29,15 +32,32 @@ pub trait Store: Send + Sync {
 
 pub struct FileStore {
     dir: PathBuf,
+    lease: Option<std::fs::File>,
 }
 
 impl FileStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        FileStore { dir: dir.into() }
+        FileStore { dir: dir.into(), lease: None }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// CLI transactions include root creation, purge and multi-commit imports.
+    pub(crate) fn exclusive(dir: PathBuf) -> Result<Self, String> {
+        let mut store = Self::new(dir);
+        store.lease = Some(store.lock()?);
+        Ok(store)
+    }
+
+    fn lock(&self) -> Result<std::fs::File, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|_| "vault_dir")?;
+        // Stable inode: vault.json itself is replaced on every commit.
+        let file = std::fs::OpenOptions::new().create(true).append(true)
+            .open(self.dir.join(".vault.lock")).map_err(|_| "vault_lock_unavailable")?;
+        file.try_lock().map_err(|_| "vault_busy")?;
+        Ok(file)
     }
 
     fn doc_path(&self) -> PathBuf {
@@ -46,6 +66,23 @@ impl FileStore {
 }
 
 impl Store for FileStore {
+    fn begin_commit(&self, head: &str) -> Result<Option<std::fs::File>, String> {
+        if self.lease.is_some() {
+            return Ok(None);
+        }
+        // Long-lived services cannot monopolize the lease. Reject stale snapshots
+        // before touching either the audit chain or the document.
+        let lease = self.lock()?;
+        let doc = match self.load()? {
+            Some(bytes) => serde_json::from_slice::<crate::Doc>(&bytes).map_err(|_| "vault_document_unreadable")?,
+            None => crate::Doc::default(),
+        };
+        if doc.audit_head != head {
+            return Err("vault_changed_reopen".into());
+        }
+        Ok(Some(lease))
+    }
+
     fn load(&self) -> Result<Option<Vec<u8>>, String> {
         match std::fs::read(self.doc_path()) {
             Ok(bytes) => Ok(Some(bytes)),

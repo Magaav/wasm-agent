@@ -161,6 +161,7 @@ gate_home_release() {
 }
 gate_exit() {
   local status=$?
+  rm -f -- "$GATE_HOME/.wa-test-vault-passphrase" || exit 1
   if declare -F gate_fixture_cleanup >/dev/null; then gate_fixture_cleanup; fi
   if declare -F gate_phase_summary >/dev/null; then gate_phase_summary; fi
   gate_home_release "$status"
@@ -169,6 +170,13 @@ trap gate_exit EXIT
 # ---- end of the bounded gate-home block: scripts/test-merge-lane-retention.mjs slices this file at
 # the line above and runs these exact bytes with its own body, so the policy is tested where it lives.
 
+
+# A fresh, per-run sealed-file backend for nested scratch homes, including Rust subprocesses.
+if [[ $(uname -s) == Linux ]]; then
+  export TMPDIR="$GATE_HOME"
+  export WA_TEST_VAULT_ROOT="$GATE_HOME"
+  (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$WA_TEST_VAULT_ROOT/.wa-test-vault-passphrase") || exit 1
+fi
 
 # Phase timing: instrumentation, not a redesign. Every phase marker below is a call between two
 # existing commands, so no check is added, removed, reordered or skipped; the table is printed into

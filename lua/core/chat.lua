@@ -1504,7 +1504,8 @@ function M.run(argv)
     hot()
     local line, keypress_at = read_line()
     if line == nil then break end
-    line = line:gsub("^%s+", ""):gsub("%s+$", "")
+    line = line:gsub("^%s+", "")
+    if not line:match('^/vault%s') then line = line:gsub("%s+$", "") end
     if line == "" then
       -- keep prompting
     elseif line == "/exit" or line == "/quit" then
@@ -1658,20 +1659,22 @@ function M.run(argv)
           end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
+    elseif (line == '/vault' or line:match('^/vault%s')) and not keys.top_level(memory.session(agent.session_id)) then
+      ui.say('  vault: top-level session required')
     elseif line:match('^/vault%s+%-%-') then
       ui.say('  vault: ' .. keys.manage(line, function(page) return ui.ask(balloon.page(page)) end))
-    elseif line == "/vault" or line:sub(1, 7) == "/vault " then
+    elseif line == "/vault" or line:match("^/vault%s") then
       -- Handled here and nowhere else: the line never reaches `turn`, so the value never reaches a
       -- model, a transcript row or the ledger. Without a value, the value is asked for in a secret page
       -- (bullets, no history) of the same balloon every other command uses.
       local name, value = keys.parse(line)
       if not name or name == "" then
-        local stored = keys.names()
-        ui.say("usage: /vault <name> <value>   (stored: " .. (#stored > 0 and table.concat(stored, ", ") or "none") .. ")")
+        local stored = keys.control({action="list"}).names or {}
+        ui.say("usage: /vault <name>:<value> or /vault --list|--show|--add|--update|--remove [name]   (stored: " .. (#stored > 0 and table.concat(stored, ", ") or "none") .. ")")
       else
         if not value or value == "" then
           value = ui.ask(balloon.page({ title = "Key " .. name, input = "secret",
-            lines = { "Stored as " .. keys.path(name) .. " (0600). The agent uses it by name; its value is redacted everywhere." },
+            lines = { "Stored sealed as string/" .. name },
             placeholder = "value" }))
         end
         if not value or value == "" then
@@ -1680,8 +1683,7 @@ function M.run(argv)
           local result = keys.set(name, value)
           value = nil
           if result.ok then
-            ui.say(string.format("  %s %s - %s (0600). Use it as \"$(cat %s)\"; its value is redacted in every output.",
-              result.replaced and "replaced" or "stored", name, result.path, result.path))
+            ui.say((result.replaced and "  replaced " or "  stored ") .. "string/" .. name .. ":" .. keys.MASK)
           else
             ui.say("  vault: " .. result.error .. (result.note and (" - " .. result.note) or ""))
           end

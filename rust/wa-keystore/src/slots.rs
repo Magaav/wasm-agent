@@ -653,11 +653,15 @@ impl Keystore {
     /// process holds.
     pub fn add_slot(&mut self, request: SlotRequest) -> Result<Added> {
         self.root()?;
+        let mut manifest = self.manifest.clone().ok_or_else(|| Error::bad("keystore_root_missing"))?;
+        let added = self.stage_slot(&mut manifest, request)?;
+        manifest.write(&self.dir)?;
+        self.manifest = Some(manifest);
+        Ok(added)
+    }
+
+    fn stage_slot(&self, manifest: &mut Manifest, request: SlotRequest) -> Result<Added> {
         let kind = request.kind();
-        let mut manifest = match self.manifest.clone() {
-            Some(manifest) => manifest,
-            None => return Err(Error::bad("keystore_root_missing")),
-        };
         if kind == SlotKind::Keyring && manifest.slots.iter().any(|slot| slot.kind == SlotKind::Keyring) {
             return Err(Error::bad("slot_exists:keyring"));
         }
@@ -706,8 +710,6 @@ impl Keystore {
         if manifest.root_id.is_empty() {
             manifest.root_id = root_id(self.root()?);
         }
-        manifest.write(&self.dir)?;
-        self.manifest = Some(manifest);
         Ok(Added { slot, recovery_code })
     }
 
@@ -741,36 +743,48 @@ impl Keystore {
         Ok(slot)
     }
 
-    /// After a new root was written to `root-key.wrap`, enroll what a NEW vault gets with no human: a
-    /// `tpm2` slot where this host round-trips one, and a `passphrase` slot when a passphrase was supplied
-    /// and the primary is the keyring. Always writes the manifest.
-    pub(crate) fn enroll_defaults(&mut self, passphrase: Option<Zeroizing<String>>) -> Result<()> {
-        let primary = SlotKind::from_protection(self.protection);
+    pub(crate) fn publish_root(&mut self, blob: Option<Vec<u8>>, recovery: bool) -> Result<Option<Added>> {
+        let keyring = self.protection == Protection::KernelKeyring;
         let mut manifest = Manifest::legacy(&self.dir, self.protection);
         manifest.slots[0].created = now();
         manifest.root_id = root_id(self.root()?);
-        manifest.write(&self.dir)?;
-        self.manifest = Some(manifest);
-        match creds::available(&self.creds_bin, SlotKind::Tpm2) {
-            Ok(()) => {
-                if let Err(error) = self.add_slot(SlotRequest::Tpm2) {
-                    self.add_note(format!("tpm2_slot_not_enrolled:{}", error.reason()));
+        if self.auto_durable {
+            match creds::available(&self.creds_bin, SlotKind::Tpm2) {
+                Ok(()) => {
+                    if let Err(error) = self.stage_slot(&mut manifest, SlotRequest::Tpm2) {
+                        self.add_note(format!("tpm2_slot_not_enrolled:{}", error.reason()));
+                    }
                 }
-            }
-            Err(reason) => self.add_note(format!("tpm2_slot_not_enrolled:{reason}")),
-        }
-        if primary == SlotKind::Keyring {
-            if let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) {
-                self.add_slot(SlotRequest::Passphrase(passphrase))?;
+                Err(reason) => self.add_note(format!("tpm2_slot_not_enrolled:{reason}")),
             }
         }
-        if self.manifest.as_ref().map(Manifest::durable_count).unwrap_or(0) == 0 {
-            self.add_note(
-                "vault_created_without_durable_slot: a reboot will lock it; run wa vault slot add recovery"
-                    .to_string(),
-            );
+        if keyring {
+            if let Some(passphrase) = self.passphrase.clone().filter(|value| !value.is_empty()) {
+                self.stage_slot(&mut manifest, SlotRequest::Passphrase(passphrase))?;
+            }
         }
-        Ok(())
+        let added = recovery.then(|| self.stage_slot(&mut manifest, SlotRequest::Recovery)).transpose()?;
+        if manifest.durable_count() == 0 {
+            return Err(Error::bad("vault_creation_refused_no_durable_slot: run wa vault init and save the recovery code, or configure a passphrase"));
+        }
+        let blob = match blob {
+            Some(blob) => blob,
+            None => self.wrap_root(self.root()?, &mut None)?,
+        };
+        // Commit durable protection first. A missing volatile cache can be re-seeded.
+        if !keyring {
+            write_atomic(&self.root_path(), &blob)?;
+        }
+        if keyring || recovery || self.auto_durable {
+            manifest.write(&self.dir)?;
+        }
+        self.manifest = Some(manifest);
+        if keyring {
+            if let Err(error) = write_atomic(&self.root_path(), &blob) {
+                self.add_note(format!("keyring_cache_not_written:{}", error.reason()));
+            }
+        }
+        Ok(added)
     }
 
     /// Drop this vault's keyring key: `wa vault lock`, and exactly what a reboot does. Refused when no
@@ -782,7 +796,7 @@ impl Keystore {
         }
         #[cfg(target_os = "linux")]
         {
-            Ok(crate::keyring::forget(&self.dir, self.keyring()))
+            crate::keyring::forget(&self.dir, self.keyring()).map_err(Error::from)
         }
         #[cfg(not(target_os = "linux"))]
         {
