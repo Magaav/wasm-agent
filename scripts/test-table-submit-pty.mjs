@@ -1,5 +1,7 @@
 // WA_BIN=/absolute/path/to/wa node scripts/test-table-submit-pty.mjs
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
 import fs from 'node:fs';
 import http from 'node:http';
 import {fileURLToPath} from 'node:url';
@@ -8,7 +10,7 @@ import {tmuxSession} from './lib/tmux-session.mjs';
 
 const bin = process.env.WA_BIN || process.env.FAST_BIN;
 assert(bin?.startsWith('/'), 'set WA_BIN to an absolute path');
-const home = fs.mkdtempSync('/tmp/wa-table-');
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-table-'));
 const table = ['| Key | Description |', '| --- | --- |',
   ...Array.from({length: 90}, (_, i) => `| item${i} | Example setting number ${i} |`), '', 'tablecomplete'].join('\n');
 const prompt = ['alphaquery', 'betaquery', 'gammaquery', 'deltaquery', 'epsilonquery'];
