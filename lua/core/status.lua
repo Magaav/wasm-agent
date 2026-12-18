@@ -342,6 +342,8 @@ end
 -- The providers `/status` reports: the configured ones (an unconfigured provider has nothing to say),
 -- the active one first.
 local function reported_providers(active)
+  -- The ChatGPT account panel must not mix in unrelated providers' cached windows.
+  if active == "openai-sub" then return { { id = active } } end
   local list = {}
   for _, item in ipairs(provider.providers()) do
     local configured = item.id == active or (type(item.api_key) == "string" and item.api_key ~= "")
@@ -450,6 +452,13 @@ function M.limit_block(limits, opts)
       lines, widest_row = build(bar_width)
     end
   end
+  if width > 0 and widest_row > width and opts.compact then
+    for i, window in ipairs(windows) do
+      local label = string.format('%s %3.0f%%', window.label, window.percent)
+      local row = label .. '  ' .. right[i]
+      lines[i + 1] = #row <= width and row or label
+    end
+  end
   return lines, #windows
 end
 
@@ -473,7 +482,19 @@ local function limits_of(id, opts)
   if id=="openai-sub" then
     generation=dofile("lua/core/openai_sub_auth.lua").identity().generation
     if not seen or seen.generation~=generation then seen=nil; M._limits[id]=nil end
-    if seen and host.now()-seen.at<30 then return seen.limits,nil,host.now()-seen.at,"ready" end
+    -- A reset invalidates only its own window, even inside the 30 s cache TTL.
+    local expired = false
+    if seen then
+      local valid = {}
+      for key, entry in pairs(seen.limits) do
+        local at = reset_at(entry.resetsAt)
+        if at and at <= host.now() then expired = true else valid[key] = entry end
+      end
+      if expired then
+        seen = next(valid) and { limits = valid, at = seen.at, generation = generation } or nil
+      end
+    end
+    if seen and not expired and host.now()-seen.at<30 then return seen.limits,nil,host.now()-seen.at,"ready" end
     if opts.cached or opts.limits_marker then
       if seen then return seen.limits,nil,host.now()-seen.at,"ready" end
       return {}, "open /status between turns", nil, "failed"
@@ -652,7 +673,8 @@ function M.session_lines(session_id, opts)
     -- The block draws its OWN header (the provider line, then 'resets in'), so the page adds nothing here but
     -- the lines it returns; the freshness line below stays where it was.
     local title = item.id .. (item.id == settings.provider and "  (in use)" or "")
-    local block = M.limit_block(limits, { width = width_here, title = title, now = opts and opts.now })
+    local block = M.limit_block(limits, { width = width_here, title = title, now = opts.now,
+      compact = item.id == "openai-sub" })
     local shown = #block - 1
     blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
     for i = 2, #block do blk[#blk + 1] = block[i] end
