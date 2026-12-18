@@ -2128,6 +2128,9 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # session as thread. The answer's first line must be on the pane before the last delta, its last line (no newline)
   # exactly once after the run and after a later catch_up. On the base the last line is never drawn (4 of 10 failed).
   WA_BIN="$bin" check follow-answer-pty node scripts/test-follow-answer-pty.mjs
+  if [[ $(uname -s) == Linux ]]; then
+    WA_BIN="$bin" check journal-push-pty node scripts/test-follow-answer-pty.mjs --push
+  fi
   WA_BIN="$bin" check table-submit-pty node scripts/test-table-submit-pty.mjs
   # A RUN BLOCK'S RESULT IS ONE ROW THE READER OPENS (chat-view-round-2, item 4, Victor 23/11: "script
   # output should show 'script output · <n> chars' so we can expand"): the real binary in a private tmux
