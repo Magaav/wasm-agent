@@ -129,7 +129,7 @@ fn a_scene_step_that_fails_refuses_the_fixture_by_name() {
         println!("SKIP scene-refusal: no tz.wasm under WA_COMPONENTS_DIR ({components})");
         return;
     }
-    let dir = Path::new(&components);
+    let dir = repo().join("rust/components/tz");
     let fixture = Fixture {
         name: "a scene whose first step cannot happen".into(),
         tool: "zone".into(),
@@ -139,7 +139,7 @@ fn a_scene_step_that_fails_refuses_the_fixture_by_name() {
         steps: vec![Step { tool: "no_such_tool_in_this_component".into(), arguments: serde_json::json!({}) }],
         sandbox: None,
     };
-    let outcome = run_one("tz", &fixture, dir);
+    let outcome = run_one("tz", &fixture, &dir);
     assert!(!outcome.ok, "a fixture whose setup did not happen is not a pass");
     assert!(outcome.detail.contains("scene step 1") && outcome.detail.contains("no_such_tool_in_this_component"),
         "the refusal names the step and the tool: {}", outcome.detail);
@@ -153,15 +153,84 @@ fn a_scene_that_succeeds_keeps_the_pinned_promise_unchanged() {
         println!("SKIP scene-success: no tz.wasm under WA_COMPONENTS_DIR ({components})");
         return;
     }
-    let dir = Path::new(&components);
     let pinned = serde_json::json!({"id": {"$type": ["string", "null"]}, "source": {"$one_of": ["TZ", "/etc/localtime", "/etc/timezone", "none"]}});
-    let plain = FirxtureWith(pinned.clone(), Vec::new());
-    let with_scene = FirxtureWith(pinned.clone(), vec![Step { tool: "zone".into(), arguments: serde_json::json!({}) }]);
+    let plain = fixture_with(pinned.clone(), Vec::new());
+    let with_scene = fixture_with(pinned.clone(), vec![Step { tool: "zone".into(), arguments: serde_json::json!({}) }]);
     assert!(plain.ok && with_scene.ok, "both pass: plain {} / scene {}", plain.detail, with_scene.detail);
     assert_eq!(plain.answer, with_scene.answer, "a scene does not change what the pinned call answers");
-    fn FirxtureWith(expect: serde_json::Value, steps: Vec<Step>) -> wa_engine::prove::Outcome {
-        let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
+    fn fixture_with(expect: serde_json::Value, steps: Vec<Step>) -> wa_engine::prove::Outcome {
         let fixture = Fixture { name: "the pinned call".into(), tool: "zone".into(), arguments: serde_json::json!({}), expect, why: None, steps, sandbox: None };
-        run_one("tz", &fixture, Path::new(&components))
+        run_one("tz", &fixture, &repo().join("rust/components/tz"))
     }
+}
+
+#[test]
+fn outbox_path_dependency_change_cannot_inherit_a_green_proof() {
+    use std::fs;
+    use wa_engine::{digest_of, prove::prove_in, Store};
+
+    let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
+    let installed = Path::new(&components).join("outbox.wasm");
+    if !installed.is_file() {
+        println!("SKIP outbox-path-dependency: no outbox.wasm under WA_COMPONENTS_DIR");
+        return;
+    }
+    let root = repo();
+    let map = Map::load(&root.join("factory/module-map.json")).unwrap();
+    let dir = std::env::temp_dir().join(format!("wa-outbox-candidate-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let store = Store::at(dir.join("store"));
+    let prove = |refresh| prove_in(&root, &map, "outbox", "rustc-test", &store, refresh, &dir);
+    let wasm = dir.join("outbox.wasm");
+    let pin = dir.join("outbox.wasm.sha256");
+    let manifest = dir.join("outbox.json");
+    let mut bytes = fs::read(installed).unwrap();
+    fs::write(&wasm, &bytes).unwrap();
+    fs::write(&pin, digest_of(&bytes)).unwrap();
+    fs::copy(root.join("rust/components/outbox/manifest.json"), &manifest).unwrap();
+    let green = prove(false).unwrap();
+    assert_eq!(green.verdict, "green");
+    assert_eq!(green.artifact_sha256, digest_of(&bytes));
+    assert!(prove(false).unwrap().cached);
+
+    // Reproduce the effect of rebuilding just wa-whatsapp-outbox (outside the
+    // module's paths) without requiring a nested Cargo build or a WASI SDK.
+    // Replace its error literal in-place, keeping a valid, runnable component.
+    let at = bytes.windows(8).position(|w| w == b"bad_chat").unwrap();
+    bytes[at..at + 8].copy_from_slice(b"new_chat");
+    fs::write(&wasm, &bytes).unwrap();
+    assert!(format!("{:#}", prove(false).unwrap_err()).contains("component_hash_mismatch"));
+    fs::write(&pin, digest_of(&bytes)).unwrap();
+    let red = prove(false).unwrap();
+    assert!(!red.cached);
+    assert_ne!(green.proof_key, red.proof_key);
+    assert_eq!(green.tests, red.tests);
+    assert_eq!(red.artifact_sha256, digest_of(&bytes));
+    assert_eq!(red.verdict, "red");
+    assert_eq!(red.failed, 1);
+    assert!(red.outcomes.iter().any(|o| !o.ok && o.answer["code"] == "new_chat"));
+    let repeat = prove(false).unwrap();
+    assert!(repeat.cached);
+    assert_eq!(repeat.verdict, "red");
+    assert_eq!(prove(true).unwrap().verdict, red.verdict);
+
+    // A misplaced old green, even in a record bearing the new lookup key, is not evidence.
+    let read = |path| serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap();
+    let mut wrong = read(green.record.unwrap());
+    assert_eq!(wrong["artifact_sha256"], green.artifact_sha256);
+    wrong["proof_key"] = red.proof_key.clone().into();
+    fs::write(red.record.unwrap(), wrong.to_string()).unwrap();
+    let repaired = prove(false).unwrap();
+    assert!(!repaired.cached);
+    assert_eq!(repaired.verdict, "red");
+
+    let mut changed = read(manifest.clone());
+    changed["description"] = "different installed manifest".into();
+    fs::write(&manifest, changed.to_string()).unwrap();
+    assert_ne!(prove(false).unwrap().proof_key, red.proof_key);
+    fs::remove_file(manifest).unwrap();
+    assert!(prove(false).is_err());
+    fs::remove_file(wasm).unwrap();
+    assert!(format!("{:#}", prove(false).unwrap_err()).contains("component_not_installed"));
+    fs::remove_dir_all(dir).unwrap();
 }
