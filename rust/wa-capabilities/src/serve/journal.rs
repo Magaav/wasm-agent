@@ -270,6 +270,43 @@ mod tests {
         assert_eq!(page(n as i64)["events"].as_array().unwrap().len(), 8 - n);
     }
 
+    // Build wa and wa-term first. No provider, node endpoint or shared home.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires WA_TEST_CONSOLE_BIN and WA_JOURNAL_PUSH=1"]
+    fn journal_push_native_console() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("ledger");
+        let journal = Journal::open_with_batch(&db, false).unwrap();
+        assert!(journal.signal.is_some());
+        let id = journal.admit("master", "console").unwrap();
+        journal.state(id, "running", false).unwrap();
+        for (owner, session) in [("master", "other"), ("other", "console")] {
+            let hidden = journal.admit(owner, session).unwrap();
+            journal.event(hidden, r#"{"type":"delta","text":"hidden"}"#).unwrap();
+        }
+        let mut child = Command::new(std::env::var_os("WA_TEST_CONSOLE_BIN").unwrap())
+            .env_clear().env("PATH", "/usr/bin").env("HOME", temp.path().join("home"))
+            .env("WASM_AGENT_HOME", temp.path().join("scratch"))
+            .env("WASM_AGENT_LUA_ROOT", &root).env("WA_JOURNAL_PUSH", "1")
+            .env("WA_SCRIPT", root.join("scripts/lib/journal-console.lua"))
+            .arg("--db").arg(&db).current_dir(&root)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        for (ready, kind) in [("armed", "delta"), ("delta", "progress"),
+                              ("progress", "tool_result"), ("tool_result", "reply")] {
+            assert_eq!(output.next().unwrap().unwrap(), ready);
+            journal.event(id, &json!({"type":kind,"text":"visible"}).to_string()).unwrap();
+        }
+        assert_eq!(output.next().unwrap().unwrap(), "reply");
+        journal.state(id, "completed", false).unwrap();
+        assert_eq!(output.next().unwrap().unwrap(), "completed");
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn a_console_reads_what_the_node_journal_wrote() {
         // console-stream end state 7: a console in ANOTHER process follows a node run through
