@@ -1635,6 +1635,7 @@ function M.run(argv)
       for _, row in ipairs(status.session_lines(agent.session_id, { color = view.live })) do
         rows[#rows + 1] = redact.text(row)
       end
+      if idle._state.diagnostic then rows[#rows + 1] = "Idle refresh: " .. idle._state.diagnostic end
       ui.show(balloon.paged("Status", rows, { per = 14, nowrap = true }))
     elseif line == "/restart" then
       restart_refused = nil
