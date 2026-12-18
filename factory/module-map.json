@@ -14381,6 +14381,7 @@
         "features-registry",
         "fence-card-pty",
         "follow-answer-pty",
+        "table-submit-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
         "lua-tree-manifest",
@@ -14849,6 +14850,7 @@
         "fast-row-environment",
         "fence-card-pty",
         "follow-answer-pty",
+        "table-submit-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
         "lua-tree-manifest",
@@ -45136,6 +45138,17 @@
         "follow-answer-pty"
       ],
       "note": "the pty row of a followed node run's answer (mission console-follow-answer); its one check is the fast.sh row of the same name"
+    },
+    {
+      "id": "shell-test-table-submit-pty",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-table-submit-pty.mjs"
+      ],
+      "checks": [
+        "table-submit-pty"
+      ],
+      "note": "Table and scrollbar rendering through multiline submission and a delayed reply in a real console."
     },
     {
       "id": "shell-test-bootstrap-sentinel-deploy",
