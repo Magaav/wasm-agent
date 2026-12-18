@@ -84,7 +84,7 @@ local firstText,commentary,reasoning=0,0,0
 for _,e in ipairs(events)do
  if e.type=='commentary_delta'then commentary=commentary+1;firstText=firstText==0 and 1 or firstText end
  if e.type=='pending_delta'then firstText=firstText==0 and 2 or firstText end
- if e.type=='reasoning'then reasoning=reasoning+1 end
+ if e.type=='reasoning'then check(e.subscription_summary,"summary provenance survives agent"); reasoning=reasoning+1 end
 end
 check(firstText==1 and commentary==1 and reasoning>=2,'known early phase starts directly in commentary; typed thinking direct too')
 local final=memory.session_messages(sid,{limit=1})[1];local counts

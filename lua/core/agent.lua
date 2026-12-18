@@ -1178,7 +1178,7 @@ local function install_stream_forwarder(agent)
     elseif kind == "commentary_delta" then
       agent.emit({ type = "commentary_delta", text = text })
     elseif kind == "reasoning" then
-      agent.emit({ type = "reasoning_delta", text = text })
+      agent.emit({ type = "reasoning_delta", text = text, subscription_summary = event.subscription_summary })
     end
   end)
   -- The call announced itself as a `tool` event: its arguments are complete, so a name that was
@@ -3664,7 +3664,7 @@ function M:run_body(text, images)
     if (result.reasoning or "") ~= "" then
       -- Stream consumers may already have painted partial reasoning. `complete` makes this
       -- authoritative copy replace that buffer instead of appending the whole text a second time.
-      self.emit({ type = "reasoning", text = result.reasoning, round = round, complete = true })
+      self.emit({ type = "reasoning", text = result.reasoning, subscription_summary = result.subscription_summary, round = round, complete = true })
     end
 
     -- Commentary is a separate assistant message in OpenAI Responses. Keep it

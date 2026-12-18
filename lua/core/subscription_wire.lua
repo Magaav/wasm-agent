@@ -732,9 +732,10 @@ function M.session(opts)
       if slot.summary_index and event.summary_index and slot.summary_index ~= event.summary_index then
         delta = '\n\n' .. delta
       end
+      state.subscription_summary = true
       slot.summary_index = event.summary_index
       state.blocks[slot.index].text = state.blocks[slot.index].text .. delta
-      emit({type = 'reasoning', text = delta, chars = codepoints(state.blocks[slot.index].text)})
+      emit({type = 'reasoning', subscription_summary = true, text = delta, chars = codepoints(state.blocks[slot.index].text)})
     end,
     ['response.reasoning_text.delta'] = function(event)
       local slot = slot_for(event.output_index, 'thinking', event.item)
@@ -749,7 +750,7 @@ function M.session(opts)
       -- A part boundary is a paragraph boundary in the reasoning fold; pi inserts the same two
       -- newlines, and the fold relies on them to separate two thoughts that are not one sentence.
       state.blocks[slot.index].text = state.blocks[slot.index].text .. '\n\n'
-      emit({type = 'reasoning', text = '\n\n', chars = codepoints(state.blocks[slot.index].text)})
+      emit({type = 'reasoning', subscription_summary = true, text = '\n\n', chars = codepoints(state.blocks[slot.index].text)})
     end,
     ['response.function_call_arguments.delta'] = function(event)
       local slot = slot_for(event.output_index, 'tool', event.item)
@@ -798,6 +799,7 @@ function M.session(opts)
         local content = {}
         for _, part in ipairs(item.content or {}) do content[#content + 1] = part.text or '' end
         local joined = table.concat(summary, '\n\n')
+        if joined ~= "" then state.subscription_summary = true end
         if joined == '' then joined = table.concat(content, '\n\n') end
         if joined ~= '' then state.blocks[slot.index].text = joined end
         state.slots[event.output_index] = nil
@@ -1017,6 +1019,7 @@ function M.session(opts)
       end)(), ''),
       commentary = commentary,
       final_phase = phase,
+      subscription_summary = state.subscription_summary,
       reasoning = (function()
         local texts = {}
         for _, block in ipairs(state.blocks) do

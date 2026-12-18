@@ -633,6 +633,30 @@ tag_view:answered("a <b>bold</b> end <")
 ok(has(tag.text(), "a <b>bold</b> end <"), "ordinary angle brackets still stream, and a held tail is flushed: " .. tag.text())
 end
 
+do
+  local sink = recorder()
+  local v = view_lib.new({out=sink.out, live=true, now=function() return 7 end, limit=80})
+  v:run_started()
+  for _, text in ipairs({"**Locat", "ing** words\n", "Visible before completion "}) do
+    v:event({type="reasoning", chars=1, subscription_summary=true, text=text})
+  end
+  local white = view_lib.style("commentaryText")
+  ok(has(sink.text(), white .. "Visible") and not has(sink.text(), "**"), "split summary streams white Markdown")
+  v:event({type="reasoning", complete=true, text="duplicate"})
+  v:replay({{role="assistant", reasoning="Stored **summary**", content="",
+    reasoning_items='[{"type":"reasoning","summary":[{"type":"summary_text","text":"Stored **summary**"}]}]'},
+    {role="assistant", reasoning="Ordinary", content="", reasoning_items={{type="thinking"}}}})
+  ok(has(sink.text(), white .. "Stored") and not has(sink.text(), "duplicate"), "summary replay white, live shown once")
+  ok(has(sink.text(), view_lib.style("dim") .. "Ordinary"), "signed thinking remains dim")
+  local getenv = host.getenv
+  host.getenv = function(k) if k == "WASM_AGENT_CLI_THINKING" then return "off" end return getenv(k) end
+  v:event({type="reasoning_delta", subscription_summary=true, text="HiddenStream\n"})
+  v:event({type="reasoning", complete=true, text="HiddenStream"})
+  v:event({type="reasoning", subscription_summary=true, text="HiddenBlock"})
+  host.getenv = getenv
+  ok(not has(sink.text(), "Hidden"), "thinking off hides streamed and settled summaries")
+end
+
 -- Same split Markdown, different provider event contracts. Sample output
 -- before completion, not just the final transcript.
 for _, path in ipairs({ "summary", "reasoning_delta", "commentary_delta", "pending_delta", "late_final", "delta" }) do

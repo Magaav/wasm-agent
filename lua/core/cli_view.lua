@@ -2713,7 +2713,7 @@ function METHODS:flow(kind, text)
     self.flow_held = 0
     if self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
     self.flow_kind = kind
-    text = kind == "think" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
+    text = kind ~= "say" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
     if text == "" then self.flow_kind = nil return end
   end
   -- All prose uses the same incremental Markdown parser, including summaries.
@@ -3475,9 +3475,13 @@ end
 -- would be the thing it exists to fix; `WASM_AGENT_CLI_THINKING=off` is how a reader who does
 -- not want it turns it off. Nothing else hides it, and nothing here shortens it.
 -- The heading is grey like commentary's (a label, not content) and italic; the body is blue.
-function METHODS:reasoning_block(text)
+function METHODS:reasoning_piece(text, summary)
   if (host.getenv("WASM_AGENT_CLI_THINKING") or ""):lower() == "off" then return end
-  self:flow("think", text)
+  self:flow(summary and "summary" or "think", text)
+end
+
+function METHODS:reasoning_block(text, summary)
+  self:reasoning_piece(text, summary)
   self:flow_end()
 end
 
@@ -3911,7 +3915,7 @@ function METHODS:event(event)
     -- Settled thinking: already on screen if it streamed; otherwise written now, the same way.
     -- It also closes the step's text: what is still held (a last line with no newline) is written now.
     if self.reasoning_streamed then self.reasoning_streamed = nil
-    else self:reasoning_block(event.text) end
+    else self:reasoning_block(event.text, event.subscription_summary) end
     self:flow_flush()
   elseif kind == "commentary" then
     -- Responses closes a streamed item with the whole text. Consume only that
@@ -3955,7 +3959,7 @@ function METHODS:event(event)
     -- A thought is the provider speaking too, which ends the wait for its first byte.
     self:model_spoke()
     self.reasoning_streamed = true
-    if (host.getenv("WASM_AGENT_CLI_THINKING") or ""):lower() ~= "off" then self:flow("think", event.text) end
+    self:reasoning_piece(event.text, event.subscription_summary)
   elseif kind == "error" then
     self:clear()
   end
@@ -4147,7 +4151,18 @@ function METHODS:replay(rows, opts)
       if self.screen then self:accepted(text)
       else self:line(PROMPT .. text); self:line("") end
     elseif role == "assistant" then
-      if (row.reasoning or "") ~= "" then self:event({ type = "reasoning", text = text_of(row.reasoning) }) end
+      if (row.reasoning or "") ~= "" then
+        -- Stored Responses items retain typed summaries even on older turns.
+        local items = type(row.reasoning_items) == "table" and row.reasoning_items or decode(row.reasoning_items)
+        local summary = false
+        for _, item in ipairs(items or {}) do
+          if type(item) == "table" and item.type == "reasoning" and type(item.summary) == "table" and item.summary[1] then
+            summary = true
+            break
+          end
+        end
+        self:event({ type = "reasoning", text = text_of(row.reasoning), subscription_summary = summary })
+      end
       -- THE LEDGER ANSWERS `tool_calls` DECODED (memory.session_messages hands back a table); a fixture or an
       -- older reader hands the JSON text. Both are the same calls. Reading only the text drew NO stored call at
       -- all: every redrawn step lost its script, and its result then settled the block before it (07/12).
