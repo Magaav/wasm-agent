@@ -1092,7 +1092,7 @@ elseif command == "help" or command == "--help" or command == "-h" then
   print("    paths  where this node keeps its files, and the config file it would read")
   print("    clean [--dry-run] [--days N] [--pin <path>] [--cap <percent>] [--status]  reclaim the node's one root")
   print("    approve [on|off|status|list|only|except|send|edit|reject|cancel]  approve outgoing WhatsApp drafts")
-  print('    bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>')
+  print('    bind [service|status|check <peer>|renew|run] | unbind | nodes pending | accept <pairing-code>')
   print('    promote <node> | demote <node> | revoke <node>  confirmed network controls')
   print("    network role <node-id> master|guest  administrator-controlled network role")
   print("    network forget <node-id>  administrator: remove a stale registration from the rendezvous")
