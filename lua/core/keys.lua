@@ -109,7 +109,7 @@ end
 function M.parse(line)
   local rest = tostring(line or ""):match("^/vault%s*(.*)$")
   if not rest then return nil end
-  local name, value = rest:match("^([^%s:]+):%s*(.*)$")
+  local name, value = rest:match("^([^%s:]+):(.*)$")
   if name then return name, value end
   name, value = rest:match("^(%S+)%s+(.+)$")
   if not name then name = rest:match("^(%S+)%s*$") end

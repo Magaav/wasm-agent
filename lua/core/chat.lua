@@ -1504,7 +1504,8 @@ function M.run(argv)
     hot()
     local line, keypress_at = read_line()
     if line == nil then break end
-    line = line:gsub("^%s+", ""):gsub("%s+$", "")
+    line = line:gsub("^%s+", "")
+    if not line:match('^/vault%s') then line = line:gsub("%s+$", "") end
     if line == "" then
       -- keep prompting
     elseif line == "/exit" or line == "/quit" then

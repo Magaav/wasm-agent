@@ -123,7 +123,7 @@ ok(manage('remove','sample')=='removed sample','confirmed removal')
 ok(host.read_file(keys.path('sample'))==nil,'removed from scratch store')
 ok(keys.top_level({}) and not keys.top_level(nil) and not keys.top_level({parent_session_id='p'})
   and not keys.top_level({objective='subagent'}), 'only root sessions')
-local text = 'synthetic: two words $%!?'
+local text = '  synthetic: two words $%!?  '
 local cmd = '/vault sample:' .. text
 local key, parsed = keys.parse(cmd)
 ok(key == 'sample' and parsed == text and keys.masked(cmd) == '/vault sample ' .. mask, 'colon syntax masked')
