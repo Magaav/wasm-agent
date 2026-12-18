@@ -232,7 +232,10 @@ powershell -nop -c "[Net.ServicePointManager]::SecurityProtocol=3072;iex ((New-O
 ```
 
 This installs native x64 `wa.exe`, `wa-term.exe` and companion runtime files to
-`%LOCALAPPDATA%\WA-Client\bin`, appends that folder to your user PATH and needs no admin.
+`%LOCALAPPDATA%\WA-Client\bin`, adds that folder to your user PATH and needs no admin.
+The installer also puts ripgrep (`rg.exe`) there for search. It reuses a verified WA copy or
+fetches the pinned Windows x64 archive from the upstream GitHub release, verifying both the
+archive and executable before replacing the prior installation.
 Open a new terminal and run `wa --version`. ARM64 and 32-bit Windows are not supported.
 Close running WA programs before reinstalling. The installer verifies the archive before swapping
 files, keeps the prior files as a backup (the installer prints the location), and never touches
