@@ -77,8 +77,8 @@ export function inventory(modules) {
   for (const f of minus(partition, luaFiles)) errors.push(`untracked Lua inventory: ${f}`);
   if (partition.size !== lua.length + excluded.length) errors.push('duplicate or overlapping Lua inventories');
 
-  // checksOf by itself also finds quoted prose (printf 'the check was not run...'). Give
-  // it just command lines, retaining env prefixes, check_alone and multiple drivers per name.
+  // Keep a stricter list of direct runner commands to cross-check the selector,
+  // which also recognizes wrapped commands. Report differences in selectorOnly.
   const fast = read('scripts/fast.sh');
   const commands = lines(fast).filter(l => /^\s*(?:\w+=\S+\s+)*check(?:_alone)?\s+/.test(l));
   const checks = checksOf(commands.join('\n'));

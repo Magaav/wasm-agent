@@ -32,6 +32,20 @@ const read = p => SCRIPTS[p] || '';
 const pick = (changed, required = '') => select({fastText: FAST, changed, required, read}).names.sort();
 
 ok(checksOf(FAST).size === 5, 'every check line is read, a comment is not', JSON.stringify([...checksOf(FAST).keys()]));
+const commandRows = checksOf([
+  "printf 'the check was not run: %s' \"$reason\"",
+  'echo "example: check_alone imaginary bash scripts/not-run.sh"',
+  'true # check commented bash scripts/absent.sh',
+  '  VAR="two words" WA_BIN="$bin" check_alone isolated bash "scripts/first.sh"',
+  'ready && check isolated node scripts/second.mjs',
+  'check other bash factory/test-other.sh',
+].join('\n'));
+ok(JSON.stringify([...commandRows.keys()]) === '["isolated","other"]',
+  'quoted diagnostics and comments are not check commands', JSON.stringify([...commandRows.keys()]));
+ok([...commandRows.get('isolated')].join(',') === 'scripts/first.sh,scripts/second.mjs',
+  'assignment prefixes, conditionals and quoted driver paths preserve both drivers');
+ok(['if ', '! ', 'time ', '{ '].every(prefix => checksOf(`${prefix}check guarded bash scripts/run.sh`).has('guarded')),
+  'command wrappers do not hide real checks');
 ok(JSON.stringify(pick(['docs/x.md'])) === JSON.stringify(['cli-help', 'prompt-docs']),
   'a docs change runs only the core checks', JSON.stringify(pick(['docs/x.md'])));
 ok(pick(['lua/core/remote_transfer.lua']).includes('names-a-module'), 'a check whose script names a changed path runs');
