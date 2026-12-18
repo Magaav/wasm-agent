@@ -260,23 +260,64 @@ for _, item in ipairs(matchers) do
   matcher_entries[#matcher_entries + 1] = { name = item.name, matcher = item.matcher, command = matrix_script }
 end
 write(config .. '/hooks.json', hooks_json({ PreToolUse = matcher_entries }))
-for _, tool in ipairs({ 'bash', 'Bash', 'read', 'grep', 'mcp_echo', 'shell', 'bash|shell' }) do
-  local verdict = pair('matchers against ' .. tool, function(module)
-    return module.fire('PreToolUse', { tool_name = tool }, { session_id = 's', tool = tool })
-  end)
-  if verdict then
-    local names = {}
-    for _, row in ipairs(verdict.outcomes or {}) do names[#names + 1] = row.name end
-    -- The native engine is the reference: `bash|shell` is a literal (Lua patterns have no
-    -- alternation), `Bash` matches case-insensitively because it is a plain word, and `%a+ash` is a
-    -- class. The parity comparison above is what proves the component agrees; this is what makes the
-    -- case non-empty.
-    if tool == 'bash' then
-      ok(#names >= 3, 'a bash call runs the plain, class and wildcard matchers: ' .. table.concat(names, ','))
-    elseif tool == 'read' then
-      ok(#names >= 2, 'a read call runs the anchored and set matchers: ' .. table.concat(names, ','))
+-- Match and order through the production planner, without spawning a shell per hit.
+-- These are the ordered outcomes of the original fire matrix, not just lower bounds.
+local widest = { 'bash|shell', 'plain,class,literal-pipe,anything,case' }
+local cases = {
+  { 'bash', 'plain,class,anything,case' },
+  { 'Bash', 'plain,class,anything,case' },
+  { 'read', 'anchored,set,anything' },
+  { 'grep', 'anything' },
+  { 'mcp_echo', 'anything,prefix' },
+  { 'shell', 'anything' },
+  widest,
+}
+local function names(entries)
+  local ordered = {}
+  for _, entry in ipairs(entries) do ordered[#ordered + 1] = entry.name end
+  return table.concat(ordered, ',')
+end
+-- One config generation per path. Compare the complete plans, not just the count of hits.
+local observed = {}
+local plans = pair('ordered matcher plans', function(module)
+  -- entries() falls back to native on a failed call, so observe successful WIT replies too.
+  if module == seam then
+    host.hooks = function(payload)
+      local answer = real_hooks(payload)
+      local request, reply = decode(payload), decode(answer)
+      if request.op == 'entries' and request.event == 'PreToolUse' and reply.ok then
+        observed[request.tool] = reply.result
+      end
+      return answer
     end
   end
+  local result = {}
+  for _, case in ipairs(cases) do
+    local tool = case[1]
+    result[tool] = module.entries('PreToolUse', { tool = tool })
+  end
+  return result
+end)
+host.hooks = real_hooks
+if plans then
+  for _, case in ipairs(cases) do
+    local tool, expected = case[1], case[2]
+    ok(names(plans[tool]) == expected, tool .. ' matched in order: ' .. names(plans[tool]))
+    ok(observed[tool] and names(observed[tool]) == expected, tool .. ' matched through wa:hooks/entries')
+  end
+end
+
+
+-- Still exercise the whole chain, including command execution and interpretation, on
+-- the widest match. In Lua patterns the pipe is literal, not alternation.
+local fired = pair('ordered matcher commands', function(module)
+  return module.fire('PreToolUse', { tool_name = widest[1] }, { session_id = 's' })
+end)
+if fired then
+  ok(names(fired.outcomes) == widest[2], 'matched commands ran in order')
+  ok(fired.ran == 5 and fired.status == 'ok', 'all five commands ran successfully')
+  ok(table.concat(fired.system_messages, ',') == 'matched,matched,matched,matched',
+    'only four system messages reach the verdict')
 end
 
 -- ---- 5. a rewrite, a context, a system message, an ask ------------------------------------------
