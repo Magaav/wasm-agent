@@ -3,12 +3,26 @@
 -- its pinned operators), which the caller collapsed into `unsigned_reply`. Every refusal shape the
 -- node and the relay can send is stubbed here; no network, no rendezvous, no paid model call.
 local json=dofile('lua/vendor/json.lua')
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 local real_getenv=host.getenv
 local overrides={WASM_AGENT_RENDEZVOUS='https://rv.test',WASM_AGENT_RELAY='https://rv.test'}
 host.getenv=function(k) if overrides[k]~=nil then return overrides[k] or nil end return real_getenv(k) end
 -- Recorded, not ignored: the retry waits are part of what a caller promises (wa/relay-retry-after-jitter).
 local sleeps={}
 host.sleep=function(seconds) sleeps[#sleeps+1]=(tonumber(seconds) or 0)*1000 end
+-- This row models legacy relay and direct transport, not the host's mesh policy.
+-- Stub only the gate and fail if the fixture ever attempts an actual mesh call.
+host.script_run=function() return true end
+host.mesh_call=function(raw)
+  assert(json.decode(raw).gate==true,'unexpected mesh transport in relay/direct fixture')
+  return '{"enabled":false}'
+end
 local nodes=dofile('lua/core/nodes.lua')
 -- One module instance for this script and tools.lua, so the stubs below are the ones it sees.
 local original_dofile=dofile
@@ -150,6 +164,22 @@ nodes.find=function(sel) if sel=='signer' then return self_peer elseif sel=='dir
 direct_answer=reply(403,{error='relay_route_forbidden'})
 r=nodes.remote_call('direct','bash',{command='true'})
 check(r.error=='remote_refused' and r.reason=='relay_route_forbidden' and r.node_status==403 and r.transport=='direct','direct non-200 refusal reported with its status')
+-- IDs do not give generic calls a replay or status contract.
+for _, call in ipairs({
+  function() return nodes.remote_call('direct','bash',{command='true',id='fixture'}) end,
+  function() return nodes.remote_call('direct','mcp_fixture_write',{id='fixture'}) end,
+  function() return nodes.handle_call('direct',{action='cancel',id='fixture'}) end,
+}) do
+  direct_answer=reply(504,{error='relay_request_timeout'})
+  local before=count.direct
+  r=call()
+  check(r.error=='not_known_yet' and r.not_known_yet and r.state=='unknown' and r.verified==false
+    and r.layer=='node' and r.node_status==504,'deadline keeps uncertainty and transport evidence')
+  check(count.direct==before+1,'deadline does not trigger another send')
+  check(has(r.message,'whether it ran') and not has(r.message,'same id')
+    and has(r.fix,'before re-issuing') and not has(r.fix,'action:"status"'),
+    'deadline must not promise ID replay or invent status: '..json.encode(r))
+end
 direct_answer=reply(200,{error='stale_request'})
 r=nodes.remote_call('direct','bash',{command='true'})
 check(r.error=='remote_refused' and r.reason=='stale_request' and r.transport=='direct' and has(r.hint,'date -u'),'direct unsigned refusal')
@@ -175,20 +205,20 @@ check(count.lookup==lookups,'a second listing is served from the cache')
 
 -- 5. remote fails fast, and every refusal teaches the next step.
 count.send=0;count.lookup=0
-r=tools.dispatch(memory,'remote',{node='phone',capability='bash',command='id'},'master',ctx)
-check(r.error=='not_peer_operator' and r.reason=='unknown_caller' and count.send==0,'known refusal answered without sending the call')
+r=at_dispatch(tools,memory,{node='phone',capability='bash',command='id'},'master',ctx)
+check(r.error=='not_peer_operator' and r.reason=='unknown_caller' and count.send==0,'known refusal answered without sending the call: '..json.encode(r)..' sends='..count.send)
 check(count.lookup==1,'a cached false is re-read once, fresh, before refusing')
 check(has(r.hint,'pinned operator of phone') and r.peer_operators[1]=='admin-node' and has(r.source,'nothing was sent'),'fail-fast names the operators and its source')
 check(type(r.online_nodes)=='table' and #r.online_nodes>1 and has(r.next,'operator_of_peer: true'),'online nodes and the next step')
-nodes.find=function(sel) if sel=='signer' then return self_peer end return real_find(sel) end
+nodes.find=function(sel,id_only) if sel=='signer' or (id_only and sel==self_peer.node_id) then return self_peer end return real_find(sel,id_only) end
 relay_script={{status=200,body={ok=true,status=200,body='{"error":"forbidden_role"}'}}}
-r=tools.dispatch(memory,'remote',{node='signer',capability='bash',command='id'},'master',ctx)
+r=at_dispatch(tools,memory,{node='signer',capability='bash',command='id'},'master',ctx)
 check(r.error=='remote_refused' and r.reason=='forbidden_role' and has(r.next,'hint') and type(r.online_nodes)=='table','peer refusal through the tool teaches')
 relay_script={{status=403,body={error='binding_not_accepted'}}}
-r=tools.dispatch(memory,'remote',{node='legacy',capability='bash',command='id'},'master',ctx)
+r=at_dispatch(tools,memory,{node='legacy',capability='bash',command='id'},'master',ctx)
 check(r.error=='relay_refused' and r.reason=='binding_not_accepted' and has(r.hint,'legacy') and r.next,'unknown status proceeds; relay refusal teaches')
 relay_script={}
-r=tools.dispatch(memory,'remote',{node='signer',capability='bash',command='id'},'master',ctx)
+r=at_dispatch(tools,memory,{node='signer',capability='bash',command='id'},'master',ctx)
 check(r.ok==true and r.content=='signed-result' and r.error==nil and r.next==nil,'signed success through the tool is unchanged')
 
 -- 5. The 504 Retry-After hint (wa/relay-retry-after-jitter): the relay's 504 carries a fixed

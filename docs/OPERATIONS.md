@@ -184,7 +184,7 @@ reconciliation, not automatic replay; lack of attachment is not proof of death. 
   person stopped is gone, not just its prompt, and the run's own line says so:
   `stopped: sleep 300, after 2.1 s (nothing survived the 250 ms grace)`.
   What a run cancel does NOT end is work the caller started detached: a call left with
-  `wait_s: 0`, anything the `operation` tool started, and an adopted tree (above). Those keep
+  `wait_s: 0`, and an adopted tree (above). Those keep
   running and the answer names them instead (`still running: sleep 300, after 2.1 s (op …)`),
   because the person asked for that work to outlive the turn.
 * On Windows, once the launcher has exited and every remaining job member is
@@ -226,9 +226,9 @@ No historical operation is rewritten.
 Code-mode Bash reaches the same dispatcher and operation manager, serial effects
 and current role/profile/schema/workspace checks. That is also what a code-mode handle names: a call still
 running after its `wait_s` answers `{state:"pending", op}` and the op is this manager's operation id, so
-`wait(op)`, `cancel(op)` and `operation read`/`/operations` all observe the same supervised work
-(docs/CODEMODE.md, "Pending calls"). Explicit `operation` remains a
-control-plane tool excluded from the VM catalog; code mode does not grant it.
+`wait(op)`, `read(op)`, `cancel(op)` and `/operations` all observe the same supervised work
+(docs/CODEMODE.md, "Pending calls"). There is no `operation` tool (retired by name, mission peer-is-local P2):
+inside the node every caller asks the supervisor through lua/core/handle.lua.
 
 Focused model-free proof: `node scripts/test-workspace-cwd.mjs <absolute-wa>
 <fresh-absolute-evidence> [old-wa]`. Private linked Git workspaces check actual
@@ -298,7 +298,7 @@ second, from the already-redacted output file, so no surface polls a process; se
 [TOOL-PROGRESS.md](TOOL-PROGRESS.md).
 
 Master-only `/operations` and `/operation` expose observation/cancellation through
-an independent read/control interpreter. The model uses the same operation tool.
+an independent read/control interpreter. The model follows the same work with wait/read/cancel(op).
 The HTTP endpoint cannot start work. The current interpreter pool can still
 saturate; the native supervisor nevertheless enforces operation budgets without
 waiting for HTTP or Lua. The UI/transport is not the cancellation clock.

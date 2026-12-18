@@ -14,6 +14,7 @@
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 -- GO -> PUBLISHED has ONE owner, and this lane reads it from there: the factory had re-implemented the measure
 -- beside lua/core/land.lua and the two had already drifted (Fable 02/12: this copy demanded
 -- `publish.state == "published"` while land treated a missing state as published). "wa land status" and this
@@ -352,7 +353,7 @@ function M.collect(opts)
   if repo then
     local answer = M.run("node scripts/lib/queue/delivery.mjs " .. quote(opts.data or M.data_dir())
       .. " " .. quote(repo) .. " " .. tostring(now), repo)
-    local decoded, delivery = pcall(json.decode, answer.stdout or "")
+    local decoded, delivery = pcall(json.decode, exec_stdout.full(answer, "delivery status") or "")
     if answer.code == 0 and decoded and type(delivery) == "table" and type(delivery.landed) == "number" then
       report.delivery = delivery
     else report.delivery = { unavailable = true } end

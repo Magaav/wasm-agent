@@ -88,15 +88,18 @@ check(report.lanes.deploy.seconds == 42 and report.lanes.deploy.node == 'peer', 
 check(report.lanes.update.measured == false and report.lanes.install.measured == false and not factory.render(report):find('update   [%d]'),
   'update and install keep no record yet, and say so')
 do
-  local runner = factory.run
+  local runner, clipped = factory.run, false
   factory.run = function(command)
     if command:find('delivery.mjs', 1, true) then
-      return { code = 0, stdout = json.encode({ active = 1, queued = 2, review = 4, unknown = 0,
+      return { code = 0, stdout_truncated = clipped, stdout = json.encode({ active = 1, queued = 2, review = 4, unknown = 0,
         matched = 8, landed = 9, median_s = 777, p90_s = 1900, running_id = 55 }) }
     end
     return runner(command)
   end
   local measured = factory.collect({ repo = '/repo', data = '/scratch' })
+  clipped = true
+  local partial = factory.collect({ repo = '/repo', data = '/scratch' })
+  check(partial.delivery.unavailable, 'must not trust a clipped stdout view even if it looks like valid JSON')
   factory.run = runner
   check(measured.delivery and measured.delivery.matched == 8, 'JSON includes the actual request lane')
   local line = factory.render(measured)

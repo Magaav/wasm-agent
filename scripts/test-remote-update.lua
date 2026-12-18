@@ -226,9 +226,11 @@ local lines = {}
 for line in server_source:gmatch("%C+") do lines[#lines + 1] = line end
 local branch = nil
 for index, line in ipairs(lines) do
-  if line:find('elseif capability == "update" then', 1, true) then branch = index break end
+  -- Since mission peer-is-local P5 `update` is a node-protocol ROUTE, served by serve_protocol's `route == "update"`
+  -- branch (an older caller's capability of that name reaches the same branch, MIGRATION until P6).
+  if line:find('elseif route == "update" then', 1, true) then branch = index break end
 end
-ok(branch ~= nil, "lua/core/server.lua has an `update` branch in node_capability")
+ok(branch ~= nil, "lua/core/server.lua has an `update` branch in serve_protocol")
 local call
 for index = (branch or 0) + 1, #lines do
   local line = lines[index]

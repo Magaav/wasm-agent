@@ -20,6 +20,8 @@ local ctx = { session_id = sid, user_id = 'master' }
 local checks = 0
 local function check(ok, message) assert(ok, message); checks = checks + 1 end
 local function dispatch(name, args, raw) return tools.dispatch(memory, name, args, 'master', ctx, raw) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(args) return tools.supervise(memory, args, 'master', ctx) end
 
 -- ---------------------------------------------------------------- fill the node's workload slots
 --
@@ -30,7 +32,7 @@ local function dispatch(name, args, raw) return tools.dispatch(memory, name, arg
 -- else's.
 local running = {}
 for index = 1, 6 do
-  local started = dispatch('operation', { action = 'start', command = 'sleep 20', timeout_seconds = 60 })
+  local started = supervise({ action = 'start', command = 'sleep 20', timeout_seconds = 60 })
   check(type(started.operation_id) == 'string', 'slot ' .. index .. ' was taken: ' .. json.encode(started):sub(1, 160))
   running[#running + 1] = started.operation_id
 end
@@ -47,7 +49,7 @@ local function slots_held()
     -- with its own 20 s budget spent it inside six probes and saw "0 of 6 running". The wait belongs to the loop
     -- below, which is the thing being measured; the read must be a plain snapshot (the contract documents wait_ms=0
     -- as exactly that).
-    local state = dispatch('operation', { action = 'status', id = id, wait_ms = 0 })
+    local state = supervise({ action = 'status', id = id, wait_ms = 0 })
     if type(state) == 'table' and tostring(state.state) == 'running' then held = held + 1 end
   end
   return held
@@ -62,6 +64,8 @@ check(slots_held() == #running, 'the six workloads hold their slots before the n
 local sid_b = memory.start_session('', 'queued op times out two', { user_id = 'master', id = 'iso-queue-timeout-b' })
 local ctx_b = { session_id = sid_b, user_id = 'master' }
 local function dispatch_b(name, args, raw) return tools.dispatch(memory, name, args, 'master', ctx_b, raw) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise_b(args) return tools.supervise(memory, args, 'master', ctx_b) end
 
 -- ---------------------------------------------------------------- the ninth call queues, then times out
 local scope = 'queue-timeout-scope'
@@ -85,7 +89,7 @@ while decided == 'accepted' and decided_ms < 5000 do
   if host.sleep then host.sleep(20) end
   decided_ms = decided_ms + 20
   -- The second session's read is a snapshot too, for the same reason: its own loop owns the waiting.
-  local now = dispatch_b('operation', { action = 'status', id = op, wait_ms = 0 })
+  local now = supervise_b({ action = 'status', id = op, wait_ms = 0 })
   decided = type(now) == 'table' and (now.queue_state == 'timed_out' and 'queued' or tostring(now.state)) or 'unknown'
 end
 check(decided == 'queued', 'its supervisor queues it behind the six: ' .. decided .. ' after ' .. decided_ms .. ' ms')
@@ -122,5 +126,5 @@ for _, row in ipairs(type(listed.ops) == 'table' and listed.ops or {}) do
 end
 check(not still_running, 'and pending() does not report it as running work: ' .. json.encode(listed):sub(1, 300))
 
-for _, id in ipairs(running) do pcall(dispatch, 'operation', { action = 'cancel', id = id }) end
+for _, id in ipairs(running) do pcall(supervise, { action = 'cancel', id = id }) end
 print(string.format("ok codemode-queue-timeout: %d checks", checks))

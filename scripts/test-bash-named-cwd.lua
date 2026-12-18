@@ -35,6 +35,8 @@ check(host.path_kind(missing) == 'missing' and host.path_kind(base .. '/a-file')
 local sid = memory.start_session('', 'bash named cwd', { user_id = 'master' })
 local ctx = { session_id = sid, user_id = 'master', role = 'master' }
 local function dispatch(name, params) return tools.dispatch(memory, name, params, 'master', ctx) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(params) return tools.supervise(memory, params, 'master', ctx) end
 local function script(call)
   local code = 'try { const r = await ' .. call .. '; text(JSON.stringify({returned:r})); }'
     .. ' catch (e) { text(JSON.stringify({threw:String(e && e.message || e)})); }'
@@ -62,7 +64,7 @@ for _, case in ipairs({ { path = missing, code = 'cwd_missing', word = 'does not
   check(has(scripted.threw, 'nothing was started'), case.code .. ': with the same sentence')
   check(host.path_kind(proof) == 'missing', case.code .. ': and nothing ran (script)')
   -- operation start
-  local started = dispatch('operation', { action = 'start', command = command, cwd = case.path })
+  local started = supervise({ action = 'start', command = command, cwd = case.path })
   check(type(started) == 'table' and started.error == case.code and started.operation_id == nil,
     case.code .. ': operation start is refused, and no operation exists: ' .. json.encode(started):sub(1, 300))
   check(host.path_kind(proof) == 'missing', case.code .. ': and nothing ran (operation start)')

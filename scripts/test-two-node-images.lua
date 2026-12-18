@@ -34,6 +34,13 @@
 -- operation id that started it.
 if not host then error("this row runs under the node (WA_SCRIPT), not plain Lua") end
 local json = dofile("lua/vendor/json.lua")
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 
 -- THE PROVIDER KEYS THIS ROW STANDS IN FOR: the runner gives a row no model at all, and a shell that has
 -- one must not decide the verdict either. The agent is asked for a round here and provider.complete_with
@@ -317,7 +324,7 @@ local function run(body)
   local memory = dofile("lua/core/memory.lua") memory.setup()
   local tools = dofile("lua/core/tools.lua")
   local ctx = { user_id = "master" }
-  local result = tools.dispatch(memory, "remote",
+  local result = at_dispatch(tools, memory,
     { node = id_b.node_id, capability = "read", path = home_b .. "/pics/shared.png" }, "master", ctx)
   ok(type(result) == "table", "the peer read answered: " .. tostring(result))
   ok(result.error == nil, "a picture from a peer is not refused: " .. json.encode(result):sub(1, 900))
@@ -375,7 +382,7 @@ print(len(png))
   local produced = tonumber(tostring(generated_out or ''):match('(%d+)%s*$') or '') or 0
   if generated == 0 and produced > 1000000 then
     local big_path = home_b .. '/pics/big.png'
-    local big = tools.dispatch(memory, 'remote',
+    local big = at_dispatch(tools, memory,
       { node = id_b.node_id, capability = 'read', path = big_path }, 'master', ctx)
     ok(type(big) == 'table' and big.error == nil,
       'a picture past the inline cap is not refused any more: ' .. json.encode(big):sub(1, 700))
@@ -413,8 +420,8 @@ print(len(png))
       if rounds == 1 then
         return { content = "", finish_reason = "tool_calls", tool_calls = {
           { id = "peer-picture", type = "function", ["function"] = { name = "run",
-            arguments = json.encode({ code = "const p = await tools.remote({node:" .. json.encode(id_b.node_id)
-              .. ",capability:\"read\",path:" .. json.encode(home_b .. "/pics/shared.png") .. "}); return {ok:true}" }) } } } }
+            arguments = json.encode({ code = "const p = await tools.at(" .. json.encode(id_b.node_id)
+              .. ").read({path:" .. json.encode(home_b .. "/pics/shared.png") .. "}); return {ok:true}" }) } } } }
       end
       captured = messages
       return { content = "PEER-IMAGE-DONE", finish_reason = "stop", tool_calls = {} }
@@ -472,7 +479,7 @@ print(len(png))
   local events = {}
   local watching = { user_id = "master", session_id = memory.start_session("", "peer cards", { user_id = "master" }),
     watch_changes = true, emit = function(event) events[#events + 1] = event end }
-  local changed = tools.dispatch(memory, "remote", { node = id_b.node_id, capability = "bash",
+  local changed = at_dispatch(tools, memory, { node = id_b.node_id, capability = "bash",
     command = "printf 'hello\n' > made.txt", cwd = tree }, "master", watching)
   ok(type(changed) == "table" and changed.error == nil,
     "a command on the peer answers: " .. json.encode(changed and { error = changed.error }))
@@ -487,21 +494,31 @@ print(len(png))
   ok(changed.changes == nil, "and the model's value carries no list: a card is the reader's")
 
   -- ---- 5. the receiving half of a peer call's working directory ------------------------------
-  local with_cwd = tools.dispatch(memory, "remote", { node = id_b.node_id, capability = "bash",
+  local handle = dofile("lua/core/handle.lua")
+  local function peer_record(operation_id)
+    -- The caller holds a routed handle, but the peer stores its operation under the local id.
+    local node, op = handle.parse(operation_id)
+    ok(node == id_b.node_id, "the operation names the peer's stable identity: " .. operation_id)
+    ok(op:match("^op%-%d+%-%d+%-%d+$") ~= nil, "the peer operation has a local id: " .. op)
+    local bytes = host.read_file(home_b .. "/.wasm-agent/operations/" .. op .. "/state.json")
+    ok(type(bytes) == "string", "the peer has a state record for " .. operation_id)
+    local record = decode(bytes, "the peer's record")
+    ok(type(record) == "table" and record.operation_id == op, "the state record names the same operation")
+    ok(record.session == "peer:" .. id_a.node_id, "the operation belongs to the calling peer's session")
+    return record
+  end
+  local with_cwd = at_dispatch(tools, memory, { node = id_b.node_id, capability = "bash",
     command = "pwd", cwd = tree }, "master", ctx)
   ok(type(with_cwd) == "table" and with_cwd.error == nil and type(with_cwd.operation_id) == "string",
     "a bash call on the peer answers an operation: " .. json.encode(with_cwd and { error = with_cwd.error }))
-  local record = decode(host.read_file(home_b .. "/.wasm-agent/operations/" .. tostring(with_cwd.operation_id)
-    .. "/state.json") or "{}", "the peer's record") or {}
+  local record = peer_record(with_cwd.operation_id)
   ok(tostring(record.cwd) == tree, "the peer's own record carries the directory this node named: " .. tostring(record.cwd))
   ok(tostring(record.cwd_source) == "explicit", "and says it came from the caller: " .. tostring(record.cwd_source))
-  local auto = tools.dispatch(memory, "remote", { node = id_b.node_id, capability = "bash", command = "pwd" }, "master", ctx)
+  local auto = at_dispatch(tools, memory, { node = id_b.node_id, capability = "bash", command = "pwd" }, "master", ctx)
   ok(type(auto) == "table" and type(auto.operation_id) == "string", "a bash call with no directory answers")
-  local auto_record = decode(host.read_file(home_b .. "/.wasm-agent/operations/" .. tostring(auto.operation_id)
-    .. "/state.json") or "{}", "the peer's record") or {}
+  local auto_record = peer_record(auto.operation_id)
   print("two-node: peer cwd_source for a call that named no directory: " .. tostring(auto_record.cwd_source))
-  ok(tostring(auto_record.cwd_source) ~= "explicit",
-    "a call that named no directory is not recorded as the caller's word")
+  ok(auto_record.cwd_source == "node", "a call that named no directory uses the peer node default")
 end
 
 local ran, problem = pcall(run)
