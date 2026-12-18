@@ -329,21 +329,30 @@ wa_fast_checks_for() {
     printf 'fast_checks:no_runner: scripts/fast.sh is not in %s, so no check can be named\n' "$(pwd)" >&2
     return 2
   fi
-  local paths=" $* " c checks patterns why f hit expanded code closure spawns checkscripts reached via script own decided
+  local snapshot
+  snapshot=$(wa_fast_check_snapshot) || return 2
+  wa_fast_check_decisions "$snapshot" "$@"
+}
+
+# One immutable tree, many questions. Capture only the runner's facts, never a verdict.
+# Keep the snapshot inside the caller: no file, exported cache or cross-worktree reuse.
+# Lines are pipe-delimited like wa_fast_check_map; the last field holds ordered paths.
+wa_fast_check_snapshot() {
+  [ -f scripts/fast.sh ] || return 2
+  local c checks patterns why f hit expanded code closure spawns checkscripts reached script own
   local queue_code
   queue_code=$(wa_fast_queue_code) || queue_code=""
   for c in $(wa_fast_core_checks); do
-    printf 'run\t%s\tcore: a contract over the whole tree, seconds, and no path maps to it\n' "$c"
+    printf 'core|%s\n' "$c"
   done
   while IFS='|' read -r checks patterns why; do
     [ -n "$checks" ] || continue
-    expanded=""; code=""; reached=""; via=""; spawns=""; checkscripts=""
+    expanded=""; code=""; reached=""; closure=""; spawns=""; checkscripts=""
     case "$patterns" in
       @queue-code)
         expanded="$queue_code"
         [ -n "$expanded" ] || reached=fallback
-        # Neither the snapshot nor the import walk can see a deleted dependency.
-        for f in "$@"; do case "$f" in scripts/*) [ -f "$f" ] || reached=fallback ;; esac; done ;;
+        ;;
       @*)
         if [ "$patterns" = @landing-paths ] && expanded=$(wa_fast_queue_paths) && [ -n "$expanded" ] && [ -n "$queue_code" ]; then
           code="$queue_code"
@@ -364,46 +373,71 @@ wa_fast_checks_for() {
         for c in $checks; do script=$(wa_fast_check_script "$c"); [ -n "$script" ] && checkscripts="$checkscripts $script"; done
         spawns="$spawns $(wa_fast_check_spawns $checkscripts)"
       fi
-      for f in $expanded $closure $spawns; do
-        case "$paths" in *" $f "*) reached=1; via="$f"; break ;; esac
-      done
     fi
+    # Normalize whitespace once; the original rules walk these paths as shell words.
+    printf 'group|%s|%s|%s|%s\n' "$patterns" "$why" "$reached" "${expanded//$'\n'/ } ${closure//$'\n'/ } ${spawns//$'\n'/ }"
     for c in $checks; do
       # EACH CHECK IS ALSO ITS OWN ROW: its script (the file the runner runs) and what that imports answer to that
       # ONE check, never to its siblings - a round that fixed scripts/test-queue-pin.mjs runs queue-pin and does not
       # drag the whole queue area with it.
-      [ -n "$(wa_fast_check_script "$c")" ] || continue
       script=$(wa_fast_check_script "$c")
+      [ -n "$script" ] || continue
       own=$(wa_fast_check_imports "$script")
-      decided=""
-      for f in "$script" $own; do case "$paths" in *" $f "*) decided="$f"; break ;; esac; done
-      # Each isolated script imports the shared fixture. An unreadable import walk cannot justify a skip.
-      if [ "$reached" = fallback ] || { [ "$patterns" = @queue-code ] && [ -z "$own" ]; }; then
-        printf 'run\t%s\tcould not read dependencies for %s\tfallback\n' "$c" "$patterns"
-      elif [ -n "$reached" ]; then
-        printf 'run\t%s\t%s (this change reaches %s)\n' "$c" "$why" "$via"
-      elif [ -n "$decided" ]; then
-        printf 'run\t%s\tthis round changed its own file %s\n' "$c" "$decided"
-      elif [ "$patterns" = @queue-code ]; then
-        printf 'skip\t%s\tthis change reaches neither the queue snapshot nor the fixture code\tfixture\n' "$c"
-      else
-        printf 'skip\t%s\t%s - and this change reaches none of the files it tests, or what those import\n' "$c" "$why"
-      fi
+      printf 'check|%s|%s|%s\n' "$c" "$script" "${own//$'\n'/ }"
     done
   done <<< "$(wa_fast_check_map)"
-  return 0
+  printf 'end\n'
+}
+
+# Apply the same precedence to a single diff or one of many independent queries.
+# Missing queue inputs and deleted dependencies must never authorize a skip.
+wa_fast_check_decisions() {
+  [ "$#" -gt 1 ] && [ -f scripts/fast.sh ] || return 2
+  local snapshot=$1; shift
+  case "$snapshot" in *$'\n'end) ;; *) return 2 ;; esac
+  local paths=" $* " kind a b d edges c patterns= why reached via f script own decided deleted=''
+  for f in "$@"; do case "$f" in scripts/*) [ -f "$f" ] || deleted=1 ;; esac; done
+  while IFS='|' read -r kind a b d edges; do
+    case "$kind" in
+      core) printf 'run\t%s\tcore: a contract over the whole tree, seconds, and no path maps to it\n' "$a"; continue ;;
+      group)
+        patterns=$a; why=$b; reached=$d; via=''
+        if [ "$patterns" = @queue-code ] && [ -n "$deleted" ]; then reached=fallback; fi
+        if [ -z "$reached" ]; then
+          for f in $edges; do case "$paths" in *" $f "*) reached=1; via="$f"; break ;; esac; done
+        fi
+        continue ;;
+      check) [ -n "$patterns" ] || return 2; c=$a; script=$b; own=$d ;;
+      end) return 0 ;;
+      *) return 2 ;;
+    esac
+    decided=""
+    for f in "$script" $own; do case "$paths" in *" $f "*) decided="$f"; break ;; esac; done
+    # Each isolated script imports the shared fixture. An unreadable import walk cannot justify a skip.
+    if [ "$reached" = fallback ] || { [ "$patterns" = @queue-code ] && [ -z "$own" ]; }; then
+      printf 'run\t%s\tcould not read dependencies for %s\tfallback\n' "$c" "$patterns"
+    elif [ -n "$reached" ]; then
+      printf 'run\t%s\t%s (this change reaches %s)\n' "$c" "$why" "$via"
+    elif [ -n "$decided" ]; then
+      printf 'run\t%s\tthis round changed its own file %s\n' "$c" "$decided"
+    elif [ "$patterns" = @queue-code ]; then
+      printf 'skip\t%s\tthis change reaches neither the queue snapshot nor the fixture code\tfixture\n' "$c"
+    else
+      printf 'skip\t%s\t%s - and this change reaches none of the files it tests, or what those import\n' "$c" "$why"
+    fi
+  done <<< "$snapshot"
+  return 2
 }
 
 # <path> -> the RULED checks (wa_fast_check_map) this path reaches, one per line; nothing when it reaches none -
 # including when this tree has no runner to ask (wa_fast_checks_for exits 2), so a caller's default stands.
 wa_fast_check_reached_by() {
-  local ruled
+  local snapshot=${2:-} decisions
   [ -n "${1:-}" ] || return 1
-  ruled=$(wa_fast_ruled_checks)
-  [ -n "$ruled" ] || return 1
-  wa_fast_checks_for "$1" 2>/dev/null | awk -F'	' '$1 == "run" && $4 != "fallback" { print $2 }' \
-    | grep -xF -f <(printf '%s
-' "$ruled") || true
+  if [ -z "$snapshot" ]; then snapshot=$(wa_fast_check_snapshot) || return 1; fi
+  decisions=$(wa_fast_check_decisions "$snapshot" "$1") || return 1
+  awk -F'\t' '$1 == "run" && $4 != "fallback" { print $2 }' <<< "$decisions" \
+    | grep -xF -f <(awk -F'|' '$1 == "check" { print $2 }' <<< "$snapshot") || true
 }
 
 # -> the checks no rule covers and no core claims: the remainder that still runs on every narrowed run. DERIVED
@@ -426,12 +460,9 @@ wa_fast_row_candidates() {
   excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
   for f in scripts/test-*.lua; do
     [ -f "$f" ] || continue
-    # A HERE-STRING, NOT A PIPE (measured 19/11: under `set -o pipefail` this read is a race - `grep -q`
-    # exits at the first match, the printf on the other end of the pipe dies of SIGPIPE, and the PIPELINE
-    # then reports failure, so an excluded row was printed as a CANDIDATE. It fired in 4 of 12 concurrent
-    # runs and read as a corrupt inventory; the inventory was correct all along. `<<<` gives grep the same
-    # words with no second process to signal.
-    grep -qxF "$f" <<< "$excluded" || printf '%s\n' "$f"
+    # Exact line membership without a grep subprocess per file (or a SIGPIPE race).
+    case $'\n'"$excluded"$'\n' in *$'\n'"$f"$'\n'*) continue ;; esac
+    printf '%s\n' "$f"
   done
 }
 
@@ -785,14 +816,15 @@ wa_fast_required_rows() {
     printf 'fast_narrow:no_paths: wa_fast_required_rows needs at least one changed path\n' >&2
     return 2
   fi
-  local candidates excluded other_tests f
+  local candidates excluded other_tests f check_facts=
   candidates=$(wa_fast_row_candidates)
   # every test file this fast path does NOT run as a Lua row: a .sh or .mjs row, a row the ledger excludes, and
   # the reason a path can still be accounted for without a Lua row to request (see the branch below).
   other_tests=""
   for f in scripts/test-* factory/test-*; do
     [ -f "$f" ] || continue
-    grep -qxF -- "$f" <<< "$candidates" || other_tests="$other_tests $f"
+    case $'\n'"$candidates"$'\n' in *$'\n'"$f"$'\n'*) continue ;; esac
+    other_tests="$other_tests $f"
   done
   excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
   local full=0 seen=" " rows_out named one why r
@@ -890,7 +922,8 @@ wa_fast_required_rows() {
         printf '%s\t%s\t%s\n' "$kind" "$one" "$why"
       done <<< "$reach"
       grep -q '^full' <<< "$reach" && full=1
-    elif reached_checks=$(wa_fast_check_reached_by "$path") && [ -n "${reached_checks:-}" ]; then
+    elif { [ -n "$check_facts" ] || check_facts=$(wa_fast_check_snapshot); } &&
+         reached_checks=$(wa_fast_check_reached_by "$path" "$check_facts") && [ -n "${reached_checks:-}" ]; then
       # A PATH A CHECK OF THIS RUN JUDGES (mission contract-checks-are-rows, 02/12): the checks are rows with a path
       # rule now, so a change to the queue's own modules, to a check's own script, or to scripts/mission.sh IS
       # exercised by a check this narrowed run executes - that is what wa_fast_check_map says, and it is the same
