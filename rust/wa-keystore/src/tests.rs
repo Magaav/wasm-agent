@@ -284,6 +284,7 @@ mod keyring_probe {
     /// keeps the quota, so `/proc/keys` showed the entry as `I--Q---` for hours.
     #[test]
     fn the_availability_probe_leaves_nothing_charged() {
+        let _lock = keyring::fixture_lock();
         let dirs: Vec<PathBuf> = (0..3).map(|i| temp(&format!("probe-{i}"))).collect();
         for dir in &dirs {
             // Either answer is a fact about this machine; what must not happen is an entry left behind.
@@ -318,6 +319,7 @@ mod keyring_probe {
     /// passphrase makes that the sealed file with one note; without one the refusal is unchanged.
     #[test]
     fn a_refused_keyring_seals_with_the_passphrase_file_and_says_why() {
+        let _lock = keyring::fixture_lock();
         let ring = refused_ring();
         let dir = temp("refused-ring");
         assert!(
@@ -362,4 +364,25 @@ mod keyring_probe {
         assert_eq!(strict.note(), None, "a refusal is an error, not a note");
         assert!(!strict_dir.join(ROOT_FILE).exists(), "nothing may be written without a keystore");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scratch_homes_reopen_without_a_kernel_wrapping_key() {
+    let root = temp("scratch-run");
+    std::fs::write(root.join(".wa-test-vault-passphrase"), "ab".repeat(32)).unwrap();
+    let mut options = Options::new(root.join("row/.wasm-agent/vault")).with_auto_durable(true);
+    options.scratch_root = Some(root.clone());
+    let mut store = Keystore::open(&options).unwrap();
+    assert_eq!(store.protection(), Protection::PassphraseFile);
+    store.ensure_root().unwrap();
+    assert_eq!(store.root().unwrap().as_slice(), Keystore::open(&options).unwrap().root().unwrap().as_slice());
+    assert!(keyring::read_existing(&options.dir, keyring::user_keyring()).unwrap().is_none());
+    let outside = temp("scratch-outside");
+    std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+    options.dir = root.join("escape");
+    assert_eq!(Keystore::open(&options).err().unwrap().reason(), "outside_scratch_vault_root");
+    assert!(!outside.join(ROOT_FILE).exists());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir(outside).unwrap();
 }

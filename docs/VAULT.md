@@ -491,6 +491,14 @@ same uid, so once one process has opened (or re-seeded) the keyring slot, every 
 Proof: `wa-keystore`'s `slot_tests` (private keyrings, never the user keyring) and `scripts/test-vault-slots.sh`
 (the real binary on scratch vault dirs; tpm2 skips by name without a TPM).
 
+Linux test isolation: `fast.sh` and `test.sh` set `WA_TEST_VAULT_ROOT` to their private run
+folder and generate a throwaway sealed-file passphrase there. Never set this on a node. Automatic
+scratch creation checks canonical containment and refuses an escape; explicitly pinned sealed-file
+fixtures keep their own credentials. Implicit component and runner lookups do not initialize missing
+vaults. The real CLI slot row clears the scratch override and shares a per-uid fixture lock with the
+Rust kernel tests. Release the first wrapping key before starting the next fixture: even after unlink,
+kernel garbage collection can lag and the uid can still hit EDQUOT. Never clear the user's ring.
+
 A component is given `seal(context, plaintext)` and `open(context, sealed)` and nothing else: no key
 material crosses the seam in either direction, and the namespace is not an argument (the kernel binds it
 before the interface is linked). That is what makes "the root key never leaves the kernel" true at the

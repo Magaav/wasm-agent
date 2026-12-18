@@ -21,8 +21,31 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
-fn ring(name: &str) -> i32 {
-    keyring::private_ring(&format!("wa-slot-test-{name}-{}", std::process::id()))
+// Hold the uid-wide fixture lock until both links have gone, including on unwind.
+struct Fixture {
+    ring: i32,
+    dir: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Fixture {
+    fn new(dir: &Path) -> Self {
+        let lock = keyring::fixture_lock();
+        let ring = keyring::private_ring(&format!("wa-slot-test-{}", std::process::id()));
+        Self { ring, dir: dir.to_owned(), _lock: lock }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        keyring::forget(&self.dir, self.ring);
+        // SAFETY: unlink only our private ring from KEY_SPEC_PROCESS_KEYRING.
+        let result = unsafe { libc::syscall(libc::SYS_keyctl, 9, self.ring, -2, 0, 0) };
+        if !std::thread::panicking() {
+            assert_eq!(result, 0, "release fixture ring: {}", std::io::Error::last_os_error());
+            keyring::wait_for_release(self.ring);
+        }
+    }
 }
 
 fn opts(dir: &Path, ring: i32, creds: &str) -> Options {
@@ -77,7 +100,8 @@ fn a_recovery_code_is_grouped_base32_with_a_checksum_and_reads_back_forgivingly(
 #[test]
 fn after_a_reboot_the_passphrase_slot_opens_and_reseeds_the_keyring() {
     let dir = temp("reboot-passphrase");
-    let ring = ring("reboot-passphrase");
+    let fixture = Fixture::new(&dir);
+    let ring = fixture.ring;
     let first = open(&opts(&dir, ring, NO_CREDS).with_passphrase("right horse")).expect("create");
     let kinds: Vec<&str> = first.slots().iter().map(|slot| slot.kind.as_str()).collect();
     assert_eq!(kinds, ["keyring", "passphrase"]);
@@ -116,7 +140,8 @@ fn after_a_reboot_the_tpm2_slot_opens_with_no_human_and_reseeds_the_keyring() {
         return;
     }
     let dir = temp("reboot-tpm2");
-    let ring = ring("reboot-tpm2");
+    let fixture = Fixture::new(&dir);
+    let ring = fixture.ring;
     let first = open(&opts(&dir, ring, DEFAULT_CREDS_BIN)).expect("create");
     let kinds: Vec<&str> = first.slots().iter().map(|slot| slot.kind.as_str()).collect();
     assert_eq!(kinds, ["keyring", "tpm2"], "a new vault enrolls tpm2 where the host has one");
@@ -140,7 +165,8 @@ fn after_a_reboot_the_tpm2_slot_opens_with_no_human_and_reseeds_the_keyring() {
 #[test]
 fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
     let dir = temp("recovery");
-    let ring = ring("recovery");
+    let fixture = Fixture::new(&dir);
+    let ring = fixture.ring;
     let mut keystore = Keystore::open(&opts(&dir, ring, NO_CREDS)).expect("open");
     let added = keystore.create_with_recovery().expect("recovery slot");
     let code = added.recovery_code.expect("the code, once").as_str().to_string();
@@ -172,7 +198,8 @@ fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
 #[test]
 fn the_last_durable_slot_and_the_primary_cannot_be_removed() {
     let dir = temp("remove");
-    let ring = ring("remove");
+    let fixture = Fixture::new(&dir);
+    let ring = fixture.ring;
     let mut keystore = Keystore::open(&opts(&dir, ring, NO_CREDS).with_passphrase("p1")).expect("open");
     keystore.ensure_root().expect("root");
     let passphrase = keystore.slots().into_iter().find(|slot| slot.kind == SlotKind::Passphrase).expect("p");
@@ -205,7 +232,8 @@ fn the_last_durable_slot_and_the_primary_cannot_be_removed() {
 #[test]
 fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
     let dir = temp("keyring-only");
-    let ring = ring("keyring-only");
+    let fixture = Fixture::new(&dir);
+    let ring = fixture.ring;
     let forced = Keystore::options_for_test(
         Options::new(&dir).with_protection(Protection::KernelKeyring),
         Some(ring),
@@ -248,7 +276,8 @@ fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
 #[test]
 fn no_secret_reaches_the_manifest_the_options_debug_or_the_notes() {
     let dir = temp("no-secret");
-    let ring = ring("no-secret");
+    let fixture = Fixture::new(&dir);
+    let ring = fixture.ring;
     let options = opts(&dir, ring, NO_CREDS).with_passphrase("very-secret-passphrase").with_recovery_code("AAAA");
     let printed = format!("{options:?}");
     assert!(!printed.contains("very-secret-passphrase") && !printed.contains("AAAA"), "{printed}");

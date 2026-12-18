@@ -222,6 +222,20 @@ fn release(ring: i32, name: &str) {
             0 as libc::c_long,
         );
     }
+    #[cfg(test)]
+    wait_for_release(serial);
+}
+
+// UNLINK removes the link immediately but uid charges survive until kernel GC. Don't
+// pass the fixture lock to the next test with our own unlinked keys still charged.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn wait_for_release(serial: i32) {
+    let prefix = format!("{serial:08x} ");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read_to_string("/proc/keys").unwrap_or_default().lines().any(|s| s.starts_with(&prefix)) {
+        assert!(std::time::Instant::now() < deadline, "fixture key still charged: {serial}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -340,6 +354,23 @@ pub(crate) fn read_existing(
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> bool {
     false
+}
+
+/// Same inode as scripts/test-vault-slots.sh, independent of each row's HOME/TMPDIR.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn fixture_lock() -> std::fs::File {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    // SAFETY: geteuid has no arguments or failure case.
+    let uid = unsafe { libc::geteuid() };
+    let path = format!("/tmp/wa-vault-fixtures-{uid}");
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "fixture directory: {e}");
+    }
+    let file = std::fs::File::options().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path).expect("fixture directory");
+    assert_eq!(file.metadata().unwrap().uid(), uid);
+    file.lock().expect("serialize kernel fixtures");
+    file
 }
 
 /// Test-only: a private keyring (a `keyring`-type key in this process's keyring), so a test can create and

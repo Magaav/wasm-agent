@@ -100,7 +100,16 @@ impl VaultService {
         let policy = PathBuf::from(wa_host_support::paths::resolve_home())
             .join(".wasm-agent")
             .join("policy.json");
-        Self::open(&dir, Some(&policy))
+        Self::existing(&dir, &policy)
+    }
+
+    // The runner and overlay only read secrets. An empty scratch HOME must not
+    // initialize a vault (or even probe the uid keyring) just to answer a lookup.
+    fn existing(dir: &Path, policy: &Path) -> Result<Self, String> {
+        if !dir.join(wa_keystore::ROOT_FILE).exists() && !dir.join(wa_keystore::MANIFEST_FILE).exists() {
+            return Err("vault_uninitialized".to_string());
+        }
+        Self::open(dir, Some(policy))
     }
 
     pub fn dir(&self) -> &Path {
@@ -221,6 +230,14 @@ pub fn overlay_run_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_read_does_not_initialize_a_scratch_vault() {
+        let home = tempdir::Temp::new("lookup");
+        let dir = home.path().join(".wasm-agent/vault");
+        assert_eq!(VaultService::existing(&dir, &home.path().join("policy.json")).err().as_deref(), Some("vault_uninitialized"));
+        assert!(!dir.exists());
+    }
 
     /// A vault in a temp directory, the sealed-file protection with a passphrase this test owns.
     fn service(tag: &str) -> (tempdir::Temp, VaultService, String) {

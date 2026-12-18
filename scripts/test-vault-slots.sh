@@ -17,8 +17,15 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
   echo "SKIP vault-slots: no binary (WA_VAULT_BIN)" >&2
   exit 77
 fi
-unset WASM_AGENT_VAULT_PASSPHRASE WASM_AGENT_VAULT_KEYSTORE WASM_AGENT_VAULT_DIR WASM_AGENT_VAULT_AUTO_TPM2
+unset WA_TEST_VAULT_ROOT WASM_AGENT_VAULT_PASSPHRASE WASM_AGENT_VAULT_KEYSTORE WASM_AGENT_VAULT_DIR WASM_AGENT_VAULT_AUTO_TPM2
+if [[ $(uname -s) == Linux ]]; then
+  lock=/tmp/wa-vault-fixtures-$EUID
+  mkdir -m 700 "$lock" 2>/dev/null || [[ -d $lock && -O $lock && ! -L $lock ]]
+  exec 9<"$lock"
+  flock -x 9
+fi
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/wa-vault-slots.XXXXXX")
+export HOME="$SCRATCH" WASM_AGENT_HOME="$SCRATCH"
 V="$SCRATCH/vault"
 OUT="$SCRATCH/out"
 mkdir -p "$OUT"
@@ -152,6 +159,8 @@ if grep -rqF -e "$CODE" -e "${CODE//-/}" -e "$PASS" -e "$CANARY" "$V"; then fail
 
 # A keyring-only vault whose key is lost (avell): named, reinit moves it aside and starts fresh.
 if command -v keyctl >/dev/null 2>&1; then
+  wa finish lock || fail "release first fixture before legacy init"
+  if keyctl search @u user "${entries[0]}" >/dev/null 2>&1; then fail "first fixture still linked"; fi
   V="$SCRATCH/old/vault"
   mkdir -p "$V"
   # New roots must be durable. Prove the refusal, then model the pre-slots layout

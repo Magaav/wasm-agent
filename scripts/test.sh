@@ -97,6 +97,11 @@ case "$GATE_HOME_KEEP" in
 esac
 GATE_ROOT="${TMPDIR:-/tmp}"  # where gate homes (and the suites' own scratch) live
 GATE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/wa-gate-home-$$-XXXXXX")"
+# A fresh, per-run sealed-file backend for nested scratch homes, including Rust subprocesses.
+if [[ $(uname -s) == Linux ]]; then
+  export WA_TEST_VAULT_ROOT="$GATE_HOME"
+  (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$WA_TEST_VAULT_ROOT/.wa-test-vault-passphrase") || exit 1
+fi
 if command -v cygpath >/dev/null 2>&1; then
   export WASM_AGENT_HOME="$(cygpath -w "$GATE_HOME")"
 else

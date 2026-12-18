@@ -130,6 +130,7 @@ pub struct Options {
     /// Enroll the automatic durable slot (`tpm2`, where this host round-trips one) when a NEW root is created
     /// with no forced protection. On in `from_env` unless `WASM_AGENT_VAULT_AUTO_TPM2=off`; off in `new`.
     pub auto_durable: bool,
+    scratch_root: Option<PathBuf>,
     #[cfg(test)]
     test_ring: Option<i32>,
     #[cfg(test)]
@@ -157,6 +158,7 @@ impl Options {
             requested: None,
             recovery_code: None,
             auto_durable: false,
+            scratch_root: None,
             #[cfg(test)]
             test_ring: None,
             #[cfg(test)]
@@ -199,6 +201,11 @@ impl Options {
             if !passphrase.is_empty() {
                 options.passphrase = Some(Zeroizing::new(passphrase));
             }
+        }
+        // Explicit sealed-file rows include wrong/missing-passphrase tests. Never supply
+        // the harness credential to those or replace the credential under test.
+        if options.requested != Some(Protection::PassphraseFile) {
+            options.scratch_root = std::env::var_os("WA_TEST_VAULT_ROOT").map(PathBuf::from);
         }
         options
     }
@@ -272,6 +279,25 @@ impl Keystore {
     pub fn open(options: &Options) -> Result<Self> {
         std::fs::create_dir_all(&options.dir)
             .map_err(|error| Error::bad(format!("keystore_dir: {error}")))?;
+        // Only the harness opts in, and only below its private run directory. Resolve after
+        // mkdir so a nested symlink cannot redirect a fixture passphrase into a live vault.
+        let scratch;
+        let options = if let Some(root) = &options.scratch_root {
+            let root = root.canonicalize().map_err(|_| Error::bad("scratch_root_missing"))?;
+            let dir = options.dir.canonicalize().map_err(|_| Error::bad("scratch_dir_missing"))?;
+            if root.parent().is_none() || dir == root || !dir.starts_with(&root) {
+                return Err(Error::bad("outside_scratch_vault_root"));
+            }
+            let secret = std::fs::read_to_string(root.join(".wa-test-vault-passphrase"))
+                .map_err(|_| Error::bad("scratch_passphrase_missing"))?;
+            if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::bad("scratch_passphrase_invalid"));
+            }
+            scratch = options.clone().with_protection(Protection::PassphraseFile).with_passphrase(secret);
+            &scratch
+        } else {
+            options
+        };
         let mut keystore = Keystore {
             dir: options.dir.clone(),
             protection: options.requested.unwrap_or(Protection::PassphraseFile),

@@ -897,6 +897,11 @@ fi
 # just proved is outside the operator store and outside the tree under test.
 mkdir -p "$work/tmp" 2>/dev/null || true
 export TMPDIR="$work/tmp" GATE_ROOT="$work"
+# A fresh, per-run sealed-file backend for nested scratch homes, including Rust subprocesses.
+if [[ $(uname -s) == Linux ]]; then
+  export WA_TEST_VAULT_ROOT="$work"
+  (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$WA_TEST_VAULT_ROOT/.wa-test-vault-passphrase") || exit 1
+fi
 # THE ROW'S FALLBACK SCRATCH ROOT, EXPORTED (measured 01/12, mission main-health-fixture-and-home). Ten rows
 # default their scratch to `${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-<name>-$$}` - "beside the tree" -
 # and a health node's tree IS inside the operator store (~/.wasm-agent/main-health/tree), so on main-health
