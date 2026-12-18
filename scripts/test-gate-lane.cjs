@@ -62,7 +62,11 @@ const laneSync = args => {
   assert.ifError(result.error);
   return {code: result.status, stdout: String(result.stdout), stderr: String(result.stderr)};
 };
-const status = () => JSON.parse(laneSync(['status', '--json']).stdout);
+function status() {
+  const result = laneSync(['status', '--json']);
+  assert.equal(result.code, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
 const receipt = text => JSON.parse(text.slice(text.indexOf('{')));
 const entryOf = (snapshot, id) =>
   [...snapshot.held, ...snapshot.queue, ...snapshot.recent].find(entry => entry.id === id);
@@ -121,17 +125,18 @@ async function main() {
     'the first of the pair to be running');
   const waiting = cli(['run', '--label', 'pair-waiter', '--json', '--sample-seconds', '0', '--poll-ms', '400',
     '--wait-seconds', '900', '--', ...skippedGate]);
-  const blocked = await until(async () => {
+  const pair = await until(async () => {
     const snapshot = status();
-    const entry = entryOf(snapshot, snapshot.queue[0]?.id);
-    return entry && entry.state === 'waiting' && entry.reason?.includes('capacity 1 of 1') ? entry : null;
+    const entry = snapshot.queue[0];
+    return entry?.state === 'waiting' && entry.reason?.includes('capacity 1 of 1') ? snapshot : null;
   }, 'the second request to record why it waits');
-  const holderEntry = (await Promise.resolve(status())).held[0];
+  const [blocked] = pair.queue;
+  const [holderEntry] = pair.held;
   check(blocked.waits_for === holderEntry.id,
     'the waiting record names the slot it waits behind');
   check(blocked.reason.includes(`#${holderEntry.id}`) && blocked.reason.includes('queue depth 1'),
     `the reason names the holder and the depth: ${blocked.reason}`);
-  check(blocked.depth === 1 && status().queue.length === 1, 'exactly one request waits, at depth 1');
+  check(blocked.depth === 1 && pair.queue.length === 1 && pair.held.length === 1, 'exactly one request waits, at depth 1');
   await sleep(1200); // a wait that is long enough to be a wait.
   killTree(holder.pid);
   const holderDone = await holder.done;
@@ -148,9 +153,7 @@ async function main() {
   // 3. Kill the holder mid-run. Two outcomes are possible and both are the lane's contract:
   //    the gate outlives its holder (Linux, or a kill that takes only the parent) so the slot
   //    stays held as `orphaned` until that process is gone; or the gate dies with its holder
-  //    (measured on this Windows node - see the platform note below) so the claim is `abandoned`
-  //    at once. Which one happened is read from the machine, not assumed, and the matching
-  //    property is asserted either way.
+  //    (measured on Windows). Either way, explicit owner drain evidence is required.
   const doomed = cli(['run', '--label', 'doomed-holder', '--sample-seconds', '0', '--poll-ms', '400', '--', ...longGate]);
   const doomedEntry = await until(async () => {
     const entry = status().held.find(item => item.label === 'doomed-holder');
@@ -198,9 +201,10 @@ async function main() {
     '--wait-seconds', '3', '--', ...skippedGate]);
   const hopelessResult = await hopeless.done;
   check(hopelessResult.code === 75, `a request with no slot in reach exits 75, not a gate code: ${hopelessResult.code}`);
-  const hopelessRow = status().recent.find(entry => entry.label === 'hopeless');
+  const refusal = status();
+  const hopelessRow = refusal.recent.find(entry => entry.label === 'hopeless');
   check(hopelessRow.state === 'refused' && /refused after holding no slot/.test(hopelessRow.reason)
-    && hopelessRow.waits_for === status().held[0].id,
+    && hopelessRow.waits_for === refusal.held[0].id,
   `the refusal names the holder it gave up behind: ${hopelessRow.reason}`);
   check(/terminal, not a retry/.test(hopelessResult.stderr), 'the refusal says it is terminal');
   const noWait = cli(['run', '--label', 'no-wait', '--no-wait', '--sample-seconds', '0', '--', ...skippedGate]);
@@ -251,8 +255,7 @@ async function main() {
   //    get wrong (`acquire` records no gate pid: the caller runs its gate *after* the grant, so the
   //    row cannot name it). The slot must NOT be free while a process the dead holder started for
   //    it is alive; the row must name what it is holding the slot for; and the documented
-  //    reconcile path must settle it once that process is gone. A caller that dies having started
-  //    nothing must still give its slot back at once: a guard that holds every death is not a fix.
+  //    reconcile path must settle it once that process is gone, even for a quiet caller.
   //
   //    This node's runtime reaps a *non-detached* child together with its parent (measured with a
   //    probe before this test was written), so the consumer starts its gate detached - that is what
@@ -291,7 +294,7 @@ setTimeout(() => {}, 600000);
       const open = out.indexOf('{');
       if (open >= 0) {
         try {
-          const record = {child, ...JSON.parse(out.slice(open))};
+          const record = {child, label, ...JSON.parse(out.slice(open))};
           child.on('close', () => children.delete(child));
           if (record.gate) strays.add(record.gate);
           strays.add(record.acquirer);
@@ -302,23 +305,39 @@ setTimeout(() => {}, 600000);
     }
     throw Error(`caller ${label} never got a slot: ${out} ${err}`);
   }
-  const stateOf = async label => until(async () => {
+  // On POSIX the parent link disappears at death. Observe the detached gate while the
+  // caller is alive, so the fresh reconciler has evidence even without its watchdog.
+  function heldBy({child, label, grant, gate, acquirer}) {
     const snapshot = status();
-    const entry = snapshot.recent.concat(snapshot.held, snapshot.queue)
-      .find(item => item.label === label && item.mode === 'acquire');
-    return entry ? {snapshot, entry} : null;
-  }, `the row of ${label}`);
+    const row = entryOf(snapshot, grant);
+    assert.ok(row?.mode === 'acquire' && row.label === label && row.state === 'running'
+      && row.holder === child.pid && row.pid === acquirer && snapshot.slots_held === 1
+      && pidAlive(acquirer) && pidAlive(gate), 'live caller, watchdog and gate for ' + label);
+    if (process.platform !== 'win32') {
+      assert.ok(JSON.parse(row.observed || '[]').some(item => item.pid === gate), 'gate recorded before kill');
+    }
+    return row;
+  }
+  async function stopCaller({child}) {
+    assert.ok(child.kill('SIGKILL'), 'signal only the live caller');
+    await until(() => child.signalCode !== null || child.exitCode !== null, 'the caller to exit');
+  }
+  async function stopDetached(pid) {
+    assert.ok(strays.has(pid) && pidAlive(pid), 'only stop a live fixture process');
+    killOne(pid);
+    await until(() => !pidAlive(pid), `fixture pid ${pid} to exit`);
+    strays.delete(pid);
+  }
 
   const victim = await caller('acquire-victim');
   checkO(Number.isInteger(victim.grant) && Number.isInteger(victim.gate) && Number.isInteger(victim.acquirer),
     'the caller took a slot through acquire and started a gate of its own');
-  const victimHeld = await stateOf('acquire-victim');
-  checkO(victimHeld.entry.state === 'running' && victimHeld.snapshot.slots_held === 1,
-    `the slot is held before the kill: ${victimHeld.entry.state}`);
-  checkO(victimHeld.entry.gate_pid === null || victimHeld.entry.gate_pid === undefined,
+  const victimHeld = heldBy(victim);
+  checkO(victimHeld.state === 'running',
+    `the slot is held before the kill: ${victimHeld.state}`);
+  checkO(victimHeld.gate_pid == null,
     'acquire records no gate pid, which is the hole this suite is about');
-  killOne(victim.child.pid);
-  await sleep(700);
+  await stopCaller(victim);
   const victimGateSurvived = pidAlive(victim.gate);
   const settledVictim = await until(async () => {
     const snapshot = status();
@@ -326,7 +345,7 @@ setTimeout(() => {}, 600000);
     return entry && /^(orphaned|abandoned)$/.test(entry.state) ? {snapshot, entry} : null;
   }, 'the killed caller\'s row to be settled by proof of death');
   console.log(`note: killing the acquire caller pid ${victim.child.pid} left its own gate pid`
-    + ` ${victim.gate} ${victimGateSurvived ? 'ALIVE, so the slot stays held' : 'gone, so the slot frees'}`
+    + ` ${victim.gate} ${victimGateSurvived ? 'ALIVE, so the slot stays held' : 'gone; drain evidence still required'}`
     + ` (${process.platform})`);
   //  The property first, then the row's words: a guard-removed run has to fail on the property
   //  (a free slot beside a live gate), not on one of the sentences that describe it.
@@ -342,8 +361,9 @@ setTimeout(() => {}, 600000);
     checkO(refused.code === 1 && refused.stderr.includes(`pid ${victim.gate}`)
       && /still burning cores/.test(refused.stderr),
     `a reconcile is refused while a process the holder started is alive: ${refused.stderr.trim()}`);
-    killTree(victim.gate);
+    await stopDetached(victim.gate);
   } else {
+    strays.delete(victim.gate);
     checkO(settledVictim.entry.state === 'orphaned' && settledVictim.snapshot.slots_held === 1,
       `dead roots still require explicit owner drain evidence: ${settledVictim.entry.state}`);
   }
@@ -360,13 +380,16 @@ setTimeout(() => {}, 600000);
   // 7b. The watchdog itself killed: the same question asked from a fresh process, and the
   //     documented reconcile path as the only way out of the row it leaves.
   const unwatched = await caller('acquire-no-watchdog');
-  killOne(alone.child.pid);
-  killOne(unwatched.acquirer);
-  await sleep(900);
+  heldBy(unwatched);
+  await stopDetached(unwatched.acquirer);
+  await stopCaller(unwatched);
+  checkO(!pidAlive(unwatched.child.pid) && !pidAlive(unwatched.acquirer),
+    'both caller and watchdog are gone before the fresh status process runs');
   checkO(pidAlive(unwatched.gate), 'the second gate outlived its caller as well');
   const readUnwatched = status();
   const unwatchedRow = entryOf(readUnwatched, unwatched.grant);
-  checkO(unwatchedRow.state === 'orphaned' && readUnwatched.slots_held === 1,
+  checkO(unwatchedRow.state === 'orphaned' && readUnwatched.slots_held === 1
+    && readUnwatched.reconciled.some(move => move.id === unwatched.grant && move.state === 'orphaned'),
     `a fresh reconciler holds the slot while the gate survives: ${unwatchedRow.state},`
     + ` ${readUnwatched.slots_held} held`);
   checkO(unwatchedRow.reason.includes(`pid ${unwatched.gate}`),
@@ -374,10 +397,9 @@ setTimeout(() => {}, 600000);
   const refusedUnwatched = laneSync(['reconcile', '--id', String(unwatched.grant), '--evidence', 'it looked idle']);
   checkO(refusedUnwatched.code === 1 && /still burning cores/.test(refusedUnwatched.stderr),
     `the documented reconcile path refuses while that process runs: ${refusedUnwatched.stderr.trim()}`);
-  killTree(unwatched.gate);
-  await sleep(500);
+  await stopDetached(unwatched.gate);
   const reconciled = laneSync(['reconcile', '--id', String(unwatched.grant), '--evidence',
-    'tasklist shows nothing the killed caller started is running; its gate was killed']);
+    'owned caller, watchdog and detached gate exits observed']);
   checkO(reconciled.code === 0, `the documented reconcile path settles it once the gate is gone:`
     + ` ${reconciled.stderr.trim() || 'exit 0'}`);
   const afterReconcile = status();
@@ -392,8 +414,7 @@ setTimeout(() => {}, 600000);
   const quietRow = entryOf(status(), quiet.grant);
   checkO(quietRow?.state === 'running' && quiet.gate === null,
     'a caller that started no gate of its own holds the slot');
-  killOne(quiet.child.pid);
-  await until(async()=>!pidAlive(quiet.child.pid),'the quiet owner to exit');
+  await stopCaller(quiet);
   const quietDrain=laneSync(['reconcile','--id',String(quiet.grant),'--evidence','owned quiet fixture started no gate and its caller exit was observed']);
   checkO(quietDrain.code===0,'a known quiet owner settles its own drain evidence');
   const emptied = await until(async () => {
@@ -403,6 +424,13 @@ setTimeout(() => {}, 600000);
   checkO(entryOf(emptied, quiet.grant).state === 'abandoned',
     `nothing to wait for, so the slot is freed: ${entryOf(emptied, quiet.grant).reason}`);
 
+  // Reconciled owners no longer need a watchdog. Verify the processes actually stop,
+  // then retire their PIDs so the fallback cleanup cannot signal a reused PID.
+  for (const {acquirer} of [victim, quiet]) {
+    await until(() => !pidAlive(acquirer), `watchdog ${acquirer} to exit after reconcile`);
+    strays.delete(acquirer);
+  }
+  checkO(strays.size === 0 && emptied.waiting === 0, 'no detached fixtures or waiters left');
   console.log(`gate lane acquire-mode orphan suite ok (${orphanChecks} checks, 0 skipped; a real`
     + ' caller, a real gate, a kill that does not take it, the lane\'s own watchdog and its'
     + ' documented reconcile path)');
