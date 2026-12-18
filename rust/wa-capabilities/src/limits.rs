@@ -521,7 +521,11 @@ fn render_rows(state: &Value, now: u64) -> Vec<String> {
         // the COUNTDOWN on the right. The old row carried "resets in 3.0h" and began with two spaces.
         let countdown = match reset_at(entry.get("resetsAt")) {
             Some(at) if at - now as f64 > 0.0 => countdown((at - now as f64) as u64),
-            Some(_) => "expired".to_string(),
+            Some(_) => {
+                rows.push(format!("{label}  expired"));
+                shown += 1;
+                continue;
+            }
             None => "unknown".to_string(),
         };
         rows.push(format!("{:<3} {} {:>3.0}%  {}", label, bar(percent, 16), percent, countdown));
