@@ -65044,6 +65044,17 @@
         "scripts/test-wake-mission-context.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-binding-mesh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-binding-mesh.lua"
+      ],
+      "checks": [
+        "scripts/test-binding-mesh.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

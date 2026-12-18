@@ -97,5 +97,20 @@ for _, marker in ipairs({ true, false }) do
   local absent = panel.session_report('fixture', { limits_marker = marker })
   check(absent:find('no local account') and not absent:find('58%%') and reads == 5, absent)
 end
+-- Exercise the colored pager, not only the unstyled report.
+scope = string.rep('c', 64)
+fake.limits = function(id)
+  if id == 'openai-sub' then return {weekly={percent=75,resetsAt=now+437716}},nil,0,'ready',scope end
+  return {rolling={percent=67,resetsAt=now-1},weekly={percent=90,resetsAt=now+999}},nil,172800
+end
+local balloon = dofile('lua/core/balloon.lua')
+for _, width in ipairs({80, 116}) do
+  local colored = panel.session_lines('fixture', {width=width, color=true})
+  local pages = panel.pages(balloon, colored)
+  local text = table.concat(pages[1].lines, '\n'):gsub('\27%[[%d;]*m', '')
+  check(text:match('openai%-sub[^\n]+anthropic'), text)
+  check(text:find('75%%') and text:find('90%%') and text:find('2 d ago'), text)
+  check(text:find('expired') and not text:find('67%%'), text)
+end
 dofile, host.now = load_file, clock
 print('status side by side ok (' .. checks .. ' checks)')

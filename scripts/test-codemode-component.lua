@@ -74,6 +74,7 @@ local catalog = {
   -- The fenced example (item 29, 15/12): `node_update` in a script now files an operator request, so the
   -- generic "a fenced tool refuses" case asks `session_worktree`, which is still direct-call only.
   schema('session_worktree', 'Point a session at its worktree'),
+  schema('run', 'Code mode entry point'),
   schema('tool_call', 'Outer facade'),
   schema('operation', 'Operations'),
 }
@@ -173,6 +174,8 @@ local function fields(result)
 end
 
 local scripts = {
+  -- A callable alias would start a second script before the outer loop can refuse it.
+  { label = 'nested run is direct-only', code = 'await tools.run({});', forbidden = true },
   { label = 'trivial script', code = 'return 1' },
   { label = 'one tool call', code = 'const r = await tools.sessions({limit:2}); return r;' },
   { label = 'ten parallel calls', code = 'const rs = await Promise.all([1,2,3,4,5,6,7,8,9,10].map(i=>tools.sessions({limit:i}))); return rs.length;' },
@@ -299,11 +302,12 @@ check(type(filed) == 'table' and filed.state == 'waiting_operator' and filed.eff
 
 -- Refusals unchanged, read the way the model reads them: the discovery view still marks the fenced
 -- names `callable:false` with their route, and the guest's own tool table still does not contain them.
-local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,session_worktree,tool_call,sessions"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
+local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,session_worktree,tool_call,sessions,run"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
   'master', ctx, catalog, current_catalog, dispatch, execution)
 local rows = decode(decode(listing.value))
 local seen = {}
 for _, row in ipairs(type(rows) == 'table' and rows or {}) do seen[row.n] = row.c end
+check(seen.run == false, 'run stays listed but direct-only: ' .. text(listing.value))
 check(seen.session_worktree == false, 'a fenced tool stays refused inside code mode: ' .. text(listing.value))
 -- node_update is still direct-call only (lua/core/codemode.lua DIRECT_ONLY): listed callable:false, and a
 -- script's call files a request instead of running (asserted above).
