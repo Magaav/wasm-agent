@@ -22,14 +22,39 @@ SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/wa-vault-slots.XXXXXX")
 V="$SCRATCH/vault"
 OUT="$SCRATCH/out"
 mkdir -p "$OUT"
+entries=()
 cleanup() {
-  # Give the scratch keyring entries back (lock refuses a vault with no durable slot; those were purged).
-  for dir in "$V" "$SCRATCH/old/vault"; do
+  local dir entry serial listing failed=0
+  # V switches to old/vault during the row; never use it for teardown.
+  for dir in "$SCRATCH/vault" "$SCRATCH/old/vault"; do
     [ -d "$dir" ] && "$BIN" vault lock --dir "$dir" >/dev/null 2>&1 || true
   done
+  # Independently catch a missed lock, even after a successful row.
+  for entry in "${entries[@]}"; do
+    listing=$(keyctl list @u) || { failed=1; continue; }
+    if grep -Fq "user: $entry" <<<"$listing"; then
+      echo "FAIL vault-slots: scratch wrapping key survived lock: $entry" >&2
+      failed=1
+      # Early failure before reinit can leave a keyring-only vault that refuses lock.
+      serial=$(keyctl search @u user "$entry") && keyctl unlink "$serial" @u || true
+    fi
+  done
   rm -rf "$SCRATCH"
+  if (( failed )); then exit 1; fi
 }
 trap cleanup EXIT
+if command -v keyctl >/dev/null 2>&1; then
+  listing=$(keyctl list @u)
+  for dir in "$SCRATCH/vault" "$SCRATCH/old/vault"; do
+    canonical=$(realpath -m "$dir")
+    entry="wa-keystore-v1:$(printf %s "$canonical" | sha256sum | cut -c1-16)"
+    if grep -Fq "user: $entry" <<<"$listing"; then
+      echo "FAIL vault-slots: scratch key already exists" >&2
+      exit 1
+    fi
+    entries+=("$entry")
+  done
+fi
 n=0
 # Callers feed stdin with < <(...), never a pipe: a pipe runs wa in a subshell and loses the step counter.
 wa() { # wa <name> <args...>: stdout+stderr kept per step, for the no-secret sweep
@@ -116,16 +141,16 @@ done
 if grep -rqF -e "$CODE" -e "${CODE//-/}" -e "$PASS" -e "$CANARY" "$V"; then fail "a secret is on disk in the clear"; fi
 
 # A keyring-only vault whose key is lost (avell): named, reinit moves it aside and starts fresh.
-V="$SCRATCH/old/vault"
-mkdir -p "$V"
-WASM_AGENT_VAULT_KEYSTORE=keyring wa old-set set k --stdin < <(printf %s "$CANARY") || fail "keyring-only set"
-wa old-status status || fail "status"
-out old-status | grep -q '^WARNING: only the volatile keyring slot' || fail "no loud warning for a keyring-only vault"
-if wa old-lock lock; then fail "lock dropped the only slot"; fi
-out old-lock | grep -q lock_refused_no_durable_slot || fail "lock refusal not named"
 if command -v keyctl >/dev/null 2>&1; then
-  ENTRY="wa-keystore-v1:$(printf %s "$(realpath "$V")" | sha256sum | cut -c1-16)"
-  keyctl purge -s user "$ENTRY" >/dev/null 2>&1 || true
+  V="$SCRATCH/old/vault"
+  mkdir -p "$V"
+  WASM_AGENT_VAULT_KEYSTORE=keyring wa old-set set k --stdin < <(printf %s "$CANARY") || fail "keyring-only set"
+  wa old-status status || fail "status"
+  out old-status | grep -q '^WARNING: only the volatile keyring slot' || fail "no loud warning for a keyring-only vault"
+  if wa old-lock lock; then fail "lock dropped the only slot"; fi
+  out old-lock | grep -q lock_refused_no_durable_slot || fail "lock refusal not named"
+  serial=$(keyctl search @u user "${entries[1]}") || fail "missing old key"
+  keyctl unlink "$serial" @u || fail "unlink old key"
   if wa old-list list; then fail "a lost keyring-only vault opened"; fi
   out old-list | grep -q 'vault_keyring_lost_no_durable_slot' || fail "lost keyring-only not named"
   if wa reinit-noflag reinit; then fail "reinit without the flag"; fi
@@ -136,8 +161,6 @@ if command -v keyctl >/dev/null 2>&1; then
   if wa reinit-again reinit --i-understand-the-old-entries-are-lost; then fail "reinit of a vault with durable slots"; fi
   out reinit-again | grep -q reinit_refused_durable_slot_exists || fail "reinit refusal not named"
 else
-  echo "SKIP vault-slots reinit: no keyctl to simulate the lost key"
-  # Remove the scratch keyring-only vault's key some other way is not possible here: say so.
-  echo "NOTE vault-slots: a scratch keyring entry for $V stays until logout/reboot"
+  echo "SKIP vault-slots keyring-only/reinit: no keyctl to remove the only key"
 fi
 echo "vault-slots ok"
