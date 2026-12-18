@@ -405,7 +405,7 @@ function M.limit_block(limits, opts)
     if window.at == nil then
       text = 'unknown'
     elseif window.at - now <= 0 then
-      text = 'now'
+      text = 'expired'
     else
       text = M.countdown(window.at - now)
     end
@@ -488,8 +488,8 @@ local function limits_of(id, opts)
   local seen = M._limits[id]
   local generation
   if id=="openai-sub" then
-    generation=dofile("lua/core/openai_sub_auth.lua").identity().generation
-    if not seen or seen.generation~=generation then seen=nil; M._limits[id]=nil end
+    generation=dofile("lua/core/openai_sub_auth.lua").identity().limit_scope
+    if not generation or not seen or seen.generation~=generation then seen=nil; M._limits[id]=nil end
     -- A reset invalidates only its own window, even inside the 30 s cache TTL.
     local expired = false
     if seen then
@@ -502,11 +502,16 @@ local function limits_of(id, opts)
     if seen and not expired and host.now()-seen.at<30 then return seen.limits,nil,host.now()-seen.at,"ready" end
     if opts.cached or opts.limits_marker then
       if seen then return seen.limits,nil,host.now()-seen.at,"ready" end
-      return {}, "open /status between turns", nil, "failed"
+      return {}, "no cached usage", nil, "failed"
     end
   end
-  local limits, problem, age, state = provider.limits(id)
+  local limits, problem, age, state, owner = provider.limits(id)
   if id == "openai-sub" and type(limits) == "table" then
+    -- The store could have changed during the idle GET. Bind the fallback to the
+    -- actual request credential, never just the identity observed before it.
+    if owner ~= generation or owner ~= dofile("lua/core/openai_sub_auth.lua").identity().limit_scope then
+      return {}, "account changed", nil, "failed"
+    end
     limits = live_windows(limits, host.now())
   end
   if type(limits) == "table" and next(limits) ~= nil then
@@ -664,9 +669,17 @@ function M.session_lines(session_id, opts)
       blocks[#blocks + 1] = blk
       goto continue_provider_done
     end
-    if opts and opts.limits_marker and item.id~="openai-sub" and not item.limits_from_replies then
+    if opts and opts.limits_marker and not item.limits_from_replies then
       blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
-      blk[#blk + 1] = string.char(1) .. "limits:" .. tostring(item.id)
+      local marker = string.char(1) .. "limits:" .. tostring(item.id)
+      if item.id == "openai-sub" then
+        local scope = dofile("lua/core/openai_sub_auth.lua").identity().limit_scope
+        local seen = M._limits[item.id]
+        local fallback = scope and seen and seen.generation == scope and
+          json.encode({at=seen.at, usage=seen.limits}) or "null"
+        marker = scope and (marker .. ":" .. scope .. ":" .. fallback) or "  limits: no local account"
+      end
+      blk[#blk + 1] = marker
       trailing[#trailing + 1] = blk
       goto continue_provider_done
     end
