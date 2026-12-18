@@ -2682,8 +2682,9 @@ local function fence_at(text)
   -- a ```js / ```javascript fence (tagged `run` or not) at the start of a line: the script is drawn by the
   -- run block, so its streamed copy (and anything after it, which the step drops) is held back
   for _, lead in ipairs({ "```js", "```javascript" }) do
-    if text:sub(1, #lead) == lead then return 1 end
-    local at = text:find("\n" .. lead, 1, true)
+    -- Wait for a language boundary: a chunk ending in ```js may still be JSON.
+    if text:find("^" .. lead .. "%s") then return 1 end
+    local at = text:find("\n" .. lead .. "%s")
     if at then return at + 1 end
   end
 end
@@ -2724,6 +2725,7 @@ function METHODS:flow(kind, text)
     self.say_buf = rest
     self:say_line(line)
   end
+  if self.say_md then self:say_progress(false) end
   local n = not self.say_md and plain_prefix(self.say_buf) or 0
   if n > 0 then
     if self.flow_held > 0 then self:write(string.rep("\n", self.flow_held)) end
@@ -2733,32 +2735,82 @@ function METHODS:flow(kind, text)
   end
 end
 
--- One complete line of what the model is saying, into the markdown block it belongs to.
+-- Commit complete lines only. Keep delimiters out of the body even on cancellation.
 function METHODS:say_line(line)
+  line = line:gsub("\r$", "")
   local md = self.say_md
   if md and md.kind == "fence" then
-    md.lines[#md.lines + 1] = line
-    if line:match("^%s*```") then self:say_emit(table.concat(md.lines, "\n")); self.say_md = nil end
-    return
-  end
-  if line:match("^%s*```") then
-    self:say_table_end()
-    self.say_md = { kind = "fence", lines = { line } }
+    if line:match("^%s*" .. md.mark:rep(3) .. "+%s*$") then self:say_progress(true)
+    else md.lines[#md.lines + 1] = line end
     return
   end
   if line:match("^%s*|") then
-    if not (md and md.kind == "table") then self.say_md = { kind = "table", lines = {} } end
-    self.say_md.lines[#self.say_md.lines + 1] = line
+    if not md then md = { kind = "table", lines = {} }; self.say_md = md end
+    md.lines[#md.lines + 1] = line
     return
   end
-  self:say_table_end()
+  if md then self:say_progress(true) end
+  local _, marks = markdown.fence_of(line)
+  if marks then
+    self.say_md = { kind = "fence", mark = marks:sub(1, 1), lines = { line } }
+    return
+  end
   if line:match("^%s*$") then self.flow_held = (self.flow_held or 0) + 1 return end
   self:say_emit(line)
 end
 
-function METHODS:say_table_end()
+-- Once per incoming piece. The transcript wraps logical rows itself, so offsets
+-- survive resizes. Append-only sinks still get a single complete rendering.
+function METHODS:say_progress(done)
   local md = self.say_md
-  if md and md.kind == "table" then self.say_md = nil; self:say_emit(table.concat(md.lines, "\n")) end
+  if done then self.say_md = nil end
+  local lines = md.lines
+  local fence = md.kind == "fence"
+  local live = self.screen and self:transcript() and
+    ((fence and host.transcript_block and host.transcript_copy_first) or
+     (not fence and host.transcript_rewrite and markdown.table_at(lines, 1)))
+  if not live then
+    if done then self:say_emit(table.concat(lines, "\n") .. (fence and ("\n" .. md.mark:rep(3)) or "")) end
+    return
+  end
+  if not done and md.sent == #lines then return end
+  local opts = {
+    paint = function(plain, token) return paint(plain, token, self.live) end,
+    width = self.limit - 2, indent = "", reflow = true,
+    style = self.flow_kind == "think" and "dim" or "commentaryText",
+  }
+  if not md.sent then
+    if (self.flow_held or 0) > 0 then self:write(string.rep("\n", self.flow_held)) end
+    self.flow_held = 1
+  end
+  if fence then
+    -- Render just the new lines with replay's language and border. A dedicated
+    -- block lets copy_first update the title without marking preceding prose.
+    local chunk = { lines[1] }
+    for i = (md.sent or 1) + 1, #lines do chunk[#chunk + 1] = lines[i] end
+    chunk[#chunk + 1] = md.mark:rep(3)
+    local card = markdown.render(table.concat(chunk, "\n"), opts)
+    local title, body, foot = card:match("^([^\n]*)(.*)\n([^\n]*)$")
+    if not md.sent then self:topic(false); self:write(title) end
+    if #lines > 1 then pcall(host.transcript_copy_first, table.concat(lines, "\n", 2)) end
+    local tail = body .. (done and ("\n" .. foot) or "")
+    if tail ~= "" then self:write(tail) end
+  elseif md.sent ~= #lines then
+    -- Each marker carries the natural widths. Patch changed markers in place,
+    -- append only new ones and defer the bottom rule until the table ends.
+    local rendered = markdown.render(table.concat(lines, "\n"), opts)
+    local rows = {}
+    for row in rendered:gmatch("[^\n]+") do rows[#rows + 1] = row end
+    md.bottom = table.remove(rows)
+    local old = md.rows or {}
+    for i, row in ipairs(old) do
+      if rows[i] ~= row then pcall(host.transcript_rewrite, i - #old - 1, rows[i]) end
+    end
+    self:write((md.sent and "\n" or "") .. table.concat(rows, "\n", #old + 1))
+    md.rows = rows
+  end
+  if done and not fence then self:write("\n" .. md.bottom) end
+  md.sent = #lines
 end
 
 function METHODS:say_emit(text)
@@ -2787,9 +2839,7 @@ function METHODS:flow_flush()
     self.say_buf = ""
     self:say_line(line)
   end
-  local md = self.say_md
-  self.say_md = nil
-  if md then self:say_emit(table.concat(md.lines, "\n")) end
+  if self.say_md then self:say_progress(true) end
 end
 
 -- A boundary (a code block, the answer's end): the flow is over; held newlines are dropped and the next
@@ -2826,7 +2876,7 @@ function METHODS:delta_piece(text)
   local hold = d.buf:match("<[^>]*$")
   local held = (hold and #hold <= 32) and #hold or 0
   local last = d.buf:match("\n([^\n]*)$") or d.buf
-  if #last <= 13 and last ~= "" and ("```javascript"):sub(1, #last) == last then held = math.max(held, #last) end
+  if last == "```js" or (#last <= 13 and last ~= "" and ("```javascript"):sub(1, #last) == last) then held = math.max(held, #last) end
   local upto = #d.buf - held
   if upto > d.shown then self:flow("say", d.buf:sub(d.shown + 1, upto)); d.shown = upto end
 end

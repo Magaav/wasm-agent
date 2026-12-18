@@ -537,6 +537,9 @@ local function table_at(lines, index)
   return aligns
 end
 
+M.table_at = table_at
+M.fence_of = fence_of
+
 local function segments_width(segments)
   local n = 0
   for _, segment in ipairs(segments) do n = n + columns(segment.text or "") end
@@ -766,7 +769,7 @@ function M.render(text, opts)
       -- the border so a reader knows what they are looking at.
       local body = {}
       index = index + 1
-      while index <= #lines and not lines[index]:match("^%s*" .. marks:sub(1, 1) .. "+%s*$") do
+      while index <= #lines and not lines[index]:match("^%s*" .. marks:sub(1, 3) .. "+%s*$") do
         body[#body + 1] = lines[index]
         index = index + 1
       end
