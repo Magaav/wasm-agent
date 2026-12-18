@@ -924,6 +924,21 @@ mod tests {
     }
 
     #[test]
+    fn string_stale_writer_cannot_replace_another_entry_or_fork_audit() {
+        let dir = temp("stale");
+        let mut first = vault(&dir);
+        let mut stale = vault(&dir);
+        let add = |id: &str| serde_json::json!({"action":"add","name":id,"value":PLANTED});
+        string_control(&mut first, &Actor::Kernel, &add("one")).unwrap();
+        assert_eq!(string_control(&mut stale, &Actor::Kernel, &add("two")).unwrap_err(), "vault_changed_reopen");
+        let current = vault(&dir);
+        assert!(current.value_matches("string/one", PLANTED.as_bytes()));
+        assert!(current.get_meta("string/two").is_none());
+        current.verify_audit().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn string_replica_is_create_only_and_consumed_after_delete() {
         let mut p = pair("string");
         let (a, b) = (NodeKey::from_seed(p.a).unwrap(), NodeKey::from_seed(p.b).unwrap());
@@ -946,6 +961,7 @@ mod tests {
         assert!(!text.contains(PLANTED));
         assert!(import_now(&mut p, &bundle, true).is_err());
         let receive = |p: &mut Pair, text: &str| import_string(&mut p.receiver, &p.to, &b, "sample", "avell", text, &actor);
+        assert!(import_string(&mut p.receiver, &p.to, &b, "sample", "avell", &text, &Actor::Component("model".into())).is_err());
         assert!(import_string(&mut p.receiver, &p.to, &b, "other", "avell", &text, &actor).is_err());
         p.to.signed = false;
         assert!(receive(&mut p, &text).is_err());

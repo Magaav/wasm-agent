@@ -946,10 +946,10 @@ fn open_policy(options: &Flags) -> Result<Policy, String> {
 }
 
 pub fn open_vault(options: &Flags) -> Result<Vault, String> {
-    let (keystore, dir) = open_keystore(options)?;
+    let store = FileStore::exclusive(vault_dir(options)?)?;
+    let (keystore, _) = open_keystore(options)?;
     let policy = open_policy(options)?;
     let sealer = keystore.for_namespace("vault");
-    let store = FileStore::new(&dir);
     let mut vault = Vault::open(
         Box::new(sealer),
         Box::new(store),

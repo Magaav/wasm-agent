@@ -267,6 +267,7 @@ pub struct Vault {
     sealer: Box<dyn Sealer>,
     store: Box<dyn Store>,
     doc: Doc,
+    commit_failed: bool,
     policy: Policy,
     clock: Box<dyn Clock>,
     rotation_window_s: i64,
@@ -296,6 +297,7 @@ impl Vault {
             sealer,
             store,
             doc,
+            commit_failed: false,
             policy: options.policy,
             clock: options.clock,
             rotation_window_s: options.rotation_window_s,
@@ -662,6 +664,13 @@ impl Vault {
     /// direction (an operator sees the attempt; nothing was half-written).
     fn commit(&mut self, op: &str, actor: &Actor, name: &str, version: u32, result: &str) -> Result<()> {
         let now = self.clock.now();
+        // Mutators stage changes in doc before commit. Never publish a refused
+        // mutation on a later retry, even if the contention has since cleared.
+        if self.commit_failed {
+            return bad("vault_changed_reopen");
+        }
+        self.commit_failed = true;
+        let _lease = self.store.begin_commit(&self.doc.audit_head).map_err(VaultError)?;
         let seq = self.doc.audit_seq + 1;
         let record = AuditRecord::next(&self.doc.audit_head, seq, now, &actor.id(), op, name, version, result);
         let line = serde_json::to_string(&record).map_err(|_| VaultError("vault_audit_encode".to_string()))?;
@@ -674,6 +683,7 @@ impl Vault {
         self.store
             .save(&bytes)
             .map_err(|error| VaultError(format!("vault_store:{error}")))?;
+        self.commit_failed = false;
         Ok(())
     }
 }
