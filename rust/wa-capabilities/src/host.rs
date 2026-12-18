@@ -6955,6 +6955,19 @@ fn journal_wake() {
     wake.notify_all();
 }
 
+/// Advisory only. Never publish an uncommitted transaction or accept a path from Lua.
+pub extern "C-unwind" fn wake_changed(l: *mut LuaState) -> c_int {
+    #[cfg(target_os = "linux")]
+    if std::env::var("WA_JOURNAL_PUSH").as_deref() == Ok("1")
+        && host_of(l).db.lock().is_ok_and(|db| db.is_autocommit()) {
+        if let Some(db) = std::env::var_os("WASM_AGENT_DB") {
+            crate::run_journal_read::wake_changed(std::path::Path::new(&db));
+        }
+    }
+    unsafe { wa_host_support::lua::lua_pushnil(l) };
+    1
+}
+
 /// Arm before the first snapshot and consume only the preceding wake. Input
 /// and journal dirtiness are separate: taking a line cannot lose an event.
 pub extern "C-unwind" fn run_journal_arm(l: *mut LuaState) -> c_int {

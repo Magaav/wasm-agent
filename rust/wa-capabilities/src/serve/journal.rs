@@ -309,6 +309,16 @@ mod tests {
         assert_eq!(output.next().unwrap().unwrap(), "switched");
         journal.event(other.unwrap(), r#"{"type":"delta","text":"second"}"#).unwrap();
         assert_eq!(output.next().unwrap().unwrap(), "dropped");
+        assert_eq!(output.next().unwrap().unwrap(), "wake-ready");
+        let status = Command::new(std::env::var_os("WA_TEST_CONSOLE_BIN").unwrap())
+            .env_clear().env("PATH", "/usr/bin").env("HOME", temp.path().join("home"))
+            .env("WASM_AGENT_HOME", temp.path().join("scratch"))
+            .env("WASM_AGENT_LUA_ROOT", &root).env("WA_JOURNAL_PUSH", "1")
+            .env("WA_TEST_WAKE_WRITER", "1")
+            .env("WA_SCRIPT", root.join("scripts/lib/journal-console.lua"))
+            .arg("--db").arg(&db).current_dir(&root).status().unwrap();
+        assert!(status.success());
+        assert_eq!(output.next().unwrap().unwrap(), "wake-visible");
         assert!(child.wait().unwrap().success());
     }
 

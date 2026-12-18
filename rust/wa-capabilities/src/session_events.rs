@@ -72,7 +72,11 @@ impl Events {
         if std::mem::take(&mut self.first) {
             Some(SessionEvent::Snapshot)
         } else {
-            self.source.take().then_some(SessionEvent::Changed)
+            // A wake hint also invalidates journal pages: one dirty slot may
+            // have coalesced both kinds while the console was drawing.
+            self.source.take().then(|| if self.source.take_wakes() {
+                SessionEvent::WakesChanged
+            } else { SessionEvent::Changed })
         }
     }
 
@@ -82,6 +86,7 @@ impl Events {
         match self.next_event() {
             Some(SessionEvent::Snapshot) => "snapshot",
             Some(SessionEvent::Changed) => "changed",
+            Some(SessionEvent::WakesChanged) => "wakes_changed",
             None => "idle",
         }
     }

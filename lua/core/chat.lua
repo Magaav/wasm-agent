@@ -1124,9 +1124,9 @@ function M.run(argv)
   -- A wake the NODE settles, a call that settles, a /wake cancel elsewhere: the count changes with no turn here, so
   -- an idle prompt re-reads the one fact on its slow tick and redraws the row only when the words changed (R4).
   local wake_text_seen = 0
-  local function refresh_wake_row()
+  local function refresh_wake_row(force)
     local now = host.now()
-    if now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
+    if not force and now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
     wake_text_seen = now
     if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
   end
@@ -1190,6 +1190,7 @@ function M.run(argv)
   -- with it, the way `answered` closes a run of this console (mission console-follow-answer).
   local followed_reply = {}
   local follow_hooks = {
+    wakes_changed = function() refresh_wake_row(true) end,
     stalled = function(id, elapsed)
       view:line(cli_view.paint(string.format(
         "  run %d: possible stalled decision (no journal progress for %ds); still following. Inspect before retrying.",

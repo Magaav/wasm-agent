@@ -6,7 +6,7 @@
 //! so adding or moving a capability edits this file and nothing else. docs/HOST.md keeps one
 //! documented row per capability, which the drift test in capabilities checks against these rows.
 
-use crate::capabilities::plain;
+use crate::capabilities::{plain, upvalue};
 
 pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("isatty", Device, crate::host::stream_is_terminal, "Whether standard input/output/error is a terminal"),
@@ -21,6 +21,7 @@ pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("transcript_write", Device, crate::host::transcript_write, "Append text to the CLI transcript's current block"),
     plain!("transcript_block", Device, crate::host::transcript_block, "Start a CLI transcript block (a collapsible topic, a plain block, or a code-mode block drawn expanded while it runs)"),
     plain!("transcript_live", Device, crate::host::transcript_live, "Write or clear the running tool call's live line inside its own transcript block"),
+    upvalue!("wake_changed", Device, crate::host::wake_changed, "Invalidate the local console wake count after settlement"),
     plain!("run_journal_arm", Device, crate::host::run_journal_arm, "Arm the local console journal wake before snapshot"),
     plain!("run_journal_runs", ReadOnly, crate::host::run_journal_runs, "The runs the node is running for a session, read from its run journal (console-stream end state 7)"),
     plain!("run_journal_events", ReadOnly, crate::host::run_journal_events, "One page of a node run's events after a cursor, read-only from its run journal"),

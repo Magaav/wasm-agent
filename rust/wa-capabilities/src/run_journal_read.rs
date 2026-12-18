@@ -301,6 +301,27 @@ fn signal_path(db: &Path) -> PathBuf {
     name.into()
 }
 
+#[cfg(target_os = "linux")]
+fn wake_file(db: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+    let path = signal_path(db).with_extension("wakes");
+    let file = std::fs::OpenOptions::new().read(true).write(create).create(create)
+        .truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0
+        || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wake_changed(db: &Path) {
+    if let Ok(file) = wake_file(db, false) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
 pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
     #[cfg(target_os = "linux")]
     if std::env::var("WA_JOURNAL_PUSH").as_deref() == Ok("1") {
@@ -313,6 +334,7 @@ pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
             && meta.uid() == unsafe { libc::geteuid() } {
             // Never trust a leftover inode as evidence of a push-capable node.
             file.try_lock().ok()?;
+            wake_file(db, true).ok()?;
             return Some(file);
         }
     }
@@ -323,6 +345,7 @@ pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
 pub struct Subscription {
     _watch: notify::RecommendedWatcher,
     dirty: std::sync::mpsc::Receiver<()>,
+    wakes: std::sync::Arc<std::sync::atomic::AtomicBool>,
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -350,7 +373,17 @@ impl Subscription {
         }
         let closed = Arc::new(AtomicBool::new(false));
         let stop = closed.clone();
+        let wakes = Arc::new(AtomicBool::new(false));
+        let changed = wakes.clone();
+        let wake_path = path.with_extension("wakes");
+        let wake_name = wake_path.clone();
         let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(ref hint) = event {
+                if hint.paths.contains(&wake_name) {
+                    if matches!(hint.kind, EventKind::Access(_)) { return; }
+                    changed.store(true, Ordering::Release);
+                }
+            }
             match event.map(|event| event.kind) {
                 Ok(EventKind::Access(AccessKind::Close(AccessMode::Write))) |
                 Ok(EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))) |
@@ -361,13 +394,20 @@ impl Subscription {
             if send.try_send(()).is_ok() { wake(); }
         })?;
         watch.watch(&path, notify::RecursiveMode::NonRecursive)?;
+        if wake_file(db, false).is_ok() {
+            watch.watch(&wake_path, notify::RecursiveMode::NonRecursive)?;
+        }
         // Arm first, then verify the writer is still present on this inode.
         let current = std::fs::symlink_metadata(path)?;
         if (meta.dev(), meta.ino()) != (current.dev(), current.ino())
             || !matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)) {
             return Err(notify::Error::generic("inactive journal signal"));
         }
-        Ok(Self { _watch: watch, dirty, closed })
+        Ok(Self { _watch: watch, dirty, closed, wakes })
+    }
+
+    pub(crate) fn take_wakes(&self) -> bool {
+        self.wakes.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub(crate) fn closed(&self) -> bool {

@@ -59,7 +59,17 @@ local function sql(method, statement, params)
   if value.error then error(tostring(value.error)) end
   return value
 end
-local function exec(statement, params) return sql("sql_exec", statement, params) end
+local function notify_wakes()
+  if host.wake_changed then pcall(host.wake_changed) end
+end
+local function exec(statement, params)
+  local result = sql("sql_exec", statement, params)
+  if (tonumber(result.changes) or 0) > 0 and statement:find("self_wake", 1, true)
+      and (statement:match("^%s*UPDATE") or statement:match("^%s*INSERT") or statement:match("^%s*DELETE")) then
+    notify_wakes()
+  end
+  return result
+end
 local function query(statement, params) return sql("sql_query", statement, params) end
 
 local ready = false
@@ -403,7 +413,12 @@ end
 -- Route one operation, or answer nil when the native path has to run.
 local function routed(op, args)
   local answer, reason, source = seam(op, args)
-  if answer ~= nil then return answer end
+  if answer ~= nil then
+    if op == "schedule" or op == "cancel" or op == "finish" or op == "cancel_claimed" or op == "settle_dispatch" then
+      notify_wakes()
+    end
+    return answer
+  end
   -- Standalone clients ship no seam components. Default absence is visible in
   -- `wa features`; explicit enablement and other failures still log here.
   if reason ~= "seam_disabled" and not (reason == "component_missing" and source == "default") then

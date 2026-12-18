@@ -128,7 +128,9 @@ function Follower:step(draw, hooks)
   if not self.reader or self.session_id == "" then return false end
   if self.reader.arm then
     local armed, signal = pcall(self.reader.arm, self.session_id)
-    self.push = armed and signal and (signal.status == "snapshot" or signal.status == "changed" or signal.status == "idle")
+    local wakes = armed and signal and signal.status == "wakes_changed"
+    if wakes and hooks.wakes_changed then pcall(hooks.wakes_changed) end
+    self.push = armed and signal and (wakes or signal.status == "snapshot" or signal.status == "changed" or signal.status == "idle")
     if self.push and signal.status == "idle" and not self.retry then
       for id, follow in pairs(self.following) do
         if self.clock then report_stall(follow, id, self.clock(), hooks) end
