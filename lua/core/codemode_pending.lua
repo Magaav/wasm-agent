@@ -2133,7 +2133,9 @@ function M.record_gone(why)
     or text == "invalid_operation_id"
 end
 
-function M.wake_settled(dispatch, opts, scope, on_settled)
+-- on_running observes the same zero-wait supervisor answer, never a second read. It is advisory:
+-- a missing or failed observer must not stop settlement of the other handles in this scope.
+function M.wake_settled(dispatch, opts, scope, on_settled, on_running)
   local index = M.open(scope)
   if index.count == 0 then return 0, index end
   local woken, changed = 0, false
@@ -2143,6 +2145,10 @@ function M.wake_settled(dispatch, opts, scope, on_settled)
       local executor = executor_of(record)
       if executor then
         local state, why = executor_poll(executor, dispatch, opts, record, 0)
+        if on_running and type(state) == "table" and state.settled == false and state.state == "running" then
+          local ok, err = pcall(on_running, record, state, supervisor_id(record))
+          if not ok then pcall(host.log, "handle sweep: running observer failed: " .. tostring(err)) end
+        end
         if state == nil and M.record_gone(why) then
           -- THE NODE HAS NO RECORD OF IT ANY MORE (29/11): the handle can never settle, and it was polled on every
           -- 2 s tick for days (34 such handles on the live node, the oldest eleven days). It is CLOSED as failed with

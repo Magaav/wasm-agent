@@ -90,7 +90,7 @@ function M.expected_result_since(session_id, now)
   -- a running handle nor an armed row. Only bridge the gather window, never wait on a stuck item.
   local inbox = dep("session_inbox")
   local ok, rows = pcall(inbox.unread, session_id, { loud = true })
-  local at = ok and rows[1] and tonumber(rows[1].created_at)
+  local at = ok and type(rows) == "table" and rows[1] and tonumber(rows[1].created_at)
   if at and now >= at and now - at < inbox.GATHER_S then return at end
 end
 
@@ -139,25 +139,23 @@ function M.sweep(opts)
         local role = session.role or "master"
         local ctx = { session_id = session_id, user_id = session.user_id, role = role }
         local function dispatch(tool_name, args, raw)
-          local answer = tools.dispatch(memory, tool_name, args, role, ctx, raw)
-          -- The file saying "running" is not evidence: only a live, in-budget supervisor snapshot
-          -- of this very operation is. Quiet results ride a future turn and cannot replace one.
-          if tool_name == "operation" and args.action == "status" and type(answer) == "table" and not answer.error
-            and answer.operation_id == args.id and answer.session == session_id and answer.state == "running"
-            and answer.settled == false and answer.overdue == false and (tonumber(answer.remaining_ms) or 0) > 0 then
-            local record = index.ops[args.id]
-            local at = record and tonumber(record.started_at)
-            if at and at > 0 and at <= now and record.op == args.id and record.session == session_id
-              and record.state == "running" and not record.woke_at and not M.quiet(record) then
-              starts[session_id] = math.max(starts[session_id] or 0, at)
-            end
+          return tools.dispatch(memory, tool_name, args, role, ctx, raw)
+        end
+        -- A pending file alone is not evidence. Only a fresh, session-matched supervisor answer
+        -- for this exact handle can stand in for a recovery wake. Quiet results never arm a turn.
+        local function observe_running(record, answer, op)
+          local at = tonumber(record.started_at)
+          if not answer.error and answer.operation_id == op and answer.session == session_id
+            and answer.overdue == false and (tonumber(answer.remaining_ms) or 0) > 0
+            and at and at > 0 and at <= now and record.session == session_id
+            and record.state == "running" and not M.quiet(record) then
+            starts[session_id] = math.max(starts[session_id] or 0, at)
           end
-          return answer
         end
         out.scopes = out.scopes + 1
         local woken = pending.wake_settled(dispatch,
           { scope = scope, session = session_id, ctx = ctx, dispatch = dispatch }, scope,
-          function(record) return M.schedule(session_id, scope, record) end)
+          function(record) return M.schedule(session_id, scope, record) end, observe_running)
         out.settled = out.settled + (tonumber(woken) or 0)
       else
         out.skipped = out.skipped + 1

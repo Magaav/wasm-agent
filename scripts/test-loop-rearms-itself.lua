@@ -152,6 +152,8 @@ local unavailable, lost = working("unavailable")
 local quiet = working("read", true)
 local other, foreign = working("foreign")
 foreign.session = loud
+local mismatched, wrong = working("mismatched")
+wrong.operation_id = build.operation_id
 local stuck, overdue = working("overdue")
 overdue.overdue = true
 local later = working("later")
@@ -178,10 +180,11 @@ local function tick()
   return sweep
 end
 tick()
-eq(polls, 7, "one existing zero-wait status read per operation, no second polling path")
+eq(polls, 8, "one existing zero-wait status read per operation, no second polling path")
 eq(#armed(loud), 0, "no watchdog poll for a running operation with a settlement turn")
 eq(#rearmed(quiet), 1, "a quiet result will not wake the session")
 eq(#rearmed(other), 1, "a status for another session is not evidence")
+eq(#rearmed(mismatched), 1, "a status for another handle is not evidence")
 eq(#rearmed(stuck), 1, "an overdue supervisor cannot promise a turn")
 eq(#rearmed(later), 1, "the older operation cannot hold recovery of a newer user request")
 local prompts = {}
