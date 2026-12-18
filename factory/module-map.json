@@ -28540,6 +28540,44 @@
       "note": "one factory-pipeline file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
+      "id": "pipeline-lib-queue-delivery",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/queue/delivery.mjs"
+      ],
+      "checks": [
+        "cli-help",
+        "cli-leaves-no-supervisor",
+        "deploy-finds-release",
+        "factory-locks",
+        "fast-binary",
+        "fast-pin",
+        "fast-result",
+        "fast-rows",
+        "features-registry",
+        "instructions",
+        "lua-tree-manifest",
+        "prompt-docs",
+        "proof-records",
+        "prove-environment",
+        "publish-artifacts",
+        "queue-journal",
+        "queue-status",
+        "queue-submit",
+        "release-sign",
+        "required-rows",
+        "rollback-kept-tree",
+        "rollback-tree",
+        "scratch-home",
+        "scripts/test-factory-status.lua",
+        "ship-check",
+        "status-watcher-line",
+        "wave-ship-mutation",
+        "whatsapp-go-retired"
+      ],
+      "note": "Read-only request and proof history for factory status; queue-submit checks the real journal join and factory-status checks the display."
+    },
+    {
       "id": "pipeline-lib-queue-journal",
       "kind": "shell",
       "paths": [
