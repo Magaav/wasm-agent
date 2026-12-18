@@ -2731,7 +2731,21 @@ function METHODS:flow(kind, text)
     self:say_line(line)
   end
   if self.say_md then self:say_progress(false) end
-  local n = not self.say_md and plain_prefix(self.say_buf) or 0
+  -- Release only complete words and simple closed bold spans. The editable
+  -- commentary draft still uses plain_prefix before committing to this flow.
+  local n = 0
+  if not self.say_md and kind == "think" then
+    n = plain_prefix(self.say_buf)
+  elseif not self.say_md then
+    local bold = self.say_buf:match("^%*%*%a[%w .,;:!?']*%*%* ")
+    if bold then
+      self:say_emit(bold:sub(1, -2))
+      self.flow_held = 0
+      self:write(" ")
+      self.say_buf = self.say_buf:sub(#bold + 1)
+    end
+    n = #(self.say_buf:match("^%a[%w .,;:!?']* ") or "")
+  end
   if n > 0 then
     if self.flow_held > 0 then self:write(string.rep("\n", self.flow_held)) end
     self.flow_held = 0

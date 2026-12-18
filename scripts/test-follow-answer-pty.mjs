@@ -76,7 +76,7 @@ const GAP_MS = 120;
 const PROMPT = 'please answer the followed question';
 
 let requests = 0;
-let lastDeltaAt = 0;
+let lastDeltaAt = 0, newlineAt = 0;
 const server = http.createServer((req, res) => {
   if (req.method !== 'POST') { res.writeHead(200); res.end('{}'); return; }
   req.on('data', () => {});
@@ -85,10 +85,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
     const write = chunk => res.write('data: ' + JSON.stringify(chunk) + '\n\n');
     for (const piece of PIECES) {
+      if (!newlineAt && piece.includes('\n')) newlineAt = performance.now();
       const mark = piece.match(/firstlinemark|sample\d+mark/);
       if (mark) sent.set(mark[0], performance.now());
       write({id: 'fa-1', choices: [{index: 0, delta: {role: 'assistant', content: piece}}]});
-      await new Promise(resolve => setTimeout(resolve, GAP_MS));
+      await new Promise(resolve => setTimeout(resolve, push && piece.includes(FIRST) ? 1500 : GAP_MS));
     }
     lastDeltaAt = Date.now();
     write({id: 'fa-1', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]});
@@ -224,6 +225,7 @@ try {
     const percentile = p => Math.round(ms[Math.ceil(ms.length * p) - 1]);
     const first = Math.round(visible.get(FIRST) - sent.get(FIRST));
     console.log('SSE write -> pane ms n=' + ms.length + ' p50=' + percentile(.50) + ' p95=' + percentile(.95) + ' first Markdown=' + first);
+    check('first Markdown fragment visible before first newline', visible.get(FIRST) < newlineAt);
     check('all 20 Markdown lines visible during streaming', ms.length === 20);
     check('push writer created the private signal', fs.existsSync(DB + '.run-journal.signal'));
   }
