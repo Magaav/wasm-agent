@@ -2768,7 +2768,7 @@ function METHODS:say_progress(done)
   local fence = md.kind == "fence"
   local live = self.screen and self:transcript() and
     ((fence and host.transcript_block and host.transcript_copy_first) or
-     (not fence and host.transcript_rewrite and markdown.table_at(lines, 1)))
+     (not fence and host.transcript_rewrite and (md.aligns or markdown.table_at(lines, 1))))
   if not live then
     if done then self:say_emit(table.concat(lines, "\n") .. (fence and ("\n" .. md.mark:rep(3)) or "")) end
     return
@@ -2796,18 +2796,19 @@ function METHODS:say_progress(done)
     local tail = body .. (done and ("\n" .. foot) or "")
     if tail ~= "" then self:write(tail) end
   elseif md.sent ~= #lines then
-    -- Each marker carries the natural widths. Patch changed markers in place,
-    -- append only new ones and defer the bottom rule until the table ends.
-    local rendered = markdown.render(table.concat(lines, "\n"), opts)
-    local rows = {}
-    for row in rendered:gmatch("[^\n]+") do rows[#rows + 1] = row end
-    md.bottom = table.remove(rows)
-    local old = md.rows or {}
-    for i, row in ipairs(old) do
-      if rows[i] ~= row then pcall(host.transcript_rewrite, i - #old - 1, rows[i]) end
+    local batch = {}
+    if not md.sent then
+      md.aligns, md.cache = live, {}
+      batch[1] = markdown.cells_of(lines[1])
     end
-    self:write((md.sent and "\n" or "") .. table.concat(rows, "\n", #old + 1))
-    md.rows = rows
+    for i = (md.sent or 2) + 1, #lines do batch[#batch + 1] = markdown.cells_of(lines[i]) end
+    local rows, changed = markdown.table_content(batch, md.aligns,
+      { paint = opts.paint, base = opts.style }, md.cache)
+    md.bottom = table.remove(rows)
+    -- The two source header lines produce three markers (top, header, rule).
+    local old = changed and md.sent and md.sent + 1 or 0
+    for i = 1, old do pcall(host.transcript_rewrite, i - old - 1, rows[i]) end
+    self:write((md.sent and "\n" or "") .. table.concat(rows, "\n", old + 1))
   end
   if done and not fence then self:write("\n" .. md.bottom) end
   md.sent = #lines
