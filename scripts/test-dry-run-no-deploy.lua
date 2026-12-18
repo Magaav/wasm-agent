@@ -1,39 +1,68 @@
--- BUG D: `wa land --dry-run --no-deploy` printed deploy and canaries as `run` in its plan, while the real
--- round skips both under --no-deploy (lua/core/land.lua step loop). The dry run now shows them skipped.
-local checks=0;local function check(v,label) assert(v,label);checks=checks+1 end
-local land=dofile('lua/core/land.lua')
+-- BUG D: --no-deploy must agree in the dry-run plan and command list.
+local land = dofile('lua/core/land.lua')
 local function plan()
   return {files=1,category='lua',counts={lua=1},classifier='fixture',checks={'lua'},rows={},expected_seconds=1,
     steps={deploy={action='run',why='install on the ring'},canaries={action='run',why='prove the install'},
       artifacts={action='run',why='lua tree',kind='lua-tree'}}}
 end
--- Capture the dry run's print, with every source of node state stubbed: no repo, no fetch, no ring read.
+
+-- This module instance is private to the test. Stub node state, and forbid command execution.
+local stubs = {repo=function() return '/nonexistent/repo' end,incoming=function() return 'incoming' end,
+  origin=function() return 'origin' end,weight=function() return '' end,journal_path=function() return '/dev/null' end,
+  plan_preview=function() return plan(),{} end,signer=function() return nil end,review_binary=function() return 'wa' end,
+  ring=function() return {} end,deploy_waves=function() return {waves={{{node='canary-node',mode='binary'}}}} end,
+  run_dir=function() return '/nonexistent/run' end,exec=function(cmd) error('unexpected command: '..cmd) end}
+for name, stub in pairs(stubs) do land[name] = stub end
+
+-- Count exit, plan and command per preview, plus the copy contract.
+local checks = 0
 local function dry(options)
-  local saved={}
-  local stubs={repo=function() return '/nonexistent/repo' end,incoming=function() return 'incoming' end,
-    origin=function() return 'origin' end,weight=function() return '' end,journal_path=function() return '/dev/null' end,
-    plan_preview=function() return plan(),{} end,signer=function() return nil end,review_binary=function() return 'wa' end,
-    ring=function() return {} end,deploy_waves=function() return {waves={{{node='canary-node',mode='binary'}}}} end,
-    run_dir=function() return '/nonexistent/run' end}
-  for k,v in pairs(stubs) do saved[k]=land[k];land[k]=v end
-  local out={};local real=print
-  print=function(...) local parts={} for i=1,select('#',...) do parts[#parts+1]=tostring(select(i,...)) end out[#out+1]=table.concat(parts,'\t') end
-  local ok,err=pcall(land.dry_run,{id='fixture',journal={}},options)
-  print=real
-  for k,v in pairs(saved) do land[k]=v end
-  assert(ok,tostring(err))
-  return table.concat(out,'\n')
+  local out, real_print = {}, print
+  print = function(line) out[#out+1] = line end -- dry_run prints one string per call
+  local ok, code = pcall(land.dry_run, {id='fixture',journal={}}, options)
+  print = real_print
+  assert(ok, code)
+  assert(code == 0, 'dry_run must return 0, got '..tostring(code))
+  checks = checks + 1
+  return table.concat(out, '\n')
 end
-local skipped=dry({no_deploy=true,branches={'change/x'}})
-check(skipped:find('land:   deploy    skip --no-deploy',1,true),'the plan table shows deploy skipped:\n'..skipped)
-check(skipped:find('land:   canaries  skip --no-deploy',1,true),'the plan table shows canaries skipped:\n'..skipped)
-check(skipped:find('skip      deploy       wa update canary-node',1,true),'the deploy command line is prefixed skip:\n'..skipped)
-check(skipped:find('land:   artifacts run',1,true),'other steps are untouched')
-local normal=dry({branches={'change/x'}})
-check(normal:find('land:   deploy    run',1,true) and normal:find('land:   canaries  run',1,true),'without --no-deploy both still run:\n'..normal)
-check(normal:find('run       deploy       wa update canary-node',1,true),'and the deploy line reads run')
--- The helper never touches a plan without the flag, and copies the step it changes.
-local p=plan();local before=p.steps.deploy
-land.no_deploy_plan(p,{no_deploy=true})
-check(before.action=='run' and p.steps.deploy.action=='skip','the original step table is not mutated')
+
+-- Match by step, not by action, so a second, contradictory line cannot pass.
+local function expect_one(out, matches, expected)
+  local found
+  for line in out:gmatch('[^\n]+') do
+    if matches(line) then
+      assert(not found, 'duplicate for '..expected..':\n'..out)
+      found = line
+    end
+  end
+  assert(found and found:sub(1, #expected) == expected, 'expected '..expected..':\n'..out)
+end
+
+for _, options in ipairs({{no_deploy=true,branches={'change/x'}}, {branches={'change/x'}}}) do
+  local no_deploy = options.no_deploy
+  local action = no_deploy and 'skip' or 'run'
+  local out = dry(options)
+  for _, step in ipairs({'deploy', 'canaries', 'artifacts'}) do
+    local decision = no_deploy and step ~= 'artifacts' and 'skip --no-deploy' or 'run '
+    expect_one(out, function(line) return line:match('^land:%s+'..step..'%s') end,
+      ('land:   %-9s %s'):format(step, decision))
+  end
+  checks = checks + 1
+  expect_one(out, function(line)
+    local step = line:match('^%s*%w+%s+(%w+)%s')
+    return step == 'deploy' or step == 'canaries' or line:find('wa update ', 1, true)
+  end, ('  %-4s      deploy       wa update canary-node '):format(action))
+  checks = checks + 1
+end
+
+local p = plan()
+local originals = {deploy=p.steps.deploy, canaries=p.steps.canaries}
+land.no_deploy_plan(p, {no_deploy=true})
+for name, why in pairs({deploy='install on the ring', canaries='prove the install'}) do
+  local before, after = originals[name], p.steps[name]
+  assert(before ~= after and before.action == 'run' and before.why == why and after.action == 'skip',
+    name..': no_deploy_plan must skip a copy and leave the original intact')
+end
+checks = checks + 1
 print('dry run no-deploy ok ('..checks..' checks)')
