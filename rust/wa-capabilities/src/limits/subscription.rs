@@ -111,7 +111,8 @@ fn cold_active_panel_switch_and_expiry() {
     assert!(!hot.to_string().contains("limits:"));
     let panel = draw(&a, 101);
     assert!(panel.contains("in use") && panel.find("12%").unwrap() < panel.find("76%").unwrap());
-    assert!(draw(&a, 150).contains("expired"));
+    let expired = draw(&a, 150);
+    assert!(expired.contains("expired") && !expired.contains("12%") && expired.contains("76%"));
     assert!(draw(&b, 101).contains("awaiting"));
     observe(&b, &h, 102);
     assert!(draw(&a, 103).contains("awaiting"));

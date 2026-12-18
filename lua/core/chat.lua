@@ -1638,7 +1638,7 @@ function M.run(argv)
         rows[#rows + 1] = redact.text(row)
       end
       if idle._state.diagnostic then rows[#rows + 1] = "Idle refresh: " .. idle._state.diagnostic end
-      ui.show(balloon.paged("Status", rows, { per = 14, nowrap = true }))
+      ui.show(status.pages(balloon, rows))
     elseif line == "/restart" then
       restart_refused = nil
       restart("restart requested from the chat")

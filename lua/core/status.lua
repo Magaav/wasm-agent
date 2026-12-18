@@ -423,7 +423,7 @@ function M.limit_block(limits, opts)
     local lines = { { left = opts.title or '', right = 'resets in' } }
     for i, window in ipairs(windows) do
       lines[#lines + 1] = {
-        left = string.format('%-' .. tostring(widest_label) .. 's %s %3.0f%%',
+        left = right[i] == 'expired' and window.label or string.format('%-' .. tostring(widest_label) .. 's %s %3.0f%%',
           window.label, M.bar(window.percent, bar_width, opts.color), window.percent),
         right = right[i],
       }
@@ -452,7 +452,7 @@ function M.limit_block(limits, opts)
   end
   if width > 0 and widest_row > width and opts.compact then
     for i, window in ipairs(windows) do
-      local label = string.format('%s %3.0f%%', window.label, window.percent)
+      local label = right[i] == 'expired' and window.label or string.format('%s %3.0f%%', window.label, window.percent)
       local row = label .. '  ' .. right[i]
       lines[i + 1] = #row <= width and row or label
     end
@@ -736,6 +736,12 @@ function M.session_lines(session_id, opts)
     for _, row in ipairs(blk) do lines[#lines + 1] = row end
   end
   return lines
+end
+
+-- Already sized in terminal cells. A second 80-character cut counts ANSI codes
+-- as text and can remove the next provider's heading while leaving its bars.
+function M.pages(balloon, rows)
+  return balloon.paged("Status", rows, { per = 14, nowrap = true, preformatted = true })
 end
 
 function M.session_report(session_id, opts)
