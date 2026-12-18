@@ -1142,10 +1142,14 @@ function M.wants_live(getenv, istty)
   local explicit = getenv("WASM_AGENT_CLI_VIEW") or ""
   if explicit == "plain" or explicit == "off" or explicit == "0" then return false end
   if explicit == "live" or explicit == "on" or explicit == "1" then return true end
-  if istty() == false then return false end
+  local tty = istty()
+  if tty == false then return false end
   if (getenv("NO_COLOR") or "") ~= "" then return false end
   local term = getenv("TERM") or ""
   if term == "dumb" then return false end
+  -- Classic PowerShell has no TERM or WT_SESSION. Let chat try the native editor;
+  -- it falls back to plain output if Windows cannot enable VT input and output.
+  if tty == true and getenv("OS") == "Windows_NT" then return true end
   return term ~= "" or (getenv("COLORTERM") or "") ~= ""
     or (getenv("WT_SESSION") or "") ~= "" or (getenv("ORCA_TERMINAL_HANDLE") or "") ~= ""
 end
