@@ -38,7 +38,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        keyring::forget(&self.dir, self.ring);
+        let _ = keyring::forget(&self.dir, self.ring);
         // SAFETY: unlink only our private ring from KEY_SPEC_PROCESS_KEYRING.
         let result = unsafe { libc::syscall(libc::SYS_keyctl, 9, self.ring, -2, 0, 0) };
         if !std::thread::panicking() {
@@ -109,7 +109,7 @@ fn after_a_reboot_the_passphrase_slot_opens_and_reseeds_the_keyring() {
     let sealed = first.for_namespace("vault").seal("k|1", b"value").expect("seal");
     drop(first);
 
-    assert!(keyring::forget(&dir, ring), "the simulated reboot dropped a key that existed");
+    assert!(keyring::forget(&dir, ring).unwrap(), "the simulated reboot dropped a key that existed");
 
     let locked = open(&opts(&dir, ring, NO_CREDS)).err().expect("no automatic slot: locked");
     assert!(
@@ -148,7 +148,7 @@ fn after_a_reboot_the_tpm2_slot_opens_with_no_human_and_reseeds_the_keyring() {
     let sealed = first.for_namespace("vault").seal("k|1", b"value").expect("seal");
     drop(first);
 
-    assert!(keyring::forget(&dir, ring));
+    assert!(keyring::forget(&dir, ring).unwrap());
     let inspected = Keystore::inspect(&opts(&dir, ring, DEFAULT_CREDS_BIN)).expect("inspect");
     assert_eq!(inspected.keyring_key, "lost");
     assert_eq!(inspected.tpm2, "available");
@@ -180,7 +180,7 @@ fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
     let bare = code.replace('-', "");
     assert!(!disk.windows(bare.len()).any(|window| window == bare.as_bytes()));
 
-    assert!(keyring::forget(&dir, ring));
+    assert!(keyring::forget(&dir, ring).unwrap());
     let (other, _) = slots::generate_recovery().expect("another valid code");
     let wrong = open(&opts(&dir, ring, NO_CREDS).with_recovery_code(other.as_str())).err().expect("wrong");
     assert_eq!(wrong.reason(), "recovery_code_refused");
@@ -262,7 +262,7 @@ fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
     assert_eq!(healthy.durable, 0);
     drop(keystore);
 
-    assert!(keyring::forget(&dir, ring), "the reboot");
+    assert!(keyring::forget(&dir, ring).unwrap(), "the reboot");
     let inspected = Keystore::inspect(&forced).expect("inspect without opening");
     assert_eq!(inspected.keyring_key, "lost");
     assert!(inspected.slots[0].state.starts_with("lost"), "{}", inspected.slots[0].state);

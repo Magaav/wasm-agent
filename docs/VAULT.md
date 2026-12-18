@@ -412,6 +412,22 @@ Choosing it per process instead was a real defect: the kernel keyring is mutable
 unusable, read it with the passphrase cipher and answer `sealed_blob_version_unknown` about a file nobody
 had touched (measured on wa-desktop, 13/11).
 
+Linux keeps new wrapping keys in **one user-keyring entry per node/uid**
+(`wa-keystore-cache-v2`), shared across WA processes but lost on reboot. The entry is not a
+shared vault key. Each canonical vault directory has an independent random 32-byte wrapping
+key; roots, slot files, AEAD and durable recovery requirements are unchanged. `vault lock`
+removes only that directory's row, unlinking the entry if empty. Legacy `wa-keystore-v1:*`
+entries are read in place, never bulk removed or migrated. Do not mix old and new writers:
+old binaries cannot read v2. This does not release historical quota or guarantee space for
+the first allocation on an exhausted uid.
+
+The v2 payload is `WAK2`, 1–128 fixed records (SHA-256 of canonical path bytes, wrapping key),
+then SHA-256 of the preceding bytes (8,228 bytes maximum). The checksum detects accidental
+corruption, not a malicious same-uid writer. Invalid or duplicate records and overflow refuse
+without eviction or reset. Normal explicit fallback and recovery policy still applies.
+Readers and writers lock the Linux user namespace inode (`/proc/self/ns/user`) through
+readback; unavailable locking or contention beyond three seconds refuses cache access.
+
 The kernel keyring is **per uid with a hard, shared budget** — `kernel.keys.maxkeys` 200 and `maxbytes`
 20000 for a non-root user — and every entry costs, so this module's rule is that an entry it creates for a
 probe is released (`KEYCTL_UNLINK`), never merely invalidated: `KEYCTL_INVALIDATE` keeps the quota charged

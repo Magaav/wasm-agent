@@ -4,7 +4,7 @@
 # Measured on avell (14/12): ~/.wasm-agent/vault/root-key.wrap was keyring-only, the 06:29 reboot wiped the
 # kernel user keyring, and every open answered `sealed_blob_refused`. This row drives `wa vault` on SCRATCH
 # vault directories only (never ~/.wasm-agent/vault): init prints a recovery code once, `lock` is the
-# simulated reboot (it drops only this scratch vault's own keyring entry), and the vault must come back -
+# simulated reboot (it drops only this scratch vault's own cached wrapping key), and the vault must come back -
 # by tpm2 with no human where this host has one, by recovery code and by passphrase otherwise - with every
 # refusal named and no secret in any output but the one line that shows the code at init.
 #
@@ -29,39 +29,31 @@ export HOME="$SCRATCH" WASM_AGENT_HOME="$SCRATCH"
 V="$SCRATCH/vault"
 OUT="$SCRATCH/out"
 mkdir -p "$OUT"
-entries=()
+restore_slots() {
+  local dir=$SCRATCH/old/vault
+  if [[ -d $SCRATCH/durable ]]; then
+    mv -- "$SCRATCH/durable"/* "$dir/"
+    rmdir "$SCRATCH/durable"
+  fi
+}
 cleanup() {
-  local dir entry serial listing failed=0
-  # V switches to old/vault during the row; never use it for teardown.
+  local dir failed=0
+  restore_slots
+  # Never unlink the shared cache, even on failure. Inspect each scratch slot.
   for dir in "$SCRATCH/vault" "$SCRATCH/old/vault"; do
-    [ -d "$dir" ] && "$BIN" vault lock --dir "$dir" >/dev/null 2>&1 || true
-  done
-  # Independently catch a missed lock, even after a successful row.
-  for entry in "${entries[@]}"; do
-    listing=$(keyctl list @u) || { failed=1; continue; }
-    if grep -Fq "user: $entry" <<<"$listing"; then
-      echo "FAIL vault-slots: scratch wrapping key survived lock: $entry" >&2
+    [[ -f $dir/root-key.wrap ]] || continue
+    "$BIN" vault lock --dir "$dir" >/dev/null 2>&1 || true
+    local state
+    state=$("$BIN" vault status --dir "$dir" 2>&1) || failed=1
+    if grep -q '^keyring key: present' <<<"$state"; then
+      echo "FAIL vault-slots: scratch wrapping key survived lock" >&2
       failed=1
-      # Early failure before reinit can leave a keyring-only vault that refuses lock.
-      serial=$(keyctl search @u user "$entry") && keyctl unlink "$serial" @u || true
     fi
   done
   rm -rf "$SCRATCH"
   if (( failed )); then exit 1; fi
 }
 trap cleanup EXIT
-if command -v keyctl >/dev/null 2>&1; then
-  listing=$(keyctl list @u)
-  for dir in "$SCRATCH/vault" "$SCRATCH/old/vault"; do
-    canonical=$(realpath -m "$dir")
-    entry="wa-keystore-v1:$(printf %s "$canonical" | sha256sum | cut -c1-16)"
-    if grep -Fq "user: $entry" <<<"$listing"; then
-      echo "FAIL vault-slots: scratch key already exists" >&2
-      exit 1
-    fi
-    entries+=("$entry")
-  done
-fi
 n=0
 # Callers feed stdin with < <(...), never a pipe: a pipe runs wa in a subshell and loses the step counter.
 wa() { # wa <name> <args...>: stdout+stderr kept per step, for the no-secret sweep
@@ -158,38 +150,38 @@ done
 if grep -rqF -e "$CODE" -e "${CODE//-/}" -e "$PASS" -e "$CANARY" "$V"; then fail "a secret is on disk in the clear"; fi
 
 # A keyring-only vault whose key is lost (avell): named, reinit moves it aside and starts fresh.
-if command -v keyctl >/dev/null 2>&1; then
-  wa finish lock || fail "release first fixture before legacy init"
-  if keyctl search @u user "${entries[0]}" >/dev/null 2>&1; then fail "first fixture still linked"; fi
-  V="$SCRATCH/old/vault"
-  mkdir -p "$V"
-  # New roots must be durable. Prove the refusal, then model the pre-slots layout
-  # from a real wrapped root, removing only this fixture's recovery material.
-  if WASM_AGENT_VAULT_KEYSTORE=keyring wa volatile init --no-recovery; then fail "volatile root created"; fi
-  out volatile | grep -q vault_creation_refused_no_durable_slot || fail "volatile refusal not named"
-  [ ! -e "$V/root-key.wrap" ] && [ ! -e "$V/root-key.slots" ] || fail "volatile root published"
-  WASM_AGENT_VAULT_KEYSTORE=keyring wa legacy init || fail "legacy seed init"
-  grep -q $'^slot keyring\tkeyring' "$OUT/$n-legacy.out" || fail "legacy seed missing keyring"
-  wa old-set set k --stdin < <(printf %s "$CANARY") || fail "legacy set"
-  rm -- "$V/root-key.slots" "$V"/slot-recovery-*.wrap
-  wa old-reveal reveal k || fail "legacy root did not open"
-  [ "$(head -1 "$OUT/$n-old-reveal.out")" = "$CANARY" ] || fail "wrong legacy value"
-  wa old-status status || fail "status"
-  out old-status | grep -q '^WARNING: only the volatile keyring slot' || fail "no loud warning for a keyring-only vault"
-  if wa old-lock lock; then fail "lock dropped the only slot"; fi
-  out old-lock | grep -q lock_refused_no_durable_slot || fail "lock refusal not named"
-  serial=$(keyctl search @u user "${entries[1]}") || fail "missing old key"
-  keyctl unlink "$serial" @u || fail "unlink old key"
-  if wa old-list list; then fail "a lost keyring-only vault opened"; fi
-  out old-list | grep -q 'vault_keyring_lost_no_durable_slot' || fail "lost keyring-only not named"
-  if wa reinit-noflag reinit; then fail "reinit without the flag"; fi
-  wa reinit reinit --i-understand-the-old-entries-are-lost || fail "reinit"
-  ASIDE=$(sed -n 's/^old vault (.*) moved aside, not deleted: //p' "$OUT/$n-reinit.out")
-  [ -f "$ASIDE/vault.json" ] && [ -f "$ASIDE/root-key.wrap" ] || fail "the old files were not kept"
-  grep -q '^RECOVERY CODE' "$OUT/$n-reinit.out" || fail "reinit printed no recovery code"
-  if wa reinit-again reinit --i-understand-the-old-entries-are-lost; then fail "reinit of a vault with durable slots"; fi
-  out reinit-again | grep -q reinit_refused_durable_slot_exists || fail "reinit refusal not named"
-else
-  echo "SKIP vault-slots keyring-only/reinit: no keyctl to remove the only key"
-fi
+wa finish lock || fail "release first fixture before legacy init"
+wa finished status || fail "first status"
+out finished | grep -q "^keyring key: lost" || fail "first fixture still cached"
+V="$SCRATCH/old/vault"
+mkdir -p "$V"
+# New roots must be durable. Prove the refusal, then model the pre-slots layout
+# from a real wrapped root, removing only this fixture's recovery material.
+if WASM_AGENT_VAULT_KEYSTORE=keyring wa volatile init --no-recovery; then fail "volatile root created"; fi
+out volatile | grep -q vault_creation_refused_no_durable_slot || fail "volatile refusal not named"
+[ ! -e "$V/root-key.wrap" ] && [ ! -e "$V/root-key.slots" ] || fail "volatile root published"
+WASM_AGENT_VAULT_KEYSTORE=keyring wa legacy init || fail "legacy seed init"
+grep -q $'^slot keyring\tkeyring' "$OUT/$n-legacy.out" || fail "legacy seed missing keyring"
+wa old-set set k --stdin < <(printf %s "$CANARY") || fail "legacy set"
+mkdir "$SCRATCH/durable"
+mv -- "$V/root-key.slots" "$V"/slot-recovery-*.wrap "$SCRATCH/durable/"
+wa old-reveal reveal k || fail "legacy root did not open"
+[ "$(head -1 "$OUT/$n-old-reveal.out")" = "$CANARY" ] || fail "wrong legacy value"
+wa old-status status || fail "status"
+out old-status | grep -q '^WARNING: only the volatile keyring slot' || fail "no loud warning for a keyring-only vault"
+if wa old-lock lock; then fail "lock dropped the only slot"; fi
+out old-lock | grep -q lock_refused_no_durable_slot || fail "lock refusal not named"
+# Restore the scratch durable slot just long enough for a safe per-vault lock.
+restore_slots
+wa simulate-reboot lock || fail "scratch lock"
+rm -- "$V/root-key.slots" "$V"/slot-recovery-*.wrap
+if wa old-list list; then fail "a lost keyring-only vault opened"; fi
+out old-list | grep -q 'vault_keyring_lost_no_durable_slot' || fail "lost keyring-only not named"
+if wa reinit-noflag reinit; then fail "reinit without the flag"; fi
+wa reinit reinit --i-understand-the-old-entries-are-lost || fail "reinit"
+ASIDE=$(sed -n 's/^old vault (.*) moved aside, not deleted: //p' "$OUT/$n-reinit.out")
+[ -f "$ASIDE/vault.json" ] && [ -f "$ASIDE/root-key.wrap" ] || fail "the old files were not kept"
+grep -q '^RECOVERY CODE' "$OUT/$n-reinit.out" || fail "reinit printed no recovery code"
+if wa reinit-again reinit --i-understand-the-old-entries-are-lost; then fail "reinit of a vault with durable slots"; fi
+out reinit-again | grep -q reinit_refused_durable_slot_exists || fail "reinit refusal not named"
 echo "vault-slots ok"

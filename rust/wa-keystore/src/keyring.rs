@@ -102,8 +102,7 @@ impl Refusal {
     }
 }
 
-/// The keyring entry name. One per keystore directory, so two vaults on one host do not share a
-/// wrapping key.
+/// Legacy per-directory name, retained for reads and for transient probe names.
 fn description(dir: &std::path::Path) -> String {
     use ring::digest;
     let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -120,21 +119,17 @@ pub(crate) fn user_keyring() -> i32 {
     KEY_SPEC_USER_KEYRING
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "cache.rs"]
+mod cache;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 /// Read the wrapping key for `dir` from `ring`, creating it when it is absent.
 pub(crate) fn wrapping_key_in(
     dir: &std::path::Path,
     ring: i32,
 ) -> Result<Zeroizing<[u8; 32]>, Refusal> {
-    let name = description(dir);
-    if let Some(key) = read_in(ring, &name)? {
-        return Ok(key);
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    ring::rand::SystemRandom::new().fill(key.as_mut()).map_err(|_| Refusal::entropy())?;
-    add_in(ring, &name, key.as_ref())?;
-    // Another process may have created the same entry between the search and the add; read it back so
-    // both processes end up on one key rather than one of them sealed under a key it no longer has.
-    read_in(ring, &name)?.ok_or_else(Refusal::not_read_back)
+    cache::access(&ring, dir, cache::Action::Create)?.ok_or_else(Refusal::not_read_back)
 }
 
 /// Read the wrapping key for `dir` from `ring` WITHOUT creating it. `Ok(None)` is the answer after a reboot:
@@ -145,17 +140,12 @@ pub(crate) fn read_existing(
     dir: &std::path::Path,
     ring: i32,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal> {
-    read_in(ring, &description(dir))
+    cache::access(&ring, dir, cache::Action::Read)
 }
 
-/// Unlink this vault's wrapping key from `ring` (`wa vault lock`; what a reboot does). `true` when an entry
-/// was there. Unlink, not invalidate, so the uid's key quota is given back.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn forget(dir: &std::path::Path, ring: i32) -> bool {
-    let name = description(dir);
-    let present = matches!(search_in(ring, &name), Ok(Some(_)));
-    release(ring, &name);
-    present
+pub(crate) fn forget(dir: &std::path::Path, ring: i32) -> Result<bool, Refusal> {
+    cache::access(&ring, dir, cache::Action::Forget).map(|key| key.is_some())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -268,18 +258,29 @@ fn search_in(ring: i32, name: &str) -> Result<Option<i32>, Refusal> {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_in(ring: i32, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal> {
+    let Some(bytes) = read_payload(ring, name, 32)? else { return Ok(None) };
+    let mut key = Zeroizing::new([0; 32]);
+    if bytes.len() != key.len() {
+        return Err(Refusal::bad_payload());
+    }
+    key.copy_from_slice(&bytes);
+    Ok(Some(key))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn read_payload(ring: i32, name: &str, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>, Refusal> {
     let Some(serial) = search_in(ring, name)? else {
         return Ok(None);
     };
-    let mut buffer = Zeroizing::new([0u8; 32]);
+    let mut buffer = Zeroizing::new(vec![0u8; limit]);
     // SAFETY: `keyctl(READ, serial, buf, buflen, 0)` writes at most `buflen` bytes into `buffer`,
-    // which is a live 32-byte array for the duration of the call.
+    // which is a live allocation for the duration of the call.
     let read = unsafe {
         libc::syscall(
             SYS_KEYCTL,
             KEYCTL_READ as libc::c_long,
             serial as libc::c_long,
-            buffer.as_mut().as_mut_ptr() as libc::c_long,
+            buffer.as_mut_ptr() as libc::c_long,
             buffer.len() as libc::c_long,
             0 as libc::c_long,
         )
@@ -287,10 +288,11 @@ fn read_in(ring: i32, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal
     if read < 0 {
         return Err(Refusal::from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
     }
-    if read != 32 {
+    if read as usize > limit {
         // A key of another length is not ours: refuse rather than derive from a truncated payload.
         return Err(Refusal::bad_payload());
     }
+    buffer.truncate(read as usize);
     Ok(Some(buffer))
 }
 
@@ -352,8 +354,8 @@ pub(crate) fn read_existing(
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> bool {
-    false
+pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> Result<bool, Refusal> {
+    Err(Refusal::unsupported())
 }
 
 /// Same inode as scripts/test-vault-slots.sh, independent of each row's HOME/TMPDIR.

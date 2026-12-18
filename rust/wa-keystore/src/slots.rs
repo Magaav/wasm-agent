@@ -796,7 +796,7 @@ impl Keystore {
         }
         #[cfg(target_os = "linux")]
         {
-            Ok(crate::keyring::forget(&self.dir, self.keyring()))
+            crate::keyring::forget(&self.dir, self.keyring()).map_err(Error::from)
         }
         #[cfg(not(target_os = "linux"))]
         {
