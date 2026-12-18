@@ -99,9 +99,10 @@ local _,legacyMode=tools.envelope('master',{session_id=legacy,user_id='master',r
 check(legacyMode=='full','existing conversation retains full surface')
 check(envelope.mode({session_id=legacy,subagent={}})=='full','child exact declarations unchanged')
 -- Peers are discoverable outside with how to reach them from a script (29/10).
-local peers=tools.dispatch(memory,'tool_search',{query='remote',limit=1},'master',ctx)
-check(peers.tools[1] and peers.tools[1].name=='remote' and peers.tools[1].schema['function'].parameters.properties.calls,'tool_search finds remote with its batch schema')
-check(table.concat(peers.guidance,' '):find('tools.remote',1,true) and table.concat(peers.guidance,' '):find('take node',1,true),'remote guidance names the script route and peer history')
+-- P3 (mission peer-is-local): remote is retired; the nodes tool's guidance names the one spelling of a peer call.
+local peers=tools.dispatch(memory,'tool_search',{query='nodes',limit=1},'master',ctx)
+check(peers.tools[1] and peers.tools[1].name=='nodes','tool_search finds nodes')
+check(table.concat(peers.guidance,' '):find('tools.at(node).<tool>(args)',1,true) and table.concat(peers.guidance,' '):find('take node',1,true),'nodes guidance names tools.at and peer history')
 local history=tools.dispatch(memory,'tool_search',{query='search_messages',limit=1},'master',ctx)
 check(history.tools[1].schema['function'].parameters.properties.node,'search_messages declares node')
 -- ---------------------------------------------------------------- code mode OFF keeps a way to act

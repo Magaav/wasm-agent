@@ -81,12 +81,12 @@ end
 -- property of the code under test.
 local function drain_peer()
   for _ = 1, 20 do
-    local page = tools.dispatch(memory, "operation", { action = "list" }, "master", peer_ctx) or {}
+    local page = tools.supervise(memory, { action = "list" }, "master", peer_ctx) or {}
     local open = 0
     for _, row in ipairs(page.operations or {}) do
       if type(row) == "table" and row.settled ~= true and tostring(row.state or "") ~= "cancelled" then
         open = open + 1
-        tools.dispatch(memory, "operation", { action = "cancel", id = row.operation_id }, "master", peer_ctx)
+        tools.supervise(memory, { action = "cancel", id = row.operation_id }, "master", peer_ctx)
       end
     end
     if open == 0 then return true end
@@ -99,7 +99,7 @@ end
 local function peer_await(id, steps)
   local last = nil
   for _ = 1, steps or 30 do
-    last = tools.dispatch(memory, "operation", { action = "await", id = id, wait_ms = 1000,
+    last = tools.supervise(memory, { action = "await", id = id, wait_ms = 1000,
       tool = "operation", output = true, max_bytes = 24576 }, "master", peer_ctx) or {}
     if last.settled == true or last.error ~= nil then break end
   end
@@ -129,40 +129,114 @@ check(tostring(quick.stdout or ""):find("rp-quick-done", 1, true) ~= nil,
 -- 3. cancel(op) stops it.
 local long = peer_bash("sleep 300", 1000)
 check(long.state == "pending", "a long command is adopted")
-local stopped = tools.dispatch(memory, "operation", { action = "cancel", id = long.op },
+local stopped = tools.supervise(memory, { action = "cancel", id = long.op },
   "master", peer_ctx) or {}
 check(stopped.cancelled ~= false, "cancel stops the adopted operation: " .. json.encode(stopped):sub(1, 160))
 local after = peer_await(long.op, 5)
 check(after.settled == true, "and it is settled afterwards")
 
--- 4. The CALLER half: the pending executor over a relay stand-in carrying the two halves' answers.
-local function relay(name, params, raw)
-  if name ~= "remote" then return tools.dispatch(memory, name, params, "master", caller_ctx) end
-  if params.capability == "bash" then
-    return wa_peer_dispatch("bash", { command = params.command, wait_s = 1 },
-      peer_caller, "master")
+-- 4. The CALLER half: the pending executor over a relay stand-in carrying the two halves' answers. Since mission
+-- peer-is-local P2 the call goes out as `remote` and its answer enters as the remote arm lets it in (its op named by
+-- the node, lua/core/handle.lua qualify_answer) - since P3 as bash with its node (tools.at(node).bash); every later question goes through the ONE handle owner to the
+-- peer's real handle route (wa_peer_handle), with the wire in process.
+local handle_owner = pending.handle_owner
+-- Records persisted before node-qualified handles keep their original lookup keys.
+do
+  local saved = handle_owner.call
+  local seen = {}
+  handle_owner.call = function(_, args)
+    seen[args.id] = args.action
+    return { operation_id = args.id, state = 'running', settled = false }
   end
-  if params.capability == "operation" then
-    -- THE WIRE CARRIES THE CAPABILITY'S OWN ARGUMENTS, never the routing words: `tools.remote` strips
-    -- `node` and `capability` before it calls nodes.remote_call (lua/core/tools.lua, remote_arguments), so the
-    -- peer's `operation` never sees them. This stand-in used to forward `params` whole, which handed
-    -- `operation` two fields its schema does not declare - harmless while an unknown field was ignored, and
-    -- refused BY NAME now that it is not (mission tool-args-honest-and-same-on-peers). The stand-in is
-    -- corrected to the seam it stands for, not the validator relaxed for it.
-    local args = {}
-    for key, value in pairs(params) do
-      if key ~= "node" and key ~= "capability" then args[key] = value end
+  local key = host.sha256(scope .. '-legacy')
+  local index = { ops = {} }
+  for _, tool in ipairs({'operation', 'remote'}) do
+    local id = 'op-legacy-' .. tool
+    index.ops[id] = {op=id, tool=tool, kind='operation', state='running', scope=key,
+      started_at=host.now(), node=tool == 'remote' and 'rp-scratch-peer' or nil}
+  end
+  assert(pending.save(key, index))
+  local restored = pending.begin(function() error('unexpected dispatch') end, {scope=key})
+  check(seen['op-legacy-operation'] == 'status', 'legacy local operation resumes')
+  check(seen['rp-scratch-peer:op-legacy-remote'] == 'status' and not seen['op-legacy-remote'], 'legacy remote status uses peer')
+  check(restored.ops['op-legacy-remote'].op == 'op-legacy-remote', 'legacy lookup key preserved')
+  pending.cancel(nil, {scope=key}, 'op-legacy-remote')
+  check(seen['rp-scratch-peer:op-legacy-remote'] == 'cancel' and not seen['op-legacy-remote'], 'legacy cancellation uses peer')
+  handle_owner.call = saved
+end
+-- A pre-P3 peer bash was persisted as remote, with an unqualified lookup key.
+do
+  local saved_peer = handle_owner.peer
+  local node, id = "rp-scratch-peer", "op-legacy-exit"
+  local command = "echo legacy-out; echo legacy-err >&2; exit 7"
+  local calls = 0
+  handle_owner.peer = function(where, args)
+    check(where == node and args.id == id, "legacy wait routes to the peer with its plain supervisor id")
+    calls = calls + 1
+    if args.action == "read" then
+      local text = args.stream == "stderr" and "legacy-err\n" or "legacy-out\n"
+      return { content = text, available_bytes = #text, next_offset = #text }
     end
-    return tools.dispatch(memory, "operation", args, "master", peer_ctx)
+    check(args.action == "status", "legacy wait observes rather than re-dispatches")
+    return { operation_id = id, state = "completed", settled = true, process_exit_code = 7,
+      output_complete = true, owner = "peer-private", stdout_path = "/peer/stdout" }
   end
-  return { error = "relay_stand_in_unsupported", capability = tostring(params.capability) }
+  local function no_dispatch() error("legacy wait must not dispatch") end
+  local function fixture(suffix, start_nothrow, cmd)
+    local key = host.sha256(scope .. "-legacy-exit-" .. suffix)
+    assert(pending.save(key, { ops = { [id] = { op = id, tool = "remote", kind = "operation",
+      state = "running", scope = key, node = node, command = cmd, started_at = host.now(),
+      nothrow = start_nothrow } } }))
+    return { scope = key }
+  end
+  local opts = fixture("default", nil, command)
+  local outside = pending.wait(no_dispatch, { scope = scope }, id, { wait_s = 0 })
+  check(outside.reason == "unknown_op" and calls == 0, "legacy record is scoped and cannot be polled from another scope")
+  local value = pending.wait(no_dispatch, opts, id, { wait_s = 0 })
+  local thrown = pending.thrown(opts, value)
+  check(type(thrown) == "table" and thrown.error == "bash_exit" and thrown.code == 7,
+    "persisted remote bash exit 7 must throw bash_exit; got " .. tostring(thrown and thrown.error))
+  check(thrown.stdout == "legacy-out\n" and thrown.stderr == "legacy-err\n" and thrown.command == command
+    and thrown.message:find(" on " .. node, 1, true), "legacy failure carries both streams and names its command and peer")
+  check(value.op == id and value.tool == "remote" and value.node == node and value.operation_id == node .. ":" .. id,
+    "legacy wait keeps the stored handle identity and qualified supervisor pointer")
+  check(value.owner == nil and value.stdout_path == nil and value.process_exit_code == nil,
+    "legacy peer exit uses the slim bash result")
+  local retained = pending.retained(id, opts.scope)
+  check(retained and retained.owner == "peer-private" and retained.stdout_path == "/peer/stdout",
+    "full peer result remains retained under the original key")
+  check(pending.open(opts.scope).ops[id].tool == "remote", "legacy record is not relabelled")
+  check(pending.thrown(opts, value, true) == nil, "wait nothrow suppresses a legacy exit")
+  local quiet = fixture("nothrow", true, command)
+  local returned = pending.wait(no_dispatch, quiet, id, { wait_s = 0 })
+  check(returned.code == 7 and pending.thrown(quiet, returned) == nil, "persisted start nothrow returns the legacy exit")
+  handle_owner.peer = saved_peer
+end
+-- The two "nodes" share one process, and so one run-cancelled flag: `in_peer` says which half is running, so a stop
+-- of the CALLER's run (4b) is not also read as a stop by the peer half serving it.
+local in_peer = false
+handle_owner.peer = function(node, args)
+  in_peer = true
+  local answer = wa_peer_handle(args, peer_caller)
+  in_peer = false
+  if type(answer) == "table" then answer.node = node end
+  return answer
+end
+local function relay(name, params, raw, node)
+  if node == nil then return tools.dispatch(memory, name, params, "master", caller_ctx) end
+  if name == "bash" then
+    in_peer = true
+    local answer = wa_peer_dispatch("bash", { command = params.command, wait_s = 1 }, peer_caller, "master")
+    in_peer = false
+    if type(answer) == "table" then answer.node = node end
+    return handle_owner.qualify_answer(answer, node)
+  end
+  return { error = "relay_stand_in_unsupported", capability = tostring(name) }
 end
 
-local raw = json.encode({ node = "rp-scratch-peer", capability = "bash",
-  command = "printf 'run\\n' >> '" .. marker .. "'; sleep 5; echo rp-resumed", wait_s = 0 })
-local first = pending.invoke(relay, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash",
-    command = "printf 'run\\n' >> '" .. marker .. "'; sleep 5; echo rp-resumed" }, raw, 0)
+local resumed_command = "printf 'run\\n' >> '" .. marker .. "'; sleep 5; echo rp-resumed"
+local raw = json.encode({ command = resumed_command })
+local first = pending.invoke(relay, { scope = scope }, "bash", { command = resumed_command }, raw, 0, nil, "rp-scratch-peer")
 check(type(first) == "table" and first.state == "pending",
   "a remote call past its wait answers a pending handle: " .. json.encode(first or {}):sub(1, 220))
 check(type(first.op) == "string" and first.op ~= "", "with the peer's operation id")
@@ -186,21 +260,22 @@ check(type(resumed.stdout) == "string" and resumed.stdout:find("rp-resumed", 1, 
 -- the sentence alone.
 local stop_pids = data .. "/peer-stop-pid.txt"
 local real_cancel = host.run_cancelled
--- The stop lands once the command RUNS (it has written its pid), never before it: since peer-is-local P1 a peer bash
--- is the local handle path, and a stop that is already set when the wait begins can beat the shell's first line under
--- load (the proof of 15bf3da07 was red twice here: no pid file). What this case proves is that a stop on the caller
--- ends the peer's process group - so the group must exist first. Bounded: the pid appears within the first slices.
+-- The stop lands once the command RUNS on the peer (it has written its pid) and only on the caller's side: a stop
+-- that is already set when the wait begins can beat the shell's first line under load (proof of 15bf3da07, red
+-- twice: no pid file), and the peer's own process must not read the caller's stop as its own (in_peer).
 host.run_cancelled = function()
   local written = tostring(host.read_file(stop_pids) or ""):match("%d+") ~= nil
-  return json.encode({ cancelled = written })
+  return json.encode({ cancelled = (not in_peer) and written })
 end
 local stop_command = "echo $$ > '" .. stop_pids .. "'; sleep 300"
-local stop_raw = json.encode({ node = "rp-scratch-peer", capability = "bash", command = stop_command })
-local stopped_call = pending.invoke(relay, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash", command = stop_command }, stop_raw, nil)
+local stop_raw = json.encode({ command = stop_command })
+local stopped_call = pending.invoke(relay, { scope = scope }, "bash", { command = stop_command }, stop_raw, nil, nil,
+  "rp-scratch-peer")
 host.run_cancelled = real_cancel
-check(type(stopped_call) == "table" and stopped_call.reason == "run_cancelled",
-  "a stopped remote wait answers run_cancelled: " .. json.encode(stopped_call or {}):sub(1, 240))
+-- The answer a stopped LOCAL wait gives (scripts/test-codemode-pending.lua 11(d)): a handle whose stop says what it
+-- stopped. A peer op is the same handle (mission peer-is-local P2), so the same answer.
+check(type(stopped_call) == "table" and stopped_call.state == "pending" and type(stopped_call.stop) == "table",
+  "a stopped remote wait answers the handle with its stop: " .. json.encode(stopped_call or {}):sub(1, 240))
 check(type(stopped_call) == "table" and type(stopped_call.stop_note) == "string"
   and stopped_call.stop_note:find("stopped: echo $$", 1, true) == 1,
   "and names the command it stopped, on the peer: " .. tostring(stopped_call and stopped_call.stop_note))
@@ -255,10 +330,9 @@ print("pending remote view: " .. tostring(#view) .. " bytes vs the base's " .. t
 check(#view <= base_bytes, "the model-facing text of a pending remote answer is no longer than the base's ("
   .. #view .. " vs " .. base_bytes .. " bytes, next field included)");
 
-local cancel_raw = json.encode({ node = "rp-scratch-peer", capability = "bash",
-  command = "sleep 300", wait_s = 0 })
-local cancel_first = pending.invoke(relay, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash", command = "sleep 300" }, cancel_raw, 0)
+local cancel_raw = json.encode({ command = "sleep 300" })
+local cancel_first = pending.invoke(relay, { scope = scope }, "bash", { command = "sleep 300" }, cancel_raw, 0, nil,
+  "rp-scratch-peer")
 check(type(cancel_first) == "table" and cancel_first.state == "pending", "a long remote call is a handle")
 local cancelled = pending.cancel(relay, { scope = scope }, cancel_first.op)
 check(type(cancelled) == "table" and cancelled.cancelled ~= false,
@@ -268,18 +342,20 @@ check(type(cancelled) == "table" and cancelled.cancelled ~= false,
 check(lines_of(marker) == 2, "each adopted command appended exactly ONE line (got "
   .. tostring(lines_of(marker)) .. ")")
 
--- 6. Item 3: the relay-deadline note is no longer the whole story. A model that reads only "the call
--- stopped waiting" re-issues the same long call for ever, so the sentence now names the pending answer
--- and the two calls that route back to the peer. Pinned here as well as in
+-- 6. Item 3, re-based by mission peer-is-local P4: a call that outlives the transport's hold is a handle, so the
+-- relay-deadline answer says whether it ran is NOT KNOWN, names no relay number and no adoption, and its fix is the
+-- handle's own sentence with the node. Pinned here as well as in
 -- scripts/test-remote-call-shape.lua, which needs the selfloop component this node does not have
 -- (measured: it aborts at its line 158 on the BASE worktree too - a pre-existing refusal, not this
 -- change, and the report says so).
 local nodes_lib = dofile("lua/core/nodes.lua")
 local note = nodes_lib.relay_deadline_note({ name = "rp-scratch-peer" }, "relay_timeout")
 local function has(text, needle) return tostring(text):find(needle, 1, true) ~= nil end
-check(has(note, "ADOPTED"), "the note says a long relayed bash is adopted, not killed")
-check(has(note, 'state:"pending", op, node'), "and names the handle shape it answers")
-check(has(note, "wait(op)") and has(note, "cancel(op)"), "and the calls that route back to that node")
+check(has(note, "NOT KNOWN") and not has(note, "ADOPTED") and not note:find("%d"),
+  "the note says whether it ran is not known, with no adoption and no relay number: " .. note)
+local fix = nodes_lib.handle_fix({ name = "rp-scratch-peer" })
+check(has(fix, 'state:"pending", op') and has(fix, "wait(op)") and has(fix, "cancel(op)"),
+  "and the fix names the handle shape and the calls that route back to that node: " .. fix)
 check(nodes_lib.RELAY_PEER_BUDGET_MS > 0
   and nodes_lib.RELAY_PEER_BUDGET_MS < nodes_lib.RELAY_DEADLINE_SECONDS * 1000,
   "the budget a peer adopts by is inside the relay hold")
@@ -289,7 +365,7 @@ check(nodes_lib.RELAY_PEER_BUDGET_MS > 0
 local owned = peer_bash("sleep 4", 1000)
 check(owned.state == "pending", "a peer op is adopted for the ownership check")
 local function lists(session_ctx, ctx_user)
-  local page = tools.dispatch(memory, "operation", { action = "list" }, "master",
+  local page = tools.supervise(memory, { action = "list" }, "master",
     { session_id = session_ctx, user_id = ctx_user or "master" }) or {}
   for _, entry in ipairs(page.operations or {}) do
     if tostring(entry.operation_id or "") == owned.op then return true end
@@ -299,10 +375,10 @@ end
 check(lists("peer:rp-scratch-peer"), "the peer that asked sees its own adopted operation")
 check(not lists(sid), "a local session does not see it (nothing is visible by name)")
 check(not lists("peer:rp-other-peer"), "and neither does another peer")
-local stolen = tools.dispatch(memory, "operation", { action = "status", id = owned.op }, "master",
+local stolen = tools.supervise(memory, { action = "status", id = owned.op }, "master",
   { session_id = sid, user_id = "master" }) or {}
 check(stolen.error ~= nil, "and a local session cannot reach it by id: " .. tostring(stolen.error))
-local peer_cancelled = tools.dispatch(memory, "operation", { action = "cancel", id = owned.op },
+local peer_cancelled = tools.supervise(memory, { action = "cancel", id = owned.op },
   "master", peer_ctx) or {}
 check(peer_cancelled.cancelled ~= false, "the peer that owns it can stop it")
 
@@ -312,22 +388,13 @@ local pending_lib = dofile("lua/core/codemode_pending.lua")
 local nodes_lib2 = dofile("lua/core/nodes.lua")
 check(nodes_lib2.RELAY_PEER_BUDGET_MS < nodes_lib2.RELAY_DEADLINE_SECONDS * 1000,
   "the peer answers a handle inside the relay hold (" .. tostring(nodes_lib2.RELAY_PEER_BUDGET_MS) .. " ms)")
-check(pending_lib.EXECUTORS["remote"] ~= nil and type(pending_lib.EXECUTORS["remote"].poll) == "function",
-  "the caller half is a real executor, so wait(op) resumes it")
+-- P3: a peer bash is the bash executor with a peer start; there is no executor of its own to name.
+check(pending_lib.EXECUTORS["remote"] == nil and type(pending_lib.EXECUTORS["bash"].poll) == "function",
+  "the caller half is the bash executor, so wait(op) resumes it")
 
--- 8. Item 1 names bash, batch and operation. Two of those are already safe and must not be turned into
--- handles by this change: a batch is read-only on the wire (so it can carry no long effect), and a
--- remote operation await past the relay bound is INTERRUPTED (await_interrupted), never cancelled. So
--- the executor refuses to adopt anything but bash, and an interrupted await still answers "running".
-local executor = pending_lib.EXECUTORS["remote"]
-check(executor.applies({ node = "rp-scratch-peer", capability = "batch", calls = {} }) == false,
-  "a batch is not adopted: it is read-only on the wire and has no long effect to protect")
-check(executor.applies({ node = "rp-scratch-peer", capability = "operation", action = "await", id = "x" }) == false,
-  "a remote operation await is not adopted: the peer interrupts that wait and never cancels the work")
-check(executor.applies({ node = "rp-scratch-peer", capability = "bash", command = "sleep 300" }) == true,
-  "bash is the one capability adopted")
-check(executor.applies({ capability = "bash", command = "sleep 1" }) == false,
-  "a local bash with no node is not the remote executor's business")
+-- 8. RETIRED with the remote executor (mission peer-is-local, P3): which call a peer start applies to is the call's
+-- own name now - only `bash` with a node is a peer handle (codemode_pending.invoke); every other tool on a node is
+-- one dispatch with the node, answered at once.
 
 -- 9. Review r1 MUST 1: a cancel only claims the stop it OBSERVED. The peer's cancel answer carries the
 -- operation_id even when it refused or the call had already finished, so "an answer with an id" is not a
@@ -339,10 +406,9 @@ local finish_later = peer_bash("sleep 3", 1000)
 check(finish_later.state == "pending", "a slow command is adopted before the cancel-honesty checks")
 local finish_await = peer_await(finish_later.op, 20)
 check(finish_await.settled == true, "and it is allowed to finish")
-local cancel_raw2 = json.encode({ node = "rp-scratch-peer", capability = "bash",
-  command = "sleep 300", wait_s = 0 })
-local honesty = pending.invoke(relay, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash", command = "sleep 300" }, cancel_raw2, 0)
+local cancel_raw2 = json.encode({ command = "sleep 300" })
+local honesty = pending.invoke(relay, { scope = scope }, "bash", { command = "sleep 300" }, cancel_raw2, 0, nil,
+  "rp-scratch-peer")
 check(honesty.state == "pending", "a fresh handle for the honesty checks")
 local real_cancel = pending.cancel(relay, { scope = scope }, honesty.op)
 check(real_cancel.cancelled == true, "a stop the peer confirmed is cancelled:true")
@@ -360,120 +426,30 @@ check(bogus.cancelled == false or bogus.error == "unknown_op",
 -- the adoption path they measured (mission peer-is-local P1): a peer bash is the local handle now, under the
 -- call's own timeout and the session's own operation share, exactly as a local script's bash.
 
--- 13. VERIFICATION r2, MUST 2: the cancel observation is a handful of calls, not a spin.
---
--- host.sleep takes whole MILLISECONDS; the old window called it with 0.2, which is 0 ms, and sent
--- back-to-back status calls for three seconds. This counts them.
-local count_ctx = { user_id = "master", node_id = "rp-scratch-peer", peer_call = true,
-  session_id = "peer:rp-scratch-peer" }
-local status_calls = { n = 0 }
-local counting = function(name, params, raw)
-  if name == "remote" and type(params) == "table" and params.capability == "operation"
-    and tostring(params.action or "") == "status" then
-    status_calls.n = status_calls.n + 1
-  end
-  return relay(name, params, raw)
-end
-local spin_raw = json.encode({ node = "rp-scratch-peer", capability = "bash",
-  command = "sleep 60", wait_s = 0 })
-local spin = pending.invoke(counting, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash", command = "sleep 60" }, spin_raw, 0)
-check(spin.state == "pending", "a handle to cancel for the call count")
-status_calls.n = 0
-local began = host.monotonic_ms and host.monotonic_ms() or 0
-local spin_cancel = pending.cancel(counting, { scope = scope }, spin.op)
-local spent = (host.monotonic_ms and host.monotonic_ms() or 0) - began
-check(spin_cancel.cancelled == true, "the cancel still stops it: " .. json.encode(spin_cancel):sub(1, 160))
-check(status_calls.n <= 5, "the observation made at most 5 status calls (made "
-  .. tostring(status_calls.n) .. ")")
-check(spent <= 3200, "and it took a bounded time (" .. tostring(spent) .. " ms)")
-
--- 14. VERIFICATION r2, MUST 3: no hot retry. A peer that answers instantly WITHOUT settling (here: a
--- status-shaped answer that never settles) must not let the caller spin - every call costs at least the
--- minimum charge, and a wait is capped in calls.
-local instant = { n = 0 }
-local instant_relay = function(name, params, raw)
-  if name == "remote" and type(params) == "table" and params.capability == "operation" then
-    instant.n = instant.n + 1
-    return { operation_id = tostring(params.id or "op"), settled = false, state = "running" }
-  end
-  return relay(name, params, raw)
-end
-local hot_raw = json.encode({ node = "rp-scratch-peer", capability = "bash",
-  command = "sleep 60", wait_s = 0 })
-local hot = pending.invoke(relay, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash", command = "sleep 60" }, hot_raw, 0)
-if hot and hot.op then
-  instant.n = 0
-  local hot_began = host.monotonic_ms and host.monotonic_ms() or 0
-  pending.wait(instant_relay, { scope = scope }, hot.op, { wait_s = 5 })
-  local hot_spent = (host.monotonic_ms and host.monotonic_ms() or 0) - hot_began
-  check(instant.n <= 40, "a peer answering instantly without settling is capped in calls (made "
-    .. tostring(instant.n) .. ")")
-  -- TIME PER CALL (review r3, item 1): the charge alone lowered the budget but never waited, so N calls
-  -- were a burst. Every call after the first is now followed by a real pause of at least
-  -- REMOTE_MIN_PAUSE_MS (200 ms), so the wall time must be at least (calls - 1) * 200 ms. A count-only
-  -- assertion passes on a hot loop; this one cannot.
-  check(instant.n >= 2, "the loop really made more than one call (made " .. tostring(instant.n) .. ")")
-  check(hot_spent >= (instant.n - 1) * 200,
-    "each call was followed by a real pause, so the loop cannot be a burst ("
-    .. tostring(instant.n) .. " calls in " .. tostring(hot_spent) .. " ms, floor "
-    .. tostring((instant.n - 1) * 200) .. " ms)")
-  local per_call = hot_spent / math.max(1, instant.n)
-  check(per_call >= 100, "and the average time per call is well above a burst ("
-    .. string.format("%.0f", per_call) .. " ms per call)")
-  tools.dispatch(memory, "operation", { action = "cancel", id = hot.op }, "master", peer_ctx)
-end
-
--- 14b. VERIFICATION r3, item 1: operation_supervisor_overdue STOPS the wait at once, by name.
---
--- An overdue supervisor has stopped making progress on that operation, so another await is exactly the hot
--- retry this change exists to remove. The wait must stop on the first such answer and carry its name.
-local overdue_calls = { n = 0 }
-local overdue_relay = function(name, params, raw)
-  if name == "remote" and type(params) == "table" and params.capability == "operation" then
-    overdue_calls.n = overdue_calls.n + 1
-    return { operation_id = tostring(params.id or ""), settled = false, state = "running",
-      error = "operation_supervisor_overdue" }
-  end
-  return relay(name, params, raw)
-end
-local overdue_raw = json.encode({ node = "rp-scratch-peer", capability = "bash",
-  command = "sleep 60", wait_s = 0 })
-local overdue_handle = pending.invoke(relay, { scope = scope }, "remote",
-  { node = "rp-scratch-peer", capability = "bash", command = "sleep 60" }, overdue_raw, 0)
-if overdue_handle and overdue_handle.op then
-  overdue_calls.n = 0
-  local overdue_entry = pending.wait(overdue_relay, { scope = scope }, overdue_handle.op, { wait_s = 30 })
-  check(overdue_calls.n == 1, "an overdue answer stops the wait at the FIRST call (made "
-    .. tostring(overdue_calls.n) .. ")")
-  check(type(overdue_entry) == "table" and overdue_entry.state == "pending",
-    "and the handle stays pending, never failed: " .. json.encode(overdue_entry or {}):sub(1, 200))
-  check(tostring(overdue_entry and overdue_entry.reason or ""):find("operation_supervisor_overdue", 1, true) ~= nil,
-    "and it names the reason: " .. tostring(overdue_entry and overdue_entry.reason))
-  tools.dispatch(memory, "operation", { action = "cancel", id = overdue_handle.op }, "master", peer_ctx)
-end
+-- 13, 14 and 14b (the remote executor's cancel observation, its pause/backoff and its overdue stop) were deleted with
+-- that executor (mission peer-is-local P2): a peer op is polled by the bash executor's own poll, on the one slice
+-- schedule (codemode_pending M.slice_ms, P4/P5), through the handle owner, exactly as a local op is.
 
 -- 15. VERIFICATION r2, SHOULD: a FAILING TRANSPORT never marks the record final.
 --
 -- A relay error during one slice says nothing about the operation: it may still be running there. The
 -- caller-side executor must answer PENDING with the reason, so a later wait asks the peer again - the
 -- failure this pins is "the handle silently became a failed call because the network hiccuped". It is
--- measured on the EXECUTOR's own poll, which is where the decision lives.
+-- measured on the EXECUTOR's own poll, which is where the decision lives; the transport that fails is the handle
+-- owner's (a peer op's every question goes there).
 check(drain_peer(), "the peer session is clean before the failing-transport check")
 local held_for_failure = peer_bash("sleep 30", 800)
 check(held_for_failure.state == "pending", "a handle to watch across a failing transport")
 local failure_calls = { n = 0 }
-local failing = function(name, params, raw)
-  if name == "remote" and type(params) == "table" and params.capability == "operation" then
-    failure_calls.n = failure_calls.n + 1
-    return { error = "remote_unreachable", node = tostring(params.node or "") }
-  end
-  return relay(name, params, raw)
+local real_peer = handle_owner.peer
+handle_owner.peer = function(node, args)
+  failure_calls.n = failure_calls.n + 1
+  return { error = "remote_unreachable", node = tostring(node or "") }
 end
-local executor = pending.EXECUTORS["remote"]
-local record = { op = held_for_failure.op, tool = "remote", node = "rp-scratch-peer" }
-local state, reason = executor.poll(failing, {}, record, 3000)
+local executor = pending.EXECUTORS["bash"]
+local record = { op = "rp-scratch-peer:" .. held_for_failure.op, tool = "bash", node = "rp-scratch-peer" }
+local state, reason = executor.poll(relay, {}, record, 3000)
+handle_owner.peer = real_peer
 check(state == nil, "with every call failing there is no state to report")
 check(tostring(reason):find("remote_unreachable", 1, true) ~= nil,
   "and the reason is the transport's own word: " .. tostring(reason))
@@ -481,9 +457,9 @@ check(failure_calls.n >= 1 and failure_calls.n <= 40,
   "the failing calls are bounded by the same cap (" .. tostring(failure_calls.n) .. ")")
 -- The operation itself is untouched: the peer still has it running.
 -- A look, not a wait (wait_ms = 0): since 4e9d31da0 (28/11) a status of a running operation waits for it.
-local after_failure = tools.dispatch(memory, "operation", { action = "status", id = held_for_failure.op, wait_ms = 0 },
+local after_failure = tools.supervise(memory, { action = "status", id = held_for_failure.op, wait_ms = 0 },
   "master", peer_ctx) or {}
 check(after_failure.settled ~= true, "the operation itself was never cancelled by the transport failure")
-tools.dispatch(memory, "operation", { action = "cancel", id = held_for_failure.op }, "master", peer_ctx)
+tools.supervise(memory, { action = "cancel", id = held_for_failure.op }, "master", peer_ctx)
 
 print("remote pending ok (" .. tostring(checks) .. " checks)")

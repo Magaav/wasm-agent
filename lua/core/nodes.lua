@@ -546,7 +546,11 @@ local function probe_inflight()
   return t, now, alive
 end
 
-local function probe_peers(peers, opts)
+local function probe_peers(peers, opts, until_s)
+  local function remaining(ms)
+    if not until_s then return ms end
+    return math.max(0, math.min(ms, math.floor((until_s - host.now()) * 1000)))
+  end
   opts = opts or {}
   if type(host.operation) ~= "function" then return {} end
   local runtime = json.decode(host.runtime_info and host.runtime_info() or "") or {}
@@ -670,8 +674,10 @@ local function probe_peers(peers, opts)
           settled_results[entry.id] = found
           break
         end
-        if host.sleep then pcall(host.sleep, 100) else break end
-        waited_ms = waited_ms + 100
+        local pause = remaining(100)
+        if pause == 0 or not host.sleep then break end
+        pcall(host.sleep, pause)
+        waited_ms = waited_ms + pause
       end
       if out[entry.id] == nil then out[entry.id] = { capabilities = nil, reason = "probe_leaseholder_pending" } end
     elseif entry.result then
@@ -688,13 +694,13 @@ local function probe_peers(peers, opts)
       local deadline_ms = tonumber(opts.wait_s or opts.deadline_s or PROBE_DEADLINE_S) * 1000
       local waited_ms, snapshot = 0, {}
       while true do
-        local slice = math.min(PROBE_WAIT_SLICE_MS, math.max(1, deadline_ms - waited_ms))
+        local slice = remaining(math.min(PROBE_WAIT_SLICE_MS, math.max(1, deadline_ms - waited_ms)))
         local settled, state = pcall(host.operation, "await", json.encode({ id = entry.operation_id,
           owner = PROBE_OWNER, wait_ms = slice }))
         snapshot = settled and (json.decode(state) or {}) or {}
         if type(snapshot) ~= "table" or snapshot.settled == true or snapshot.error then break end
         waited_ms = waited_ms + slice
-        if waited_ms >= deadline_ms then break end
+        if slice == 0 or waited_ms >= deadline_ms or (until_s and remaining(1) == 0) then break end
         now = host.now()
       end
       if type(snapshot) == "table" and snapshot.error and not entry.owned then
@@ -780,6 +786,8 @@ end
 -- options and behaves exactly as before.
 function M.list(opts)
   opts = opts or {}
+  local budget = opts.keep_running and tonumber(opts.wait_s)
+  local until_s = budget and (host.now() + math.max(0, budget))
   local identity = M.identity() or {}
   local out = {
     {
@@ -845,7 +853,7 @@ function M.list(opts)
     for _, peer in ipairs(peers) do
       if peer.node_id ~= identity.node_id then candidates[#candidates + 1] = peer end
     end
-    if #candidates > 0 then live_probes = probe_peers(candidates, opts) end
+    if #candidates > 0 then live_probes = probe_peers(candidates, opts, until_s) end
   end
   local roster = type(opts.peers) == "table" and opts.peers or fetch_peers(false, opts.cached)
   for _, peer in ipairs(roster) do
@@ -937,18 +945,28 @@ function M.not_registered_refusal(selector)
       .. "`wa bind status` says what the rendezvous knows about this node." }
 end
 
-function M.find(selector)
-  if not selector or selector == "" then return nil end
-  -- THE QUICK ROW, AND ONLY HERE (review r1, 23/11). A lookup reads a name, a node_id and an endpoint -
-  -- never a resource sample - and this is the path every remote call takes, so it is the one that must not
-  -- pay the 120 ms CPU window. Everything that SHOWS the row ('wa nodes' and the window through
-  -- nodes_cli, the nodes tool's list, fleetview) passes no option and keeps the measured figure.
-  for _, node in ipairs(M.list({ live_capabilities = false, quick_resources = true })) do
-    if node.name == selector or node.node_id == selector or node.id == selector then
-      return node
+-- Resolve identity before capabilities: a stable ID takes precedence over names.
+function M.select(rows, selector, id_only)
+  if type(selector) ~= 'string' or selector == '' then return nil end
+  local exact, named, duplicate_name
+  for _, node in pairs(rows) do
+    if (node.node_id or node.id) == selector then
+      if exact then return nil, 'ambiguous_node:' .. selector end
+      exact = node
+    elseif not id_only and node.name == selector then
+      duplicate_name = named ~= nil
+      named = node
     end
   end
-  return nil
+  if exact then return exact end
+  if duplicate_name then return nil, 'ambiguous_node:' .. selector end
+  return named
+end
+
+function M.find(selector, id_only)
+  if not selector or selector == '' then return nil end
+  -- Only a quick roster row: no capability probes or resource sampling.
+  return M.select(M.list({ live_capabilities = false, quick_resources = true }), selector, id_only)
 end
 
 -- Trust a caller only when the rendezvous agrees on its key.
@@ -1304,10 +1322,10 @@ M.NODE_REFUSALS = {
   forbidden_role = "%s sees this node as a guest; only masters may call a peer. An administrator must /promote this node (docs/BINDING.md).",
   bad_signature = "%s could not verify this node's call signature (body altered in transit, or a peer on an older signing protocol). Retry once; if it repeats, compare versions.",
   stale_request = "%s judged the call older than 120 s: the clocks differ or the call was delayed. Compare `date -u` on both nodes.",
-  replayed_request = "%s already answered this exact signed request. A new `remote` call is signed afresh; if this repeats, something on the path is replaying.",
+  replayed_request = "%s already answered this exact signed request. A new call is signed afresh; if this repeats, something on the path is replaying.",
   wrong_target = "the call reached a node other than %s, the one it was signed for (stale node list or a redirecting relay). Re-run `nodes` and address the peer by node_id.",
   bad_request = "%s could not read the call (missing caller header or an unreadable body). Nothing ran.",
-  remote_cannot_recurse = "`remote` cannot be relayed through %s; call the final node directly.",
+  remote_cannot_recurse = "a peer call cannot be relayed through %s; call the final node directly.",
   binding_route_not_granted = "%s's bound runtime only serves /node/call over the relay.",
   relay_route_forbidden = "%s refuses that route over the relay; only /node/call, /node/chat and /sync/push are served.",
   not_found = "%s has no such route (an older node?).",
@@ -1725,11 +1743,6 @@ function M.relay_backoff_ms(attempt, retry_after)
   return math.max(1, math.min(8000, jittered))
 end
 
--- The `operation` tool awaits with `wait_ms`, whose MAXIMUM is 10 s (lua/core/tools.lua, the "operation"
--- schema). codemode_pending slices a peer handle's wait by it; scripts/test-remote-call-shape.lua checks it
--- against the schema. The model-facing notes below no longer name it: since bash contract step 6 they name
--- the handle (bash wait_s:0, then wait/read/cancel), and the slicing is the node's own business.
-M.OPERATION_AWAIT_MAX_MS = 10000
 
 
 -- How long a node SERVING a peer call may hold it before it answers a handle instead of an outcome. The
@@ -1751,21 +1764,24 @@ M.RELAY_DEADLINE_REASONS = { relay_timeout = true, node_no_answer = true, node_n
   -- not a refusal, and a code the relay really sends belongs in the list a caller reads it by.
   relay_request_timeout = true }
 
--- Model-facing: the real cap, and the exact call that does the same work ON that node instead of through
--- the relay. Numbers are read from the constants above, never written twice.
+-- Model-facing, the handle's way (mission peer-is-local P4): a call that outlives the transport's hold is a handle,
+-- and a peer bash already answers one before that hold ends (lua/core/server.lua wa_peer_dispatch). So when the
+-- transport gives up, the peer answered NOTHING - and the one fact worth saying is that whether it ran is not known.
+-- The relay's own numbers (RELAY_DEADLINE_SECONDS, RELAY_ATTEMPTS, the hold) are the transport's and are not said:
+-- a model cannot act on them, and a call is never resized to fit them (19/11 item E named them; P4 retired that).
 function M.relay_deadline_note(node, reason)
   local name = tostring((node and (node.name or node.node_id)) or "the peer")
   local why = (reason and reason ~= "") and (" (last reason: " .. tostring(reason) .. ")") or ""
-  return string.format(
-    "%s did not answer a relayed call within %d s (%d attempts; the relay holds a queued call about %d s "
-      .. "each), so this call stopped waiting%s. A relayed bash that outlives that hold is ADOPTED, not "
-      .. 'killed: it answers {state:"pending", op, node} and stays running there as a managed operation, '
-      .. "and wait(op) or cancel(op) route back to that node. This answer is a different case: the relay "
-      .. "never delivered the call's answer, and the peer may still have adopted it late - check on that "
-      .. "node whether it ran before re-issuing it, because nothing here says the action did not run. "
-      .. 'Start work that needs longer as a handle: tools.remote({node:"%s", capability:"bash", '
-      .. 'command:"<the command>", wait_s:0}) answers {state:"pending", op, node} at once, then wait(op).',
-    name, M.RELAY_DEADLINE_SECONDS, M.RELAY_ATTEMPTS, M.RELAY_ATTEMPT_HOLD_SECONDS, why, name)
+  return string.format("%s did not answer this call before the transport gave up on it%s. Whether it ran there is "
+    .. "NOT KNOWN: check on that node before re-issuing it - nothing here says it did not run.", name, why)
+end
+
+-- The one next step after a transport deadline, in the words the local bash uses for long work (lua/core/tools.lua,
+-- the bash schema), with the node: start it as a handle and follow the handle.
+function M.handle_fix(node)
+  local name = tostring((node and (node.name or node.node_id)) or "the peer")
+  return string.format('Long work: tools.at("%s").bash({command, wait_s:0}) answers {state:"pending", op}, then '
+    .. 'wait(op), read(op) or cancel(op).', name)
 end
 
 -- A peer the roster already KNOWS but marks offline (a failed roster read kept it, see fetch_peers).
@@ -1796,26 +1812,158 @@ end
 -- set is not a fence. An older peer ignores fields it does not know (it verifies the signature over
 -- the body as bytes, so an extra field cannot fail its check), and a caller that sends no options gets
 -- exactly the behaviour it had before.
-function M.remote_call(selector, capability, args, options)
-  local node = M.find(selector)
+-- The roster half of a signed call: the peer <selector> names, or the refusal that says why there is none. Shared by
+-- M.remote_call and M.handle_call (mission peer-is-local, P2), so a handle on a peer is looked up exactly as the call
+-- that started it was.
+local function resolve_peer(selector, id_only, original_name)
+  local node, problem = M.find(original_name or selector, not original_name and id_only)
+  if original_name and node and node.node_id ~= selector then
+    return nil, { error = "ambiguous_node:" .. original_name, effect = "none" }
+  end
+  if problem then return nil, { error = problem, effect = "none" } end
   if not node then
     -- A COLD roster during an outage is not "no such node": it is "the rendezvous could not be
     -- asked". Answering unknown_node here is what made a network blip look like a deleted peer.
     if M.roster_unreadable() then
       -- ... unless the rendezvous named THIS node's own missing registration: then the roster is not
       -- "unavailable", and retrying would answer the same way until this node serves.
-      if M.not_registered() then return M.not_registered_refusal(selector) end
-      return { error = "roster_unavailable:" .. tostring(selector), node = tostring(selector),
+      if M.not_registered() then return nil, M.not_registered_refusal(selector) end
+      return nil, { error = "roster_unavailable:" .. tostring(selector), node = tostring(selector),
         connector = "roster_unavailable", retryable = true,
         message = string.format("the roster could not be read, so %s cannot be looked up right now: "
           .. "nothing was sent and nothing ran. This is not a missing node - retry once the "
           .. "rendezvous answers.", tostring(selector)) }
     end
-    return { error = "unknown_node:" .. tostring(selector) }
+    return nil, { error = "unknown_node:" .. tostring(selector) }
   end
   -- Known but offline, and with no endpoint to try directly: say so by name. A call that still has a
   -- direct endpoint is attempted below, because a stale roster mark is not proof the peer is gone.
-  if node.online == false and not M.endpoint(node) then return M.peer_offline(node) end
+  if node.online == false and not M.endpoint(node) then return nil, M.peer_offline(node) end
+  return node
+end
+
+-- The answer half: what the transport returned for a signed request to <node>, read the one way every signed call is
+-- read (deadlines are not refusals, an unsigned body is diagnostic only, a signed reply is verified).
+local function delivered(node, capability, headers, response)
+  if not response then
+    -- The transport could not reach a peer the roster already marks offline: name it, do not pretend
+    -- it never existed.
+    if node.online == false then return M.peer_offline(node) end
+    return { error = "remote_unreachable", node = node.name }
+  end
+  if response.error == "relay_refused" then
+    local refusal = M.refusal("relay", response.reason, response.relay_status, node)
+    refusal.rid = response.rid
+    return refusal
+  end
+  if response.error then
+    local detail = tostring(response.error)
+    if M.RELAY_DEADLINE_REASONS[detail] then
+      -- The sentence and the fix are supplied here, so the refusal renderer keeps them verbatim
+      -- (lua/core/refusal.lua, M.finalize) and the model reads what is known rather than a bare code.
+      return { error = "remote_error", detail = detail, node = node.name,
+        retryable = response.retryable, rid = response.rid,
+        -- NOT KNOWN YET, in one field every caller can read (mission fleet-update-survives-a-slow-relay,
+        -- item 2): the deadline passed, and whether the action ran on that node is not known. The error
+        -- code stays remote_error because that is what the callers and rows already read; the FIELD is
+        -- what a caller that must not call this "refused" branches on (lua/core/remote_update.lua,
+        -- lua/core/land.lua). A sentence that led with the code alone let a deadline be reported as a
+        -- refusal twice on 24/11.
+        not_known_yet = true, state = "unknown",
+        message = "NOT KNOWN YET - " .. M.relay_deadline_note(node, detail),
+        fix = M.handle_fix(node),
+        input = tostring(capability or "the remote call") }
+    end
+    return { error = "remote_error", detail = detail, node = node.name,
+      retryable = response.retryable, rid = response.rid }
+  end
+  if tonumber(response.status) ~= 200 then
+    -- The node answered, but not 200. Its body is unsigned: keep the allow-listed code only.
+    local code = M.relay_code(response.body)
+    -- A DEADLINE IS NOT A REFUSAL (mission fleet-update-survives-a-slow-relay, item 2). The relay
+    -- answers its own 504 relay_request_timeout when the node did not answer inside the deadline this
+    -- caller was given (rust/wa-rendezvous/src/relay_client.rs, spawn_responder). MEASURED 24/11 on
+    -- work: `wa update work --tree --commit 53bb69b1` answered
+    -- {error:"remote_refused", reason:"relay_request_timeout", node_status:504, layer:"node"} - "the
+    -- node refused" - while the node was 66 s into a request it had accepted and had refused nothing
+    -- at all. Keep those deadlines uncertain and unverified. The update caller supplies its own
+    -- readback using the update record ID; a transport ID gives no such contract for arbitrary calls.
+    -- Every other non-200 keeps its existing refusal rendering.
+    if code and M.RELAY_DEADLINE_REASONS[code] then
+      local layer = response.transport == "direct" and "node" or "relay"
+      local name = tostring(node.name or node.node_id or "the peer")
+      return { error = "not_known_yet", reason = code, not_known_yet = true, state = "unknown",
+        layer = layer, node = node.name,
+        relay_status = layer == "relay" and tonumber(response.status) or nil,
+        node_status = layer == "node" and tonumber(response.status) or nil,
+        transport = response.transport, verified = false, retryable = true, rid = response.rid,
+        message = string.format("NOT KNOWN YET: %s did not answer before the transport gave up on this call "
+          .. "and the answer was %s, which says nothing about whether it ran - it was NOT refused.",
+          name, tostring(code)),
+        fix = "Check the effects on that node before re-issuing the call. If you cannot establish what happened, do not replay it.",
+        input = tostring(capability or "the remote call") }
+    end
+    if code then
+      local refusal = M.refusal("node", code, tonumber(response.status), node)
+      refusal.transport = response.transport
+      return refusal
+    end
+    return { error = "remote_http_" .. tostring(response.status), layer = "node", node_status = tonumber(response.status),
+      verified = false, body_bytes = #tostring(response.body or ""), transport = response.transport, node = node.name,
+      note = UNSIGNED_NOTE }
+  end
+  local decoded,problem,refusal=M.verified_reply(node,headers,response.body)
+  if refusal then refusal.transport = response.transport; return refusal end
+  if not decoded then return {error=problem,node=node.name,layer='node',verified=false,transport=response.transport} end
+  decoded.node = node.name
+  return decoded
+end
+
+-- THE NODE-PROTOCOL ROUTES (mission peer-is-local, P5): actions of a NODE, not tools - updating it, starting and
+-- watching a session there, the speech worker's queue call and the speech role. They travel as a signed route
+-- (`route = <name>`, no capability: the form the handle route has, M.handle_call) and are served by the peer's
+-- serve_protocol (lua/core/server.lua), never by its tool dispatch. The one list, read by both sides.
+M.PROTOCOL_ROUTES = { update = true, session_start = true, session_watch = true, stt = true, set_role = true }
+
+local function send_route(node, route, args, body, headers, mesh_enabled)
+  if mesh_enabled == nil then mesh_enabled = M.mesh_enabled() end
+  local capability = route == "handle" and "bash" or route
+  local mesh = mesh_enabled and M.mesh_attempt(node, capability, args, body, headers) or nil
+  if mesh and mesh.refused then return mesh.refused end
+  local response = (mesh and mesh.response) or M.request(node, "/node/call", body, headers)
+  return delivered(node, route, headers, response)
+end
+
+local function protocol_call(selector, route, args, id_only, original_name)
+  local node, refused = resolve_peer(selector, id_only, original_name)
+  if not node then return refused end
+  local body = json.encode({
+    from_node_id = (M.identity() or {}).node_id,
+    to_node_id = node.node_id,
+    request_id = host.uuid(),
+    route = route,
+    args = args or {},
+  })
+  local headers, problem = M.signed_headers("call", body)
+  if not headers then return { error = problem } end
+  return send_route(node, route, args, body, headers)
+end
+
+function M.remote_call(selector, capability, args, options)
+  local id_only = type(options) == "table" and options.node_id_only == true
+  local original_name = type(options) == "table" and options.original_node_name or nil
+  if M.PROTOCOL_ROUTES[capability] then
+    local answer = protocol_call(selector, capability, args, id_only, original_name)
+    -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
+    -- P5 has no protocol route - its door answers a body with no capability with an unsigned `bad_request` (read here
+    -- as remote_refused/bad_request) - and still serves the action as a capability: asked again on that old wire,
+    -- once. scripts/test-peer-is-local.lua pins it, so deleting it turns that check red.
+    if not (type(answer) == "table" and answer.error == "remote_refused" and answer.reason == "bad_request") then
+      return answer
+    end
+  end
+  local node, refused = resolve_peer(selector, id_only, original_name)
+  if not node then return refused end
   local ts = math.floor(host.now())
   -- The body is built before it is signed, and the signature travels in the headers rather than
   -- inside the body: what was signed is the body as it is sent, so the receiver can hash the
@@ -1856,89 +2004,37 @@ function M.remote_call(selector, capability, args, options)
   local mesh = M.mesh_enabled() and M.mesh_attempt(node, capability, args, body, headers) or nil
   if mesh and mesh.refused then return mesh.refused end
   local response = (mesh and mesh.response) or M.request(node, "/node/call", body, headers)
-  if not response then
-    -- The transport could not reach a peer the roster already marks offline: name it, do not pretend
-    -- it never existed.
-    if node.online == false then return M.peer_offline(node) end
-    return { error = "remote_unreachable", node = node.name }
+  return delivered(node, capability, headers, response)
+end
+
+-- THE SIGNED HANDLE ROUTE (mission peer-is-local, P2): ask <selector> about one of ITS ops - status, wait, read, list,
+-- cancel - with the action and the id only. The body is signed like every call (to_node_id, request_id) and names
+-- `route = "handle"` instead of a capability, so it is out of the tool namespace: the peer answers it from its own
+-- supervisor in the peer session that owns the op (lua/core/server.lua wa_peer_handle). It rides /node/call because
+-- that is the one signed path the relay and the node's HTTP door forward (rust/wa-capabilities/src/serve.rs).
+function M.handle_call(selector, args)
+  local node, refused = resolve_peer(selector)
+  if not node then return refused end
+  local body = json.encode({
+    from_node_id = (M.identity() or {}).node_id,
+    to_node_id = node.node_id,
+    request_id = host.uuid(),
+    route = "handle",
+    handle = args or {},
+  })
+  local headers, problem = M.signed_headers("call", body)
+  if not headers then return { error = problem } end
+  local mesh_enabled = M.mesh_enabled()
+  local answer = send_route(node, "handle", args, body, headers, mesh_enabled)
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
+  -- P2 has no handle route - its door answers a body with no capability with an unsigned `bad_request`, read here as
+  -- remote_refused/bad_request (M.verified_reply) - and still answers a handle through its `operation` capability. Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs
+  -- the release that removes this; scripts/test-peer-is-local.lua pins it, so deleting it turns that check red.
+  if not mesh_enabled and type(answer) == "table" and answer.error == "remote_refused"
+      and answer.reason == "bad_request" and answer.node_status == 200 and answer.verified == false then
+    return M.remote_call(node.node_id, "operation", args)
   end
-  if response.error == "relay_refused" then
-    local refusal = M.refusal("relay", response.reason, response.relay_status, node)
-    refusal.rid = response.rid
-    return refusal
-  end
-  if response.error then
-    local detail = tostring(response.error)
-    if M.RELAY_DEADLINE_REASONS[detail] then
-      -- The sentence and the fix are supplied here, so the refusal renderer keeps them verbatim
-      -- (lua/core/refusal.lua, M.finalize) and the model reads the cap rather than a bare code.
-      local name = tostring(node.name or node.node_id or "the peer")
-      return { error = "remote_error", detail = detail, node = node.name,
-        retryable = response.retryable, rid = response.rid,
-        -- NOT KNOWN YET, in one field every caller can read (mission fleet-update-survives-a-slow-relay,
-        -- item 2): the deadline passed, and whether the action ran on that node is not known. The error
-        -- code stays remote_error because that is what the callers and rows already read; the FIELD is
-        -- what a caller that must not call this "refused" branches on (lua/core/remote_update.lua,
-        -- lua/core/land.lua). A sentence that led with the code alone let a deadline be reported as a
-        -- refusal twice on 24/11.
-        not_known_yet = true, state = "unknown",
-        deadline_seconds = response.deadline_seconds or M.RELAY_DEADLINE_SECONDS,
-        attempts = response.attempts or M.RELAY_ATTEMPTS,
-        message = "NOT KNOWN YET - " .. M.relay_deadline_note(node, detail),
-        fix = string.format('Start the work as a handle: tools.remote({node:"%s", capability:"bash", '
-          .. 'command:"<the command>", wait_s:0}) answers {state:"pending", op, node} at once; '
-          .. 'wait(op), read(op) or cancel(op) it. A bash that outlives the hold is adopted on its own and '
-          .. 'answers the same handle.', name),
-        input = tostring(capability or "the remote call") }
-    end
-    return { error = "remote_error", detail = detail, node = node.name,
-      retryable = response.retryable, rid = response.rid }
-  end
-  if tonumber(response.status) ~= 200 then
-    -- The node answered, but not 200. Its body is unsigned: keep the allow-listed code only.
-    local code = M.relay_code(response.body)
-    -- A DEADLINE IS NOT A REFUSAL (mission fleet-update-survives-a-slow-relay, item 2). The relay
-    -- answers its own 504 relay_request_timeout when the node did not answer inside the deadline this
-    -- caller was given (rust/wa-rendezvous/src/relay_client.rs, spawn_responder). MEASURED 24/11 on
-    -- work: `wa update work --tree --commit 53bb69b1` answered
-    -- {error:"remote_refused", reason:"relay_request_timeout", node_status:504, layer:"node"} - "the
-    -- node refused" - while the node was 66 s into a request it had accepted and had refused nothing
-    -- at all. So the deadline codes answer not_known_yet: retryable, unverified, and pointing at the
-    -- read-back that CAN settle it. The list is an allow-list: every other non-200 keeps the refusal
-    -- rendering it had, so a real unknown_caller is still a refusal with its hint.
-    if code and M.RELAY_DEADLINE_REASONS[code] then
-      local layer = response.transport == "direct" and "node" or "relay"
-      local name = tostring(node.name or node.node_id or "the peer")
-      return { error = "not_known_yet", reason = code, not_known_yet = true, state = "unknown",
-        layer = layer, node = node.name,
-        relay_status = layer == "relay" and tonumber(response.status) or nil,
-        node_status = layer == "node" and tonumber(response.status) or nil,
-        transport = response.transport, verified = false, retryable = true, rid = response.rid,
-        deadline_seconds = M.RELAY_DEADLINE_SECONDS, attempts = M.RELAY_ATTEMPTS,
-        message = string.format("NOT KNOWN YET: %s did not answer inside the deadline this call was given "
-          .. "(%d s) and the answer was %s, which says nothing about whether it ran - it was NOT refused. "
-          .. "Read the request back by its id on that node before asking again: a second request with the "
-          .. "same id starts nothing new.", name, M.RELAY_DEADLINE_SECONDS, tostring(code)),
-        fix = string.format("ask that node what became of it: tools.remote({node:%s, capability:%s, "
-          .. "args:{action:status, id:<id>}}) - the id is in the request you sent, and the node "
-          .. "answers accepted/running/installed/failed from its own records.",
-          string.format("%q", name), string.format("%q", tostring(capability or "the capability"))),
-        input = tostring(capability or "the remote call") }
-    end
-    if code then
-      local refusal = M.refusal("node", code, tonumber(response.status), node)
-      refusal.transport = response.transport
-      return refusal
-    end
-    return { error = "remote_http_" .. tostring(response.status), layer = "node", node_status = tonumber(response.status),
-      verified = false, body_bytes = #tostring(response.body or ""), transport = response.transport, node = node.name,
-      note = UNSIGNED_NOTE }
-  end
-  local decoded,problem,refusal=M.verified_reply(node,headers,response.body)
-  if refusal then refusal.transport = response.transport; return refusal end
-  if not decoded then return {error=problem,node=node.name,layer='node',verified=false,transport=response.transport} end
-  decoded.node = node.name
-  return decoded
+  return answer
 end
 
 -- Remove another node's registration from the rendezvous (administrators only). The one way to clear a

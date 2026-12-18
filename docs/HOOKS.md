@@ -110,6 +110,8 @@ transcript, a credential or a whole tool result.
 
 **Nested dispatch is a hook boundary.** A tool call made inside another call - code mode's `await tools.<name>()`, `tool_call`, a batched item - fires `PreToolUse`/`PostToolUse` with its own inner name and arguments, and its refusal is that call's failed result; only the continuation of one call (a `bash` starting its own supervised `operation`, a history read forwarded to the peer that holds it) is the same event and does not fire twice, and a hook that itself runs a tool does not re-enter the engine.
 
+A node-addressed dispatch also checks a `PreToolUse` route event named `remote`, before peer discovery. Its input is `{node, capability, args}`. This is a veto only: it does not rewrite the route or replace the normal tool hook. A wildcard pre-hook can see both events if it allows the route.
+
 | event | fires | extra fields | may |
 |---|---|---|---|
 | `SessionStart` | a run's context is built, before the first request | `source`, `resume` | context, systemMessage |

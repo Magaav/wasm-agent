@@ -113,7 +113,7 @@ function startNode(dir, args, log, extra = {}) {
   return child;
 }
 
-// ---- the model fixture: read the page, then edit one line, on the peer --------------------------
+// ---- the model fixture: read the page, then edit one line, on the peer (run + tools.at) --------
 const requests = [];
 const server = http.createServer((req, res) => {
   const body = [];
@@ -126,12 +126,13 @@ const server = http.createServer((req, res) => {
     requests.push({last, toolResults});
     const chunks = [];
     if (last === 'tool' && toolResults < 2) {
-      // The read came back: now the edit, through the same remote capability.
+      // The read came back: now the edit, the same spelling - a run(code) whose script calls tools.at(peer).edit
+      // (P3 of peer-is-local retired the native `remote` tool; a call on a peer is the local call plus a node).
       chunks.push({id: 'r2', choices: [{index: 0, delta: {role: 'assistant', content: null,
-        tool_calls: [{index: 0, id: 'call_edit', type: 'function', function: {name: 'remote', arguments: ''}}]}}]});
+        tool_calls: [{index: 0, id: 'call_edit', type: 'function', function: {name: 'run', arguments: ''}}]}}]});
       chunks.push({id: 'r2', choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments: JSON.stringify({
-        node: PEER_NAME, capability: 'edit', path: TARGET,
-        edits: [{old_text: 'beta', new_text: 'BETA'}],
+        code: 'return await tools.at(' + JSON.stringify(PEER_NAME) + ').edit(' + JSON.stringify({
+          path: TARGET, edits: [{old_text: 'beta', new_text: 'BETA'}]}) + ');',
       })}}]}}]});
       chunks.push({id: 'r2', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
     } else if (last === 'tool') {
@@ -139,9 +140,10 @@ const server = http.createServer((req, res) => {
       chunks.push({id: 'r3', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]});
     } else {
       chunks.push({id: 'r1', choices: [{index: 0, delta: {role: 'assistant', content: null,
-        tool_calls: [{index: 0, id: 'call_read', type: 'function', function: {name: 'remote', arguments: ''}}]}}]});
+        tool_calls: [{index: 0, id: 'call_read', type: 'function', function: {name: 'run', arguments: ''}}]}}]});
       chunks.push({id: 'r1', choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments: JSON.stringify({
-        node: PEER_NAME, capability: 'read', path: TARGET, offset: 1, limit: 10,
+        code: 'return await tools.at(' + JSON.stringify(PEER_NAME) + ').read(' + JSON.stringify({
+          path: TARGET, offset: 1, limit: 10}) + ');',
       })}}]}}]});
       chunks.push({id: 'r1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
     }

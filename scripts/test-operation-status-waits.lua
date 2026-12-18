@@ -20,6 +20,8 @@ local ctx = { session_id = sid, user_id = 'master' }; policy.pin(memory, 'master
 local checks = 0
 local function check(ok, message) assert(ok, message); checks = checks + 1 end
 local function dispatch(name, args) return tools.dispatch(memory, name, args, 'master', ctx) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(args) return tools.supervise(memory, args, 'master', ctx) end
 -- THE BUDGET HAS ONE OWNER (law 17, and the operator's rule): lua/core/codemode_pending.lua's DEFAULT_WAIT_S with its
 -- MAX_WAIT_S ceiling. This row refuses a second budget in tools.lua and refuses an environment override in product code.
 local pending = dofile('lua/core/codemode_pending.lua')
@@ -42,19 +44,19 @@ check(tools_src:find('pending.wait_for_settle', 1, true) ~= nil,
 local function now_ms() return host.monotonic_ms and host.monotonic_ms() or (os.time() * 1000) end
 
 -- 1) A RUNNING OPERATION IS WAITED FOR: 2 s of sleep, a status with no wait_ms, and the answer is the settled record.
-local started = dispatch('operation', { action = 'start', command = 'sleep 2; echo done' })
+local started = supervise({ action = 'start', command = 'sleep 2; echo done' })
 check(type(started) == 'table' and started.operation_id ~= nil, 'operation start returned no id: ' .. tostring(started and started.error))
 local began = now_ms()
-local answer = dispatch('operation', { action = 'status', id = started.operation_id })
+local answer = supervise({ action = 'status', id = started.operation_id })
 local waited = now_ms() - began
 check(waited >= 1200, 'a status of a RUNNING operation returned in ' .. math.floor(waited) .. ' ms - it did not wait, so a poll still costs a whole turn')
 check(type(answer) == 'table' and answer.state ~= 'running', 'the status did not return the settled record: ' .. tostring(type(answer) == 'table' and answer.state))
 
 -- 2) wait_ms=0 IS THE PLAIN SNAPSHOT: a caller that wants a look, not a wait, still gets one.
-local long = dispatch('operation', { action = 'start', command = 'sleep 30' })
+local long = supervise({ action = 'start', command = 'sleep 30' })
 check(type(long) == 'table' and long.operation_id ~= nil, 'second operation start failed')
 local snapshot_began = now_ms()
-local snapshot = dispatch('operation', { action = 'status', id = long.operation_id, wait_ms = 0 })
+local snapshot = supervise({ action = 'status', id = long.operation_id, wait_ms = 0 })
 local snapshot_ms = now_ms() - snapshot_began
 -- AGAINST THE WAIT IT WOULD OTHERWISE TAKE, not a budget (Fable 30/11: a suite row never asserts a duration): a
 -- status of a running operation blocks up to its default wait (5 s, lua/core/codemode_pending.lua), so a snapshot
@@ -68,9 +70,9 @@ check(unsettled, 'the snapshot lost the unsettled state: ' .. tostring(type(snap
 
 -- 3) A SETTLED OPERATION NEVER WAITS: the status of a finished operation is immediate.
 local settled_began = now_ms()
-dispatch('operation', { action = 'status', id = started.operation_id })
+supervise({ action = 'status', id = started.operation_id })
 local settled_ms = now_ms() - settled_began
 check(settled_ms < DEFAULT_WAIT_MS, 'a status of an already settled operation waited ' .. math.floor(settled_ms) .. ' ms (the default wait is ' .. DEFAULT_WAIT_MS .. ')')
 
-dispatch('operation', { action = 'cancel', id = long.operation_id })
+supervise({ action = 'cancel', id = long.operation_id })
 print(string.format('operation status waits ok (%d checks; a running operation is waited for, wait_ms=0 is a snapshot, a settled one is immediate)', checks))
