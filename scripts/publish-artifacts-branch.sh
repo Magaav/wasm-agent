@@ -154,6 +154,15 @@ elif [ -n "$KIT_ASSET" ] && grep -q "  $KIT_ASSET\$" "$OUT/SHA256SUMS" 2>/dev/nu
 else
   say "installer_kit_absent: $OUT carries no ${KIT_ASSET:-installer kit}, so a tree-less node installs this release with the installer it already has (a set built before 13/12)"
 fi
+# Carry the signed parts through the offline transport too. The pin and
+# signature checks below cover these bytes before the orphan ref is made.
+PARTS_ASSET="release-parts-$SHORT.tar"
+if [ -f "$OUT/$PARTS_ASSET" ]; then
+  ASSETS="$ASSETS $PARTS_ASSET"
+  ROWS="$ROWS$(wa_node_sha256 "$OUT/$PARTS_ASSET")  $(wc -c < "$OUT/$PARTS_ASSET" | tr -d '[:space:]')  $PARTS_ASSET"$'\n'
+elif grep -qF "  $PARTS_ASSET" "$OUT/SHA256SUMS" 2>/dev/null; then
+  fail "release_parts_missing: $OUT/SHA256SUMS names $PARTS_ASSET but the set does not carry it" 2
+fi
 ROWS="$ROWS$(wa_node_sha256 "$MANIFEST")  $(wc -c < "$MANIFEST" | tr -d '[:space:]')  node-$SHORT.manifest"$'\n'
 # ---- 1a. the pins, before the signed sums join the list ---------------------------------------------
 # `SHA256SUMS` is the flat form of THESE rows (`<sha>  <bytes>  <name>`, what `sha256sum -c` reads), so the

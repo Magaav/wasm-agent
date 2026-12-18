@@ -510,6 +510,16 @@ fi
 rm -rf "$KIT_SRC" "$KIT_SRC.err" "$OUT/.$KIT_ASSET.$$" 2>/dev/null
 fi
 
+PARTS_ASSET=""
+if [ -n "$KIT_ASSET" ] || git -C "$ROOT" cat-file -e "$COMMIT:scripts/deploy-shipped.json" 2>/dev/null; then
+  PARTS_ASSET="release-parts-$SHORT.tar"
+  wa_node_parts_pack "$ROOT" "$COMMIT" "$OUT/.$PARTS_ASSET.$$" || fail "release_parts_incomplete: cannot pack the declared parts of $COMMIT" 2
+  if [ -n "$FROM" ] && [ -f "$FROM/$PARTS_ASSET" ] && ! cmp -s "$FROM/$PARTS_ASSET" "$OUT/.$PARTS_ASSET.$$"; then
+    fail "release_parts_mismatch: $FROM/$PARTS_ASSET differs from $COMMIT" 2
+  fi
+  mv -f "$OUT/.$PARTS_ASSET.$$" "$OUT/$PARTS_ASSET" || fail "release_parts_unwritable: $OUT/$PARTS_ASSET" 2
+fi
+
 # ---- the artifact set, from a build here or from --from --------------------------------------------
 emit_manifest() { # <out dir> -> manifest path, after every member is checked
   local dir="$1" triple manifest tmp digest lua_digest
@@ -879,7 +889,7 @@ say "pins: $OUT/node-$SHORT.manifest"
 # release's SHA256SUMS - the list the vault's release-signing key signs - so `/icons` can print a curl of a
 # SIGNED asset (lua/core/icons.lua M.fetch_line names the URL). NOT in asset_list(): that list is the
 # manifest's binary set, which a set built on another host is verified against, and a font is not a binary.
-assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET"
+assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET $PARTS_ASSET"
 # SHA256SUMS for the node release, built from the bytes about to be uploaded: the manifest is the pin a
 # deploy verifies (source_commit + sha256/size per triple), and this is the same set in the flat form every
 # other release of this project publishes, so a mirror, an audit or a human with `sha256sum -c` needs no
