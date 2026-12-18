@@ -1,6 +1,7 @@
 local json = dofile('lua/vendor/json.lua')
 local now, logs, applied = 100, 0, false
-host = {
+local original = host
+host = setmetatable({
   now = function() return now end,
   log = function() logs = logs + 1 end,
   runtime_info = function() return json.encode({binary_path = 'C:/User Name/wa.exe'}) end,
@@ -9,7 +10,7 @@ host = {
     if action == 'status' then return json.encode({settled=true, code=now == 100 and -1 or 0}) end
     return json.encode({content=now == 100 and '' or '{"views":[]}\r\n'})
   end,
-}
+}, { __index = original })
 local idle = dofile('lua/core/idle_reads.lua')
 idle.forget()
 local opts = {apply = function() applied = true end}
@@ -23,3 +24,4 @@ now = now + idle.MAX_AGE
 assert(idle.tick(opts).started)
 assert(idle.tick(opts).settled and applied and not idle._state.reported)
 print('idle prompt and recovery OK')
+host = original
