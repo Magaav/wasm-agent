@@ -261,3 +261,53 @@ mod tests {
         impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
     }
 }
+
+// No payload or cursor crosses the signal channel. Never open an extra descriptor
+// on the SQLite files themselves: close could release process-wide locks.
+fn signal_path(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".run-journal.signal");
+    name.into()
+}
+
+pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    if std::env::var("WA_JOURNAL_PUSH").as_deref() == Ok("1") {
+        use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(signal_path(db)).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o077 == 0
+            && meta.uid() == unsafe { libc::geteuid() } {
+            return Some(file);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub struct Subscription {
+    _watch: notify::RecommendedWatcher,
+    dirty: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Subscription {
+    /// Arm before snapshot. Consume the dirty bit BEFORE reading the next page,
+    /// never after: a concurrent commit must leave another wake pending.
+    pub fn new(db: &Path) -> notify::Result<Self> {
+        use notify::Watcher;
+        let (send, dirty) = std::sync::mpsc::sync_channel(1);
+        let mut watch = notify::recommended_watcher(move |_| {
+            let _ = send.try_send(());
+        })?;
+        watch.watch(&signal_path(db), notify::RecursiveMode::NonRecursive)?;
+        Ok(Self { _watch: watch, dirty })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait(&self) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        self.dirty.recv_timeout(std::time::Duration::from_secs(5))
+    }
+}
