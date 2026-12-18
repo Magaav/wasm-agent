@@ -102,6 +102,7 @@ make_install() {
 printf 'candidate=%s\nhandoff=%s\nscript=%s\n' "$1" "${WA_RELEASE_INSTALL_HANDOFF:-}" "${WA_UPGRADE_CALLER_SCRIPT:-}" > "$WA_TEST_UPGRADE_RECORD"
 if [ -n "${WA_UPGRADE_PARTS_DIR:-}" ]; then
   printf 'stamp=%s\n' "$(cat "$WA_UPGRADE_PARTS_DIR/parts-commit.txt")" >> "$WA_TEST_UPGRADE_RECORD"
+  [ "${WA_SOURCE_UI_DIR:-}" = "$WA_UPGRADE_PARTS_DIR/ui" ] && [ -f "$WA_SOURCE_UI_DIR/index.html" ] || exit 2
   cp "$WA_UPGRADE_PARTS_DIR/scripts/upgrade.sh" "$WA_TEST_UPGRADE_RECORD.parts"
 fi
 echo "upgrade-stub: recorded, refusing on purpose" >&2
@@ -206,12 +207,31 @@ ASSET="release-parts-$SHORT.tar"; REL="$W/parts-release"; INST="$W/parts-install
 mkdir "$REL"
 wa_node_parts_pack "$ROOT" "$REV" "$REL/$ASSET" || fail_hard 'parts packaging failed'
 wa_node_parts_pack "$ROOT" "$REV" "$W/again.tar" && cmp "$REL/$ASSET" "$W/again.tar" || fail_hard 'parts not reproducible'
+# Exercise the real installed stager, independently of the handoff stub below.
+# Read the two upgrade lists from Git, not from the archive under test.
+. "$ROOT/scripts/lib/shipped-manifest.sh"
+mkdir "$W/unpacked"
+wa_node_parts_unpack "$W/again.tar" "$REV" "$W/unpacked" "$ROOT/scripts/lib/shipped-set.mjs" || fail_hard unpack
+ui="$(git -C "$ROOT" show "$REV:scripts/upgrade.sh" | sed -nE 's/^UI_(FONT_)?FILES="(.*)"$/\2/p' | tr ' ' '\n' | sed 's,^,ui/,')"
+stage_release() {
+  wa_shipped_stage_parts "$W/unpacked" "$W/stage-install" "$W/stage-config" node "$ui" "$W/staged"
+}
+stage_release >/dev/null || fail_hard 'real upgrade staging failed'
+for rel in ui/index.html ui/render.wasm ui/fonts/waIcons-Regular.ttf scripts/upgrade.sh; do
+  git -C "$ROOT" show "$REV:$rel" | cmp - "$W/stage-install/$rel.ship.$$" || fail_hard "wrong staged bytes: $rel"
+done
+rm "$W/unpacked/ui/index.html"
+ok "$(! stage_release > "$W/refusal" 2>&1 && grep -q 'cannot ship ui/index.html' "$W/refusal" && echo 1 || echo 0)" 'real stager refuses missing index (Mail)'
 mkdir "$W/wrong-stamp"
 ok "$(! wa_node_parts_unpack "$W/again.tar" "$C1" "$W/wrong-stamp" 2>/dev/null && echo 1 || echo 0)" 'wrong full commit stamp refused'
 # A committed declaration missing a required file cannot produce an archive.
 mkdir "$W/incomplete"; git -C "$W/incomplete" init -q
 cp -R "$W/wrong-stamp/." "$W/incomplete/"
-rm -f "$W/incomplete/scripts/upgrade.sh" "$W/incomplete/parts-commit.txt"
+rm -f "$W/incomplete/ui/fonts/waIcons-Regular.ttf" "$W/incomplete/parts-commit.txt"
+git -C "$W/incomplete" add -f . || fail_hard 'fixture add failed'
+tree="$(git -C "$W/incomplete" write-tree)" || fail_hard 'fixture tree failed'
+ok "$(! wa_node_parts_pack "$W/incomplete" "$tree" "$W/bad.tar" > "$W/missing" 2>&1 && grep -q 'ui/fonts/waIcons-Regular.ttf' "$W/missing" && echo 1 || echo 0)" 'publisher refuses missing UI font even when present in checkout'
+rm -f "$W/incomplete/scripts/upgrade.sh"
 git -C "$W/incomplete" add -f . || fail_hard 'fixture add failed'
 tree="$(git -C "$W/incomplete" write-tree)" || fail_hard 'fixture tree failed'
 ok "$(! wa_node_parts_pack "$W/incomplete" "$tree" "$W/bad.tar" > "$W/missing" 2>&1 && grep -q 'missing part: scripts/upgrade.sh' "$W/missing" && echo 1 || echo 0)" 'publisher refuses incomplete parts' "$(cat "$W/missing" 2>/dev/null)"
