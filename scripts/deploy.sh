@@ -1608,7 +1608,13 @@ DEPLOY_LOCK_HELD=1
 # THE LOCK AND THE ALIVE RECORD ARE CLEARED TOGETHER FROM HERE (25/11, Fable's G). The WRITE happens at the top of this
 # script, before any network; what this line adds is the lock release, so one trap owns both from the moment the lock
 # is held. Clearing the alive file is a no-op unless this process wrote it (scripts/lib/deploy-alive.sh).
-trap 'command -v wa_deploy_alive_clear >/dev/null 2>&1 && wa_deploy_alive_clear "$DEPLOY_ALIVE_DIR"; wa_deploy_lock_release "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG"' EXIT
+DEPLOY_BUILD_HELD=
+deploy_build_cleanup() {
+  if [ -n "$DEPLOY_BUILD_HELD" ]; then wa_build_hold_clear "$DEPLOY_BUILD_HELD"; fi
+  command -v wa_deploy_alive_clear >/dev/null 2>&1 && wa_deploy_alive_clear "$DEPLOY_ALIVE_DIR"
+  wa_deploy_lock_release "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG"
+}
+trap deploy_build_cleanup EXIT
 
 # 3c. PIN THE COMMIT THE BUILD READS. The build used to read the tree this command was pointed at, and on
 #     wasm_the_first a landing merged into the canonical checkout while a deploy was staging it: the staged
@@ -1689,6 +1695,11 @@ DEPLOY_BUILD_TARGET="${WA_DEPLOY_BUILD_TARGET:-$DEPLOY_DATA/build/target/deploy-
 if command -v cygpath >/dev/null 2>&1; then DEPLOY_BUILD_TARGET="$(cygpath -m "$DEPLOY_BUILD_TARGET" 2>/dev/null || printf '%s' "$DEPLOY_BUILD_TARGET")"; fi
 if mkdir -p "$DEPLOY_BUILD_TARGET" 2>/dev/null && [ -w "$DEPLOY_BUILD_TARGET" ]; then
   DEPLOY_BUILD_TARGET="$(cd "$DEPLOY_BUILD_TARGET" && pwd)"
+  # The deploy lock excludes other deploys, not another tree's build cap. Hold
+  # through staging too: a cap pass can otherwise unlink Cargo's out/ mid-write.
+  . "$ROOT/scripts/lib/build-target.sh" || fail "cannot load build target protection"
+  wa_build_hold_write "$DEPLOY_BUILD_TARGET" deploy >/dev/null || fail "cannot hold $DEPLOY_BUILD_TARGET against build cleanup"
+  DEPLOY_BUILD_HELD=$DEPLOY_BUILD_TARGET
   export WA_CODEMODE_TARGET_DIR="$DEPLOY_BUILD_TARGET"
   printf 'deploy: compiling into %s (%s)\n' "$DEPLOY_BUILD_TARGET" \
     "${WA_DEPLOY_BUILD_TARGET:+named by WA_DEPLOY_BUILD_TARGET}${WA_DEPLOY_BUILD_TARGET:-the one build root, keyed by this commit}"
