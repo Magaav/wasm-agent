@@ -45,10 +45,12 @@ function M.set(name, value)
     return { error = "invalid_key_name",
       note = "a name is letters, digits, _ or -, starting with a letter or _, at most " .. M.MAX_NAME .. " characters" }
   end
-  value = tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if type(value) ~= 'string' then return { error = 'key_value_required' } end
+  if value:find('[\r\n]') then return { error = 'key_value_multiline', note = 'a key is one line' } end
+  if value:find('%c') then return { error = 'invalid_key_value' } end
+  value = value:gsub('^%s+', ''):gsub('%s+$', '')
   if value == "" then return { error = "key_value_required", note = "usage: /vault <name> <value>" } end
   if #value > M.MAX_VALUE then return { error = "key_value_too_long" } end
-  if value:find("[\r\n]") then return { error = "key_value_multiline", note = "a key is one line" } end
   if #value < 4 then return { error = "key_value_too_short", note = "a vault key must be at least four bytes" } end
   local path = M.path(name)
   local replaced = type(host.read_file(path)) == "string"
@@ -56,12 +58,61 @@ function M.set(name, value)
   return { ok = true, name = name, path = path, replaced = replaced }
 end
 
+function M.top_level(record)
+  return type(record) == 'table' and record.parent_session_id == nil and record.objective ~= 'subagent'
+end
+
+-- Master window only. Legacy list and implicit upsert keep their reply fields.
+function M.control(request)
+  local action, name = request.action, request.name
+  if request.list == true or action == 'list' then
+    local names, items = M.names(), {}
+    for i, key in ipairs(names) do items[i] = {name=key, mask=M.MASK} end
+    return {ok=true, names=names, items=items, dir=M.dir()}
+  end
+  local result
+  if action == nil or action == 'set' then
+    result = M.set(name, request.value)
+  else
+    if not M.valid_name(name) then return {error='invalid_key_name'} end
+    local exists = type(host.read_file(M.path(name))) == 'string'
+    if action == 'add' or action == 'create' then
+      if exists then return {error='key_already_exists'} end
+      result = M.set(name, request.value)
+    elseif action == 'get' or action == 'update' or action == 'remove' or action == 'delete' then
+      if not exists then return {error='key_not_found'} end
+      if action == 'update' then
+        result = M.set(name, request.value)
+      elseif action == 'get' then
+        result = {ok=true, name=name}
+      else
+        if request.confirm ~= name then return {error='confirmation_required'} end
+        if not host.remove_file or not host.remove_file(M.path(name)) then return {error='key_removal_failed'} end
+        result = {ok=true, name=name, removed=true}
+      end
+    else
+      return {error='invalid_action'}
+    end
+  end
+  if result.ok and not result.removed then result.mask = M.MASK end
+  result.names = M.names()
+  return result
+end
+
 -- Operator-only CLI. Never parse a value from a management command. Recheck
 -- after the prompt so a concurrent replacement is not silently overwritten.
 function M.manage(line, ask)
   local action, name = line:match('^/vault%s+%-%-(%a+)%s+(%S+)%s*$')
+  if line:match('^/vault%s+%-%-list%s*$') then
+    local rows = {}
+    for _, item in ipairs(M.control({list=true}).items) do rows[#rows+1] = item.name .. ':' .. item.mask end
+    return #rows > 0 and table.concat(rows, ', ') or 'none'
+  end
+  if action == 'show' and M.valid_name(name) then
+    return M.control({action='get', name=name}).ok and name .. ':' .. M.MASK or 'key not found'
+  end
   if not M.valid_name(name) or (action ~= 'add' and action ~= 'update' and action ~= 'remove') then
-    return 'usage: /vault --add|--update|--remove <name>'
+    return 'usage: /vault --list or /vault --show|--add|--update|--remove <name>'
   end
   local path = M.path(name)
   local before = host.read_file(path)
@@ -112,7 +163,9 @@ end
 function M.parse(line)
   local rest = tostring(line or ""):match("^/vault%s*(.*)$")
   if not rest then return nil end
-  local name, value = rest:match("^(%S+)%s+(.+)$")
+  local name, value = rest:match("^([^%s:]+):%s*(.*)$")
+  if name then return name, value end
+  name, value = rest:match("^(%S+)%s+(.+)$")
   if not name then name = rest:match("^(%S+)%s*$") end
   return name, value
 end
@@ -121,6 +174,7 @@ end
 function M.masked(line)
   local name, value = M.parse(line)
   if not name then return line end
+  if not M.valid_name(name) then return '/vault ' .. M.MASK end
   return "/vault " .. name .. ((value and value ~= "") and " " .. M.MASK or "")
 end
 

@@ -994,11 +994,7 @@ function wa_vault_key(payload, session)
   local keys = dofile("lua/core/keys.lua")
   local ok, request = pcall(json.decode, payload or "")
   if not ok or type(request) ~= "table" then return json.encode({ error = "invalid_request" }) end
-  if request.list == true then return json.encode({ ok = true, names = keys.names(), dir = keys.dir() }) end
-  local result = keys.set(request.name, request.value)
-  request.value = nil
-  result.names = keys.names()
-  return json.encode(result)
+  return json.encode(keys.control(request))
 end
 
 -- ---- nodes ---------------------------------------------------------------

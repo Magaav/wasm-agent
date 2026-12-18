@@ -1656,16 +1656,18 @@ function M.run(argv)
           end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
+    elseif (line == '/vault' or line:match('^/vault%s')) and not keys.top_level(memory.session(agent.session_id)) then
+      ui.say('  vault: top-level session required')
     elseif line:match('^/vault%s+%-%-') then
       ui.say('  vault: ' .. keys.manage(line, function(page) return ui.ask(balloon.page(page)) end))
-    elseif line == "/vault" or line:sub(1, 7) == "/vault " then
+    elseif line == "/vault" or line:match("^/vault%s") then
       -- Handled here and nowhere else: the line never reaches `turn`, so the value never reaches a
       -- model, a transcript row or the ledger. Without a value, the value is asked for in a secret page
       -- (bullets, no history) of the same balloon every other command uses.
       local name, value = keys.parse(line)
       if not name or name == "" then
         local stored = keys.names()
-        ui.say("usage: /vault <name> <value>   (stored: " .. (#stored > 0 and table.concat(stored, ", ") or "none") .. ")")
+        ui.say("usage: /vault <name>:<value> or /vault --list|--show|--add|--update|--remove [name]   (stored: " .. (#stored > 0 and table.concat(stored, ", ") or "none") .. ")")
       else
         if not value or value == "" then
           value = ui.ask(balloon.page({ title = "Key " .. name, input = "secret",

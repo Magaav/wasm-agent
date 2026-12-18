@@ -102,4 +102,27 @@ ok(keys.manage('/vault --add ../bad',error):match('usage'),'invalid name never p
 ok(keys.manage('/vault --update sample extra',error):match('usage'),'no inline secret')
 ok(manage('remove','sample')=='removed sample','confirmed removal')
 ok(host.read_file(keys.path('sample'))==nil,'removed from scratch store')
+ok(keys.top_level({}) and not keys.top_level(nil) and not keys.top_level({parent_session_id='p'})
+  and not keys.top_level({objective='subagent'}), 'only root sessions')
+local text = 'synthetic: two words $%!?'
+local cmd = '/vault sample:' .. text
+local key, parsed = keys.parse(cmd)
+ok(key == 'sample' and parsed == text and keys.masked(cmd) == '/vault sample ' .. mask, 'colon syntax masked')
+local function control(action, value, confirm)
+  local reply = keys.control({action=action, name='sample', value=value, confirm=confirm})
+  local encoded = json.encode(reply)
+  ok(not encoded:find(text,1,true) and not encoded:find(secret,1,true), 'metadata only')
+  return reply
+end
+ok(control('update', text).error == 'key_not_found', 'no implicit create')
+ok(control('create', text).ok and redact.secrets(text) == mask, 'create arbitrary string')
+ok(control('add', secret).error == 'key_already_exists', 'no overwrite')
+ok(control('get').mask == mask and control('list').items[1].mask == mask, 'masked reads')
+ok(keys.manage('/vault --show sample', error) == 'sample:' .. mask, 'private show')
+ok(keys.manage('/vault --list', error) == 'sample:' .. mask, 'private listing')
+ok(control('update', 'bad\0value').error and host.read_file(keys.path('sample')) == text, 'reject control bytes')
+ok(control('update', secret).replaced and host.read_file(keys.path('sample')) == secret, 'update')
+ok(control('delete', nil, 'wrong').error == 'confirmation_required', 'require confirmation')
+ok(control('bogus', text).error and control(nil, text).replaced, 'unknown action refused; legacy set')
+ok(control('delete', nil, 'sample').removed and control('get').error == 'key_not_found', 'delete')
 print("vault keys ok (" .. checks .. " checks)")
