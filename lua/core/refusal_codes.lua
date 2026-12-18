@@ -286,6 +286,7 @@ return {
   ['mcp_vault_unset']='mcp.lua',
   ['mesh_admission_invalid']='binding.lua',
   ['mesh_disabled']='binding.lua',
+  ['mesh_enrollment_incomplete']='binding.lua',
   ['mesh_unavailable']='binding.lua, nodes.lua',
   ['message_changed']='session_view.lua',
   ['message_range_out_of_bounds']='session_view.lua',
