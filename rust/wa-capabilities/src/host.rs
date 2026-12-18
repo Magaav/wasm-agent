@@ -4805,19 +4805,26 @@ fn page_rows(state: &mut ConsoleInput) -> isize {
 /// newline at the old region's last row - so nothing already written is drawn over; shrinking blanks
 /// the rows it hands back to the output.
 fn layout_frame(state: &mut ConsoleInput) -> String {
+    let started = crate::frame_trace::start();
     let Some(editor) = state.editor.as_ref().filter(|editor| editor.row > 0) else { return String::new() };
     let rows = editor.row + 1;
     let want = output_rows(state.panel.as_ref(), editor);
     let have = current_region(state, editor);
     let width = editor.width;
     let mut frame = String::from("\x1b[?25l");
+    let trace = started.map(|at| (at, crate::frame_trace::Layout {
+        width, rows, editor: editor.height, have, want, invalidated: want >= 1 && want != have,
+    }));
     if want >= 1 && want != have {
         frame.push_str(&format!("\x1b[1;{want}r"));
         for row in want + 1..=rows { frame.push_str(&format!("\x1b[{row};1H\x1b[2K")); }
         state.transcript.mark_dirty();
     }
+    let begin = frame.len();
+    let mut end = begin;
     if state.transcript.dirty() && want >= 1 {
         frame.push_str(&state.transcript.render(width, want));
+        end = frame.len();
         if let Some(selection) = state.selection.as_ref() {
             frame.push_str(&crate::selection::overlay(&selection.rows, selection.anchor, selection.head, selection.cols));
             // The overlay cleared every row it touched - the bar's column with them - so the track
@@ -4837,6 +4844,7 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
         None => state.transcript.editor_render(),
     };
     state.region = want.max(1);
+    if let Some((at, layout)) = trace { layout.finish(at, &frame[begin..end]); }
     frame
 }
 
