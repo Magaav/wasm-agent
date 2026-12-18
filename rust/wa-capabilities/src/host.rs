@@ -1689,7 +1689,7 @@ pub extern "C-unwind" fn rename_file(l: *mut LuaState) -> c_int {
     1
 }
 
-/// Trusted operator UI; not registered as a model tool.
+/// Trusted operator UI; not registered as a model tool. Returns one JSON string with metadata or an error.
 pub extern "C-unwind" fn vault_string_control(l: *mut LuaState) -> c_int {
     let reply = arg_string(l, 1)
         .and_then(|body| serde_json::from_str(&body).ok())
