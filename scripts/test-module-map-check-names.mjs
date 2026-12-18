@@ -13,23 +13,46 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import {inventory, reconcile} from './lib/suite-coverage.mjs';
+
 const ROOT = path.join(import.meta.dirname, '..');
-const fast = fs.readFileSync(path.join(ROOT, 'scripts', 'fast.sh'), 'utf8');
-const code = fast.split('\n').filter(line => !/^\s*#/.test(line)).join('\n');
-const defined = new Set([...code.matchAll(/(?:^|[\s;&|(])check(?:_alone)?\s+([A-Za-z0-9_.-]+)\s/gm)].map(m => m[1]));
-for (const m of code.matchAll(/FAIL ([A-Za-z0-9_.-]+) \(exit/g)) defined.add(m[1]);
 const map = JSON.parse(fs.readFileSync(path.join(ROOT, 'factory', 'module-map.json'), 'utf8'));
-const dead = [];
-for (const mod of map.modules || []) {
+const report = inventory(map.modules);
+const {counts, rows, gaps, errors} = report;
+const defined = new Set(rows.filter(r => r.id.startsWith('check:')).map(r => r.id.slice(6)));
+const fast = fs.readFileSync(path.join(ROOT, 'scripts', 'fast.sh'), 'utf8');
+for (const line of fast.split('\n')) {
+  if (/^\s*#/.test(line)) continue;
+  for (const m of line.matchAll(/FAIL ([A-Za-z0-9_.-]+) \(exit/g)) defined.add(m[1]);
+}
+if (defined.size <= 50) errors.push(`too few fast checks: ${defined.size}`);
+for (const mod of map.modules) {
   for (const name of mod.checks || []) {
-    if (name.startsWith('scripts/')) { if (!fs.existsSync(path.join(ROOT, name))) dead.push(name + ' (module ' + mod.id + ': no such file)'); continue; }
-    if (!defined.has(name)) dead.push(name + ' (module ' + mod.id + ')');
+    if (name.startsWith('scripts/')) {
+      if (!fs.existsSync(path.join(ROOT, name))) errors.push(`${name} (module ${mod.id}: no such file)`);
+    } else if (!defined.has(name)) errors.push(`${name} (module ${mod.id}: no such fast check)`);
   }
 }
-let failed = 0;
-const ok = (what, good, detail) => { console.log((good ? 'ok - ' : 'NOT ok - ') + what + (good ? '' : ': ' + detail)); if (!good) failed++; };
-ok('scripts/fast.sh defines checks to name', defined.size > 50, String(defined.size));
-ok('every check the module map names is one scripts/fast.sh runs', dead.length === 0,
-  [...new Set(dead)].join(', ') + ' - add its `check <name> ...` line to scripts/fast.sh, or name the check that does run it');
-console.log(failed ? 'module-map-check-names FAILED' : 'module-map-check-names ok (' + defined.size + ' checks defined)');
-process.exit(failed ? 1 : 0);
+
+// Prove that losing a row of ANY kind is detected, without a golden inventory to refresh.
+for (const group of ['lua', 'check', 'full-only', 'engine']) {
+  const sample = rows.find(r => r.id.startsWith(group + ':'));
+  if (!sample) continue; // empty group is already a refusal
+  const missing = reconcile(rows, rows.filter(r => r !== sample));
+  if (missing.length !== 1 || missing[0] !== `missing: ${sample.id}`) errors.push(`negative control failed: ${sample.id}`);
+}
+const [mode, file, extra] = process.argv.slice(2);
+if (mode === '--reconcile' && file && !extra) {
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  errors.push(...reconcile(rows, saved.rows));
+} else if (mode && (mode !== '--json' || file)) {
+  throw Error('usage: node scripts/test-module-map-check-names.mjs [--json | --reconcile FILE]');
+}
+if (mode === '--json') console.log(JSON.stringify(report, null, 2));
+else {
+  console.log('suite inventory (not execution):', JSON.stringify(counts));
+  console.log('advisory gaps:', Object.entries(gaps).map(([k, v]) => `${k}=${v.length}`).join(' '), '(--json for names)');
+  for (const error of errors) console.error('NOT ok - ' + error);
+  console.log(errors.length ? 'module-map-check-names FAILED' : 'module-map-check-names ok');
+}
+process.exitCode = errors.length ? 1 : 0;

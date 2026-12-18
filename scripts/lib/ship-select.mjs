@@ -108,7 +108,7 @@ const NOT_THE_NODE = /^rust\/(components\/|wa-sentinel\/|browser-html\/|ui-wasm\
 
 // A module-map pattern turned into a matcher. The same three rules the map itself documents: a trailing ** matches
 // anything under a directory, a single * stays inside one path segment, and everything else is literal.
-const toRegExp = (pattern) => {
+export const toRegExp = (pattern) => {
   const body = pattern.endsWith("/") ? pattern + "**" : pattern;
   let out = "";
   for (let i = 0; i < body.length; i += 1) {

@@ -9,6 +9,30 @@ node scripts/check-module-map.mjs --stats    # the measurements: files, churn, h
 node scripts/test-module-map.mjs             # the row: every refusal below is proven able to fire
 ```
 
+## Suite coverage, without running the suite
+
+`node scripts/test-module-map-check-names.mjs` is the existing fast core check. `--json` emits the
+inventory; `--reconcile FILE` checks a saved `--json` report's **rows** against the current tree, not its
+summary counts. A missing, extra, duplicate or changed row fails by ID. The check also drops one entry
+from each group in memory and requires the matching refusal. No snapshot is checked in.
+
+- `lua:` is `wa_fast_row_candidates`; those rows and `wa_fast_row_skips` must partition tracked Lua tests.
+- `check:` counts names, not command lines. `checksOf` reads command lines only (not quoted prose);
+  all drivers for one name stay together. Built-in failure labels are not invocable checks.
+- `full-only:` counts tracked test/check/bench files referenced by `scripts/test.sh` minus the fast
+  **files**, including the gate's wave, fixture, `tests/*.lua` and UI JS expansions. Repeated invocations
+  and platform variants count once. `shared` and `gaps.missingFullFiles` complete the full reference set.
+  This is static discovery, not shell evaluation: inline probes, Cargo tests and indirect wrapper children
+  aren't inventoried. Extend discovery when changing the gate's loop syntax.
+- `engine:` counts tracked JSON files per module's `tests` patterns with a name, tool and expectation.
+  A fixture-shaped file outside these claims is not engine coverage. No cache record is evidence here.
+
+`gaps` are advisory: missing map references, selector-only names, excluded or indirectly driven scripts,
+missing files and unclaimed fixtures need investigation, not automatic deletion. Integration labels require
+whole-node evidence or a component-absence assertion. Single-module Lua assertions without obvious I/O
+are **candidates for review only**; imports may still do I/O. All other drivers stay unreviewed. These
+labels never select or replace tests and do not establish equivalence or authorize proof reuse.
+
 ## What a module is here
 
 A module is a bounded part someone would build, prove or deploy on its own. Its manifest is one entry in the map:
