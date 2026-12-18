@@ -252,7 +252,7 @@ agent-core b24672b26ae4585f53bb6d4f5d9ab3cde61a663148385099eba4951ce8b57d53 3925
 # `read` global (read(op) pages an operation; rust/components/codemode/src/lib.rs, logic.rs). The wit/codemode
 # interface is unchanged. Built by scripts/build-components.sh codemode into a scratch dir, twice: same sha256,
 # 241,988 -> 242,005 bytes.
-codemode c8b73ece1518515d6a8b648f90a540c586bd8f525ffe0642aa565d17fb7c3e6a 242192
+codemode 17edc682e39f309b89f5ea89c53254164a4323ba75b6b4d5104f1a720b6d3006 242424
 graph 28e1a1998491596555c3e62bcc1e7f0c90a76f783b9560514761e695bf5970b3 8187125
 hooks f5fef7083eedac3269aecb50590297935be53e522d282f70bfa97e4bfa7e3e30 215897
 memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
