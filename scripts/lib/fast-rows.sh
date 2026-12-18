@@ -212,21 +212,31 @@ MAP
 # import reaches the checks that judge it the day it arrives, and a `node:` built-in or a bare package is not
 # this tree's code and is not followed.
 wa_fast_check_imports() {
-  local depth=0 frontier="" seen=" " next f base spec p
-  for f in "$@"; do frontier="$frontier $f"; done
+  local depth=0 frontier="$*" seen=" " next f base spec p matches
+  local -a files
   while [ "$depth" -lt 3 ] && [ -n "${frontier// /}" ]; do
-    next=""
-    for f in $frontier; do
-      [ -f "$f" ] || continue
-      base=$(dirname "$f")
-      while IFS= read -r spec; do
-        [ -n "$spec" ] || continue
-        p=$(realpath -m --relative-to=. "$base/$spec" 2>/dev/null) || continue
-        [ -f "$p" ] || continue
-        case "$seen" in *" $p "*) continue ;; esac
-        seen="$seen$p "; next="$next $p"; printf '%s\n' "$p"
-      done <<< "$(grep -ohE "(from|import|import[[:space:]]*\(|require\()[[:space:]]*['\"]\.[^'\"]*['\"]" "$f" 2>/dev/null | sed -E "s/^[^'\"]*['\"]//; s/['\"]$//")"
-    done
+    files=(); next=""
+    for f in $frontier; do [ ! -f "$f" ] || files+=("$f"); done
+    [ "${#files[@]}" -gt 0 ] || break
+    # One scan per hop, not a pipeline per file in the Rust globs. Keep the
+    # source beside each specifier so relative imports resolve in input order.
+    matches=$(awk '
+      /from|import|require/ {
+        while (match($0, /(from|import|import[[:space:]]*\(|require\()[[:space:]]*["\047]\.[^"\047]*["\047]/)) {
+          spec = substr($0, RSTART, RLENGTH - 1)
+          sub(/^[^"\047]*["\047]/, "", spec)
+          print FILENAME "\t" spec
+          $0 = substr($0, RSTART + RLENGTH)
+        }
+      }' "${files[@]}") || return 2
+    while IFS=$'\t' read -r f spec; do
+      [ -n "$spec" ] || continue
+      base=${f%/*}; [ "$base" != "$f" ] || base=.
+      p=$(realpath -m --relative-to=. "$base/$spec" 2>/dev/null) || continue
+      [ -f "$p" ] || continue
+      case "$seen" in *" $p "*) continue ;; esac
+      seen="$seen$p "; next="$next $p"; printf '%s\n' "$p"
+    done <<< "$matches"
     frontier="$next"; depth=$((depth + 1))
   done
 }
@@ -368,7 +378,7 @@ wa_fast_check_snapshot() {
       # of non-comment path names each - the shell scripts a check runs, and the ones the queue's own code runs.
       closure=""
       if [ "$patterns" != @queue-code ]; then
-        closure=$(wa_fast_check_imports $expanded)
+        closure=$(wa_fast_check_imports $expanded) || return 2
         spawns=$(wa_fast_check_spawns $code)
         for c in $checks; do script=$(wa_fast_check_script "$c"); [ -n "$script" ] && checkscripts="$checkscripts $script"; done
         spawns="$spawns $(wa_fast_check_spawns $checkscripts)"
@@ -382,7 +392,7 @@ wa_fast_check_snapshot() {
       # drag the whole queue area with it.
       script=$(wa_fast_check_script "$c")
       [ -n "$script" ] || continue
-      own=$(wa_fast_check_imports "$script")
+      own=$(wa_fast_check_imports "$script") || return 2
       printf 'check|%s|%s|%s\n' "$c" "$script" "${own//$'\n'/ }"
     done
   done <<< "$(wa_fast_check_map)"
