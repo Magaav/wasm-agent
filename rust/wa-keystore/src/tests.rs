@@ -237,6 +237,8 @@ fn the_root_file_shape_says_which_protection_wrote_it() {
 /// case that answered `sealed_blob_version_unknown` for a file nobody had touched.
 #[test]
 fn a_passphrase_root_file_is_read_with_the_passphrase_whatever_the_keyring_says() {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _fixture = keyring::fixture::Fixture::new();
     let dir = temp("shape-reopen");
     let keystore = passphrase_keystore(&dir, "passphrase-of-the-file");
     let sealer = keystore.for_namespace("vault");
@@ -293,35 +295,24 @@ fn a_keyring_refusal_is_a_note_with_a_passphrase_and_a_refusal_without_one() {
 mod keyring_probe {
     use super::*;
 
-    /// Invalidate a real ring to force a kernel refusal, but never leave its link on the
-    /// session keyring or fall back to the user's ring. Process exit bounds the charge.
-    fn refused_ring() -> i32 {
-        let ring = keyring::private_ring(&format!("wa-keystore-test-ring-{}", std::process::id()));
-        // SAFETY: KEYCTL_INVALIDATE takes the owned ring serial and no pointers.
-        let result = unsafe { libc::syscall(libc::SYS_keyctl, 21, ring, 0, 0, 0) };
-        assert_eq!(result, 0, "invalidate private ring: {}", std::io::Error::last_os_error());
-        ring
-    }
-
     /// The probe must leave nothing charged behind. This is the defect that spent the uid's 200-key quota
     /// and made three rows fail inside the fast path while the same test passed alone: `KEYCTL_INVALIDATE`
     /// keeps the quota, so `/proc/keys` showed the entry as `I--Q---` for hours.
     #[test]
     fn the_availability_probe_leaves_nothing_charged() {
-        let _lock = keyring::fixture_lock();
+        let _fixture = keyring::fixture::Fixture::new();
         let dirs: Vec<PathBuf> = (0..3).map(|i| temp(&format!("probe-{i}"))).collect();
         for dir in &dirs {
-            // Either answer is a fact about this machine; what must not happen is an entry left behind.
-            let _ = keyring::available(dir);
+            keyring::available(dir).expect("real probe round trip");
         }
         // The kernel returns a released entry's quota when it destroys the key, which it does a moment
         // after the unlink (measured: under two seconds; the same delay `wa vault` sees). So the
         // assertion is "gone, within a bound that is not the old behaviour's forever".
         for dir in &dirs {
-            let name = format!("{}:", keyring::probe_description(dir));
+            let name = format!("{}:", keyring::fixture::name(&keyring::probe_description(dir)));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                let keys = std::fs::read_to_string("/proc/keys").unwrap_or_default();
+                let keys = std::fs::read_to_string("/proc/keys").unwrap();
                 let charged = keys
                     .lines()
                     .filter(|line| line.split_whitespace().nth(8) == Some(name.as_str()))
@@ -343,8 +334,8 @@ mod keyring_probe {
     /// passphrase makes that the sealed file with one note; without one the refusal is unchanged.
     #[test]
     fn a_refused_keyring_seals_with_the_passphrase_file_and_says_why() {
-        let _lock = keyring::fixture_lock();
-        let ring = refused_ring();
+        let fixture = keyring::fixture::Fixture::new();
+        let ring = fixture.revoked();
         let dir = temp("refused-ring");
         assert!(
             keyring::available_in(&dir, ring).is_err(),
@@ -393,6 +384,8 @@ mod keyring_probe {
 #[cfg(target_os = "linux")]
 #[test]
 fn scratch_homes_reopen_without_a_kernel_wrapping_key() {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _fixture = keyring::fixture::Fixture::new();
     let root = temp("scratch-run");
     std::fs::write(root.join(".wa-test-vault-passphrase"), "ab".repeat(32)).unwrap();
     let mut options = Options::new(root.join("row/.wasm-agent/vault")).with_auto_durable(true);

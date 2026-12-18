@@ -3,11 +3,11 @@ use super::*;
 use ring::digest::{digest, SHA256};
 use std::path::Path;
 
-const NAME: &str = "wa-keystore-cache-v2";
+pub(super) const NAME: &str = "wa-keystore-cache-v2";
 const MAGIC: &[u8] = b"WAK2";
 const ROW: usize = 64; // canonical path SHA256 || independent wrapping key
 const MAX: usize = 128;
-const LIMIT: usize = MAGIC.len() + MAX * ROW + 32;
+pub(super) const LIMIT: usize = MAGIC.len() + MAX * ROW + 32;
 type Key = Zeroizing<[u8; 32]>;
 type Buffer = Zeroizing<Vec<u8>>;
 

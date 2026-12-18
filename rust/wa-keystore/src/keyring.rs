@@ -165,6 +165,8 @@ pub(crate) fn available(dir: &std::path::Path) -> Result<(), Refusal> {
 /// entry charged (`I--Q---`, 199/200 keys still charged afterwards) while `KEYCTL_UNLINK` gave the quota
 /// back, so this is an [`release`] and not an invalidate.
 pub(crate) fn available_in(dir: &std::path::Path, ring: i32) -> Result<(), Refusal> {
+    #[cfg(test)]
+    if let Some(result) = fixture::reprobe(ring) { return result; }
     let name = probe_description(dir);
     if search_in(ring, &name)?.is_some() {
         // An entry from a process that died between add and release: reading it back is the same proof.
@@ -200,11 +202,16 @@ fn release(ring: i32, name: &str) {
     let Ok(Some(serial)) = search_in(ring, name) else {
         return;
     };
+    #[cfg(not(test))]
     let _ = unlink_serial(ring, serial);
+    #[cfg(test)]
+    unlink_serial(ring, serial).expect("reclaim fixture before reusing slot");
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn unlink_serial(ring: i32, serial: i32) -> Result<(), Refusal> {
+    #[cfg(test)]
+    fixture::check_unlink(ring, serial);
     // SAFETY: `keyctl(UNLINK, serial, ring, 0, 0)` takes the serial found above and the keyring it was
     // found in, and no pointers at all.
     let result = unsafe {
@@ -221,24 +228,16 @@ fn unlink_serial(ring: i32, serial: i32) -> Result<(), Refusal> {
         return Err(Refusal::from_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
     }
     #[cfg(test)]
-    wait_for_release(serial);
+    fixture::released(serial)?;
     Ok(())
-}
-
-// UNLINK removes the link immediately but uid charges survive until kernel GC. Don't
-// pass the fixture lock to the next test with our own unlinked keys still charged.
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn wait_for_release(serial: i32) {
-    let prefix = format!("{serial:08x} ");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::fs::read_to_string("/proc/keys").unwrap_or_default().lines().any(|s| s.starts_with(&prefix)) {
-        assert!(std::time::Instant::now() < deadline, "fixture key still charged: {serial}");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn search_in(ring: i32, name: &str) -> Result<Option<i32>, Refusal> {
+    #[cfg(test)]
+    let physical = fixture::name(name);
+    #[cfg(test)]
+    let name = physical.as_str();
     let name = CString::new(name).map_err(|_| Refusal::bad_payload())?;
     let kind = CString::new("user").expect("static");
     // SAFETY: `keyctl` with SEARCH takes (option, arg2=keyring, arg3=type, arg4=description,
@@ -254,6 +253,8 @@ fn search_in(ring: i32, name: &str) -> Result<Option<i32>, Refusal> {
         )
     };
     if serial >= 0 {
+        #[cfg(test)]
+        fixture::check(serial as i32, &physical);
         return Ok(Some(serial as i32));
     }
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -307,6 +308,10 @@ fn read_payload(ring: i32, name: &str, limit: usize) -> Result<Option<Zeroizing<
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn add_in(ring: i32, name: &str, payload: &[u8]) -> Result<(), Refusal> {
+    #[cfg(test)]
+    let physical = fixture::before_add(ring, name);
+    #[cfg(test)]
+    let name = physical.as_str();
     let name = CString::new(name).map_err(|_| Refusal::bad_payload())?;
     let kind = CString::new("user").expect("static");
     // SAFETY: `add_key` reads `plen` bytes from `payload` and NUL-terminated strings from `kind`/
@@ -322,10 +327,15 @@ fn add_in(ring: i32, name: &str, payload: &[u8]) -> Result<(), Refusal> {
         )
     };
     if serial >= 0 {
+        #[cfg(test)]
+        fixture::added(serial as i32, physical);
         return Ok(());
     }
+    let error = std::io::Error::last_os_error();
+    #[cfg(test)]
+    eprintln!("{}", fixture_failure(&error));
     // EEXIST is the race above, and is not a failure: the caller re-reads the entry.
-    match std::io::Error::last_os_error().raw_os_error().unwrap_or(0) {
+    match error.raw_os_error().unwrap_or(0) {
         17 => Ok(()),
         other => Err(Refusal::from_errno(other)),
     }
@@ -384,47 +394,25 @@ pub(crate) fn fixture_lock() -> std::fs::File {
     file
 }
 
-/// Test-only: a private keyring (a `keyring`-type key in this process's keyring), so a test can create and
-/// DROP wrapping keys - a simulated reboot - without touching the user keyring a live vault uses. Gone when
-/// the test process exits.
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn private_ring(name: &str) -> i32 {
-    let name = CString::new(name).expect("test description");
-    let kind = CString::new("keyring").expect("static");
-    // SAFETY: as `add_in`, with an empty payload (a keyring takes none); -2 is KEY_SPEC_PROCESS_KEYRING.
-    let serial = unsafe {
-        libc::syscall(
-            SYS_ADD_KEY,
-            kind.as_ptr() as libc::c_long,
-            name.as_ptr() as libc::c_long,
-            std::ptr::null::<u8>() as libc::c_long,
-            0 as libc::c_long,
-            -2 as libc::c_long,
-        )
-    };
-    if serial < 0 {
-        let error = std::io::Error::last_os_error();
-        panic!("{}", private_ring_failure(error));
-    }
-    serial as i32
-}
-
+#[path = "fixture.rs"]
+pub(crate) mod fixture;
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn private_ring_failure(error: std::io::Error) -> String {
+fn fixture_failure(error: &std::io::Error) -> String {
     let reason = Refusal::from_errno(error.raw_os_error().unwrap_or(0));
     let hint = if reason.name() == "edquot" {
         "; inspect the uid's charged keys/bytes in /proc/key-users and kernel.keys.maxkeys/maxbytes; retry on an isolated uid with headroom"
     } else {
         ""
     };
-    format!("private_ring: add_key(keyring, @p): {} ({error}){hint}", reason.name())
+    format!("fixture: add_key(user, @u): {} ({error}){hint}", reason.name())
 }
 
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn private_ring_quota_diagnostic() {
-    let quota = private_ring_failure(std::io::Error::from_raw_os_error(libc::EDQUOT));
+fn fixture_quota_diagnostic() {
+    let quota = fixture_failure(&std::io::Error::from_raw_os_error(libc::EDQUOT));
     assert!(quota.contains("edquot") && quota.contains("/proc/key-users"));
-    let denied = private_ring_failure(std::io::Error::from_raw_os_error(libc::EPERM));
+    let denied = fixture_failure(&std::io::Error::from_raw_os_error(libc::EPERM));
     assert!(denied.contains("eperm") && !denied.contains("/proc/key-users"));
 }
