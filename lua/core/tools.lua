@@ -15,7 +15,7 @@ local patch_audit = dofile("lua/core/patch_audit.lua")
 local tool_output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
 local file_tools = dofile("lua/core/file_tools.lua")
 local canonical_guard = dofile("lua/core/canonical_guard.lua")
--- The path guard, once: `run()` below is where every shell command this tool launches passes, and the
+-- Both direct and supervised launches pass through guarded_command below. The
 -- runtime wall (the shell prelude) has to be added here, not only in init.lua - a WA_SCRIPT run does not
 -- load init.lua, and that is exactly how a test runs.
 local path_guard = dofile("lua/core/path_guard.lua")
@@ -1466,23 +1466,20 @@ local function guard_worktree(memory, ctx)
   return workspace.worktree
 end
 
+-- Check original text, then put the runtime guard INSIDE the paths sandbox.
+-- host.operation does not pass through the host.exec wrapper installed by init.lua.
+local function guarded_command(command, cwd, own, ctx)
+  local allowed, refused, refused_part = path_guard.command(command, cwd, own)
+  if not allowed then
+    return nil, { error = refused, effect = "none", blocked_by = "path_guard", refused_part = refused_part }
+  end
+  return containment.command(path_guard.wrap(command, own), ctx, cwd)
+end
+
 local function run(command, timeout_seconds, cwd, provenance, stdin, ctx)
   local own = type(ctx) == "table" and ctx.guard_worktree or nil
-  -- Set the process launch directory, never hide it in shell command text. Later shell `cd`
-  -- remains command behavior, not something the operation receipt claims to observe.
-  -- A recursive delete of a protected path never reaches the shell: the guard names the path and the
-  -- rule. init.lua installs the same check around `host.exec`; this is the second wall, because a test
-  -- or a host that swaps `host.exec` after init would otherwise be enough to lose a home.
-  local allowed, refused, refused_part = path_guard.command(command, cwd, own)
-  if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard", refused_part = refused_part } end
-  -- stdin (5th): the caller's text for the command's own standard input, fed by the one spawn path. Absent
-  -- is the null device, which is what every call without it got before the argument existed.
-  -- A CHILD WITH A `paths` LOCK RUNS ITS SHELL IN A MOUNT NAMESPACE (subagent redesign step 6), and the wall
-  -- two prelude goes INSIDE it, so a delete is judged in the shell that is confined. No lock: the text comes
-  -- back unchanged and this is the call it always was. A node that cannot start the sandbox REFUSES the call
-  -- by name here, before anything runs - never an unconfined fallback.
-  local contained, unconfined = containment.command(path_guard.wrap(command, own), ctx, cwd)
-  if not contained then return unconfined end
+  local contained, refusal = guarded_command(command, cwd, own, ctx)
+  if not contained then return refusal end
   local ok, raw = pcall(path_guard.with_own, own, host.exec, contained, cwd or "", timeout_seconds, json.encode(provenance), stdin)
   if not ok then return { error = tostring(raw) } end
   local decoded = json.decode(raw)
@@ -1773,20 +1770,9 @@ local function supervise_record(memory, args, role, ctx, cwd_provenance)
       local bad = named_cwd_refusal(args.cwd)
       if bad then return bad end
     end
-    -- The same two walls `bash` has had since the 11/11 home wipe: the text is refused before
-    -- anything is launched, and the shell runs a command whose resolved targets refuse too. This
-    -- path had neither - `host.exec` is wrapped by `path_guard.install`, `operation start` was not -
-    -- so an explicit operation (or a code-mode pending `bash`, which starts one) could carry a
-    -- recursive delete past the guard. Wall one here, wall two through `wrap`, one answer shape.
     if type(args.command) == "string" and args.command ~= "" then
-      local own = guard_worktree(memory, ctx)
-      local allowed, refused, refused_part = path_guard.command(args.command, args.cwd, own)
-      if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard", refused_part = refused_part } end
-      -- AND THE SAME SANDBOX AS `bash` (subagent redesign step 6): a supervised operation is a shell too, and
-      -- this is the arm an adopted `bash` call lands on, so a paths lock that stopped at the plain call would
-      -- let the same command out through `operation start`. Wall two is inside the namespace.
-      local contained, unconfined = containment.command(path_guard.wrap(args.command, own), ctx, args.cwd)
-      if not contained then return unconfined end
+      local contained, blocked = guarded_command(args.command, args.cwd, guard_worktree(memory, ctx), ctx)
+      if not contained then return blocked end
       args.command = contained
     end
   end
