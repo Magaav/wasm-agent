@@ -2742,6 +2742,7 @@ function METHODS:flow(kind, text)
       self:say_emit(bold:sub(1, -2))
       self.flow_held = 0
       self:write(" ")
+      self.say_partial = true
       self.say_buf = self.say_buf:sub(#bold + 1)
     end
     n = #(self.say_buf:match("^%a[%w .,;:!?']* ") or "")
@@ -2750,6 +2751,7 @@ function METHODS:flow(kind, text)
     if self.flow_held > 0 then self:write(string.rep("\n", self.flow_held)) end
     self.flow_held = 0
     self:write(paint(self.say_buf:sub(1, n), kind == "think" and "dim" or "commentaryText", self.live))
+    self.say_partial = true
     self.say_buf = self.say_buf:sub(n + 1)
   end
 end
@@ -2757,6 +2759,11 @@ end
 -- Commit complete lines only. Keep delimiters out of the body even on cancellation.
 function METHODS:say_line(line)
   line = line:gsub("\r$", "")
+  if self.say_partial then
+    self.say_partial = nil
+    if line == "" then self.flow_held = 1 else self:say_emit(line, true) end
+    return
+  end
   local md = self.say_md
   if md and md.kind == "fence" then
     if line:match("^%s*" .. md.mark:rep(3) .. "+%s*$") then self:say_progress(true)
@@ -2833,7 +2840,7 @@ function METHODS:say_progress(done)
   md.sent = #lines
 end
 
-function METHODS:say_emit(text)
+function METHODS:say_emit(text, continuation)
   local style = self.flow_kind == "think" and "dim" or "commentaryText"
   -- The held newlines go out FIRST: `markdown` hands the host a fence's copy marker for the NEXT write
   -- (transcript_copy), and a newline written after it took the marker - no copy icon on fences (17/11).
@@ -2844,7 +2851,7 @@ function METHODS:say_emit(text)
   else
     rendered = self:markdown(text, {
       paint = function(plain, token) return paint(plain, token, self.live) end,
-      width = self.limit - 2, indent = "", reflow = self:transcript(), style = style,
+      width = self.limit - 2, indent = "", reflow = self:transcript(), style = style, continuation = continuation,
     })
   end
   if rendered == "" then rendered = paint(text, style, self.live) end
@@ -2859,6 +2866,7 @@ function METHODS:flow_flush()
     self.say_buf = ""
     self:say_line(line)
   end
+  self.say_partial = nil
   if self.say_md then self:say_progress(true) end
 end
 
