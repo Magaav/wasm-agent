@@ -450,6 +450,13 @@ function M.limit_block(limits, opts)
       lines, widest_row = build(bar_width)
     end
   end
+  if width > 0 and widest_row > width and opts.compact then
+    for i, window in ipairs(windows) do
+      local label = string.format('%s %3.0f%%', window.label, window.percent)
+      local row = label .. '  ' .. right[i]
+      lines[i + 1] = #row <= width and row or label
+    end
+  end
   return lines, #windows
 end
 
@@ -459,6 +466,16 @@ function M.limit_rows(limits, opts)
   local rows = {}
   for i = 2, #lines do rows[#rows + 1] = lines[i] end
   return rows
+end
+
+-- Even a fresh read can repeat a window whose reset has passed.
+local function live_windows(limits, now)
+  local valid, expired = {}, false
+  for key, entry in pairs(limits) do
+    local at = type(entry) == 'table' and reset_at(entry.resetsAt)
+    if at and at <= now then expired = true else valid[key] = entry end
+  end
+  return valid, expired
 end
 
 -- Answers the limits, a named problem, how old the reading is, and the door's state.
@@ -473,13 +490,25 @@ local function limits_of(id, opts)
   if id=="openai-sub" then
     generation=dofile("lua/core/openai_sub_auth.lua").identity().generation
     if not seen or seen.generation~=generation then seen=nil; M._limits[id]=nil end
-    if seen and host.now()-seen.at<30 then return seen.limits,nil,host.now()-seen.at,"ready" end
+    -- A reset invalidates only its own window, even inside the 30 s cache TTL.
+    local expired = false
+    if seen then
+      local valid
+      valid, expired = live_windows(seen.limits, host.now())
+      if expired then
+        seen = next(valid) and { limits = valid, at = seen.at, generation = generation } or nil
+      end
+    end
+    if seen and not expired and host.now()-seen.at<30 then return seen.limits,nil,host.now()-seen.at,"ready" end
     if opts.cached or opts.limits_marker then
       if seen then return seen.limits,nil,host.now()-seen.at,"ready" end
       return {}, "open /status between turns", nil, "failed"
     end
   end
   local limits, problem, age, state = provider.limits(id)
+  if id == "openai-sub" and type(limits) == "table" then
+    limits = live_windows(limits, host.now())
+  end
   if type(limits) == "table" and next(limits) ~= nil then
     M._limits[id] = { generation = generation, at = host.now() - (tonumber(age) or 0), limits = limits, problem = problem }
     return limits, problem, tonumber(age) or 0, state or "ready"
@@ -649,12 +678,15 @@ function M.session_lines(session_id, opts)
     --      (clip_cells(text, width - BOX_CHROME)); at 24 cells of bar the row measured 53 and the reset fell off a
     --      narrow panel - the exact shape this repo already recorded for the cost segment (55 cells, cut at 100
     --      columns, 23/11). A 16-cell bar costs nothing a reader used and keeps the reset inside 44 cells.
-    -- The block draws its OWN header (the provider line, then 'resets in'), so the page adds nothing here but
-    -- the lines it returns; the freshness line below stays where it was.
+    -- Keep the reset caption alongside the styled provider when it fits.
     local title = item.id .. (item.id == settings.provider and "  (in use)" or "")
-    local block = M.limit_block(limits, { width = width_here, title = title, now = opts and opts.now })
+    local block = M.limit_block(limits, { width = width_here, title = title, now = opts.now,
+      compact = true })
     local shown = #block - 1
     blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+    if shown > 0 and (not width_here or visible_cells(block[1]) <= width_here) then
+      blk[1] = blk[1] .. block[1]:sub(#title + 1)
+    end
     for i = 2, #block do blk[#blk + 1] = block[i] end
     if shown == 0 then
       -- Nothing to draw yet: say WHAT is happening, never "come back between runs" - the read is
