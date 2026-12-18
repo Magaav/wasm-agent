@@ -487,6 +487,37 @@ function M.accept_preview(code)
   if not found then return failure('binding_code_unknown') end
   return {ok=true,service=dofile('lua/core/nodes.lua').rendezvous_url(),binding=found}
 end
+-- A registry grant has already committed. Never replay it or infer mesh authority from it.
+-- dry_run verifies the current signed roster (including the id/key derivation) and decides
+-- the same status capability push-roster uses for its post-install proof. No peer call here.
+local function enrollment(result,id,accepting)
+  local ok,raw=pcall(host.mesh_call,json.encode({dry_run=true,node=id,capability='status'}))
+  local verdict=ok and decode(raw) or nil
+  local reason=verdict and (verdict.reason or verdict.error) or 'mesh_unavailable'
+  result.binding_accepted=true
+  result.node_id=id
+  if verdict and verdict.ok==true and verdict.decision=='allow' and type(verdict.to)=='table' and verdict.to.node_id==id then
+    result.enrollment='signed_member'
+    result.next_step='Remote installation not checked. From an authorized pinned operator, run wa fleet push-roster '..id..' and require successful status verification.'
+    return result
+  end
+  result.enrollment='incomplete'
+  result.mesh_reason=reason
+  if verdict and verdict.ok==true then
+    if verdict.decision=='allow' then result.mesh_reason='mesh_target_mismatch' end
+    result.next_step='Stop: mesh policy refused status or resolved another identity. Ask the fleet operator to review; do not retry over pins.'
+  elseif reason=='mesh_disabled' then
+    result.next_step='Mesh disabled here. Run wa bind check '..id..' from a mesh-enabled authorized operator.'
+  else
+    result.next_step='Ask the authorized fleet signer to verify the exact node ID and key and supply a current signed roster including this peer under the existing fleet key. Then run wa bind check '..id
+  end
+  -- A binding-only installation can still accept guests. An explicit mesh check never succeeds here.
+  if not (accepting and verdict and verdict.error=='mesh_disabled') then
+    result.ok=false
+    result.error='mesh_enrollment_incomplete'
+  end
+  return result
+end
 function M.accept(preview,confirmation)
   if not preview or not preview.ok then return failure('binding_accept_confirmation_required') end
   local b=preview.binding;local r=b.request
@@ -498,7 +529,10 @@ function M.accept(preview,confirmation)
     return failure(permanent and 'binding_accept_permanent_confirmation_required' or 'binding_accept_confirmation_required')
   end
   local v,err=http(preview.service,'POST','/bindings/accept','bind-accept',{id=r.id,node_id=r.node_id,public_key=r.public_key,code=r.code,digest=b.digest,revision=b.revision,authorize_lifetime=permanent and 'permanent' or nil})
-  return v or failure('binding_accept_outcome_unconfirmed',err)
+  if not v then return failure('binding_accept_outcome_unconfirmed',err) end
+  if v.ok==false or v.error then return v end
+  if type(v.binding)~='table' or v.binding.state~='accepted' then return failure('binding_accept_outcome_unconfirmed') end
+  return enrollment(v,r.node_id,true)
 end
 function M.target(selector)
   local nodes=dofile('lua/core/nodes.lua');local matches={}
@@ -506,8 +540,13 @@ function M.target(selector)
   if #matches~=1 then return failure(#matches==0 and 'binding_node_unknown' or 'binding_node_name_ambiguous') end
   local n=matches[1];local service=nodes.rendezvous_url()
   local v,err=http(service,'GET','/lookup?node_id='..n.node_id,'lookup');if not v then return failure('binding_node_lookup_failed',err) end
-  if v.public_key~=n.public_key or type(v.binding)~='table' or v.binding.state~='accepted' then return failure('binding_target_not_accepted') end
+  if v.node_id~=n.node_id or v.public_key~=n.public_key or type(v.binding)~='table' or v.binding.state~='accepted' then return failure('binding_target_not_accepted') end
   return {ok=true,service=service,node=v,binding=v.binding}
+end
+function M.check(selector)
+  local preview=M.target(selector)
+  if not preview.ok then return preview end
+  return enrollment({ok=true},preview.node.node_id,false)
 end
 function M.role(preview,role,confirmation)
   if not preview or not preview.ok or confirmation~=(role=='master' and 'PROMOTE' or 'DEMOTE') then return failure('binding_role_confirmation_required') end
