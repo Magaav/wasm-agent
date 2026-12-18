@@ -150,8 +150,9 @@ same('write outside the bound root',tools.dispatch(bound,'write',{path=escape,co
  nested('return await tools.write({path:'..json.encode(escape)..',content:"x"});','binding',bound))
 check(host.read_file(escape)==nil,'neither view wrote outside the bound root')
 -- (c) a managed-node rule: an unknown peer refuses identically.
-same('remote to an unknown node',tools.dispatch(memory,'remote',{node='nowhere',capability='read',path='/x'},'master',ctx),
- nested('return await tools.remote({node:"nowhere",capability:"read",path:"/x"});','peer'))
+-- P3: a call on a peer is the tool's own call with the node (tools.at(node).<tool>), the same refusal either way.
+same('a read on an unknown node',tools.dispatch(memory,'read',{path='/x'},'master',ctx,nil,nil,{node='nowhere'}),
+ nested('return await tools.at("nowhere").read({path:"/x"});','peer'))
 -- (d) a role rule: a guest is refused code mode itself, before any script can be a bypass.
 local guest=tools.dispatch(memory,'codemode',{code='return 1'},'guest',{session_id=sid,user_id='guest',role='guest'})
 check(tostring(guest.error):find('forbidden_for_role:guest',1,true)~=nil,

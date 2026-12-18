@@ -13,8 +13,8 @@ which is part of the session's frozen prompt prefix: they cost their bytes on th
 session and nothing afterwards (`docs/PROMPT-CACHE.md`). They are rendered from the tool catalogue, so
 a name is only mentioned in a form the envelope can actually call (`scripts/test-prompt-tool-names.lua`).
 
-1. **Long work goes in an operation.** A build, a test suite or a migration is an `operation` you
-   start, read and cancel — never a background `&` shell call, whose process dies with the call that
+1. **Long work goes in an operation.** A build, a test suite or a migration is a supervised operation
+   you start with `bash({command, wait_s:0})` and follow with wait/read/cancel(op) — never a background `&` shell call, whose process dies with the call that
    started it and whose log the next `bash` call cannot see.
 2. **Verify with the cheapest check that can fail first**, before a whole suite or a rebuild, and say
    what you ran and what you could not.

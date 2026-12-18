@@ -13,6 +13,13 @@
 -- RE-RECORDED 15/12 for factory-boring item 29: `node_update` in a script now files one operator request instead
 -- of refusing (lua/core/approve.lua REQUESTABLE), so it is no longer a fenced tool; the `fenced` case asks
 -- `session_worktree` (still DIRECT_ONLY in lua/core/codemode.lua), and that case's line is the one that moved.
+-- RE-RECORDED 16/12 for peer-is-local P3 (one spelling: tools.at(node), remote retired; Victor 16/12): two lines
+-- moved. `tool` (capabilities()): 8117 -> 8224 bytes - remote leaves the list and fetch/put arrive as tools of their
+-- own. `listing` (searchTools("*")): 17942 -> 17896 bytes - the same change on the sorted 50-entry page. Recorded
+-- through scripts/fast.sh on this tree's own binary.
+-- RE-RECORDED 16/12 for peer-is-local P2 (the operation tool retired, Victor: "only bash, no zombies"): one line
+-- moved. `listing` (searchTools("*")): 17970 -> 17942 bytes - operation leaves the 50-entry page and the next name
+-- in sorted order takes the last slot. Recorded through scripts/fast.sh on this tree's own binary.
 -- RE-RECORDED 16/12 for change/bash-description (bash contract step 6, Victor's ruling: the descriptions change
 -- once): two lines moved. `discovery` (searchTools("capabilities")): 3224 -> 1612 bytes - remote's description no
 -- longer carries the stale sentence "Inside codemode tools.remote runs the read-only capabilities ...", so remote

@@ -155,8 +155,8 @@ from the row in the shared `run_script` (`lua/core/codemode.lua`, `session_vars`
 
 ## What a command's answer carries (22/11)
 
-`tools.bash` - and a peer's `bash` through `tools.remote`, as one call or as an entry of a read-only
-batch - answers what a caller ACTS on, and nothing else:
+`tools.bash` - and a peer's `bash`, `tools.at(node).bash` (the same call with one argument more, mission
+peer-is-local P3) - answers what a caller ACTS on, and nothing else:
 
 `stdout`, `stderr`, `code`, `ok`, `node` (the machine that ran it: a peer's answer names the peer,
 and a LOCAL one names this node since 23/11 - measured at 12 bytes on a 261-byte direct answer in a
@@ -260,9 +260,11 @@ never told "still running" with nothing it can do about it.
   `cancel(op)` and `pending()` - on a peer's handle the same calls, routed by the handle's record.
   `wait(op)` with no `wait_s` BLOCKS until the op settles (no early pending answer, no poll loop), and a
   command that exited non-zero throws exactly as the direct call does (lua/core/bash_fails.lua; `nothrow`
-  on the start or the wait returns it). `read(op)` is one `operation read` page (`tools.read_op` is the same
-  call: `tools.read` is the file tool). `operation` is not in a code-mode model's list any more; a script
-  that still calls it is answered with a one-line `retiring` hint until 2027-01-31 (lua/core/retired.lua).
+  on the start or the wait returns it). `read(op)` is one page of the supervisor's read (`tools.read_op` is the
+  same call: `tools.read` is the file tool). `operation` is no tool any more (mission peer-is-local P2, Victor
+  16/12): it is refused by name with one line naming this spelling (lua/core/retired.lua M.TOOLS), and
+  `describeTool("operation")` answers that line. An op on a peer is named by its node (`<node>:op-...`) and
+  every one of these calls answers it the same way (lua/core/handle.lua, the one handle owner).
 * `wait(op | [ops], {wait_s, until:"all"|"any"})` is the one resume: 1..20 ops, one entry per op in the
   order asked, **in the same shape a direct call answers** (21/11, "one result shape"; true for a
   command since 23/11, above). A settled entry
@@ -287,8 +289,8 @@ never told "still running" with nothing it can do about it.
   stopped it answers `not_cancellable` with the reason, because a sent message stays sent. The other
   stop is the run's own: Esc, `/stop`, a steering cancel and a turn's deadline end the call the run is
   blocked on, with its whole process group (TERM, then KILL after the node's stated grace), and the
-  answer says `stopped: <command>, after <n> s (...)`. A call the script left at `wait_s: 0`, and
-  anything the `operation` tool started, is NOT ended that way - it is named as still running instead. At most 16 pending calls
+  answer says `stopped: <command>, after <n> s (...)`. A call the script left at `wait_s: 0` is NOT
+  ended that way - it is named as still running instead. At most 16 pending calls
   per session, refused by name past that; a settled result stays in `results`, so `results.get(op)`
   re-reads it without re-running anything.
 * Nothing holds a lock: every wait is a bounded slice of its executor's own wait (<= 1 s) plus a status
@@ -325,7 +327,7 @@ A missing global that is NOT a typo - the script is running in the wrong runtime
 own name instead of "Change line N". The allow-list is `GLOBAL_FIX` in `lua/core/codemode.lua`, and the
 measured reach it was written from is: `setTimeout` 40, `Buffer` 17, `HOME` 16, `location` 12,
 `require` 6. `Buffer` answers with the way a body travels here (a string to `tools.write`, the flat
-`tools.remote` write for a peer, the run call's `raw` argument for bytes that must not pass through
+`tools.at(node).write` for a peer, the run call's `raw` argument for bytes that must not pass through
 JavaScript, and `btoa`/`atob`), a timer with `sleep`, `require`/`fs`/`process` with "this is not Node",
 `location`/`window`/`document` with "there is no browser in a script", `HOME` with the `printenv`
 command, and `fetch` with `curl`. A name outside the list keeps the generic sentence, because nothing
@@ -334,10 +336,11 @@ there can say what the script meant.
 **The executors** (`M.EXECUTORS` in `lua/core/codemode_pending.lua`) are how a call becomes a handle,
 and they are the whole difference between "can be resumed" and "cannot":
 
-* `operation` - the managed operations (`docs/OPERATIONS.md`). The handle *is* the operation id, so the
-  record on disk, `operation read`, `/operations` and the supervisor's deadline are the ones already
-  documented; `bash` starts one through the tool's own serial path (path guard included, which now
-  covers `operation start` too), and `operation await` becomes a bounded wait on the id the caller has.
+* `bash` (and a peer's `bash`) - the managed operations (`docs/OPERATIONS.md`). The handle *is* the operation
+  id (`<node>:op-...` on a peer), so the record on disk, `/operations` and the supervisor's deadline are the ones
+  already documented; `bash` starts one through the tool's own serial path (path guard included), and every
+  later status, wait, read and cancel is asked through lua/core/handle.lua, which routes the id to its node
+  (a peer's signed handle route, `wa_peer_handle`).
 * `outbox` - a WhatsApp send's durable queue job (land6). The id the connector answers is the handle
   (`msg-<id>`), a wait reads the queue through the connector's own bounded loop, and `cancel` answers
   `not_cancellable` with `a sent message stays sent`. Inside a script the send's `wait_s` is the same
@@ -349,7 +352,7 @@ through the same path a local script's `bash` takes (`lua/core/server.lua` `wa_p
 `codemode_pending.invoke`, mission peer-is-local P1): a managed operation on itself, waited for at most the
 transport's hold (`nodes.lua RELAY_PEER_BUDGET_MS`, the receiving node's own constant - nothing is added to
 the call's args), then the same `{state:"pending", op, ...}` handle a local long call answers. The caller's
-remote executor names the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node
+bash executor (with a peer start, `tools.at(node).bash`) names the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node
 through short relayed `operation await` calls - the relay never carries a long wait, so no call depends on
 holding a connection open. A command that fits the hold answers its own result. The call is either still
 running (a handle), finished (a result) or cancelled by name; a resume never re-runs it, so a command that
@@ -357,8 +360,8 @@ appends a line appends it once. `scripts/test-peer-is-local.lua` compares the pe
 ones byte for byte; `scripts/test-remote-pending.lua` pins the resume, the cancel and the exactly-once append.
 
 **The limitation, named.** Work that runs *inside* this interpreter cannot be moved off it, so a call
-becomes pending only where the node has an executor. Today that is `bash`, `operation`, the WhatsApp
-send and a relayed `bash`. Every other tool without one is answered synchronously and cannot be
+becomes pending only where the node has an executor. Today that is `bash`, the WhatsApp
+send and a relayed `bash` (the same executor). Every other tool without one is answered synchronously and cannot be
 resumed - it is never turned into a handle that cannot settle.
 `scripts/test-codemode-pending.lua` asserts all of the above on both loops,
 `scripts/test-codemode-component.sh` runs that same suite through the component and compares the check
@@ -436,8 +439,8 @@ day book and its bound, and the command itself read from another process on the 
 
 Where that policy lives - keep these four in step, and `scripts/test-codemode-boundary.lua` asserts both the
 behaviour and the wording: the refused-name list and the multi-action seam are `lua/core/codemode.lua`
-(`forbidden`, `action_refusal`); the peer fence for the `calls` batch is `tools.remote_read_refusal` with
-`REMOTE_READ` in `lua/core/tools.lua`; the model-facing copy of the rule is the guidance text in
+(`forbidden`, `action_refusal`); a peer call has no fence of its own since mission peer-is-local P5 (the `calls`
+batch, `tools.remote_read_refusal` and `REMOTE_READ` are gone: it meets the rules a local call meets); the model-facing copy of the rule is the guidance text in
 `lua/core/codemode_policy.lua`; and the behaviour is exercised by `scripts/test-codemode-boundary.lua`
 (callable/refused sets, the peer path, both suites' routing hint) and `scripts/test-federation.lua`
 (a nested remote effect runs, a batch still refuses one). A change that touches one of them and not the

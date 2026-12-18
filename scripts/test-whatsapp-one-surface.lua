@@ -60,10 +60,10 @@ dofile = real_dofile
 -- ---- 1. No peer WhatsApp spelling reaches this node's catalogue --------------------------------
 local listed = {}
 for _, schema in ipairs(federation.schemas()) do listed[schema["function"].name] = schema["function"].description end
-ok(listed.peer_openclaw__chat_read ~= nil, "an ordinary peer tool is still federated: " .. json.encode(listed))
-for _, name in ipairs({ "peer_openclaw__mcp_whatsapp_native_inspect_chat_47452e4e",
-  "peer_openclaw__mcp_whatsapp_native_lookup_self_47452e4e", "peer_openclaw__whatsapp_read",
-  "peer_openclaw__whatsapp_operator" }) do
+ok(listed.chat_read ~= nil, "an ordinary peer tool is still federated, by its own name (P3): " .. json.encode(listed))
+for _, name in ipairs({ "mcp_whatsapp_native_inspect_chat_47452e4e",
+  "mcp_whatsapp_native_lookup_self_47452e4e", "whatsapp_read", "whatsapp_operator",
+  "peer_openclaw__mcp_whatsapp_native_inspect_chat_47452e4e", "peer_openclaw__whatsapp_read" }) do
   ok(listed[name] == nil, name .. " is not a peer tool any more")
 end
 
@@ -73,20 +73,21 @@ local ctx = { session_id = sid, user_id = "master" }
 local all, peer_whatsapp = tools.all("master", ctx, memory), {}
 for _, schema in ipairs(all) do
   local name = schema["function"].name
-  if name:sub(1, 5) == "peer_" and name:lower():find("whatsapp", 1, true) then peer_whatsapp[#peer_whatsapp + 1] = name end
+  if (name:sub(1, 5) == "peer_" or name:find("whatsapp_native", 1, true) or name:sub(1, 9) == "whatsapp_")
+      and name:lower():find("whatsapp", 1, true) then peer_whatsapp[#peer_whatsapp + 1] = name end
 end
 ok(#peer_whatsapp == 0, "no peer WhatsApp tool is in the catalogue: " .. json.encode(peer_whatsapp))
 local peer_other = 0
-for _, schema in ipairs(all) do if schema["function"].name == "peer_openclaw__chat_read" then peer_other = peer_other + 1 end end
+for _, schema in ipairs(all) do if schema["function"].name == "chat_read" then peer_other = peer_other + 1 end end
 ok(peer_other == 1, "the ordinary peer route is untouched: " .. json.encode(peer_other))
 
 -- ---- 2. A cached spelling stops working at the same moment it stops being listed --------------
-local refused = federation.call("peer_openclaw__mcp_whatsapp_native_inspect_chat_47452e4e", { chat = "x" })
+local refused = tools.dispatch(memory, "peer_openclaw__mcp_whatsapp_native_inspect_chat_47452e4e", { chat = "x" }, "master", ctx)
 ok(refused.ok == false and refused.error == "whatsapp_tool_renamed",
   "a peer WhatsApp name is refused by name, not run: " .. json.encode(refused))
 ok(refused.use == "mcp_whatsapp_read",
   "the refusal names the one tool that answers it: " .. json.encode(refused))
-ok(federation.resolve("peer_openclaw__mcp_whatsapp_native_inspect_chat_47452e4e") == nil,
+ok(federation.tool_on("openclaw", "mcp_whatsapp_native_inspect_chat_47452e4e") == nil,
   "a cached WhatsApp spelling does not resolve to a peer tool")
 -- The dispatch refuses it too, with the same word: an older name is answered, never "unknown tool".
 local via_dispatch = tools.dispatch(memory, "peer_openclaw__whatsapp_read", { chat = "x" }, "master", ctx)
@@ -127,7 +128,7 @@ for _, peer in pairs(federation.cached().peers or {}) do
 end
 ok(stale >= 1, 'the fixture peer does export WhatsApp spellings, so the next checks mean something')
 local ran_on_peer = #remote
-local refused = federation.call('peer_openclaw__whatsapp_operator', { profile = 'laura-1', action = 'status' })
+local refused = tools.dispatch(memory, 'peer_openclaw__whatsapp_operator', { profile = 'laura-1', action = 'status' }, 'master', ctx)
 ok(refused.ok == false and refused.error == 'whatsapp_tool_retired',
   'a cached retired name is refused by name: ' .. json.encode(refused))
 ok(refused.note == SENTENCE and refused.use == 'mcp_whatsapp_send' and refused.effect == 'none',

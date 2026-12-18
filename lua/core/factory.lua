@@ -14,6 +14,7 @@
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 -- GO -> PUBLISHED has ONE owner, and this lane reads it from there: the factory had re-implemented the measure
 -- beside lua/core/land.lua and the two had already drifted (Fable 02/12: this copy demanded
 -- `publish.state == "published"` while land treated a missing state as published). "wa land status" and this
@@ -231,7 +232,8 @@ function M.release(data, now)
   local dir = data .. "/land"
   local newest
   for _, name in ipairs(M.list(dir)) do
-    if tostring(name):match("^release%-") and (not newest or name > newest) then newest = name end
+    -- release-lane and release-cut-v013.db sort after every dated run.
+    if tostring(name):match("^release%-%d") and (not newest or name > newest) then newest = name end
   end
   if not newest then return { measured = false }, { measured = false } end
   local ok, journal = pcall(json.decode, M.read(dir .. "/" .. newest .. "/journal.json") or "")
@@ -349,6 +351,12 @@ function M.collect(opts)
   local repo = opts.repo or M.repo()
   local report = { at = now, repo = repo, lanes = {} }
   if repo then
+    local answer = M.run("node scripts/lib/queue/delivery.mjs " .. quote(opts.data or M.data_dir())
+      .. " " .. quote(repo) .. " " .. tostring(now), repo)
+    local decoded, delivery = pcall(json.decode, exec_stdout.full(answer, "delivery status") or "")
+    if answer.code == 0 and decoded and type(delivery) == "table" and type(delivery.landed) == "number" then
+      report.delivery = delivery
+    else report.delivery = { unavailable = true } end
     local status, why = queue_json(repo, "status")
     local history, why2 = queue_json(repo, "history --limit 2000")
     if history then report.lanes.ship = M.ship(history, status, now)
@@ -450,10 +458,20 @@ function M.render(report)
         .. "; phase " .. (r.phase or "unknown") .. "; owner " .. (r.owner or "unknown")
         .. (r.since and ("; granted " .. brt(r.since)) or "")
     end
-    out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or "?") .. " waiting"
+    out[#out + 1] = "         final lease now: " .. now_line .. ", " .. tostring(ship.waiting or "?") .. " waiting"
       .. (ship.blocker and ("; blocker: " .. ship.blocker:sub(1, 140)) or "")
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
       .. (ship.stuck and ("; STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since)) or "")
+  end
+  local delivery = report.delivery
+  if delivery and delivery.unavailable then
+    out[#out + 1] = "         requests unavailable (the final queue is separate)"
+  elseif delivery then
+    local timing = delivery.median_s and ("median " .. delivery.median_s .. "s, p90 " .. delivery.p90_s .. "s")
+      or (delivery.proofs_unavailable and "proof records unavailable" or "not measured")
+    out[#out + 1] = string.format("         requests: %d active%s, %d queued, %d need review, %d unknown; proof start -> landed (24h, %d/%d matched): %s",
+      delivery.active, delivery.running_id and (" (#" .. delivery.running_id .. ")") or "", delivery.queued,
+      delivery.review, delivery.unknown, delivery.matched, delivery.landed, timing)
   end
   local items = report.items
   if items then

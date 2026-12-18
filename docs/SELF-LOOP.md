@@ -94,6 +94,7 @@ times in `REARM_WINDOW`), in words that say what happened and how to stop it. It
 | --- | --- |
 | the session closed its loop: `wake({done:true, reason})`, or notes that start with `done:` | `the loop was closed: <reason>` |
 | a pending or dispatching wake | `a wake is armed` |
+| the current sweep confirmed a nonquiet, in-budget operation for this session or its result is gathering in the inbox, with no newer user request | `waiting for an operation result in the inbox` |
 | an interrupt or a park | `the session is held` |
 | an ended session, a subagent | `the session has ended`, `a subagent has no loop of its own` |
 | a run of the session is in flight (the run claim, `deploy_pause.claim_state`; a live presence row when the claim store cannot say) | `a run is in flight` |

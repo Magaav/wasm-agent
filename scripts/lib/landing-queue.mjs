@@ -204,7 +204,8 @@ export function candidateTree(repo, base, branch) {
 // about the tree.
 export function treeDigest(repo, treeish) {
   const tree = gitOk(repo, ['rev-parse', '--verify', '-q', `${treeish}^{tree}`]).trim();
-  const listing = new TextDecoder().decode(git(repo, ['ls-tree', '-r', '-z', '--full-tree', tree], {encoding: 'buffer'}).stdout);
+  // A missing subtree can leave a partial listing. Never match a proof on that prefix.
+  const listing = gitOk(repo, ['ls-tree', '-r', '-z', '--full-tree', tree]);
   const retest = [];
   const compiled = [];
   for (const entry of listing.split('\0')) {
