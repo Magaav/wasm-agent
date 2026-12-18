@@ -728,8 +728,14 @@ function M.session(opts)
       local slot = slot_for(event.output_index, 'thinking', event.item)
       if not slot then return end
       mark_first_token()
-      state.blocks[slot.index].text = state.blocks[slot.index].text .. (event.delta or '')
-      emit({type = 'reasoning', text = event.delta or '', chars = codepoints(state.blocks[slot.index].text)})
+      local delta = event.delta or ''
+      if slot.summary_index and event.summary_index and slot.summary_index ~= event.summary_index then
+        delta = '\n\n' .. delta
+      end
+      state.subscription_summary = true
+      slot.summary_index = event.summary_index
+      state.blocks[slot.index].text = state.blocks[slot.index].text .. delta
+      emit({type = 'reasoning', subscription_summary = true, text = delta, chars = codepoints(state.blocks[slot.index].text)})
     end,
     ['response.reasoning_text.delta'] = function(event)
       local slot = slot_for(event.output_index, 'thinking', event.item)
@@ -744,7 +750,7 @@ function M.session(opts)
       -- A part boundary is a paragraph boundary in the reasoning fold; pi inserts the same two
       -- newlines, and the fold relies on them to separate two thoughts that are not one sentence.
       state.blocks[slot.index].text = state.blocks[slot.index].text .. '\n\n'
-      emit({type = 'reasoning', text = '\n\n', chars = codepoints(state.blocks[slot.index].text)})
+      emit({type = 'reasoning', subscription_summary = true, text = '\n\n', chars = codepoints(state.blocks[slot.index].text)})
     end,
     ['response.function_call_arguments.delta'] = function(event)
       local slot = slot_for(event.output_index, 'tool', event.item)
@@ -793,6 +799,7 @@ function M.session(opts)
         local content = {}
         for _, part in ipairs(item.content or {}) do content[#content + 1] = part.text or '' end
         local joined = table.concat(summary, '\n\n')
+        if joined ~= "" then state.subscription_summary = true end
         if joined == '' then joined = table.concat(content, '\n\n') end
         if joined ~= '' then state.blocks[slot.index].text = joined end
         state.slots[event.output_index] = nil
@@ -802,10 +809,12 @@ function M.session(opts)
           text[#text + 1] = part.type == 'output_text' and (part.text or '') or (part.refusal or '')
         end
         local joined = table.concat(text, '')
-        if joined ~= '' or state.blocks[slot.index].text == '' then
+        local streamed = state.blocks[slot.index].text
+        if joined ~= '' or streamed == '' then
           state.blocks[slot.index].text = joined
         end
-        local phase = (item.phase == 'commentary' or item.phase == 'final_answer') and item.phase or ''
+        local phase = item.phase or slot.phase
+        if phase ~= 'commentary' and phase ~= 'final_answer' then phase = '' end
         state.blocks[slot.index].phase = phase
         local pending_id = stream_id .. ':' .. slot.index
         if phase == 'commentary' then
@@ -815,6 +824,9 @@ function M.session(opts)
             text = state.blocks[slot.index].text})
         elseif not state.streamed_final[slot.index] then
           emit({type = 'delta', pending_id = pending_id, text = state.blocks[slot.index].text})
+        elseif #joined > #streamed and joined:sub(1, #streamed) == streamed then
+          -- A trailing note may first arrive in the completed item.
+          emit({type = 'delta', text = joined:sub(#streamed + 1), message_id = slot.item_id})
         end
         state.streamed_final[slot.index] = nil
         state.slots[event.output_index] = nil
@@ -1007,6 +1019,7 @@ function M.session(opts)
       end)(), ''),
       commentary = commentary,
       final_phase = phase,
+      subscription_summary = state.subscription_summary,
       reasoning = (function()
         local texts = {}
         for _, block in ipairs(state.blocks) do
@@ -1068,7 +1081,11 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
     headers['X-Wa-Vault-Generation'] = opts.credential_generation
   end
   local emit = function(event)
-    if stream then host.stream(json.encode(event)) end
+    -- Unlike http_stream, http_sse installs no CLI forwarder. The server's
+    -- run listener already calls host.stream; deliver to exactly one sink.
+    if not stream then return end
+    if opts.on_provider_event then opts.on_provider_event(event)
+    else host.stream(json.encode(event)) end
   end
   local started = recovery.started
   local session = M.session({stream_id = stream_id, run_id = opts.run_id, emit = emit, started_ms = started,
