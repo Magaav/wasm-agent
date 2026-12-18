@@ -76,6 +76,8 @@ impl Events {
         }
     }
 
+    pub(crate) fn closed(&self) -> bool { self.source.closed() }
+
     pub(crate) fn lua_status(&mut self) -> &'static str {
         match self.next_event() {
             Some(SessionEvent::Snapshot) => "snapshot",
@@ -102,6 +104,7 @@ impl StreamProducer<State> for Events {
         // Register first: an event between registration and take is either
         // consumed here or leaves a wake for the next read.
         *self.pending.lock().unwrap() = Some(cx.waker().clone());
+        if self.closed() { return Poll::Ready(Ok(StreamResult::Dropped)); }
         let Some(event) = self.next_event() else {
             return Poll::Pending;
         };

@@ -268,14 +268,16 @@ do
       return {events=reads == 1 and {} or {{seq=1, payload={type='reply', text='answer'}}}}
     end,
   }
-  local f = follow.new('test', {reader=reader})
+  local now, stalls = 0, 0
+  local f = follow.new('test', {reader=reader, clock=function() return now end})
   local function step()
-    return f:step(function() drawn = drawn + 1 end, {ended=function() ended = ended + 1 end})
+    return f:step(function() drawn = drawn + 1 end, {ended=function() ended = ended + 1 end, stalled=function() stalls = stalls + 1 end})
   end
   assert(step())
   signal = 'idle'
+  now = follow.STALL_MS
   for _ = 1, 100 do assert(step()) end
-  assert(reads == 1 and drawn == 0)
+  assert(reads == 1 and drawn == 0 and stalls == 1)
   signal = 'changed'
   assert(not step() and not step())
   assert(drawn == 1 and ended == 1)

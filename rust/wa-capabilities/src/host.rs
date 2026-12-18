@@ -6967,7 +6967,7 @@ pub extern "C-unwind" fn run_journal_arm(l: *mut LuaState) -> c_int {
             return "fallback";
         }
         if let Some((current, sub)) = slot.as_mut() {
-            if current == &session { return sub.lua_status(); }
+            if current == &session && !sub.closed() { return sub.lua_status(); }
         }
         slot.take();
         let Some(db) = std::env::var_os("WASM_AGENT_DB") else { return "fallback" };

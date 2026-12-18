@@ -293,6 +293,8 @@ pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
         let meta = file.metadata().ok()?;
         if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o077 == 0
             && meta.uid() == unsafe { libc::geteuid() } {
+            // Never trust a leftover inode as evidence of a push-capable node.
+            file.try_lock().ok()?;
             return Some(file);
         }
     }
@@ -303,6 +305,7 @@ pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
 pub struct Subscription {
     _watch: notify::RecommendedWatcher,
     dirty: std::sync::mpsc::Receiver<()>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -316,11 +319,41 @@ impl Subscription {
     pub(crate) fn with_wake(db: &Path, wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
         use notify::Watcher;
         let (send, dirty) = std::sync::mpsc::sync_channel(1);
-        let mut watch = notify::recommended_watcher(move |_| {
+        use notify::{EventKind, event::{AccessKind, AccessMode}};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let path = signal_path(db);
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(notify::Error::generic("unsafe journal signal"));
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            match event.map(|event| event.kind) {
+                Ok(EventKind::Access(AccessKind::Close(AccessMode::Write))) |
+                Ok(EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))) |
+                Err(_) => stop.store(true, Ordering::Release),
+                Ok(EventKind::Access(_)) => return,
+                _ => (),
+            }
             if send.try_send(()).is_ok() { wake(); }
         })?;
-        watch.watch(&signal_path(db), notify::RecursiveMode::NonRecursive)?;
-        Ok(Self { _watch: watch, dirty })
+        watch.watch(&path, notify::RecursiveMode::NonRecursive)?;
+        // Arm first, then verify the writer is still present on this inode.
+        let current = std::fs::symlink_metadata(path)?;
+        if (meta.dev(), meta.ino()) != (current.dev(), current.ino())
+            || !matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)) {
+            return Err(notify::Error::generic("inactive journal signal"));
+        }
+        Ok(Self { _watch: watch, dirty, closed })
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn take(&self) -> bool {
@@ -331,4 +364,26 @@ impl Subscription {
     pub(crate) fn wait(&self) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
         self.dirty.recv_timeout(std::time::Duration::from_secs(5))
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn journal_push_close_rearm_and_stale_file() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger");
+    let path = signal_path(&db);
+    let writer = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap();
+    writer.try_lock().unwrap();
+    let sub = Subscription::new(&db).unwrap();
+    drop(writer);
+    sub.wait().unwrap();
+    assert!(sub.closed());
+    assert!(Subscription::new(&db).is_err());
+    let restarted = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    restarted.try_lock().unwrap();
+    let next = Subscription::new(&db).unwrap();
+    restarted.set_modified(std::time::SystemTime::now()).unwrap();
+    next.wait().unwrap();
+    assert!(!next.closed());
 }
