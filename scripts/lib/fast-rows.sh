@@ -820,12 +820,14 @@ wa_fast_required_rows() {
   candidates=$(wa_fast_row_candidates)
   # every test file this fast path does NOT run as a Lua row: a .sh or .mjs row, a row the ledger excludes, and
   # the reason a path can still be accounted for without a Lua row to request (see the branch below).
-  other_tests=""
-  for f in scripts/test-* factory/test-*; do
-    [ -f "$f" ] || continue
-    case $'\n'"$candidates"$'\n' in *$'\n'"$f"$'\n'*) continue ;; esac
-    other_tests="$other_tests $f"
-  done
+  # Subtract candidates in one pass instead of rescanning the complete list
+  # for every test. Preserve shell glob order, including in a tree with no rows.
+  other_tests=$(
+    for f in scripts/test-* factory/test-*; do
+      if [ -f "$f" ]; then printf '%s\n' "$f"; fi
+    done | awk 'FILENAME == ARGV[1] { runnable[$0] = 1; next } !($0 in runnable)' \
+      <(printf '%s\n' "$candidates") -
+  ) || return 2
   excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
   local full=0 seen=" " rows_out named one why r
   for path in "$@"; do
