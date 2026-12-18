@@ -87,7 +87,28 @@ fn cold_active_panel_switch_and_expiry() {
     ] {
         h.insert(k, v.parse().unwrap());
     }
+    // Keep the original cold template open. Only Go needs a background read,
+    // even when its marker follows Codex's; the same template must repaint both.
+    let mixed = json!({"lines":["anthropic", "7d 90%", "openai-sub (in use)",
+        spec(&a)["lines"][1], "opencode-go", "\u{1}limits:opencode-go"]});
+    let (provider, _, template) = super::marker_of(&mixed).unwrap();
+    assert_eq!(provider, "opencode-go");
+    observe(&a, &HeaderMap::new(), 99);
+    let cold = super::expand_rows(&template, 99);
+    assert!(cold["lines"][3].as_str().unwrap().contains("awaiting"));
+    assert_eq!(cold["lines"][4], "opencode-go");
+    assert_eq!(cold["lines"][5], super::row_texts("opencode-go", 99)[0]);
     observe(&a, &h, 100);
+    let hot = super::expand_rows(&template, 101);
+    let lines = hot["lines"].as_array().unwrap();
+    assert_eq!(&lines[..3], &cold["lines"].as_array().unwrap()[..3]);
+    for (row, label, percent) in [(3, "5h ", "12%"), (4, "7d ", "76%")] {
+        let text = lines[row].as_str().unwrap();
+        assert!(text.starts_with(label) && text.contains(percent), "{text}");
+    }
+    assert_eq!(lines[6], "opencode-go");
+    assert_eq!(lines[7], super::row_texts("opencode-go", 101)[0]);
+    assert!(!hot.to_string().contains("limits:"));
     let panel = draw(&a, 101);
     assert!(panel.contains("in use") && panel.find("12%").unwrap() < panel.find("76%").unwrap());
     assert!(draw(&a, 150).contains("expired"));
