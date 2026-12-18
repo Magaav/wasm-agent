@@ -37,6 +37,32 @@ try {
     $file = Get-Item -LiteralPath (Join-Path $next $member) -ErrorAction SilentlyContinue
     if (!$file -or $file.PSIsContainer -or !$file.Length) { throw "Missing or empty release member: $member" }
   }
+  # Provision search before the swap, including for fresh or isolated WA homes.
+  # Keep the archive pin in sync with rust/wa-capabilities/src/ripgrep.rs.
+  $rgVersion = '15.2.0'
+  $rgArchiveHash = '71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5'
+  $rgExeHash = '14231169855ec5205cf5a1b6f1db358ff4aed4247c86b69ce8aae647c77f6680'
+  $rgTarget = Join-Path $next 'rg.exe'
+  $rgPrevious = Join-Path $bin 'rg.exe'
+  if (!(Test-Path -LiteralPath $rgTarget -PathType Leaf)) {
+    if ((Test-Path -LiteralPath $rgPrevious -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $rgPrevious -Algorithm SHA256).Hash -eq $rgExeHash) {
+      Copy-Item -LiteralPath $rgPrevious -Destination $rgTarget
+    } else {
+      $rgName = "ripgrep-$rgVersion-x86_64-pc-windows-msvc"
+      $rgZip = Join-Path $stage 'rg.zip'
+      $rgDir = Join-Path $stage 'rg'
+      Invoke-WebRequest -UseBasicParsing "https://github.com/BurntSushi/ripgrep/releases/download/$rgVersion/$rgName.zip" -OutFile $rgZip
+      if ((Get-FileHash -LiteralPath $rgZip -Algorithm SHA256).Hash -ne $rgArchiveHash) {
+        throw 'Invalid SHA-256 for ripgrep archive'
+      }
+      Expand-Archive -LiteralPath $rgZip -DestinationPath $rgDir
+      Copy-Item -LiteralPath (Join-Path $rgDir "$rgName/rg.exe") -Destination $rgTarget
+    }
+  }
+  if ((Get-FileHash -LiteralPath $rgTarget -Algorithm SHA256).Hash -ne $rgExeHash) {
+    throw 'Invalid SHA-256 for rg.exe'
+  }
   New-Item -ItemType File -Path (Join-Path $next '.wa-client') | Out-Null
   $old = Join-Path $stage 'previous'
   if (Test-Path -LiteralPath $bin) {
