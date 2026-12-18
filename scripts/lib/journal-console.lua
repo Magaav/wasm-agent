@@ -22,4 +22,19 @@ for i, kind in ipairs({'delta', 'progress', 'tool_result', 'reply', 'completed'}
   end
   send(kind)
 end
+-- Change sessions without restarting the interpreter. The other session's
+-- already committed delta must become visible only in this snapshot.
+local other = dofile('lua/core/run_follow.lua').new('other')
+assert(other:step(draw, hooks) and other.push)
+assert(#seen == 5 and seen[5] == 'delta:hidden')
+send('switched')
+local start = host.monotonic_ms()
+host.input_take(5000)
+assert(host.monotonic_ms() - start < 4500, 'missed switched session wake')
+assert(other:step(draw, hooks) and #seen == 6 and seen[6] == 'delta:second')
+local json = dofile('lua/vendor/json.lua')
+assert(json.decode(host.run_journal_arm('')).status == 'fallback')
+assert(json.decode(host.run_journal_arm('console')).status == 'snapshot')
+assert(json.decode(host.run_journal_arm('console')).status == 'idle')
 host.run_journal_arm('')
+send('dropped')

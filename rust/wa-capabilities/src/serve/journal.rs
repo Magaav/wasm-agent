@@ -284,8 +284,10 @@ mod tests {
         assert!(journal.signal.is_some());
         let id = journal.admit("master", "console").unwrap();
         journal.state(id, "running", false).unwrap();
+        let mut other = None;
         for (owner, session) in [("master", "other"), ("other", "console")] {
             let hidden = journal.admit(owner, session).unwrap();
+            if session == "other" { other = Some(hidden); }
             journal.event(hidden, r#"{"type":"delta","text":"hidden"}"#).unwrap();
         }
         let mut child = Command::new(std::env::var_os("WA_TEST_CONSOLE_BIN").unwrap())
@@ -304,6 +306,9 @@ mod tests {
         assert_eq!(output.next().unwrap().unwrap(), "reply");
         journal.state(id, "completed", false).unwrap();
         assert_eq!(output.next().unwrap().unwrap(), "completed");
+        assert_eq!(output.next().unwrap().unwrap(), "switched");
+        journal.event(other.unwrap(), r#"{"type":"delta","text":"second"}"#).unwrap();
+        assert_eq!(output.next().unwrap().unwrap(), "dropped");
         assert!(child.wait().unwrap().success());
     }
 
