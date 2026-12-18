@@ -1,40 +1,25 @@
--- Isolate which direction is broken. Compare against the container's own
--- base64 command, which is authoritative.
+-- Compare each direction independently: a round trip can hide matching codec bugs.
 local memory = dofile("lua/core/memory.lua")
+local json = dofile("lua/vendor/json.lua")
+local probe = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
-local function run(cmd, input)
-  local p = io.popen(cmd, "w")
-  p:write(input)
-  p:close()
-  return nil
-end
+-- host.exec carries text, not arbitrary PNG bytes. Keep the system decoder as the
+-- oracle; od -v preserves repeated lines. No shared files or guest filesystem writes.
+local result = json.decode(host.exec("set -eo pipefail; printf '%s' '" .. probe .. "' | base64 -d | od -An -v -tx1"))
+assert(result.code == 0, ("base64 reference failed (%s): %s"):format(result.code, result.error or result.stderr or ""))
+assert(not result.output_truncated, "output_truncated_requires_bounded_command")
+local hex = result.stdout:gsub("%s", "")
+assert(#hex == 140 and not hex:find("%X"), "expected a 70-byte reference PNG")
+local reference = hex:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)
 
--- 1. Decoder: does it reproduce bytes that `base64 -d` also produces?
-local probe_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-local mine = memory.base64_decode(probe_b64)
-print("decoded length:", #mine)
-
--- Write my decode out, and the reference decode out, then diff them.
-local f1 = io.open("/tmp/mine.bin", "wb"); f1:write(mine); f1:close()
-os.execute("printf '%s' '" .. probe_b64 .. "' | base64 -d > /tmp/ref.bin")
-print("--- cmp (0 == identical) ---")
-os.execute("cmp /tmp/mine.bin /tmp/ref.bin && echo IDENTICAL || echo DIFFERENT")
-
--- 2. Encoder: feed it the reference bytes, compare to the reference base64.
-local ref = io.open("/tmp/ref.bin", "rb"):read("a")
-local reencoded = memory.base64_encode(ref)
-print("--- encoder output ---")
-print(reencoded)
-print("--- reference ---")
-print(probe_b64)
-print("--- equal? ---")
-print(reencoded == probe_b64)
-
--- 3. Where exactly do they diverge?
-for i = 1, math.max(#reencoded, #probe_b64) do
-  local a, b = reencoded:sub(i, i), probe_b64:sub(i, i)
-  if a ~= b then
-    print(string.format("first difference at %d: mine=%q ref=%q", i, a, b))
-    break
+local function compare(label, actual, expected)
+  for i = 1, math.max(#actual, #expected) do
+    local got, want = actual:byte(i), expected:byte(i)
+    if got ~= want then
+      error(("%s at byte %d: got %s, expected %s"):format(label, i, got or "EOF", want or "EOF"))
+    end
   end
 end
+compare("decode", memory.base64_decode(probe), reference)
+compare("encode", memory.base64_encode(reference), probe)
+print("base64-diff ok (2 checks)")
