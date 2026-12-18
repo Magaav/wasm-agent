@@ -252,8 +252,15 @@ if [ -n "$fast_build_target" ]; then
   # prove's cap evicts it the same way it evicted health's (02/12: 511 of 659 rows, and the next victim would have
   # been a door proof, read as 500 reds of a branch). So every run writes its own hold entry (per pid, with its
   # start time) and clears it on exit; the deleters ask wa_build_held before anything goes.
-  fast_build_hold=$(wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" 2>/dev/null) || fast_build_hold=''
-  [ -n "$fast_build_hold" ] && echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
+  # wa-fast-build-hold: begin
+  # Run in this shell: command substitution records an already-exited subshell's BASHPID.
+  if ! wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" >/dev/null; then
+    echo "fast: cannot hold build target $fast_build_target; refusing to run unprotected" >&2
+    exit 3
+  fi
+  fast_build_hold=1
+  echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
+  # wa-fast-build-hold: end
   # NOT exported: a row inherits what it is given, and `CARGO_TARGET_DIR` in a row's environment means
   # "the caller named this directory" to `scripts/lib/fast-binary.sh` - the row would then resolve the
   # fast path against this run's build dir instead of its own fixture (measured on this branch: the
