@@ -1178,7 +1178,7 @@ local function install_stream_forwarder(agent)
     elseif kind == "commentary_delta" then
       agent.emit({ type = "commentary_delta", text = text })
     elseif kind == "reasoning" then
-      agent.emit({ type = "reasoning_delta", text = text })
+      agent.emit({ type = "reasoning_delta", text = text, subscription_summary = event.subscription_summary })
     end
   end)
   -- The call announced itself as a `tool` event: its arguments are complete, so a name that was
@@ -3180,6 +3180,7 @@ function M:run_body(text, images)
     end
     local budget_opts, budget_reserved = child_call_budget(context_tokens, context_source, round)
     local call_opts = {session_id=self.session_id,run_id=self.run_id,round=round,context_tokens=context_tokens,
+       on_provider_event=self.emit,
        on_call_start=self.on_call_start,on_call_end=self.on_call_end,context={estimate_source=context_source,summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}}
     for key, value in pairs(budget_opts or {}) do call_opts[key] = value end
     if round == 1 and self.preflight then
@@ -3663,7 +3664,7 @@ function M:run_body(text, images)
     if (result.reasoning or "") ~= "" then
       -- Stream consumers may already have painted partial reasoning. `complete` makes this
       -- authoritative copy replace that buffer instead of appending the whole text a second time.
-      self.emit({ type = "reasoning", text = result.reasoning, round = round, complete = true })
+      self.emit({ type = "reasoning", text = result.reasoning, subscription_summary = result.subscription_summary, round = round, complete = true })
     end
 
     -- Commentary is a separate assistant message in OpenAI Responses. Keep it
