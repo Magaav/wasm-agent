@@ -59,7 +59,14 @@ impl VaultService {
             }
             _ => wa_vault::Policy::default(),
         };
-        let options = wa_keystore::Options::from_env(dir);
+        Self::open_with_options(dir, policy, wa_keystore::Options::from_env(dir))
+    }
+
+    fn open_with_options(
+        dir: &Path,
+        policy: wa_vault::Policy,
+        options: wa_keystore::Options,
+    ) -> Result<Self, String> {
         let mut keystore =
             wa_keystore::Keystore::open(&options).map_err(|error| error.reason().to_string())?;
         keystore.ensure_root().map_err(|error| error.reason().to_string())?;
@@ -93,7 +100,16 @@ impl VaultService {
         let policy = PathBuf::from(wa_host_support::paths::resolve_home())
             .join(".wasm-agent")
             .join("policy.json");
-        Self::open(&dir, Some(&policy))
+        Self::existing(&dir, &policy)
+    }
+
+    // The runner and overlay only read secrets. An empty scratch HOME must not
+    // initialize a vault (or even probe the uid keyring) just to answer a lookup.
+    fn existing(dir: &Path, policy: &Path) -> Result<Self, String> {
+        if !dir.join(wa_keystore::ROOT_FILE).exists() && !dir.join(wa_keystore::MANIFEST_FILE).exists() {
+            return Err("vault_uninitialized".to_string());
+        }
+        Self::open(dir, Some(policy))
     }
 
     pub fn dir(&self) -> &Path {
@@ -215,14 +231,23 @@ pub fn overlay_run_secrets(
 mod tests {
     use super::*;
 
+    #[test]
+    fn implicit_read_does_not_initialize_a_scratch_vault() {
+        let home = tempdir::Temp::new("lookup");
+        let dir = home.path().join(".wasm-agent/vault");
+        assert_eq!(VaultService::existing(&dir, &home.path().join("policy.json")).err().as_deref(), Some("vault_uninitialized"));
+        assert!(!dir.exists());
+    }
+
     /// A vault in a temp directory, the sealed-file protection with a passphrase this test owns.
     fn service(tag: &str) -> (tempdir::Temp, VaultService, String) {
         let temp = tempdir::Temp::new(tag);
-        std::env::set_var("WASM_AGENT_VAULT_PASSPHRASE", "vault-host-test");
-        let service = VaultService::open(temp.path(), None).expect("vault");
-        std::env::remove_var("WASM_AGENT_VAULT_PASSPHRASE");
-        // The keystore's protection is this host's default; the passphrase was only needed if that
-        // default is the sealed file, which is what a CI Linux box uses.
+        let options = wa_keystore::Options::new(temp.path())
+            .with_protection(wa_keystore::Protection::PassphraseFile)
+            .with_passphrase("vault-host-test");
+        let service = VaultService::open_with_options(temp.path(), wa_vault::Policy::default(), options)
+            .expect("vault");
+        assert_eq!(service.protection, "passphrase");
         let name = "github".to_string();
         (temp, service, name)
     }

@@ -130,6 +130,7 @@ pub struct Options {
     /// Enroll the automatic durable slot (`tpm2`, where this host round-trips one) when a NEW root is created
     /// with no forced protection. On in `from_env` unless `WASM_AGENT_VAULT_AUTO_TPM2=off`; off in `new`.
     pub auto_durable: bool,
+    scratch_root: Option<PathBuf>,
     #[cfg(test)]
     test_ring: Option<i32>,
     #[cfg(test)]
@@ -157,6 +158,7 @@ impl Options {
             requested: None,
             recovery_code: None,
             auto_durable: false,
+            scratch_root: None,
             #[cfg(test)]
             test_ring: None,
             #[cfg(test)]
@@ -200,7 +202,33 @@ impl Options {
                 options.passphrase = Some(Zeroizing::new(passphrase));
             }
         }
+        options.scratch_root = std::env::var_os("WA_TEST_VAULT_ROOT").map(PathBuf::from);
         options
+    }
+
+    // Decide after all builders. Pin file protection even with a caller-supplied
+    // passphrase: otherwise Linux probes and may select the persistent user ring.
+    fn scratch_default(&self) -> Result<Option<Self>> {
+        let Some(root) = &self.scratch_root else { return Ok(None) };
+        if self.requested.is_some() {
+            return Ok(None);
+        }
+        let options = self.clone().with_protection(Protection::PassphraseFile);
+        // Resolve after mkdir to prevent redirecting a fixture into a live vault.
+        let root = root.canonicalize().map_err(|_| Error::bad("scratch_root_missing"))?;
+        let dir = options.dir.canonicalize().map_err(|_| Error::bad("scratch_dir_missing"))?;
+        if root.parent().is_none() || dir == root || !dir.starts_with(&root) {
+            return Err(Error::bad("outside_scratch_vault_root"));
+        }
+        if options.passphrase.is_some() {
+            return Ok(Some(options));
+        }
+        let secret = std::fs::read_to_string(root.join(".wa-test-vault-passphrase"))
+            .map_err(|_| Error::bad("scratch_passphrase_missing"))?;
+        if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::bad("scratch_passphrase_invalid"));
+        }
+        Ok(Some(options.with_passphrase(secret)))
     }
 }
 
@@ -268,11 +296,8 @@ pub struct Keystore {
 }
 
 impl Keystore {
-    /// Open (or prepare) the keystore. Does not create a root key; [`Keystore::ensure_root`] does.
-    pub fn open(options: &Options) -> Result<Self> {
-        std::fs::create_dir_all(&options.dir)
-            .map_err(|error| Error::bad(format!("keystore_dir: {error}")))?;
-        let mut keystore = Keystore {
+    fn unopened(options: &Options) -> Self {
+        Keystore {
             dir: options.dir.clone(),
             protection: options.requested.unwrap_or(Protection::PassphraseFile),
             passphrase: options.passphrase.clone(),
@@ -288,7 +313,16 @@ impl Keystore {
             creds_bin: options.test_creds.clone().unwrap_or_else(|| DEFAULT_CREDS_BIN.to_string()),
             #[cfg(not(test))]
             creds_bin: DEFAULT_CREDS_BIN.to_string(),
-        };
+        }
+    }
+
+    /// Open (or prepare) the keystore. Does not create a root key; [`Keystore::ensure_root`] does.
+    pub fn open(options: &Options) -> Result<Self> {
+        std::fs::create_dir_all(&options.dir)
+            .map_err(|error| Error::bad(format!("keystore_dir: {error}")))?;
+        let scratch = options.scratch_default()?;
+        let options = scratch.as_ref().unwrap_or(options);
+        let mut keystore = Self::unopened(options);
         if let Some(manifest) = slots::Manifest::read(&options.dir)? {
             if let Ok(blob) = std::fs::read(keystore.root_path()) {
                 if let Ok(on_disk) = Self::protection_for_file(options, &blob) {
@@ -394,9 +428,25 @@ impl Keystore {
         if self.root.is_some() {
             return Ok(self.status());
         }
+        self.create_root(false)?;
+        Ok(self.status())
+    }
+
+    /// Create a fresh root with recovery enrolled before publishing a volatile primary.
+    pub fn create_with_recovery(&mut self) -> Result<Added> {
+        self.create_root(true)?.ok_or_else(|| Error::bad("keystore_recovery_missing"))
+    }
+
+    fn create_root(&mut self, recovery: bool) -> Result<Option<Added>> {
+        if self.root.is_some() {
+            return Err(Error::bad("vault_exists"));
+        }
         let root = generate_root()?;
         let mut note = None;
-        let blob = self.wrap_root(&root, &mut note)?;
+        // Without a fallback there is no reason to charge the uid's key quota
+        // before checking that a durable slot can be enrolled.
+        let defer = self.protection == Protection::KernelKeyring && self.passphrase.is_none();
+        let blob = if defer { None } else { Some(self.wrap_root(&root, &mut note)?) };
         if note.is_some() {
             // The wrap fell back to the passphrase file, so what this keystore reports from here on —
             // `status().protection`, the audit line, the next `wa vault status` of a new process that
@@ -404,14 +454,13 @@ impl Keystore {
             self.protection = Protection::PassphraseFile;
             self.note = note;
         }
-        write_0600(&self.root_path(), &blob)?;
         self.root = Some(root);
-        if self.auto_durable {
-            self.enroll_defaults(self.passphrase.clone())?;
-        } else {
-            self.manifest = Some(slots::Manifest::legacy(&self.dir, self.protection));
+        let result = self.publish_root(blob, recovery);
+        if result.is_err() {
+            self.root = None;
+            self.manifest = None;
         }
-        Ok(self.status())
+        result
     }
 
     /// The root key, for a caller that has to derive something of its own (the kernel's `kv` sealing,
@@ -573,6 +622,16 @@ fn default_protection(dir: &Path) -> Protection {
 /// what it was before this note existed: the passphrase path, and the `keystore_passphrase_missing`
 /// refusal that names what is absent. Never weaker, only louder.
 fn resolve_protection(options: &Options) -> (Protection, Option<String>) {
+    // A forced choice never depends on availability. Don't allocate even a temporary
+    // user-ring probe for a sealed-file fixture (or a forced private-ring test).
+    if let Some(requested) = options.requested {
+        return (requested, None);
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(ring) = options.test_ring {
+        let available = keyring::available_in(&options.dir, ring).map_err(|error| error.name());
+        return resolve_protection_with(options, available);
+    }
     #[cfg(windows)]
     {
         resolve_protection_with(options, Ok(()))
