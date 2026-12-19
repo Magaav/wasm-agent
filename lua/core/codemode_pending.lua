@@ -88,6 +88,14 @@ function M.clamp_wait_s(seconds)
   return math.max(0, math.min(M.MAX_WAIT_S, seconds))
 end
 
+-- Process exit can precede pipe cleanup. Both the initial status and each
+-- bounded wait slice can observe draining before the final result is ready.
+function M.operation_waitable(record)
+  if type(record) ~= "table" or record.settled == true then return false end
+  local state = record.state
+  return state == "running" or state == "accepted" or state == "pending" or state == "queued" or state == "draining"
+end
+
 -- Wait for ONE operation to settle inside the shared budget, and return its record.
 --
 -- <call> is the caller's own dispatch (it carries the session; a bare host.operation answers operation_not_yours),
@@ -107,8 +115,7 @@ function M.wait_for_settle(call, id, wait_s)
     local decoded = call({ action = "wait", id = id, wait_ms = slice })
     if type(decoded) ~= "table" or decoded.error ~= nil then break end
     answer = decoded
-    local st = tostring(decoded.state or "")
-    if decoded.settled == true or (st ~= "running" and st ~= "accepted" and st ~= "pending" and st ~= "queued") then break end
+    if not M.operation_waitable(decoded) then break end
   end
   return answer
 end

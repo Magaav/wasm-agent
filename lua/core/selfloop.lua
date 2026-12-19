@@ -1734,9 +1734,22 @@ function M.run_probe(script, row, opts)
   end
   local owner = host.sha256("selfloop:probe:" .. tostring(row.id))
   local timeout = math.min(60000, math.max(1000, tonumber(opts.probe_timeout_ms) or 15000))
+  -- The component's tick plan projects a narrow row; read its persisted result without taking over any writes.
+  local previous = row.probe_result
+  if previous == nil then
+    local stored = query("SELECT probe_result FROM self_wakes WHERE id=?", { tostring(row.id) })[1]
+    previous = stored and stored.probe_result
+  end
+  local last = "null"
+  if type(previous) == "string" and previous:match("^%s*{") and pcall(json.decode, previous) then
+    last = previous
+  end
+  -- QuickJS's globals list is for host callbacks, not data. Quote the JSON as a string so the prior result
+  -- cannot become executable source and its nested nulls/empty objects survive delivery.
+  local code = "globalThis.last = JSON.parse(" .. json.encode(last) .. ");\n" .. script
   local ok, raw = pcall(host.quickjs, "start", json.encode({
     owner = owner, tools = descriptors, globals = {}, store = {},
-    code = script, timeout_ms = timeout,
+    code = code, timeout_ms = timeout,
   }))
   if not ok then return nil, "probe_start_failed: " .. slug(raw) end
   local started = type(raw) == "string" and json.decode(raw) or raw
@@ -2006,7 +2019,8 @@ function M.finish(row, ok, detail, opts)
   end
   if every and every > 0 then
     status = "pending"
-    exec([[UPDATE self_wakes SET status=?, due_at=?, probe_result='', event_json='', updated_at=?,
+    -- The next probe reads this outcome as `last`; event payloads still belong to one turn.
+    exec([[UPDATE self_wakes SET status=?, due_at=?, event_json='', updated_at=?,
       last_error=? WHERE id=? AND status='dispatching']], { status, now + every, now, ok and "" or slug(detail), row.id })
     return { status = status, due_at = now + every }
   end
