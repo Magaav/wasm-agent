@@ -1,9 +1,10 @@
 -- Native Responses -> agent -> chat queue, with host I/O and the counted effect faked.
--- WA_DECISION_QUEUE_DEADLINE=1 selects the synthetic deadline case.
+-- WA_DECISION_QUEUE_DEADLINE=1 simulates a deadline; WA_DECISION_QUEUE_LIVE=1 streams runaway padding.
 -- The next line arrives during the unfinished decision, not between calls to chat.
 local guard = dofile('scripts/lib/scratch-home.lua').guard('test-native-decision-queue.lua'); assert(not guard, guard)
 local json = dofile('lua/vendor/json.lua')
 local store = dofile('lua/core/paths.lua').data() .. '/decision-fixture/credentials.json'
+local live = host.getenv('WA_DECISION_QUEUE_LIVE') == '1'
 local deadline = host.getenv('WA_DECISION_QUEUE_DEADLINE') == '1'
 local failure = deadline and 'subscription_timeout:' or 'subscription_stream_truncated:'
 local model = 'gpt-6.2-sol'
@@ -13,7 +14,7 @@ local env = {
   WASM_AGENT_REASONING='low', WASM_AGENT_VAULT_URL=vault,
   WASM_AGENT_OPENCODE_GO_VAULT_URL=vault, WASM_AGENT_SUBSCRIPTION_TIMEOUT=deadline and '1' or '3600',
   WASM_AGENT_SUBSCRIPTION_TRANSPORT='', WASM_AGENT_OPENAI_SUB_STORE=store,
-  WASM_AGENT_SUBSCRIPTION_TRANSPORT_RETRIES='0', WASM_AGENT_PROVIDER_RETRIES='0',
+  WASM_AGENT_SUBSCRIPTION_TRANSPORT_RETRIES=live and '1' or '0', WASM_AGENT_PROVIDER_RETRIES='0',
   WASM_AGENT_RUN_FAILURE_WAKE_SECONDS='0', WASM_AGENT_CONTEXT_BUDGET='0',
 }
 local getenv = host.getenv
@@ -79,7 +80,7 @@ dofile = function(path)
 end
 
 local tick = 0
-if deadline then host.monotonic_ms = function() return tick end end
+if live or deadline then host.monotonic_ms = function() return tick end end
 local asks, fixture_errors = 0, {}
 local function witness(ok, message)
   if not ok then fixture_errors[#fixture_errors+1] = message end
@@ -89,7 +90,7 @@ host.http_sse = function(method, url, _, body, line, timeout)
     return forbidden('SSE '..tostring(method)..' '..tostring(url))()
   end
   asks = asks + 1
-  assert(asks <= 3, 'decision exceeded fixture request budget')
+  if asks > 3 then return '{"status":403,"termination":"http_error"}' end
   if deadline then witness(timeout == 1, 'unexpected SSE deadline budget: '..tostring(timeout)) end
   local req = json.decode(body)
   witness(req.model == model and req.reasoning and req.reasoning.effort == 'low', 'not Sol low')
@@ -105,6 +106,21 @@ host.http_sse = function(method, url, _, body, line, timeout)
     if asks == 2 then
       witness(effects == 1, 'second decision did not follow the earlier effect')
       buffered = {next_turn}
+      if live then
+        -- An unfinished call degenerates into spaces and newlines. Every line is live;
+        -- the old reader waited for a disconnect, then re-asked WITHOUT the queued text.
+        send({type='response.function_call_arguments.delta',output_index=0,delta='{"path":"unfinished'})
+        for i=1,4500 do
+          tick = i * 10
+          local ok = pcall(send,{type='response.function_call_arguments.delta',output_index=0,
+            delta=string.rep(' ',70+i%10)..'\n'})
+          if not ok then
+            return '{"status":200,"termination":"line_callback_failed","error":"fixture callback stopped"}'
+          end
+        end
+        witness(false,'live argument padding still accepted after '..tick..'ms')
+        return '{"status":200,"termination":"read_failed","error":"Peer disconnected"}'
+      end
       if deadline then
         tick = tick + 1001
         local ok, err = pcall(line, ': fixture heartbeat')
@@ -117,6 +133,10 @@ host.http_sse = function(method, url, _, body, line, timeout)
     send({type='response.output_item.done',output_index=0,item=item})
   else
     witness(delivered and body:find(next_turn,1,true), 'third request did not take queued input')
+    if live then
+      witness(not body:find('never-dispatch',1,true), 'replayed partial tool')
+      witness(body:find('earlier effect recorded',1,true), 'lost the prior tool result')
+    end
     local item = {type='message',id='msg-'..id,phase='final_answer',
       content={{type='output_text',text='Queued turn answered.'}}}
     send({type='response.output_item.added',output_index=0,item=item})
@@ -131,9 +151,14 @@ local memory = dofile('lua/core/memory.lua'); memory.setup()
 assert(dofile('lua/core/provider.lua').set_model(model))
 local sid = memory.start_session('', 'native decision queue', {user_id='master'})
 assert(dofile('lua/core/chat.lua').run({'chat','--session',sid}) == 0, 'chat did not exit at fixture EOF')
-local failed, answered, truncated
+local failed, answered, truncated, yielded, padded
 for _, event in ipairs(dofile('lua/core/telemetry.lua').events(sid,0,200).events) do
-  if event.kind == 'subscription_transport' and event.phase == 'attempt'
+  if event.kind == 'step' and event.phase == 'end' and event.payload.outcome == 'steering_boundary' then
+    yielded = event.run_id
+  elseif event.kind == 'subscription_transport' and event.phase == 'attempt'
+    and event.payload.recovery_class == 'argument_padding' then
+    padded = event.run_id
+  elseif event.kind == 'subscription_transport' and event.phase == 'attempt'
     and tostring(event.payload.error):find('subscription_stream_truncated:',1,true) then
     truncated = event.run_id
   elseif event.kind == 'step' and event.phase == 'end' and event.payload.outcome == 'provider_failed' then
@@ -148,8 +173,21 @@ for _, row in ipairs(memory.session_messages(sid,{limit=20})) do
   named = named or (text:find('run_failed:',1,true) and text:find(failure,1,true))
   reply = reply or (row.role == 'assistant' and text == 'Queued turn answered.')
 end
-witness(asks == 3, 'expected exactly two first-turn requests and one queued request, got '..asks)
+witness(asks == 3, 'expected exactly three requests, got '..asks)
 witness(effects == 1 and incomplete == 0, ('dispatch counts: earlier=%d incomplete=%d'):format(effects,incomplete))
+if live then
+  local queued = 0
+  witness(padded and padded == yielded and yielded == answered, 'padding did not yield and answer in the same run')
+  for _,row in ipairs(memory.session_messages(sid,{limit=20})) do
+    if row.role == 'user' and row.content == next_turn then queued = queued + 1 end
+  end
+  witness(tick > 0 and tick < 3000, 'late or missing padding guard')
+  witness(reply and not failed and queued == 1, 'expected a single durable steer, no failed run')
+  witness(#unexpected == 0, 'unexpected capabilities: '..table.concat(unexpected, ', '))
+  assert(#fixture_errors == 0, table.concat(fixture_errors, string.char(10)))
+  print('ok native-decision-queue: live response yielded at '..tick..'ms, one prior effect, no partial dispatch')
+  return
+end
 if not deadline then witness(truncated and truncated == failed, 'missing truncation attempt telemetry') end
 witness(named, 'first run did not settle with '..failure)
 witness(reply and failed and failed ~= '' and answered and answered ~= '' and failed ~= answered,

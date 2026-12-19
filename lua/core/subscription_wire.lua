@@ -92,6 +92,10 @@ M.TERMINAL_EVENTS = {
 -- The decision preview cap the UI reads. Code points, not bytes: the count is displayed next to
 -- text a reader sees, and a UTF-8 byte count overcounts every non-ASCII character.
 M.DECISION_PREVIEW_CHARS = 256
+-- A live socket can stream whitespace into one argument for minutes. Count only
+-- consecutive padding in unfinished deltas, never the size of the tool or answer.
+local ARGUMENT_PADDING_LIMIT = 16 * 1024
+local STEERING_QUIET_MS = 30000
 
 -- ---------------------------------------------------------------------------------------------
 -- Small text helpers
@@ -490,9 +494,9 @@ function M.framing(on_event)
     line = tostring(line or '')
     if line == '' then
       dispatch()
-      return
+      return true -- between frames: a steering boundary, unless terminal or unsafe
     end
-    if line:sub(1, 1) == ':' then return end          -- a comment, e.g. a keep-alive
+    if line:sub(1, 1) == ':' then return #data == 0 and name == '' end          -- a comment, e.g. a keep-alive
     local field, rest = line:match('^([^:]*):(.*)$')
     if not field then return end                      -- a bare field name has no value to read
     if rest:sub(1, 1) == ' ' then rest = rest:sub(2) end
@@ -756,7 +760,16 @@ function M.session(opts)
       local slot = slot_for(event.output_index, 'tool', event.item)
       if not slot then return end
       mark_first_token()
-      tool_delta(slot, event.delta or '')
+      local delta = event.delta or ''
+      -- One scan of the new fragment, independent of the accumulated JSON. The
+      -- greedy prefix ends at the last non-space byte; a blank chunk extends it.
+      local last = delta:match('^.*%S()')
+      slot.padding = last and (#delta - last + 1) or ((slot.padding or 0) + #delta)
+      if slot.padding >= ARGUMENT_PADDING_LIMIT then
+        state.padding_bytes = slot.padding
+        raise('subscription_argument_padding: '..slot.padding..' consecutive whitespace bytes in unfinished tool arguments')
+      end
+      tool_delta(slot, delta)
     end,
     ['response.function_call_arguments.done'] = function(event)
       local slot = slot_for(event.output_index, 'tool', event.item)
@@ -940,6 +953,7 @@ function M.session(opts)
   -- The protocol's terminal frame settles the response. Socket EOF is teardown,
   -- and waiting for it can discard a completed response or hang after completion.
   function session.terminal() return state.terminal end
+  function session.can_yield() return not state.terminal and not state.recovery_unsafe end
 
   function session.recovery()
     local discarded={id=stream_id,reasoning='',texts={},decisions={},tools_executed=0,
@@ -966,7 +980,7 @@ function M.session(opts)
     return not state.finished and (not state.terminal or retryable) and
       not state.recovery_unsafe,discarded,state.failure,
       {terminal=state.terminal,status=state.status,request_id=state.request_id,
-        events=state.event_count,last_event=state.last_event,
+        events=state.event_count,last_event=state.last_event,padding_bytes=state.padding_bytes,
         recovery_unsafe=state.recovery_unsafe==true,blocker=state.recovery_blocker}
   end
 
@@ -1080,7 +1094,11 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
   if opts.credential_generation and M.CREDENTIAL_MODULE == 'lua/core/vault.lua' then
     headers['X-Wa-Vault-Generation'] = opts.credential_generation
   end
+  local next_probe = (host.monotonic_ms and host.monotonic_ms() or 0) + STEERING_QUIET_MS
   local emit = function(event)
+    if host.monotonic_ms and ((event.text and event.text:find('%S')) or event.type=='decision') then
+      next_probe = host.monotonic_ms() + STEERING_QUIET_MS
+    end
     -- Unlike http_stream, http_sse installs no CLI forwarder. The server's
     -- run listener already calls host.stream; deliver to exactly one sink.
     if not stream then return end
@@ -1116,7 +1134,8 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
         local cancelled = json.decode(host.run_cancelled())
         if cancelled.cancelled then stopped_by = 'run_cancelled'; error(stopped_by, 0) end
       end
-      if host.monotonic_ms and host.monotonic_ms() - started > timeout_ms then
+      local now = host.monotonic_ms and host.monotonic_ms()
+      if now and now - started > timeout_ms then
         stopped_by = string.format(
           'subscription_timeout: no completion within %ds (WASM_AGENT_SUBSCRIPTION_TIMEOUT); the ' ..
           'stream was stopped after %d line(s)', math.floor(timeout_ms / 1000), counted)
@@ -1125,8 +1144,18 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
       counted = counted + 1
       if host.beat then host.beat() end
       if observe then observe(text) end
-      local ok, problem = pcall(line, text)
-      if not ok then stopped_by = problem; error(problem, 0) end
+      local ok, between_frames = pcall(line, text)
+      if not ok then stopped_by = between_frames; error(stopped_by, 0) end
+      -- Give ordinary long work its full request deadline. Only a waiting reader
+      -- can cut an otherwise live, quiet attempt. A terminal frame always wins.
+      if between_frames and now and now >= next_probe and opts.steering_boundary and session.can_yield() then
+        next_probe = now + 1000
+        recovery.boundary = opts.steering_boundary()
+        if recovery.boundary then
+          stopped_by = 'subscription_steering: queued input while waiting for provider progress'
+          error(stopped_by, 0)
+        end
+      end
       return not session.terminal()
     end, math.max(1,math.ceil((timeout_ms-((host.monotonic_ms and host.monotonic_ms() or started)-started))/1000)), scope)
   if stopped_by then error(stopped_by, 0) end
@@ -1238,17 +1267,33 @@ function M.complete(model,messages,tools,stream,opts,reasoning)
     local server_http = not outcome.error and (outcome.status == 500 or outcome.status == 502 or
       outcome.status == 503 or outcome.status == 504)
     local buffer_http=retry_buffer_http(outcome,parser)
+    local padding=parser and parser.padding_bytes
+    local retryable=network or transient or server_http or buffer_http or padding
+    local boundary=recovery.boundary
+    if safe and padding and opts.steering_boundary then boundary=opts.steering_boundary() end
     dofile('lua/core/telemetry.lua').event(opts.session_id,opts.run_id,attempt_opts.stream_id,
       'subscription_transport','attempt',{ok=false,attempt=attempt+1,limit=limit,
         termination=outcome.termination,status=outcome.status,lines=outcome.lines,
-        retry_safe=safe,retryable=(network or transient or server_http or buffer_http) and true or false,
-        recovery_class=buffer_http and 'upstream_retry_buffer_overflow' or nil,
+        retry_safe=safe,retryable=not not retryable,
+        recovery_class=padding and 'argument_padding' or boundary and 'steering_boundary'
+          or buffer_http and 'upstream_retry_buffer_overflow' or nil,
         request_bytes=recovery.request_bytes,request_sha256=recovery.request_sha256,
         response_bytes=type(outcome.body)=='string' and #outcome.body or nil,
         response_sha256=type(outcome.body)=='string' and host.sha256 and host.sha256(outcome.body) or nil,
         parser=parser,error=dofile('lua/core/redact.lua').text(problem)})
+    if safe and (boundary or padding) and stream and opts.on_provider_event then
+      local reason=padding and 'runaway whitespace in tool arguments' or 'no visible provider progress'
+      opts.on_provider_event({type='replay',reason=reason,steering=boundary~=nil,
+        exhausted=not boundary and attempt>=limit})
+      opts.on_provider_event({type='status',text=reason..(boundary and ' - taking queued input'
+        or attempt < limit and ' - retrying without running the call' or ' - discarded unfinished call')})
+    end
+    if safe and boundary then
+      progress('interrupted',attempt,problem,discarded)
+      error(boundary,0)
+    end
     if limit==0 then error(result,0) end
-    if not safe or not (network or transient or server_http or buffer_http) then
+    if not safe or not retryable then
       error('subscription_retry_suppressed: '..problem,0)
     end
     progress('interrupted',math.min(attempt+1,limit),dofile('lua/core/redact.lua').text(problem),discarded,nil,failure)
