@@ -61,9 +61,19 @@ const steps = {
 const lines = [];
 const log = (line) => lines.push(line);
 
-let prediction;
-const first = await runTrain(db, {canonical, steps, log, staggerMs: 0,
-  previewGate: async () => ({ok: true}), preview: next => { prediction = next; }});
+// A preview still closing from the prior batch must not consume the next
+// candidate's only attempt. Keep the stub train active through a busy tick.
+let prediction, calls = 0, approvals = 0, unblock;
+const ready = new Promise(resolve => { unblock = resolve; });
+const deadline = setTimeout(() => fail('no preview after busy slot cleared'), 5000);
+const first = await runTrain(db, {canonical, log, staggerMs: 0, previewPollMs: 10,
+  steps: {...steps, merge: async ctx => { await ready; return steps.merge(ctx); }},
+  previewGate: async () => { approvals++; return {ok: true}; }, preview: next => {
+    if (++calls === 1) return false;
+    prediction = next; unblock(); return true;
+  }});
+clearTimeout(deadline);
+ok(calls === 2 && approvals === 2, 'busy successor retried once with fresh approval');
 ok(prediction?.next.branch === 'change/deploy-path'
   && prediction.predecessors.join() === ['change/ordinary-a', 'change/ordinary-b'].map(b => git(canonical, 'rev-parse', b)).join(),
   'lookahead receives the admitted train tips and the next queued request');
