@@ -73,11 +73,11 @@
 # scripts/test-fast-rows.sh proves the pairing in the other direction too: any row that reads a path
 # scripts/generators.txt declares as generated MUST be in this list, or the row fails and names it.
 wa_fast_core_rows() {
-  # THE LAND ROW IS TEN rows since 22/11 (mission main-green-2, item 2): it was 655 checks and 55 s in ONE
+  # THE LAND ROW was split on 22/11 (mission main-green-2, item 2): it was 655 checks and 55 s in ONE
   # row, which the fast path may never drop, so every narrowed run paid it - and on a busy machine it grew
   # past the 120 s watchdog ("no verdict within 120s", land261 and main-health, 8 rows in parallel). The
-  # cases were already independent fixtures, so they are ten rows by subject now (the harness they share is
-  # scripts/lib/land-row.lua), each under 11 s alone. EVERY part is listed: dropping one would go green
+  # cases were already independent fixtures, so they run as separate rows (the harness they share is
+  # scripts/lib/land-row.lua). EVERY part is listed: dropping one would go green
   # saying less than a full run, which is the failure this list exists to prevent - and the same rule put
   # scripts/test-land-quick.lua here on 22/11: the landing (`wa land <branch>`, FACTORY.md rule 10) is what
   # every round now ends with, so a narrowed run that dropped its row would never see a landing break.
@@ -104,7 +104,9 @@ wa_fast_core_rows() {
   printf '%s\n' scripts/test-fast-row-environment.lua \
     scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua \
     scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua \
-    scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua \
+    scripts/test-land-marks.lua scripts/test-land-release.lua \
+    scripts/test-land-release-mixed.lua scripts/test-land-release-unknown.lua scripts/test-land-release-e2e.lua \
+    scripts/test-land-gate-rows.lua \
     scripts/test-land-until.lua scripts/test-land-quick.lua scripts/test-land-quick-tests.lua \
     scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua \
     scripts/test-land-quick-install.lua scripts/test-land-health-program.lua \
@@ -710,9 +712,9 @@ lua/core/tool_*.lua||scripts/test-tool-args-parity.lua scripts/test-tool-argumen
 lua/core/server.lua||scripts/test-turn-signal.lua scripts/test-remote-pending.lua scripts/test-node-dispatch-wiring.lua scripts/test-tool-args-parity.lua scripts/test-served-binding-control.lua|The server dispatch a tool call lands in.
 lua/core/federation.lua||scripts/test-federation.lua scripts/test-mcp-share.lua scripts/test-mcp-command.lua scripts/test-whatsapp-one-surface.lua scripts/test-node-dispatch-wiring.lua|The federation's view of a tool call and of a peer.
 lua/core/feature_*.lua lua/core/features*.lua lua/core/canaries/* config/features/*|via:lua/core/land.lua|scripts/test-feature-canary.lua scripts/test-feature-health.lua scripts/test-feature-notice.lua scripts/test-land-canary-step.lua scripts/test-land-until.lua scripts/test-features-defaults.lua scripts/test-features-gate.lua|The features registry and its readers. scripts/test-land-until.lua exercises the landing's canary one hop away (scripts/lib/land-row.lua -> lua/core/land.lua, which dofiles lua/core/feature_canary.lua).
-lua/core/land.lua scripts/lib/land-*.lua scripts/lib/land*.mjs||scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua scripts/test-land-gate-log.lua scripts/test-land-until.lua scripts/test-land-quick.lua scripts/test-land-quick-tests.lua scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua scripts/test-land-quick-install.lua scripts/test-land-health-program.lua scripts/test-land-linux.lua scripts/test-land-canary-step.lua scripts/test-release-channel-e2e.lua scripts/test-event-ledger.lua scripts/test-no-silent-stops.lua scripts/test-graph-crash-recovery.lua scripts/test-hotreload.lua scripts/test-speed-board.lua scripts/test-health-confirmed-record.lua|The landing machine: its steps, its ready box, its journal, and the rows that run a landing end to end.
+lua/core/land.lua scripts/lib/land-*.lua scripts/lib/land*.mjs||scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-release-mixed.lua scripts/test-land-release-unknown.lua scripts/test-land-release-e2e.lua scripts/test-land-gate-rows.lua scripts/test-land-gate-log.lua scripts/test-land-until.lua scripts/test-land-quick.lua scripts/test-land-quick-tests.lua scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua scripts/test-land-quick-install.lua scripts/test-land-health-program.lua scripts/test-land-linux.lua scripts/test-land-canary-step.lua scripts/test-release-channel-e2e.lua scripts/test-event-ledger.lua scripts/test-no-silent-stops.lua scripts/test-graph-crash-recovery.lua scripts/test-hotreload.lua scripts/test-speed-board.lua scripts/test-health-confirmed-record.lua|The landing machine: its steps, its ready box, its journal, and the rows that run a landing end to end.
 rust/* !rust/wa-term/* !rust/wa-sentinel/*||*|A Rust crate with no derived row list: every row this fast path starts IS the shipped binary (`WA_SCRIPT=<row> wa`), and the pty rows drive it, so no list of rows can be proved to cover a change here - the whole suite runs. rust/wa-term/* has its own derived list above, and it is the one crate whose drawing rules the transcript rows judge directly. rust/wa-sentinel/* is NOT the node binary (a separate program no Lua row runs; ship-select.mjs NOT_THE_NODE agrees): its rows are the ones that name its files (test-seamless reads src/main.rs) and its checks are the deploy area's (Fable 01/12: every sentinel ship ran all 633 checks).
-scripts/release* scripts/lib/release*||scripts/test-release-channel-e2e.lua scripts/test-release-sign.lua scripts/test-land-release.lua scripts/test-update-release-updater.lua|The release path a landing's linux step and a cut run.
+scripts/release* scripts/lib/release*||scripts/test-release-channel-e2e.lua scripts/test-release-sign.lua scripts/test-land-release.lua scripts/test-land-release-mixed.lua scripts/test-land-release-unknown.lua scripts/test-land-release-e2e.lua scripts/test-update-release-updater.lua|The release path a landing's linux step and a cut run.
 config/model-prices.json vault/* scripts/lib/anthropic-api-key-*.lua||scripts/test-anthropic-api-key.lua|The price DATA the api-key route is spent and gated by, and the vault route that carries its key: the row reads both, and a reprice or a route change has to run it. (Its end-to-end half is the anthropic-api-key check, ruled below.)
 scripts/fast.sh scripts/lib/fast-rows.sh scripts/lib/fast-row-exec.sh scripts/fast-path.exclude|mirror:scripts/lib/fast-rows.sh|scripts/test-fast-row-environment.lua scripts/test-land-rows.lua scripts/test-land-gate-rows.lua scripts/test-release-sign.lua|The runner and its row inventory: the rows that read those files.
 MAP

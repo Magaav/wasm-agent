@@ -163,6 +163,28 @@ else
   ok(false, "/keybindings has rows to page (got " .. tostring(key_rows) .. ")")
 end
 
+-- A configured vault must not put /login network calls on the turn-start path.
+-- The idle child still builds the page, even with an empty status response.
+do
+  local getenv, http, calls = host.getenv, host.http, 0
+  host.getenv = function(key)
+    if key == "WASM_AGENT_VAULT_URL" then return "http://127.0.0.1:1" end
+    return getenv(key)
+  end
+  host.http = function(_, url)
+    if url == "http://127.0.0.1:1/status" then calls = calls + 1 end
+    return json.encode({ status = 200, body = '{"providers":{}}' })
+  end
+  local_views.collect({ max_age = 0, cached = true })
+  ok(calls == 0, "cached menu refresh never waits on vault status")
+  local built = false
+  for _, entry in ipairs(local_views.collect({ max_age = 0, live_capabilities = false })) do
+    if entry.name == "/login" and entry.set then built = true end
+  end
+  host.getenv, host.http = getenv, http
+  ok(calls > 0 and built, "idle refresh still builds the login page from vault status")
+end
+
 -- `/login`: one page per provider the node knows, plus the list.
 local manager = dofile("lua/core/provider_management.lua")
 local login_ok, login_pages = pcall(manager.login_views, manager.state("local-operator"), {})

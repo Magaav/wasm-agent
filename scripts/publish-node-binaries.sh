@@ -756,6 +756,27 @@ else
     supervisor_bin="$target_dir/$zig_target/release/wa-operations-supervisor"
     [ -f "$supervisor_bin" ] || supervisor_bin="$target_dir/$triple/release/wa-operations-supervisor"
     [ -f "$supervisor_bin" ] || fail "binary_missing: no built wa-operations-supervisor for $zig_target under $target_dir" 8
+# NEVER PUBLISH A BINARY THAT NAMES ANOTHER COMMIT (D-35, measured 07/12): the release for ec9bbd05a5e5 uploaded the
+# binary built at 45738c11c60d - cargo had nothing new to compile, so the file in the target directory still carried the
+# older commit - published under the new name. The installer refused it ('parts_other_commit'), correctly: a release that
+# cannot be installed is worse than one never cut. The check is made HERE, before anything is uploaded, and it asks the
+# binary itself (wa_build_info runs --build-info). A CROSS build cannot run on this host, so for it the check is SAID,
+# not silently skipped: the line below prints 'unchecked' and the manifest still carries the source it was asked for.
+host_triple=$( . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null; command -v wa_node_target_triple >/dev/null && wa_node_target_triple || true )
+if [ "$triple" = "$host_triple" ]; then
+  . "$ROOT/scripts/lib/install-record.sh" 2>/dev/null || true
+  named=$(wa_build_info "$wa_bin" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')
+  # AND THE STAMP A PERSON READS (measured: the same file answered build-info with the right commit and --version with
+  # the previous one). A version string that names another commit is the one an operator will quote in a report.
+  said=$("$wa_bin" --version 2>/dev/null | head -1)
+  case "$said" in *"$SHORT"*|"" ) : ;; *) fail "artifact_names_other_commit: the $triple wa binary answers --version with '$said', and this release is $SHORT. Nothing was published" 8 ;; esac
+  case "$named" in "$TAG"|"$SHORT"|"$SHORT"*) : ;; '')
+    say "artifact check UNCHECKED for $triple: the binary cannot name itself (build-info gave nothing)" ;;
+  *) fail "artifact_names_other_commit: the $triple wa binary names ${named:0:12}, and this release is $SHORT (cargo reused a warm build, so the artifact was not rebuilt for this commit). Nothing was published" 8 ;;
+  esac
+else
+  say "artifact check UNCHECKED for $triple: a cross build cannot run on this host ($host_triple)"
+fi
     cp -f "$wa_bin" "$OUT/.wa-$triple-$SHORT.$$" && mv -f "$OUT/.wa-$triple-$SHORT.$$" "$OUT/wa-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$sentinel_bin" "$OUT/.wa-sentinel-$triple-$SHORT.$$" && mv -f "$OUT/.wa-sentinel-$triple-$SHORT.$$" "$OUT/wa-sentinel-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$term_bin" "$OUT/.wa-term-$triple-$SHORT.$$" && mv -f "$OUT/.wa-term-$triple-$SHORT.$$" "$OUT/wa-term-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2

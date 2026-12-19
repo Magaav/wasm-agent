@@ -43,6 +43,29 @@ check(tools_src:find('pending.wait_for_settle', 1, true) ~= nil,
 
 local function now_ms() return host.monotonic_ms and host.monotonic_ms() or (os.time() * 1000) end
 
+-- Exit can precede pipe cleanup. Exercise both the initial snapshot and a wait slice.
+do
+  local real, json = host.operation, dofile('lua/vendor/json.lua')
+  local function sequence(first, budget)
+    local calls = 0
+    host.operation = function(action)
+      calls = calls + 1
+      local state = calls == 1 and first or calls == 2 and 'draining' or 'done'
+      return json.encode({operation_id='op-123', state=state, settled=state=='done'})
+    end
+    local ok, result = pcall(supervise, {action='status', id='op-123', wait_ms=budget})
+    host.operation = real
+    assert(ok, result)
+    return result, calls
+  end
+  for _, first in ipairs({'running', 'draining'}) do
+    local result, calls = sequence(first, 2500)
+    check(result.settled == true and calls == 3, first .. ': stopped before drain finished: ' .. tostring(result.state))
+  end
+  local result, calls = sequence('draining', 0)
+  check(result.settled == false and calls == 1, 'a zero budget must only snapshot draining')
+end
+
 -- 1) A RUNNING OPERATION IS WAITED FOR: 2 s of sleep, a status with no wait_ms, and the answer is the settled record.
 local started = supervise({ action = 'start', command = 'sleep 2; echo done' })
 check(type(started) == 'table' and started.operation_id ~= nil, 'operation start returned no id: ' .. tostring(started and started.error))

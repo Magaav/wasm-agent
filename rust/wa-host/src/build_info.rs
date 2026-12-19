@@ -180,7 +180,8 @@ pub fn render() -> String {
 /// banner's installed side.
 pub fn label() -> String {
     if COMMIT.is_empty() { return "unknown build".to_string(); }
-    let short = &COMMIT[..COMMIT.len().min(8)];
+    // Match the twelve hex digits required by publish-node-binaries.sh before upload.
+    let short = &COMMIT[..COMMIT.len().min(12)];
     if DIRTY == "true" { format!("{short}+dirty") } else { short.to_string() }
 }
 

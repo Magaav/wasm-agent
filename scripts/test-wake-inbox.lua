@@ -85,11 +85,16 @@ end
 local function item(op) return rows('SELECT * FROM session_inbox WHERE source=?', { op })[1] end
 local function age_items() host.sql_exec('UPDATE session_inbox SET created_at=created_at-10', '[]') end
 local function inbox_wakes() return rows("SELECT id, status FROM self_wakes WHERE session_id=? AND id LIKE 'inbox:%'", { sid }) end
-local function settle_and_sweep() if host.sleep then host.sleep(2500) end; handle_wake.sweep() end
+local function settle_and_sweep(op)
+  -- Observe only the operation: leave the handle unread and give the sweep one chance to publish it.
+  local status = tools.supervise(memory, { action = 'status', id = op, wait_ms = 10000 }, 'master', ctx) or {}
+  check(status.settled == true, 'expected settlement before sweep for ' .. op .. ': ' .. json.encode(status):sub(1, 300))
+  handle_wake.sweep()
+end
 
 -- C. A READ-ONLY CALL IS QUIET.
 local quiet_op = start('sleep 1; echo only looked')
-settle_and_sweep()
+settle_and_sweep(quiet_op)
 local quiet = item(quiet_op)
 check(quiet ~= nil and tonumber(quiet.quiet) == 1 and quiet.read_at == nil, 'C: a read-only settle is one QUIET unread item: ' .. json.encode(quiet or {}))
 age_items()
@@ -104,7 +109,7 @@ check(pending.announce(scope) == nil, 'C: and the next script does not announce 
 
 -- D. AN EFFECTFUL CALL GETS EXACTLY ONE TURN.
 local loud_op = start('sleep 1; mkdir -p ' .. scratch .. '; echo built it')
-settle_and_sweep()
+settle_and_sweep(loud_op)
 check(item(loud_op) and tonumber(item(loud_op).quiet) == 0, 'D: an effectful settle is a loud item')
 age_items()
 check(inbox.idle().scheduled == 1, 'D: the idle door schedules one turn')
@@ -121,14 +126,19 @@ age_items()
 check(inbox.idle().scheduled == 0, 'D: no second turn for a carried item')
 
 -- E. A RESULT READ BY THE MODEL IS NEVER DELIVERED.
+-- A second process can schedule its already-settled copy after wait returned.
+local early = { session = sid, op = 'op-early-' .. host.uuid(), tool = 'bash' }
+pending.read_mark(early, 'wait')
+check(handle_wake.schedule(sid, scope, early), 'E: late sweep sees the consumed result')
+check(item(early.op).read_by == 'wait' and inbox.waiting(sid) == 0, 'E: late sweep cannot restore a waiting badge')
 local waited_op = start('sleep 1; mkdir -p ' .. scratch .. '/w; echo waited')
-settle_and_sweep()
+settle_and_sweep(waited_op)
 check(item(waited_op) and item(waited_op).read_at == nil, 'E: the settle is an unread item first')
 local entry = pending.wait(dispatch, opts, waited_op, { wait_s = 0 })
 check(type(entry) == 'table' and entry.state == 'done', 'E: wait(op) reads it: ' .. json.encode(entry or {}):sub(1, 200))
 check(item(waited_op).read_at ~= nil and tostring(item(waited_op).read_by) == 'wait', 'E: and closes the item: ' .. json.encode(item(waited_op)))
 local got_op = start('sleep 1; mkdir -p ' .. scratch .. '/g; echo got')
-settle_and_sweep()
+settle_and_sweep(got_op)
 local got = dofile('lua/core/codemode_results.lua').answer({ op = 'get', hash = got_op }, ctx, nil)
 check(type(got) == 'table' and got.ok == true, 'E: results.get(op) reads it: ' .. json.encode(got or {}):sub(1, 200))
 check(tostring(item(got_op).read_by) == 'results.get', 'E: and closes the item')
@@ -137,7 +147,7 @@ check(inbox.idle().scheduled == 0 and inbox.carry(sid, 'run-e').carried == 0, 'E
 
 -- F. A KILL BETWEEN THE GATHER AND THE PERSIST.
 local kill_op = start('sleep 1; mkdir -p ' .. scratch .. '/k; echo survives a kill')
-settle_and_sweep()
+settle_and_sweep(kill_op)
 local before = memory.message_count(sid)
 local died = pcall(inbox.carry, sid, 'run-killed', { before_commit = function() error('killed mid-delivery', 0) end })
 check(died == false, 'F: the turn died between the gather and the persist')

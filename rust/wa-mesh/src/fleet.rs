@@ -161,7 +161,7 @@ pub fn listener_port(roster: &Roster, target_node_id: &str) -> Option<u16> {
 
 /// Merge the mesh section in: every other key and every other field of `mesh` is kept as it is.
 /// Returns the merged document and the key it replaced, if any.
-fn merge_policy(
+pub(crate) fn merge_policy(
     mut policy: Value,
     roster_key: &str,
     port: Option<u16>,

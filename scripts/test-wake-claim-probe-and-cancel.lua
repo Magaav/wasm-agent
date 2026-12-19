@@ -12,13 +12,18 @@
 --   * the wake whose turn is running accepts a cancel, applied when that turn ends, and is never due again;
 --   * any other dispatching wake - another session's, or another wake of this one - is still refused.
 --
--- No model, provider, network or node: the clock is a number this test owns, the probe is an injected function,
--- and the run scheduler is a counted stub.
+-- No model, provider, network or node: the clock is owned by the test, probes are injected except in the reload
+-- fixture, and the run scheduler is a counted stub. Exercise the native wake state machine explicitly.
 local json = dofile("lua/vendor/json.lua")
 local memory = dofile("lua/core/memory.lua")
 memory.setup()
-local selfloop = dofile("lua/core/selfloop.lua")
-selfloop.setup()
+local function load_selfloop()
+  local loop = dofile("lua/core/selfloop.lua")
+  loop.seam_override = function() return false end
+  loop.setup()
+  return loop
+end
+local selfloop = load_selfloop()
 
 local checks = 0
 local function check(value, label)
@@ -149,5 +154,35 @@ local foreign = selfloop.cancel({ id = other_running.id }, turn_of(stranger, oth
 check(foreign.error ~= nil, "another session's cancel is refused: " .. json.encode(foreign))
 eq(row(other_running.id).status, "dispatching", "and it changed nothing")
 selfloop.finish(other_running, true, nil, { now = T0 + 21 })
+
+-- ---- 6. fresh module instances see the last probe outcome, even after a turn settles ----------
+local at = T0 + 1000
+local watch = selfloop.schedule({ in_seconds = 0, every_seconds = 600, reason = "remember probe result",
+  prompt = "x", now = at, probe = [[
+    const count = last === null ? 1 : last.count + 1;
+    return {changed: count > 1, count};
+  ]] }, ctx_for(stranger))
+check(watch.ok, "the reload probe is accepted")
+local initial = selfloop.claim_due(stranger, "master", { now = at })
+check(initial == nil, "initial last is null; no turn is spent: " .. tostring(initial and initial.probe_result))
+eq(decode(row(watch.wake.id).probe_result).count, 1, "the skipped result is persisted")
+
+selfloop = load_selfloop()
+local second = selfloop.claim_due(stranger, "master", { now = at + 600 })
+check(second and second.id == watch.wake.id, "the reloaded probe reports a change")
+eq(decode(second.probe_result).count, 2, "the probe received the skipped result as last")
+selfloop.finish(second, true, nil, { now = at + 601 })
+eq(decode(row(watch.wake.id).probe_result).count, 2, "re-arming after the turn preserves last")
+
+selfloop = load_selfloop()
+eq(selfloop.claim_due(stranger, "master", { now = at + 1200 }), nil, "reload does not shorten the cadence")
+local third = selfloop.claim_due(stranger, "master", { now = at + 1201 })
+check(third and third.id == watch.wake.id, "the same wake fires after the second reload")
+eq(decode(third.probe_result).count, 3, "the probe received the settled result as last")
+local stop = selfloop.cancel({ id = third.id }, turn_of(stranger, third.id))
+check(stop.ok, "a probed wake can still cancel itself")
+selfloop.finish(third, true, nil, { now = at + 1202 })
+eq(row(third.id).status, "cancelled", "cancel still wins over repeating")
+eq(row(third.id).probe_result, "", "cancel still clears the probe result")
 
 print(json.encode({ checks = checks, ok = true }))

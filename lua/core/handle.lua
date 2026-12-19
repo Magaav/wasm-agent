@@ -98,8 +98,12 @@ function M.call(ctx, args)
   copy.action = action
   if args.id ~= nil then copy.id = op end
   if node ~= nil and not M.is_this_node(node) then
-    local answer = M.peer(node, copy)
+    local answer, diagnostic = M.peer(node, copy)
     if type(answer) == "table" then
+      -- Pending snapshots retain only tostring(error). Include the local route diagnostic.
+      if diagnostic and answer.error == "remote_refused" and (action == "status" or action == "read") then
+        answer.error = answer.error .. ": " .. diagnostic
+      end
       answer.node = answer.node or node
       if type(answer.operation_id) == "string" then answer.operation_id = M.qualify(node, answer.operation_id) end
     end

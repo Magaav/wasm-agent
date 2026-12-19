@@ -22,6 +22,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::fs;
+use wa_kernel_runtime::components::{self, Installed};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -85,6 +86,7 @@ pub struct Report {
     pub module: String,
     pub verdict: String,
     pub proof_key: String,
+    pub artifact_sha256: String,
     pub tests: String,
     pub fixtures: usize,
     pub failed: usize,
@@ -114,21 +116,32 @@ pub fn test_files(map: &Map, id: &str, tracked: &[String]) -> Vec<String> {
 /// The fixtures among those files: every `.json` that parses as a fixture. A file that does not is refused by name - a
 /// fixture silently skipped is a promise nobody checks.
 pub fn load_fixtures(root: &Path, map: &Map, id: &str, tracked: &[String]) -> Result<Vec<(String, Fixture)>> {
+    Ok(fixture_inputs(root, map, id, tracked)?.0)
+}
+
+/// Hash and parse the same read so a fixture replacement cannot populate the wrong key.
+fn fixture_inputs(root: &Path, map: &Map, id: &str, tracked: &[String]) -> Result<(Vec<(String, Fixture)>, String)> {
+    let mut tests = sha2::Sha256::new();
+    tests.update(b"wa-tests-v1");
     let mut out = Vec::new();
     for path in test_files(map, id, tracked) {
+        let full = root.join(&path);
+        let content = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        tests.update(path.as_bytes());
+        tests.update(b"\0");
+        tests.update(crate::digest_of(&content).as_bytes());
+        tests.update(b"\n");
         if !path.ends_with(".json") {
             continue;
         }
-        let full = root.join(&path);
-        let text = fs::read_to_string(&full).with_context(|| format!("cannot read {}", full.display()))?;
-        let fixture: Fixture = serde_json::from_str(&text)
+        let fixture: Fixture = serde_json::from_slice(&content)
             .with_context(|| format!("{path} is not a fixture (name, tool, expect)"))?;
         if fixture.name.trim().is_empty() || fixture.tool.trim().is_empty() {
             bail!("{path}: a fixture needs a name and a tool");
         }
         out.push((path, fixture));
     }
-    Ok(out)
+    Ok((out, format!("{:x}", tests.finalize())))
 }
 
 /// Is `expect` a subset of `actual`? Objects recurse by key; arrays must have the same length and match element by
@@ -178,96 +191,117 @@ pub fn matches(expect: &serde_json::Value, actual: &serde_json::Value) -> bool {
     }
 }
 
-/// The grant a fixture runs under: the module's own manifest capabilities, and nothing more.
-///
-/// The manifest lists the env NAMES a component may read ("env": ["TZ"]) and the loader wants a map of name to value,
-/// so the value comes from this process's environment - what a node does for a granted variable. An empty list is an
-/// empty map; handing the loader [] is what made every fixture answer invalid_component_grant:env.
-fn caps(dir: &Path, sandbox: Option<&Path>) -> (serde_json::Value, serde_json::Value) {
-    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
-    let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap_or(serde_json::Value::Null);
-    let declared = parsed.get("capabilities").cloned().unwrap_or(serde_json::Value::Null);
-    let mut env = serde_json::Map::new();
-    if let Some(names) = declared.get("env").and_then(serde_json::Value::as_array) {
-        for name in names.iter().filter_map(serde_json::Value::as_str) {
-            // ONLY WHAT EXISTS: an unset host variable is not granted as an empty string, because "" is a value
-            // the machine does not have and the loader refuses it by name. tz found this: it declares TZ, TZ is
-            // unset on this node, and its fixture went red on invalid_component_grant:env until this line
-            // stopped inventing one.
-            if let Ok(value) = std::env::var(name) {
-                env.insert(name.to_string(), serde_json::Value::String(value));
-            }
-        }
-    }
-    // A MANIFEST LISTS PATHS; A GRANT LISTS {host, guest, write}. Passing the manifest's strings through made the
-    // loader refuse dirs by name - tz, which declares /etc, is the module that found it. Each path becomes a
-    // read-only grant of itself, mounted at the same place, which is the least it can be.
-    let mut dirs = Vec::new();
-    // A SANDBOX MOUNTS HOST PATHS THE FIXTURE OWNS AT THE GUEST PATHS THE MANIFEST DECLARES: one scratch dir per
-    // fixture, each declared path mounted into it, writable. Without a sandbox the old behaviour stands exactly -
-    // each path mounted as itself, read-only - so every existing fixture behaves as it did.
-    if let Some(paths) = declared.get("dirs").and_then(serde_json::Value::as_array) {
-        for path in paths.iter().filter_map(serde_json::Value::as_str) {
-            match sandbox {
-                Some(scratch) => {
-                    let host = scratch.join(path.trim_start_matches('/').replace('/', "_"));
-                    let _ = fs::create_dir_all(&host);
-                    dirs.push(serde_json::json!({"host": host.to_string_lossy(), "guest": path, "write": true}));
-                }
-                None => dirs.push(serde_json::json!({"host": path, "guest": path, "write": false})),
-            }
-        }
-    }
-    let dirs = serde_json::Value::Array(dirs);
-    (serde_json::Value::Object(env), dirs)
+#[derive(Deserialize)]
+struct Caps {
+    env: Vec<String>,
+    dirs: Vec<String>,
 }
 
-/// Run one fixture against the component and say what happened. The comparison is against the tool's OWN answer: MCP
-/// wraps it in content blocks, and the tool's object is `structuredContent`, so the wrapper is unwrapped here once.
-/// A scratch directory for one fixture: seeded from the fixture sandbox, mounted where the component expects its
-/// state, and removed when the call is done. The name is derived from the fixture name so two fixtures in one run
-/// never share a directory, and a leftover directory from a killed run can never be read as this fixture state.
-fn sandbox_scratch(fixture: &Fixture) -> Option<PathBuf> {
-    let sandbox = fixture.sandbox.as_ref()?;
-    let safe: String = fixture.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let root = std::env::temp_dir().join(format!("wa-fixture-{}-{safe}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).ok()?;
-    // the files go under the mount the fixture names, else the manifest first declared dir
-    let into = sandbox.into.clone().unwrap_or_default();
-    let base = if into.is_empty() { root.clone() } else { root.join(into.trim_start_matches('/').replace('/', "_")) };
+/// The tree grants capabilities; the installed manifest independently limits them.
+/// A missing installed manifest is {} to the general loader, not an attestation here.
+fn capabilities(id: &str, manifest: &serde_json::Value) -> Result<Caps> {
+    if manifest["name"] != id || manifest["kind"] != "mcp" {
+        bail!("{id}: missing or mismatched MCP manifest");
+    }
+    serde_json::from_value(manifest["capabilities"].clone())
+        .with_context(|| format!("{id}: invalid manifest capabilities"))
+}
+
+pub(crate) struct Candidate {
+    installed: Installed,
+    manifest: serde_json::Value,
+    caps: Caps,
+}
+
+impl Candidate {
+    pub(crate) fn load(id: &str, dir: &Path, components: &Path) -> Result<Self> {
+        let path = dir.join("manifest.json");
+        let manifest = serde_json::from_slice(&fs::read(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?)?;
+        let caps = capabilities(id, &manifest)?;
+        let installed = components::load_in(components, id)
+            .with_context(|| format!("cannot load {id} from {}", components.display()))?;
+        capabilities(id, &installed.manifest)?;
+        Ok(Self { installed, manifest, caps })
+    }
+
+    pub(crate) fn run(&self, fixture: &Fixture) -> Outcome {
+        match self.prepare(fixture) {
+            Ok(outcome) => outcome,
+            Err(error) => Outcome {
+                fixture: fixture.name.clone(), ok: false, detail: format!("fixture setup: {error:#}"),
+                answer: serde_json::Value::Null, expected: fixture.expect.clone(),
+            },
+        }
+    }
+
+    fn prepare(&self, fixture: &Fixture) -> Result<Outcome> {
+        let scratch = fixture.sandbox.as_ref().map(sandbox_scratch).transpose()?;
+        let mut dirs = Vec::new();
+        for guest in &self.caps.dirs {
+            if let Some(root) = &scratch {
+                let host = root.0.join(guest.trim_start_matches('/').replace('/', "_"));
+                fs::create_dir_all(&host)?;
+                dirs.push(serde_json::json!({"host": host, "guest": guest, "write": true}));
+            } else {
+                dirs.push(serde_json::json!({"host": guest, "guest": guest, "write": false}));
+            }
+        }
+        // Grant::from_request expects host variable NAMES, not their values. Never turn
+        // an environment value into a second variable lookup or persist it in a record.
+        let env: std::collections::BTreeMap<_, _> = self.caps.env.iter().map(|name| (name, name)).collect();
+        Ok(run_calls(fixture, |tool, arguments| {
+            components::mcp_loaded(&self.installed, &serde_json::json!({
+                "action": "call", "tool": tool, "arguments": arguments,
+                "env": env, "dirs": dirs, "timeout_seconds": 30,
+            }))
+        }))
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+/// Failure to seed a sandbox must never fall back to granting the host directory.
+fn sandbox_scratch(sandbox: &Sandbox) -> Result<Scratch> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("wa-fixture-{}-{seq}", std::process::id()));
+    fs::create_dir(&root)?;
+    let scratch = Scratch(root);
+    let into = sandbox.into.as_deref().unwrap_or_default();
+    let base = scratch.0.join(into.trim_start_matches('/').replace('/', "_"));
     for (name, text) in &sandbox.files {
         let target = base.join(name.trim_start_matches('/'));
-        if let Some(parent) = target.parent() { let _ = fs::create_dir_all(parent); }
-        let _ = fs::write(&target, text);
+        if !target.starts_with(&scratch.0) || target.components().any(|part| part == std::path::Component::ParentDir) {
+            bail!("sandbox file outside fixture: {name}");
+        }
+        if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+        fs::write(&target, text)?;
     }
-    Some(root)
+    Ok(scratch)
 }
+
 pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
     run_one_with(component, fixture, dir, None)
 }
 
-/// [`run_one`] with the component directory named explicitly. A process-wide `WA_COMPONENTS_DIR` is
-/// what verify used to set, and a global set by one caller races every other caller in the same
-/// process; the directory travels in the request instead.
 pub fn run_one_with(component: &str, fixture: &Fixture, dir: &Path, components: Option<&Path>) -> Outcome {
-    // A FIXTURE MAY HAVE BOTH: a sandbox (what the component can see) and a scene (what must happen before the
-    // pinned call). The sandbox is built first so the scene steps already see the seeded tree - a step that runs
-    // before the mount would be proving something about a directory the component does not have.
-    let scratch = sandbox_scratch(fixture);
-    let (env, dirs) = caps(dir, scratch.as_deref());
+    let default_dir = components::component_dir();
+    match Candidate::load(component, dir, components.unwrap_or(&default_dir)) {
+        Ok(candidate) => candidate.run(fixture),
+        Err(error) => Outcome {
+            fixture: fixture.name.clone(), ok: false, detail: format!("{error:#}"),
+            answer: serde_json::Value::Null, expected: fixture.expect.clone(),
+        },
+    }
+}
+
+fn run_calls(fixture: &Fixture, call: impl Fn(&str, &serde_json::Value) -> serde_json::Value) -> Outcome {
     for (at, step) in fixture.steps.iter().enumerate() {
-        let request = serde_json::json!({
-            "component": component,
-            "action": "call",
-            "tool": step.tool,
-            "arguments": step.arguments,
-            "env": env,
-            "dirs": dirs,
-            "components_dir": components.map(|path| path.display().to_string()),
-            "timeout_seconds": 30,
-        });
-        let answer = wa_kernel_runtime::components::mcp(&request);
+        let answer = call(&step.tool, &step.arguments);
         let issued = answer.get("tool_call_issued").and_then(serde_json::Value::as_bool).unwrap_or(false);
         let ok = answer.get("ok") == Some(&serde_json::Value::Bool(true)) && issued;
         if !ok {
@@ -278,21 +312,10 @@ pub fn run_one_with(component: &str, fixture: &Fixture, dir: &Path, components: 
                 answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("no error named"),
                 answer.get("phase").and_then(serde_json::Value::as_str).unwrap_or("?")
             );
-            if let Some(root) = &scratch { let _ = fs::remove_dir_all(root); }
             return Outcome { fixture: fixture.name.clone(), ok: false, detail, answer: serde_json::Value::Null, expected: fixture.expect.clone() };
         }
     }
-    let request = serde_json::json!({
-        "component": component,
-        "action": "call",
-        "tool": fixture.tool,
-        "arguments": fixture.arguments,
-        "env": env,
-        "dirs": dirs,
-        "components_dir": components.map(|path| path.display().to_string()),
-        "timeout_seconds": 30,
-    });
-    let answer = wa_kernel_runtime::components::mcp(&request);
+    let answer = call(&fixture.tool, &fixture.arguments);
     let issued = answer.get("tool_call_issued").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let result = answer
         .get("result_json")
@@ -313,17 +336,9 @@ pub fn run_one_with(component: &str, fixture: &Fixture, dir: &Path, components: 
     } else {
         format!("{} answered, and the answer does not carry what the fixture expects: expected {} got {}", fixture.tool, fixture.expect, tool_answer)
     };
-    if let Some(root) = &scratch { let _ = fs::remove_dir_all(root); }
     Outcome { fixture: fixture.name.clone(), ok, detail, answer: tool_answer, expected: fixture.expect.clone() }
 }
 
-/// Prove a module: its record if this engine already has one for this key, else digests -> tests -> fixtures ->
-/// component -> a record under the proof key.
-///
-/// THE CACHE IS THE POINT OF THE KEY. The proof key already names the module's impl, its tests, its imported
-/// interfaces and (through the prover below) the engine that would run them, so a record found under it is this
-/// engine's answer FOR THIS INPUT: answering from it is not a shortcut around the proof, it is the proof. \`refresh\`
-/// runs the fixtures again and is the only way to spend that time twice.
 /// THE KIND DISPATCH (plan section 20). `components::mcp` runs a component as a WASI Command - an MCP tool - so a
 /// module whose manifest says `service` cannot be proved on this path: a service is a kernel-driven loop (queue, bus,
 /// http) and this path's linker carries WASI alone. Naming it is the honest answer; letting it fail inside the linker
@@ -345,7 +360,44 @@ fn manifest_kind(root: &Path, map: &Map, id: &str) -> Option<String> {
     None
 }
 
+/// The tree's wa-engine sources need not match the running engine (including the
+/// linked kernel and Wasmtime). Bind both; hash the executable once per process.
+fn runtime_digest() -> Result<&'static str> {
+    static RUNTIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(digest) = RUNTIME.get() { return Ok(digest); }
+    let mut file = fs::File::open(std::env::current_exe()?)?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(RUNTIME.get_or_init(|| format!("{:x}", hasher.finalize())))
+}
+
+fn grant_digest(caps: &Caps) -> Result<String> {
+    let env: Vec<_> = caps.env.iter().map(|key| (key, std::env::var(key).ok())).collect();
+    Ok(crate::digest_of(&serde_json::to_vec(&(env, &caps.dirs))?))
+}
+
+fn cached_failures(raw: &[u8], identity: &serde_json::Value, key: &str, fixtures: usize) -> Option<usize> {
+    let record: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if record["proof_key"] != key || identity.as_object()?.iter().any(|(k, v)| record.get(k) != Some(v)) {
+        return None;
+    }
+    let failed = record["failures"].as_array()?.len();
+    if failed > fixtures || record["failed"] != failed || record["verdict"] != verdict(failed) {
+        return None;
+    }
+    Some(failed)
+}
+
+fn verdict(failed: usize) -> &'static str {
+    if failed == 0 { "green" } else { "red" }
+}
+
 pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store, refresh: bool) -> Result<Report> {
+    prove_in(root, map, id, toolchain, store, refresh, &components::component_dir())
+}
+
+/// Prove from an explicit component directory without changing process-global loader state.
+pub fn prove_in(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store, refresh: bool, components: &Path) -> Result<Report> {
     let tracked = crate::tracked_files(root)?;
     // GIT OBJECT IDS, NOT 74.7 MB OF BYTES (08/12): the content path cost 700 ms of wall on every proof, of which the
     // fixtures were 15 ms. The ids path answers the same question in about 100 ms and is what the digest command
@@ -368,80 +420,66 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store, r
         interfaces.insert(module.id.clone(), crate::interface_digest(root, map, &module.id, &tracked)?);
     }
     let key = crate::digests_for_inputs(root, map, id, &tracked, toolchain, &interfaces, &ids, false)?;
-    let prover = crate::digests_for_inputs(root, map, "wa-engine", &tracked, toolchain, &interfaces, &ids, false)
-        .map(|digests| digests.impl_digest)
-        .unwrap_or_else(|_| toolchain.to_string());
-    let mut tests = sha2::Sha256::new();
-    tests.update(b"wa-tests-v1");
-    for path in test_files(map, id, &tracked) {
-        let content = fs::read(root.join(&path)).with_context(|| format!("cannot read {path}"))?;
-        tests.update(path.as_bytes());
-        tests.update(b"\0");
-        tests.update(crate::digest_of(&content).as_bytes());
-        tests.update(b"\n");
-    }
-    let tests_digest = format!("{:x}", tests.finalize());
-    let proof_key = crate::digest_of(format!("{}{}", key.proof_key, tests_digest).as_bytes());
-
-    if !refresh {
-        if let Some(raw) = store.get("proofs", &proof_key)? {
-            let record: serde_json::Value = serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
-            let recorded_by = record.get("prover").and_then(|value| value.as_str()).unwrap_or("");
-            if recorded_by == prover {
-                let verdict = record.get("verdict").and_then(|value| value.as_str()).unwrap_or("red").to_string();
-                return Ok(Report {
-                    module: id.to_string(),
-                    verdict,
-                    proof_key: proof_key.clone(),
-                    tests: tests_digest,
-                    fixtures: record.get("fixtures").and_then(|value| value.as_u64()).unwrap_or(0) as usize,
-                    failed: record.get("failed").and_then(|value| value.as_u64()).unwrap_or(0) as usize,
-                    ms: 0,
-                    record: Some(store.path_for_reading("proofs", &proof_key)),
-                    outcomes: Vec::new(),
-                    cached: true,
-                });
-            }
-        }
-    }
-
-    let dir = root.join(map.get(id).and_then(|module| module.paths.first()).map(|pattern| pattern.trim_end_matches("/**")).context("module declares no directory pattern")?);
-    let fixtures = load_fixtures(root, map, id, &tracked)?;
+    let prover = crate::digests_for_inputs(root, map, "wa-engine", &tracked, toolchain, &interfaces, &ids, false)?.impl_digest;
+    let (fixtures, tests_digest) = fixture_inputs(root, map, id, &tracked)?;
     if fixtures.is_empty() {
         bail!("{id} declares no fixtures in its tests claim: a module with nothing to prove is a module nobody checks");
     }
+    let dir = root.join(map.get(id).and_then(|module| module.paths.first())
+        .context("module declares no directory pattern")?.trim_end_matches("/**"));
+    let candidate = Candidate::load(id, &dir, components)?;
+    // A path dependency can change the executable without moving any module-owned
+    // source. load_in checked the pin against the very buffer mcp_loaded will run.
+    let grant = grant_digest(&candidate.caps)?;
+    let identity = serde_json::json!({
+        "v": 2, "module": id, "source_key": key.proof_key,
+        "impl": key.impl_digest, "interface": key.interface, "toolchain": toolchain,
+        "tests": tests_digest, "fixtures": fixtures.len(), "prover": prover,
+        "artifact_sha256": candidate.installed.sha256,
+        "manifest_sha256": crate::digest_of(&serde_json::to_vec(&candidate.installed.manifest)?),
+        "grant_manifest_sha256": crate::digest_of(&serde_json::to_vec(&candidate.manifest)?),
+        "grant_sha256": grant, "runtime_sha256": runtime_digest()?,
+    });
+    let proof_key = crate::digest_of(&serde_json::to_vec(&("wa-component-proof-v2", &identity))?);
+    // A live host mount is not described by its path. Only fixture-seeded mounts
+    // have their contents covered by the tests digest.
+    let cacheable = candidate.caps.dirs.is_empty() || fixtures.iter().all(|(_, f)| f.sandbox.is_some());
+    let mut report = Report {
+        module: id.to_string(), verdict: String::new(), proof_key: proof_key.clone(),
+        artifact_sha256: candidate.installed.sha256.clone(), tests: tests_digest,
+        fixtures: fixtures.len(), failed: 0, ms: 0, outcomes: Vec::new(), cached: false,
+        record: cacheable.then(|| store.path_for_reading("proofs", &proof_key)),
+    };
+    if cacheable && !refresh {
+        if let Some(raw) = store.get("proofs", &proof_key)? {
+            if let Some(failed) = cached_failures(&raw, &identity, &proof_key, fixtures.len()) {
+                report.failed = failed;
+                report.verdict = verdict(failed).into();
+                report.cached = true;
+                return Ok(report);
+            }
+        }
+    }
     let started = Instant::now();
-    let outcomes: Vec<Outcome> = fixtures.iter().map(|(_, fixture)| run_one(id, fixture, &dir)).collect();
+    let outcomes: Vec<_> = fixtures.iter().map(|(_, fixture)| candidate.run(fixture)).collect();
     let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
     let ms = started.elapsed().as_millis();
-    let verdict = if failed == 0 { "green" } else { "red" };
-    let record_value = serde_json::json!({
-        "v": 1,
-        "module": id,
-        "proof_key": proof_key.clone(),
-        "impl": key.impl_digest,
-        "interface": key.interface,
-        "tests": tests_digest,
-        "toolchain": toolchain,
-        "prover": prover,
-        "verdict": verdict,
-        "fixtures": fixtures.len(),
-        "failed": failed,
-        "ms": ms,
-        "failures": outcomes.iter().filter(|outcome| !outcome.ok).map(|outcome| outcome.detail.clone()).collect::<Vec<String>>(),
-    });
-    store.put_over("proofs", &proof_key, record_value.to_string().as_bytes())?;
-    let record = Some(store.path_for_reading("proofs", &proof_key));
-    Ok(Report {
-        module: id.to_string(),
-        verdict: verdict.to_string(),
-        proof_key,
-        tests: tests_digest,
-        fixtures: fixtures.len(),
-        failed,
-        ms,
-        record,
-        outcomes,
-        cached: false,
-    })
+    let verdict = verdict(failed);
+    if grant_digest(&candidate.caps)? != grant {
+        bail!("{id}: environment grant changed during proof");
+    }
+    if cacheable {
+        let mut record = identity;
+        record["proof_key"] = proof_key.clone().into();
+        record["verdict"] = verdict.into();
+        record["failed"] = failed.into();
+        record["ms"] = serde_json::json!(ms);
+        record["failures"] = outcomes.iter().filter(|o| !o.ok).map(|o| o.detail.clone()).collect::<Vec<_>>().into();
+        store.put_over("proofs", &proof_key, &serde_json::to_vec(&record)?)?;
+    }
+    report.verdict = verdict.into();
+    report.failed = failed;
+    report.ms = ms;
+    report.outcomes = outcomes;
+    Ok(report)
 }

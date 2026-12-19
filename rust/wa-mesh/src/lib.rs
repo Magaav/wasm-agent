@@ -51,6 +51,7 @@ pub mod audit;
 pub mod cache;
 pub mod client;
 pub mod endpoint;
+mod first_enroll;
 pub mod fleet;
 pub mod fleetchange;
 pub mod fleetkey;
