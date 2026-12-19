@@ -52,4 +52,19 @@ emit({ type = "remote_change", capability = "edit", node = "peer-one", path = "/
 local peer = seen[#seen]
 check(peer.type == "remote_change" and peer.before_text == "one\n" and peer.after_text == "two\n",
   "and the two texts the peer sent, which are what the card is drawn from")
+do
+  local buf = {}
+  local v = dofile("lua/core/cli_view.lua").new({out=function(s) buf[#buf+1]=s end, live=false, limit=80, now=function() return 1 end})
+  local send = chat._printer(v)
+  local title = "**Focusing on code**"
+  send({type="reasoning", text=title, chars=#title, subscription_summary=true})
+  send({type="commentary", text="Checking imports"})
+  send({type="reasoning", text=title, complete=true, subscription_summary=true})
+  local text = table.concat(buf)
+  local _, count = text:gsub("Focusing on code", "")
+  check(count == 1 and text:find("Checking imports", 1, true), "streamed heading once around commentary: " .. text)
+  send({type="reasoning", text=title, complete=true, subscription_summary=true})
+  local _, later = table.concat(buf):gsub("Focusing on code", "")
+  check(later == 2, "a later standalone heading is not suppressed")
+end
 print("chat printer ok (" .. checks .. " checks)")

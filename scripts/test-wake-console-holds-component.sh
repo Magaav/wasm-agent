@@ -23,5 +23,10 @@ out=$(env WASM_AGENT_LUA_ROOT="$ROOT" WASM_AGENT_HOME="$home" WASM_AGENT_RENDEZV
 status=$?
 printf '%s\n' "$out"
 [ "$status" = 0 ] || { echo "FAIL wake-console-holds-component (exit $status)"; exit "$status"; }
-printf '%s\n' "$out" | grep -q 'native + component' || { echo "FAIL the component half did not run against $bin with $wasm"; exit 1; }
+# A diagnostic can mention both paths even when the component was skipped.
+printf '%s\n' "$out" | awk '
+  /^wake console holds ok:/ { summaries++ }
+  /^wake console holds ok: [1-9][0-9]* checks, native \+ component\r?$/ { complete++ }
+  END { exit !(summaries == 1 && complete == 1) }
+' || { echo "FAIL the component half did not run against $bin with $wasm"; exit 1; }
 echo "wake-console-holds-component ok"

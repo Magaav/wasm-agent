@@ -1142,10 +1142,14 @@ function M.wants_live(getenv, istty)
   local explicit = getenv("WASM_AGENT_CLI_VIEW") or ""
   if explicit == "plain" or explicit == "off" or explicit == "0" then return false end
   if explicit == "live" or explicit == "on" or explicit == "1" then return true end
-  if istty() == false then return false end
+  local tty = istty()
+  if tty == false then return false end
   if (getenv("NO_COLOR") or "") ~= "" then return false end
   local term = getenv("TERM") or ""
   if term == "dumb" then return false end
+  -- Classic PowerShell has no TERM or WT_SESSION. Let chat try the native editor;
+  -- it falls back to plain output if Windows cannot enable VT input and output.
+  if tty == true and getenv("OS") == "Windows_NT" then return true end
   return term ~= "" or (getenv("COLORTERM") or "") ~= ""
     or (getenv("WT_SESSION") or "") ~= "" or (getenv("ORCA_TERMINAL_HANDLE") or "") ~= ""
 end
@@ -1520,6 +1524,7 @@ function METHODS:gap(blank)
 end
 
 function METHODS:write(text, mark)
+  if text ~= "" then self.after_thinking = nil end
   local count, only = trailing_newlines(text)
   if count then self.tail_nl = only and ((self.tail_nl or 0) + count) or count end
   -- Output - the transcript, a tool line, an answer - belongs in the region above the status and
@@ -2712,7 +2717,7 @@ function METHODS:flow(kind, text)
   if self.flow_kind ~= kind then
     self:flow_flush()
     self.flow_held = 0
-    if self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
+    if (kind == "say" and self.after_thinking) or self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
     self.flow_kind = kind
     text = kind ~= "say" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
     if text == "" then self.flow_kind = nil return end
@@ -2768,7 +2773,7 @@ function METHODS:say_progress(done)
   local fence = md.kind == "fence"
   local live = self.screen and self:transcript() and
     ((fence and host.transcript_block and host.transcript_copy_first) or
-     (not fence and host.transcript_rewrite and markdown.table_at(lines, 1)))
+     (not fence and host.transcript_rewrite and (md.aligns or markdown.table_at(lines, 1))))
   if not live then
     if done then self:say_emit(table.concat(lines, "\n") .. (fence and ("\n" .. md.mark:rep(3)) or "")) end
     return
@@ -2796,18 +2801,19 @@ function METHODS:say_progress(done)
     local tail = body .. (done and ("\n" .. foot) or "")
     if tail ~= "" then self:write(tail) end
   elseif md.sent ~= #lines then
-    -- Each marker carries the natural widths. Patch changed markers in place,
-    -- append only new ones and defer the bottom rule until the table ends.
-    local rendered = markdown.render(table.concat(lines, "\n"), opts)
-    local rows = {}
-    for row in rendered:gmatch("[^\n]+") do rows[#rows + 1] = row end
-    md.bottom = table.remove(rows)
-    local old = md.rows or {}
-    for i, row in ipairs(old) do
-      if rows[i] ~= row then pcall(host.transcript_rewrite, i - #old - 1, rows[i]) end
+    local batch = {}
+    if not md.sent then
+      md.aligns, md.cache = live, {}
+      batch[1] = markdown.cells_of(lines[1])
     end
-    self:write((md.sent and "\n" or "") .. table.concat(rows, "\n", #old + 1))
-    md.rows = rows
+    for i = (md.sent or 2) + 1, #lines do batch[#batch + 1] = markdown.cells_of(lines[i]) end
+    local rows, changed = markdown.table_content(batch, md.aligns,
+      { paint = opts.paint, base = opts.style }, md.cache)
+    md.bottom = table.remove(rows)
+    -- The two source header lines produce three markers (top, header, rule).
+    local old = changed and md.sent and md.sent + 1 or 0
+    for i = 1, old do pcall(host.transcript_rewrite, i - old - 1, rows[i]) end
+    self:write((md.sent and "\n" or "") .. table.concat(rows, "\n", old + 1))
   end
   if done and not fence then self:write("\n" .. md.bottom) end
   md.sent = #lines
@@ -2846,6 +2852,7 @@ end
 -- writer asks for its own gap.
 function METHODS:flow_end()
   self:flow_flush()
+  if self.flow_kind == "think" or self.flow_kind == "summary" then self.after_thinking = true end
   self.flow_kind, self.flow_held = nil, 0
 end
 
@@ -3545,6 +3552,7 @@ function METHODS:commentary_block(text)
   -- over the sentence a turn says between tool calls, and a live turn never showed it: the heading belongs to
   -- the legacy drawing, so it is deleted here - in the ONE renderer - rather than hidden behind a flag. The
   -- sentence itself stays, which is what the reader is reading.
+  if self.after_thinking and tostring(text or ""):match("%S") then self:gap(1) end
   self:topic_block(nil, nil, text, "commentaryText")
 end
 

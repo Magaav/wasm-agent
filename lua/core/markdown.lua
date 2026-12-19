@@ -650,18 +650,25 @@ end
 -- widths - each as wide as its widest cell, a fact about the words and never about the window - which
 -- is exactly the number the host needs to fit them to the frame. A cell is its painted text; it never
 -- contains the marker byte, which markdown text cannot produce.
-function M.table_content(rows, aligns, opts)
+M.cells_of = cells_of
+
+-- With a per-table cache, pass only new rows. Return only new markers
+-- unless the layout changed; the closing rule is always last.
+function M.table_content(rows, aligns, opts, cache)
+  cache = cache or {}
   local paint, base = opts.paint, opts.base
   -- NO INDENT, deliberately: the host recognises a table by its marker being the FIRST bytes of the
   -- row, and an indented box is not a case the transcript has (an answer markdown is rendered at
   -- indent ""). An indent here would put the marker in the middle of a row and the host would draw
   -- its bytes as prose - worse than a box at the left edge.
   local indent = ""
-  local n = #aligns
+  local n = cache.n or #aligns
   for _, row in ipairs(rows) do n = math.max(n, #row) end
   local header_style = { "bold", "mdHeading" }
-  local natural, painted = {}, {}
-  for r, row in ipairs(rows) do
+  local natural, painted = cache.natural or {}, cache.painted or {}
+  local first = #painted + 1
+  for _, row in ipairs(rows) do
+    local r = #painted + 1
     painted[r] = {}
     for c = 1, n do
       local segments = inline(row[c] or "", r == 1 and header_style or base)
@@ -681,18 +688,21 @@ function M.table_content(rows, aligns, opts)
     local align = aligns[c] or "left"
     letters[c] = align == "right" and "r" or align == "center" and "c" or "l"
   end
+  local layout = table.concat(letters) .. "\1" .. table.concat(widths, ",")
+  local changed = layout ~= cache.layout
+  cache.layout, cache.n, cache.natural, cache.painted = layout, n, natural, painted
   local function line(kind, cells)
-    local parts = { "\1t" .. kind, table.concat(letters), table.concat(widths, ",") }
+    local parts = { "\1t" .. kind, layout }
     for c = 1, n do parts[#parts + 1] = cells and cells[c] or "" end
     return indent .. table.concat(parts, "\1")
   end
-  local out = { line("o") }
-  for r = 1, #painted do
+  local out = changed and { line("o") } or {}
+  for r = changed and 1 or first, #painted do
     out[#out + 1] = line(r == 1 and "h" or "b", painted[r])
     if r == 1 then out[#out + 1] = line("m") end
   end
   out[#out + 1] = line("c")
-  return out
+  return out, changed
 end
 
 -- ---- the renderer -----------------------------------------------------------------

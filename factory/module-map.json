@@ -4302,6 +4302,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-binding-mesh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-binding-mesh.lua"
+      ],
+      "checks": [
+        "scripts/test-binding-mesh.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-binding-runtime",
       "kind": "test",
       "paths": [
@@ -18356,9 +18367,11 @@
       "id": "lua-core-idle-reads",
       "kind": "lua",
       "paths": [
-        "lua/core/idle_reads.lua"
+        "lua/core/idle_reads.lua",
+        "scripts/test-idle-prompt.lua"
       ],
       "checks": [
+        "scripts/test-idle-prompt.lua",
         "anthropic-api-key",
         "anthropic-subscription",
         "bash-changes-pty",

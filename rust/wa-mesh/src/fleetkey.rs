@@ -404,6 +404,7 @@ fn usage() {
     println!("    sign the roster's canonical bytes and write the signed document (default:");
     println!("    <name>.signed.json). Refuses unknown fields, duplicate ids, a bad address and a");
     println!("    non-roster template BEFORE it uses the key.");
+    println!("{RECOVERY}");
     println!("wa fleet show <roster.json> [--key <hex|path>]");
     println!("    verify a roster and print its levels; with no --key it uses this node's");
     println!("    policy.json mesh.roster_key. Exits 1 when the roster does not verify.");
@@ -495,11 +496,53 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-/// `wa fleet <sub> …` for the three operator commands. `None` means this is not one of them (the
+const RECOVERY: &str = "wa fleet recovery-check <staged> --expected-key <hex> (--unpinned | --current <signed> --pinned-key <hex> [--lost-signer])";
+
+// Never use key_argument here: that also opens key files.
+fn recovery_roster(path: &str, key: &str, now: u64) -> Result<Roster, String> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a 64-digit hex public key".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let roster = Roster::parse(&text).map_err(|e| e.0)?;
+    crate::seam::verify_roster(&roster, &key.to_ascii_lowercase(), now).map_err(|e| e.0)?;
+    Ok(roster)
+}
+
+fn recovery_check(args: &[String], now: u64) -> Result<Value, String> {
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let [path, "--expected-key", key, mode @ ..] = words.as_slice() else {
+        return Err(RECOVERY.into());
+    };
+    let staged = recovery_roster(path, key, now).map_err(|e| format!("staged: {e}"))?;
+    let (route, next) = match mode {
+        ["--unpinned"] => ("enrollment", "Confirm first enrollment and target identity locally with the authorized operator before normal enrollment."),
+        ["--current", current, "--pinned-key", pin, rest @ ..] if matches!(rest, [] | ["--lost-signer"]) => {
+            let old = recovery_roster(current, pin, now).map_err(|e| format!("current: {e}"))?;
+            staged.refuse_if_not_newer(&old).map_err(|e| e.0)?;
+            if staged.fleet != old.fleet || Some(staged.revision) != old.revision.checked_add(1)
+                || staged.prev_hash != old.chain_hash() {
+                return Err("expected the same fleet's immediate successor and matching prev_hash".into());
+            }
+            if key.eq_ignore_ascii_case(pin) {
+                ("same_key", "Review membership with the authorized operator for a normal roster update.")
+            } else if rest.is_empty() {
+                ("rotation", "Obtain the old signer's wa fleet anchor signature for this replacement. If lost, stop and recheck with --lost-signer.")
+            } else {
+                ("local_recovery_required", "Stop. Arrange authenticated local recovery with each affected node administrator; independently confirm node identity, new public key and roster hash. Remote rotation is blocked.")
+            }
+        }
+        _ => return Err(RECOVERY.into()),
+    };
+    Ok(json!({"scope":"supplied snapshots only", "remote_checked":false, "route":route,
+        "revision":staged.revision, "fleet":staged.fleet, "chain_hash":staged.chain_hash(), "next_step":next}))
+}
+
+/// `wa fleet <sub> …` for the native operator commands. `None` means this is not one of them (the
 /// caller falls through to the Lua CLI, which owns `push-roster`).
 pub fn run(args: &[String]) -> Option<i32> {
     let sub = args.get(1).map(String::as_str).unwrap_or("");
-    if !matches!(sub, "keygen" | "sign" | "show" | "revoke" | "rotate" | "anchor") {
+    if !matches!(sub, "keygen" | "sign" | "show" | "recovery-check" | "revoke" | "rotate" | "anchor") {
         return None;
     }
     if args.iter().skip(2).any(|argument| argument == "--help" || argument == "-h") {
@@ -687,6 +730,13 @@ pub fn run(args: &[String]) -> Option<i32> {
             };
             println!("{answer}");
             Some(if answer["ok"] == true { 0 } else { 1 })
+        }
+        "recovery-check" => {
+            let report = recovery_check(&args[2..], now_s).unwrap_or_else(|error| json!({
+                "error":error, "remote_checked":false, "next_step":"Stop and verify the supplied snapshots and public keys with the authorized operator."
+            }));
+            println!("{report}");
+            Some(if report.get("error").is_some() || report["route"] == "local_recovery_required" { 1 } else { 0 })
         }
         "show" => {
             let Some(roster) = args.get(2).filter(|argument| !argument.starts_with("--")) else {
@@ -908,5 +958,57 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         assert_eq!(run(&["fleet".into(), "show".into(), path]).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_check_snapshots() {
+        let dir = testkit::temp_dir("recovery-check");
+        let old = identity::generate().unwrap().1;
+        let new = identity::generate().unwrap().1;
+        let now = crate::wire::now_seconds();
+        let mut current = testkit::roster_of(&old, vec![]);
+        current.revision = 2;
+        current.sign(&old);
+        let mut staged = current.clone();
+        staged.revision = 3;
+        staged.prev_hash = current.chain_hash();
+        staged.sign(&new);
+        let a = dir.join("current.json");
+        let b = dir.join("staged.json");
+        let write = |r: &Roster| std::fs::write(&b, serde_json::to_vec(r).unwrap()).unwrap();
+        std::fs::write(&a, serde_json::to_vec(&current).unwrap()).unwrap();
+        write(&staged);
+        let mut args = vec![b.display().to_string(), "--expected-key".into(), new.public_key.clone(), "--unpinned".into()];
+        assert_eq!(recovery_check(&args, now).unwrap()["route"], "enrollment");
+        args.pop();
+        assert!(recovery_check(&args, now).is_err());
+        args.extend(["--current".into(), a.display().to_string(), "--pinned-key".into(), old.public_key.clone()]);
+        assert_eq!(recovery_check(&args, now).unwrap()["route"], "rotation");
+        args.push("--lost-signer".into());
+        let report = recovery_check(&args, now).unwrap();
+        assert_eq!(report["route"], "local_recovery_required");
+        assert_eq!(report["remote_checked"], false);
+        let mut cli = vec!["fleet".into(), "recovery-check".into()];
+        cli.extend(args.clone());
+        assert_eq!(run(&cli), Some(1));
+        assert_eq!(std::fs::read(&b).unwrap(), serde_json::to_vec(&staged).unwrap());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        for key in [a.display().to_string(), old.public_key.clone()] {
+            args[2] = key;
+            assert!(recovery_check(&args, now).is_err());
+        }
+        args[2] = new.public_key.clone();
+        for revision in [1, 2, 4] {
+            let mut bad = staged.clone();
+            bad.revision = revision;
+            bad.sign(&new);
+            write(&bad);
+            assert!(recovery_check(&args, now).is_err());
+        }
+        staged.prev_hash = "0".repeat(64);
+        staged.sign(&new);
+        write(&staged);
+        assert!(recovery_check(&args, now).unwrap_err().contains("prev_hash"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -510,6 +510,16 @@ fi
 rm -rf "$KIT_SRC" "$KIT_SRC.err" "$OUT/.$KIT_ASSET.$$" 2>/dev/null
 fi
 
+PARTS_ASSET=""
+if [ -n "$KIT_ASSET" ] || git -C "$ROOT" cat-file -e "$COMMIT:scripts/deploy-shipped.json" 2>/dev/null; then
+  PARTS_ASSET="release-parts-$SHORT.tar"
+  wa_node_parts_pack "$ROOT" "$COMMIT" "$OUT/.$PARTS_ASSET.$$" || fail "release_parts_incomplete: cannot pack the declared parts of $COMMIT" 2
+  if [ -n "$FROM" ] && [ -f "$FROM/$PARTS_ASSET" ] && ! cmp -s "$FROM/$PARTS_ASSET" "$OUT/.$PARTS_ASSET.$$"; then
+    fail "release_parts_mismatch: $FROM/$PARTS_ASSET differs from $COMMIT" 2
+  fi
+  mv -f "$OUT/.$PARTS_ASSET.$$" "$OUT/$PARTS_ASSET" || fail "release_parts_unwritable: $OUT/$PARTS_ASSET" 2
+fi
+
 # ---- the artifact set, from a build here or from --from --------------------------------------------
 emit_manifest() { # <out dir> -> manifest path, after every member is checked
   local dir="$1" triple manifest tmp digest lua_digest
@@ -746,6 +756,27 @@ else
     supervisor_bin="$target_dir/$zig_target/release/wa-operations-supervisor"
     [ -f "$supervisor_bin" ] || supervisor_bin="$target_dir/$triple/release/wa-operations-supervisor"
     [ -f "$supervisor_bin" ] || fail "binary_missing: no built wa-operations-supervisor for $zig_target under $target_dir" 8
+# NEVER PUBLISH A BINARY THAT NAMES ANOTHER COMMIT (D-35, measured 07/12): the release for ec9bbd05a5e5 uploaded the
+# binary built at 45738c11c60d - cargo had nothing new to compile, so the file in the target directory still carried the
+# older commit - published under the new name. The installer refused it ('parts_other_commit'), correctly: a release that
+# cannot be installed is worse than one never cut. The check is made HERE, before anything is uploaded, and it asks the
+# binary itself (wa_build_info runs --build-info). A CROSS build cannot run on this host, so for it the check is SAID,
+# not silently skipped: the line below prints 'unchecked' and the manifest still carries the source it was asked for.
+host_triple=$( . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null; command -v wa_node_target_triple >/dev/null && wa_node_target_triple || true )
+if [ "$triple" = "$host_triple" ]; then
+  . "$ROOT/scripts/lib/install-record.sh" 2>/dev/null || true
+  named=$(wa_build_info "$wa_bin" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')
+  # AND THE STAMP A PERSON READS (measured: the same file answered build-info with the right commit and --version with
+  # the previous one). A version string that names another commit is the one an operator will quote in a report.
+  said=$("$wa_bin" --version 2>/dev/null | head -1)
+  case "$said" in *"$SHORT"*|"" ) : ;; *) fail "artifact_names_other_commit: the $triple wa binary answers --version with '$said', and this release is $SHORT. Nothing was published" 8 ;; esac
+  case "$named" in "$TAG"|"$SHORT"|"$SHORT"*) : ;; '')
+    say "artifact check UNCHECKED for $triple: the binary cannot name itself (build-info gave nothing)" ;;
+  *) fail "artifact_names_other_commit: the $triple wa binary names ${named:0:12}, and this release is $SHORT (cargo reused a warm build, so the artifact was not rebuilt for this commit). Nothing was published" 8 ;;
+  esac
+else
+  say "artifact check UNCHECKED for $triple: a cross build cannot run on this host ($host_triple)"
+fi
     cp -f "$wa_bin" "$OUT/.wa-$triple-$SHORT.$$" && mv -f "$OUT/.wa-$triple-$SHORT.$$" "$OUT/wa-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$sentinel_bin" "$OUT/.wa-sentinel-$triple-$SHORT.$$" && mv -f "$OUT/.wa-sentinel-$triple-$SHORT.$$" "$OUT/wa-sentinel-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$term_bin" "$OUT/.wa-term-$triple-$SHORT.$$" && mv -f "$OUT/.wa-term-$triple-$SHORT.$$" "$OUT/wa-term-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
@@ -879,7 +910,7 @@ say "pins: $OUT/node-$SHORT.manifest"
 # release's SHA256SUMS - the list the vault's release-signing key signs - so `/icons` can print a curl of a
 # SIGNED asset (lua/core/icons.lua M.fetch_line names the URL). NOT in asset_list(): that list is the
 # manifest's binary set, which a set built on another host is verified against, and a font is not a binary.
-assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET"
+assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET $PARTS_ASSET"
 # SHA256SUMS for the node release, built from the bytes about to be uploaded: the manifest is the pin a
 # deploy verifies (source_commit + sha256/size per triple), and this is the same set in the flat form every
 # other release of this project publishes, so a mirror, an audit or a human with `sha256sum -c` needs no

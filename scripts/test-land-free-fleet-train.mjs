@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 
 let checks = 0;
 const fail = (m) => { console.error(`FAIL test-land-free-fleet-train: ${m}`); process.exit(1); };
@@ -61,7 +61,12 @@ const steps = {
 const lines = [];
 const log = (line) => lines.push(line);
 
-const first = await runTrain(db, {canonical, steps, log, staggerMs: 0});
+let prediction;
+const first = await runTrain(db, {canonical, steps, log, staggerMs: 0,
+  previewGate: async () => ({ok: true}), preview: next => { prediction = next; }});
+ok(prediction?.next.branch === 'change/deploy-path'
+  && prediction.predecessors.join() === ['change/ordinary-a', 'change/ordinary-b'].map(b => git(canonical, 'rev-parse', b)).join(),
+  'lookahead receives the admitted train tips and the next queued request');
 const said = `lane log:\n${lines.join('\n')}\nhanded: ${JSON.stringify(handed)}`;
 const members = (first && first.members ? first.members : []).map(m => m.branch);
 ok(members.join(' ') === 'change/ordinary-a change/ordinary-b', `the two ordinary branches ride ONE train - a scripts/fast.sh change too (got ${members.join(' ')})\n${said}`);
@@ -86,4 +91,81 @@ for (const p of ['scripts/fast.sh', 'scripts/ship-check.sh', 'scripts/lib/fast-r
 // ...and the check table's landing path is unchanged: the checks a landing-path change selects still include them.
 ok(lq.LANDING_PATH && lq.LANDING_PATH.test('scripts/fast.sh') && lq.LANDING_PATH.test('scripts/lib/ship-select.mjs'), 'the check table still calls fast.sh and ship-select the landing path (LANDING_PATH)');
 db.close();
+// Exercise the same preview subprocess and static door that the owned runner invokes.
+const {createQueueFixture} = await import('./lib/landing-queue-fixture.mjs');
+for (const scenario of ['matching', 'changed', 'forgiven', 'in-flight']) {
+  const fx = createQueueFixture({part: 'lookahead'});
+  try {
+    fx.fixture();
+    const repo = fx.CANONICAL;
+    const runLog = path.join(fx.WORK, 'proof-runs');
+    fs.writeFileSync(path.join(repo, 'scripts/ship-check.sh'), [
+      '#!/bin/bash', 'if [[ $1 = --plan ]]; then echo "plan narrow 1 row(s)"; exit; fi',
+      'echo "$PWD" >> "$LOOKAHEAD_RUN_LOG"',
+      'if [[ $PWD = *door-proof-tree-2 ]]; then',
+      '  if [[ $SCENARIO = in-flight ]]; then',
+      '    for ((n=0; n<300; n++)); do [[ -e "$LOOKAHEAD_RUN_LOG.joined" ]] && break; sleep 0.1; done',
+      '    [[ -e "$LOOKAHEAD_RUN_LOG.joined" ]] || exit 2',
+      '  fi',
+      '  if [[ $SCENARIO = forgiven ]]; then echo "ship-check: green in 1s: no failure this branch adds"; exit; fi',
+      'fi', 'echo "ship-check: green in 1s"', '',
+    ].join('\n'));
+    fx.git(repo, 'add', '.'); fx.git(repo, 'commit', '-qm', 'fixture ship check'); fx.git(repo, 'push', 'origin', 'main');
+    fx.branch('change/a', 'lua/core/a.lua', 'return 1');
+    fx.branch('change/b', 'lua/core/b.lua', 'return 2');
+    const tip = fx.git(repo, 'rev-parse', 'change/b').trim();
+    const store = lq.openQueue(lq.queueDir(repo));
+    lq.logRow(store, 0, 'worker-proven', JSON.stringify({branch: 'change/b', merged: tip}));
+    store.close();
+    const env = {LOOKAHEAD_RUN_LOG: runLog, WA_DOOR_SLOTS: '2', SCENARIO: scenario};
+    const args = ['preview', '--branch', 'change/b', '--tip', tip,
+      '--base', fx.git(repo, 'rev-parse', 'main').trim(), '--predecessors', fx.git(repo, 'rev-parse', 'change/a').trim()];
+    let done;
+    if (scenario === 'in-flight') {
+      const child = spawn(process.execPath, [fx.CLI, ...args, '--repo', repo], {stdio: 'ignore', env: {...fx.ENV, ...env}});
+      done = new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(runLog) && child.exitCode === null && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      ok(fs.existsSync(runLog), 'matching preview has started');
+    } else {
+      const run = fx.q(args, {env});
+      ok(run.status === 0 && fs.existsSync(runLog), 'preview runs the candidate in a spare slot: ' + run.stderr);
+    }
+    ok(fx.git(repo, 'rev-parse', 'main') === fx.git(repo, 'rev-parse', 'origin/main'), 'preview leaves main alone');
+    fx.git(repo, 'merge', '--no-ff', '-qm', 'actual predecessor', 'change/a');
+    if (scenario === 'changed') {
+      fs.writeFileSync(path.join(repo, 'lua/core/new.lua'), 'return 3');
+      fx.git(repo, 'add', '.'); fx.git(repo, 'commit', '-qm', 'main moved');
+    }
+    fx.git(repo, 'push', 'origin', 'main');
+    const argsLand = ['land', '--branch', 'change/b', '--owner', fx.SESSION];
+    let land;
+    if (done) {
+      const file = path.join(fx.WORK, 'foreground.log');
+      const fd = fs.openSync(file, 'w');
+      const child = spawn(process.execPath, [fx.CLI, ...argsLand, '--repo', repo], {
+        env: {...fx.ENV, ...env}, stdio: ['ignore', fd, fd],
+      });
+      fs.closeSync(fd);
+      const exit = new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline && child.exitCode === null &&
+             !fs.readFileSync(file, 'utf8').includes('joining the active predicted proof')) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      fs.writeFileSync(runLog + '.joined', '');
+      land = {status: await exit, stdout: fs.readFileSync(file, 'utf8'), stderr: ''};
+    } else {
+      land = fx.q(argsLand, {env});
+    }
+    ok(land.status === 0, 'fixture lands: ' + land.stdout + land.stderr);
+    const reused = land.stdout.includes('reused the predicted merge proof');
+    const expected = ['matching', 'in-flight'].includes(scenario);
+    if (done) ok(await done === 0 && land.stdout.includes('joining the active predicted proof'), 'joins an in-flight proof');
+    ok(reused === expected && fs.readFileSync(runLog, 'utf8').trim().split('\n').length === (expected ? 1 : 2),
+      'only a matching prediction eliminates the second proof: ' + land.stdout);
+  } finally { fs.rmSync(fx.WORK, {recursive: true, force: true}); }
+}
 console.log(`land-free-fleet-train: ${checks} checks ok`);

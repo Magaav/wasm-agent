@@ -85,7 +85,7 @@ M.ACTING = {
   { verb = "steer", lines = {
     "usage: wa steer <session> \"<note>\" [--status]   queue a note for a session whose run is in flight" } },
   { verb = "bind", lines = {
-    "usage: wa bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>",
+    "usage: wa bind [service|status|check <peer>|renew|run] | unbind | nodes pending | accept <pairing-code>",
     "  a binding is a pairing this node accepts and acts on; it is written where the runtime reads it" } },
   { verb = "unbind", lines = { "usage: wa unbind [service|status]   stop acting on a binding this node holds" } },
   { verb = "accept", lines = { "usage: wa accept <pairing-code>   accept a pending pairing request" } },
@@ -96,6 +96,7 @@ M.ACTING = {
     "usage: wa network role <node-id> master|guest | forget <node-id> | remove <node-id> | approve <node-id>",
     "  administrator-controlled changes to who this network is" } },
   { verb = "fleet", lines = {
+    "usage: wa fleet recovery-check --help   check signed snapshots offline; no trust changes",
     "usage: wa fleet push-roster <node> [--replace-key <hex>]   install this fleet's roster on a node, then verify it" } },
   { verb = "approve", lines = {
     "usage: wa approve [on|off|status|list|only|except|send|edit|reject|cancel]   the gate on outgoing drafts",
