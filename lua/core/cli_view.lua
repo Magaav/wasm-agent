@@ -1506,25 +1506,19 @@ function METHODS:card_mark(cards)
   pcall(host.transcript_card, json.encode(list))
 end
 
--- How many newlines what this view wrote ends with (escapes ignored): 0 = a line is open, 1 = a line
--- ended, 2 = one blank line. `gap(n)` asks for exactly n blank lines before what comes next and writes
--- only what is missing - the ONE spacing rule (operator 17/11: one blank line between the reader's line,
--- a thought, the commentary, a code block and a status row; never two, never glued).
+-- Count trailing newlines across writes, ignoring escapes. Within a step we only need to
+-- finish an open row; the prompt and the tool result supply their own spacing.
 local function trailing_newlines(text)
   local plain = tostring(text or ""):gsub("\27%[[%d;?]*[A-Za-z]", "")
   if plain == "" then return nil end
   local tail = plain:match("\n*$")
   return #tail, #tail == #plain
 end
-function METHODS:gap(blank)
-  local want = (tonumber(blank) or 1) + 1
-  local have = self.tail_nl
-  if have == nil then return end
-  if have < want then self:write(string.rep("\n", want - have)) end
+function METHODS:finish_line()
+  if self.tail_nl == 0 then self:write("\n") end
 end
 
 function METHODS:write(text, mark)
-  if text ~= "" then self.after_thinking = nil end
   local count, only = trailing_newlines(text)
   if count then self.tail_nl = only and ((self.tail_nl or 0) + count) or count end
   -- Output - the transcript, a tool line, an answer - belongs in the region above the status and
@@ -1608,7 +1602,7 @@ end
 
 function METHODS:line(text)
   self:clear()
-  if self.tail_nl == 0 then self:write("\n") end
+  self:finish_line()
   self:write(tostring(text or "") .. "\n")
 end
 
@@ -2717,17 +2711,16 @@ local function plain_prefix(text)
   return words and #words >= 24 and #words or 0
 end
 
--- The two streams of a step, written as one flow: thinking (`✻ ` then the thought, gray) and saying
--- (white). A switch between them, or into a code block, is one blank line. Trailing newlines of a piece
--- are held until text follows, so a stream never ends with a blank line of its own that a boundary then
--- doubles (17/11: two blank rows above every code block, "Let me send.Enviando" glued).
+-- Thinking, commentary and a script form one step, each starting on the very next row.
+-- Hold trailing newlines until more text arrives in the same flow, so a switch never
+-- prints both the model's paragraph break and the next row's separator.
 function METHODS:flow(kind, text)
   text = tostring(text or "")
   if text == "" then return end
   if self.flow_kind ~= kind then
     self:flow_flush()
     self.flow_held = 0
-    if (kind == "say" and self.after_thinking) or self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
+    if self.flow_kind then self:finish_line() end
     self.flow_kind = kind
     text = kind ~= "say" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
     if text == "" then self.flow_kind = nil return end
@@ -2791,7 +2784,13 @@ function METHODS:say_line(line)
     self.say_md = { kind = "fence", mark = marks:sub(1, 1), lines = { line } }
     return
   end
-  if line:match("^%s*$") then self.flow_held = (self.flow_held or 0) + 1 return end
+  if line:match("^%s*$") then
+    -- OpenAI Sub separates summary parts at both part.done and an index change.
+    -- Keep just the previous line ending, also for stored summaries. Fenced code
+    -- is handled above; ordinary prose keeps its paragraph breaks.
+    if self.flow_kind ~= "summary" then self.flow_held = (self.flow_held or 0) + 1 end
+    return
+  end
   self:say_emit(line)
 end
 
@@ -2881,10 +2880,9 @@ function METHODS:flow_flush()
 end
 
 -- A boundary (a code block, the answer's end): the flow is over; held newlines are dropped and the next
--- writer asks for its own gap.
+-- writer decides whether to continue this row or start a new one.
 function METHODS:flow_end()
   self:flow_flush()
-  if self.flow_kind == "think" or self.flow_kind == "summary" then self.after_thinking = true end
   self.flow_kind, self.flow_held = nil, 0
 end
 
@@ -2919,6 +2917,14 @@ function METHODS:delta_piece(text)
   local upto = #d.buf - held
   if upto > d.shown then self:flow("say", d.buf:sub(d.shown + 1, upto)); d.shown = upto end
 end
+
+-- Native deltas, run fences and calls drawn whole (including replay) open the same band.
+function METHODS:open_script_block()
+  self:flow_end()
+  self:finish_line()
+  if host.transcript_block then pcall(host.transcript_block, true, true) end
+end
+
 -- The native `run` tool's script, drawn as the model writes it. `event.text` is the decoded `code`
 -- argument (lua/core/run_stream.lua): never JSON, never an argument preview, so what lands on the band
 -- is the program itself. Whole lines only - a band row is a row, and a half line redrawn in place is not
@@ -2929,12 +2935,8 @@ function METHODS:run_code_piece(event)
   if text == "" then return end
   local stream = self.run_stream
   if not stream then
-    -- The prose before the call is already written, as the tool path does it, and then the block opens
-    -- one blank line below it - the same shape a fenced run block has.
     self:commentary_flush()
-    self:flow_end()
-    self:gap(1)
-    if host.transcript_block then pcall(host.transcript_block, true, true) end
+    self:open_script_block()
     self.code_streamed = true
     stream = { pending = "" }
     self.run_stream = stream
@@ -3018,11 +3020,9 @@ function METHODS:code_stream(d)
     local line = d.buf:sub(c.pos, nl - 1):gsub("\r$", "")
     c.pos = nl + 1
     if not c.opened then
-      -- the fence line itself: open the block, one blank line above it
+      -- The fence opens the block; only the script occupies rows.
       c.opened = true
-      self:flow_end()
-      self:gap(1)
-      if host.transcript_block then pcall(host.transcript_block, true, true) end
+      self:open_script_block()
       self.code_streamed = true
     elseif line:match("^%s*```%s*$") then
       c.closed = true
@@ -3104,7 +3104,7 @@ function METHODS:run_finished(finish)
     -- The run's own numbers, left under it in the transcript: the status line, stopped.
     local now = self.now()
     self:topic(false)
-    if self.tail_nl == 0 then self:write("\n") end
+    self:finish_line()
     -- The STEP clock stays on the finished row too, as Victor wrote it: the last step own
     -- duration is what the reader is looking at, and dropping it on finish made the row change
     -- shape at the moment it stopped.
@@ -3295,8 +3295,6 @@ function METHODS:codemode_start(event)
   -- folds to the summary a newer block leaves it with.
   -- No topic row either: the block has no title, so the plain path starts with the code. The host's
   -- block marker is still asked for (it is what lets a newer block fold this one).
-  -- One blank line above the block, written into the block before it (a code block is a topic, and a
-  -- topic's own trailing blank rows are not drawn).
   self.pending.block, self.pending.shown = true, true
   local o = self:codemode_opts()
   if self.code_streamed then
@@ -3308,9 +3306,7 @@ function METHODS:codemode_start(event)
     -- are the truth, and the block's rows are made to be exactly them.
     self:run_code_settle_block(event.arguments and event.arguments.code)
   else
-    self:flow_end()
-    self:gap(1)
-    if host.transcript_block then pcall(host.transcript_block, true, true) end
+    self:open_script_block()
     for _, row in ipairs(codemode_block.rows(self.code, self.limit, o)) do self:write(row .. "\n") end
   end
   -- No live progress row inside a code block (operator 17/11: "it wages up and down all the cli content ...
@@ -3336,9 +3332,7 @@ function METHODS:codemode_settle(event)
     self.code_rows = 0
     if self:transcript() then
       -- Its own block, opened now: the rows below are written, never rewritten over someone else's.
-      self:flow_end()
-      self:gap(1)
-      if host.transcript_block then pcall(host.transcript_block, true, true) end
+      self:open_script_block()
       for _, row in ipairs(codemode_block.rows(model, self.limit, o)) do self:write(row .. "\n") end
     end
   end
@@ -3572,6 +3566,7 @@ end
 function METHODS:reasoning_block(text, summary)
   self:reasoning_piece(text, summary)
   self:flow_end()
+  self:finish_line()
 end
 
 -- What the model told the reader on the way, before or between tool calls ("I'll read the config
@@ -3584,7 +3579,6 @@ function METHODS:commentary_block(text)
   -- over the sentence a turn says between tool calls, and a live turn never showed it: the heading belongs to
   -- the legacy drawing, so it is deleted here - in the ONE renderer - rather than hidden behind a flag. The
   -- sentence itself stays, which is what the reader is reading.
-  if self.after_thinking and tostring(text or ""):match("%S") then self:gap(1) end
   self:topic_block(nil, nil, text, "commentaryText")
 end
 
@@ -3619,6 +3613,7 @@ function METHODS:close_piece(id, body, answer)
   if item and item.shown > 0 then
     self:flow("say", body)
     self:flow_end()
+    self:finish_line()
   else
     self:flow_end()
     self:commentary_block(body)
@@ -3634,11 +3629,12 @@ function METHODS:commentary_flush()
   self.commentary_open = nil
 end
 
--- One block for thinking and commentary: a heading, the Markdown body, an empty line after.
+-- Only the headed history summary gets a blank row after it. Commentary is part of the step.
 function METHODS:topic_block(heading, heading_style, text, body_style)
   local body = tostring(text or "")
   if body:gsub("%s", "") == "" then return end
   self:clear()
+  self:finish_line()
   self:topic(true)
   if heading then self:write(paint(heading, heading_style, self.live) .. "\n") end
   self:write(self:markdown(body, {
@@ -3650,7 +3646,7 @@ function METHODS:topic_block(heading, heading_style, text, body_style)
     style = body_style,
   }) .. "\n")
   self:topic(false)
-  self:write("\n")
+  if heading then self:write("\n") end
   self:paint(true)
 end
 
@@ -3974,7 +3970,7 @@ function METHODS:event(event)
       if summary ~= "" then self:write(paint(summary, ok and "dim" or "error", self.live) .. "\n") end
     end
     self:topic(false)
-    -- One empty line after the call, as after a thinking block, so steps do not run together.
+    -- Keep one empty line between steps, after the call.
     self:write("\n")
     self.pending = nil
     if event.quiet then return end
