@@ -32,7 +32,7 @@ export function doorSlotHolders(items, count = doorSlots()) {
 }
 
 // Take a free slot, or wait for one (bounded: door_busy after deadlineS). say() prints the waiter's line.
-export function takeDoorSlotSync(items, branch, {deadlineS = 3600, say = () => {}, sayEveryS = 300} = {}) {
+export function takeDoorSlotSync(items, branch, {deadlineS = 3600, spareOnly = false, say = () => {}, sayEveryS = 300} = {}) {
   const count = doorSlots();
   // A LEASE NEEDS ITS DIRECTORY (a missing one makes every tryLease answer 'held').
   fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
@@ -40,7 +40,7 @@ export function takeDoorSlotSync(items, branch, {deadlineS = 3600, say = () => {
   const until = Date.now() + deadlineS * 1000;
   let saidAt = 0;
   for (;;) {
-    for (let i = 1; i <= count; i++) {
+    for (let i = spareOnly ? 2 : 1; i <= count; i++) {
       const name = doorSlotName(i);
       const lease = tryLease(items, name);
       if (!lease) continue;
