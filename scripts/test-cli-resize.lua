@@ -291,6 +291,17 @@ ok(joined:find(string.rep("\226\148\128", 40), 1, true) == nil,
 -- The greeting is painted word by word ("wasm-agent" is bold), so the sequence to look for is the
 -- one with no colour inside it.
 ok(joined:find("Welcome to ", 1, true) ~= nil, "the block itself goes to the transcript")
+-- Resize while waiting for input: the native reader already repainted the old
+-- 24-row box. The next run must not erase rows 17..24 of the larger transcript.
+wrote = {}
+routed.rows = function() return 54 end
+routed:screen_on()
+local sync = table.concat(wrote, "")
+ok(routed.screen.footer == 54, "the view adopts the new terminal height")
+for row = 17, 24 do
+  ok(not sync:find("\27[" .. row .. ";1H\27[2K", 1, true), "preserve transcript row " .. row)
+end
+ok(not sync:find("\27[r", 1, true), "native resize does not reset the reader's scroll region")
 host.transcript_write, host.transcript_block = saved_transcript_write, saved_transcript_block
 
 if failed == 0 then print("resize ok (" .. checks .. " checks)") else print("FAILED " .. failed .. "/" .. checks) end

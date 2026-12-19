@@ -2381,6 +2381,16 @@ function METHODS:screen_on()
   if self.screen and self.screen.status == screen.status and self.screen.input == screen.input
     and (self.screen.region == screen.region) then return self.screen end
   local resized = self.screen ~= nil
+  if resized and self:transcript() then
+    -- The native reader already reflowed the transcript on resize. On the next
+    -- Enter the old box rows are chat rows: screen_off would erase them and
+    -- screen_on would scroll the new request away. Only sync Lua's geometry.
+    self:unanimate()
+    self.screen = screen
+    self.region_row = self:region_bottom() or screen.bottom
+    self:footer_draw()
+    return screen
+  end
   if resized then self:unanimate(); self:screen_off() end
   self.screen = screen
   -- The region first, then one newline inside it: the region's last row may hold output from
