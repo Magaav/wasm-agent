@@ -80,10 +80,12 @@ release=node-7fa1b2c3d4e5' 'node-7fa1b2c3d4e5'
 # With no record at all the bytes name themselves, and that half IS a commit label: one v.
 mkdir -p "$T/prefix-bare" "$T/home-bare"
 identity="$(identity_of "$T/prefix-bare" "$T/home-bare")"
-if printf '%s' "$identity" | grep -qx 'v[0-9a-f]\{8\}\(+dirty\)\?'; then
-  ok "no record: the bytes' own commit label, prefixed once ('$identity')"
+commit=$("$BIN" --build-info | sed -n 's/^commit=//p' | head -1)
+short=${commit:0:12}
+if [[ "$short" =~ ^[0-9a-f]{12}$ ]] && [[ "$identity" == "v$short" || "$identity" == "v$short+dirty" ]]; then
+  ok "no record: the label matches the publisher's twelve-digit commit ('$identity')"
 else
-  bad "no record: the identity half is '$identity', wanted 'v<8 hex>' or 'v<8 hex>+dirty'" "$(line_of "$T/prefix-bare" "$T/home-bare")"
+  bad "no record: got '$identity', expected v$short with optional +dirty" "$(line_of "$T/prefix-bare" "$T/home-bare")"
 fi
 
 if [ "$failed" = 0 ]; then printf '\nversion-once ok (%d checks)\n' "$pass"; else printf '\nversion-once FAILED (%d passed, %d failed)\n' "$pass" "$failed"; fi
