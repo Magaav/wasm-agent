@@ -978,6 +978,17 @@ local function stop_seconds(state, record)
   if ms == nil then return nil end
   return math.floor(ms / 100) / 10
 end
+-- A node alone does not turn a different tool into a command.
+local function legacy_peer_command(record)
+  return (record.tool == "remote" or record.tool == "operation")
+    and type(record.node) == "string" and record.node ~= ""
+end
+
+local function executor_of(record)
+  if record.tool == "operation" or legacy_peer_command(record) then return M.EXECUTORS.bash end
+  return M.EXECUTORS[record.tool]
+end
+
 -- One entry per family whose work a stop can end. `request` sends the stop and `read` answers the
 -- operation's state as it stands; neither waits for anything, so the stop's own bound stays the caller's.
 local STOPPERS = {
@@ -1024,6 +1035,7 @@ stop_work = function(dispatch, opts, record, state)
     -- a family that carries no kind of its own.
     local head = "stopped: " .. name .. span
     local stopper = STOPPERS[record.kind or record.tool] or STOPPERS[record.tool]
+    if executor_of(record) == M.EXECUTORS.bash then stopper = STOPPERS.operation end
     local _, why = nil, nil
     if stopper ~= nil then _, why = stopper.request(opts, record) end
     local deadline = stop_clock() + stop_confirm_ms()
@@ -1074,11 +1086,6 @@ stop_work = function(dispatch, opts, record, state)
   -- call, never a done one (a settled state would be read as the command's own result and the reason
   -- would be lost). The facts of the stop travel in record.stop.
   return state, "run_cancelled"
-end
-
-local function executor_of(record)
-  -- A peer's bash is a bash record with its node; a record saved before P3 still says "remote" (same executor).
-  return M.EXECUTORS[record.tool] or ((record.tool == "operation" or record.node ~= nil) and M.EXECUTORS["bash"]) or nil
 end
 
 local function executor_poll(executor, dispatch, opts, record, ms)
@@ -1282,7 +1289,7 @@ end
 -- Pre-P3 peer bash records say "remote". Use bash semantics for their script
 -- result without changing the stored tool, scope or handle key.
 local function result_tool(record)
-  if record.tool == "remote" and type(record.node) == "string" and record.node ~= "" then return "bash" end
+  if legacy_peer_command(record) then return "bash" end
   return tostring(record.tool or "")
 end
 
@@ -1771,7 +1778,7 @@ function M.cancel(dispatch, opts, asked)
     local record = index.ops[id]
     if type(record) ~= "table" then
       out[#out + 1] = { op = id, cancelled = false, error = "unknown_op" }
-    elseif (executor_of(record) or {}).cancel == false then
+    elseif not executor_of(record) or executor_of(record).cancel == false then
       -- The kind says its effect cannot be stopped once it started: the answer is the reason, in the
       -- kind's own vocabulary, never a silent success (`a sent message stays sent`).
       local executor = executor_of(record) or {}
@@ -1799,15 +1806,23 @@ function M.cancel(dispatch, opts, asked)
           note = "the call had finished first; the outcome is retained and wait(op) re-reads it" }
       else
         local stopped, reason = operation_call(opts, "cancel", { action = "cancel", id = supervisor_id(record) })
-        if not stopped then
+        -- Manager.cancel returns a snapshot even without an attached child.
+        -- Never consume the handle on refusal, reattachment or a finish race.
+        if stopped and stopped.settled == true and stopped.state ~= "cancelled" then
           out[#out + 1] = { op = id, tool = record.tool, cancelled = false,
-            error = "not_cancellable", why = tostring(reason) }
+            error = "finished", state = stopped.state, why = stopped.error }
+        elseif not stopped or stopped.cancelled == false or stopped.reattached == true
+            or (stopped.error and stopped.state ~= "cancelled")
+            or not (stopped.operation_id or stopped.cancelled == true) then
+          out[#out + 1] = { op = id, tool = record.tool, cancelled = false,
+            error = "not_cancellable", why = tostring(reason or (stopped and stopped.error)
+              or (stopped and stopped.reattached and "operation_not_attached") or "cancel_not_confirmed") }
         else
           record.state = "cancelled"
           read_mark(record)
           record.progress = nil
           M.save(scope, index)
-          out[#out + 1] = { op = id, tool = record.tool, cancelled = stopped.cancelled ~= false,
+          out[#out + 1] = { op = id, tool = record.tool, cancelled = true,
             state = "cancelled" }
         end
       end
