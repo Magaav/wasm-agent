@@ -405,6 +405,7 @@ fn usage() {
     println!("    <name>.signed.json). Refuses unknown fields, duplicate ids, a bad address and a");
     println!("    non-roster template BEFORE it uses the key.");
     println!("{RECOVERY}");
+    println!("{}", crate::first_enroll::USAGE);
     println!("wa fleet show <roster.json> [--key <hex|path>]");
     println!("    verify a roster and print its levels; with no --key it uses this node's");
     println!("    policy.json mesh.roster_key. Exits 1 when the roster does not verify.");
@@ -499,7 +500,7 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 const RECOVERY: &str = "wa fleet recovery-check <staged> --expected-key <hex> (--unpinned | --current <signed> --pinned-key <hex> [--lost-signer])";
 
 // Never use key_argument here: that also opens key files.
-fn recovery_roster(path: &str, key: &str, now: u64) -> Result<Roster, String> {
+pub(crate) fn recovery_roster(path: &str, key: &str, now: u64) -> Result<Roster, String> {
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected a 64-digit hex public key".into());
     }
@@ -542,7 +543,7 @@ fn recovery_check(args: &[String], now: u64) -> Result<Value, String> {
 /// caller falls through to the Lua CLI, which owns `push-roster`).
 pub fn run(args: &[String]) -> Option<i32> {
     let sub = args.get(1).map(String::as_str).unwrap_or("");
-    if !matches!(sub, "keygen" | "sign" | "show" | "recovery-check" | "revoke" | "rotate" | "anchor") {
+    if !matches!(sub, "keygen" | "sign" | "show" | "first-enroll" | "recovery-check" | "revoke" | "rotate" | "anchor") {
         return None;
     }
     if args.iter().skip(2).any(|argument| argument == "--help" || argument == "-h") {
@@ -730,6 +731,13 @@ pub fn run(args: &[String]) -> Option<i32> {
             };
             println!("{answer}");
             Some(if answer["ok"] == true { 0 } else { 1 })
+        }
+        "first-enroll" => {
+            let result = crate::first_enroll::run(&args[2..], now_s);
+            match result {
+                Ok(report) => { println!("{report}"); Some(0) }
+                Err(error) => { eprintln!("first-enroll: {error}"); Some(1) }
+            }
         }
         "recovery-check" => {
             let report = recovery_check(&args[2..], now_s).unwrap_or_else(|error| json!({
