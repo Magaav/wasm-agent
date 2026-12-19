@@ -265,7 +265,8 @@ elif [ "${WA_UPGRADE_PARTS_KEPT:-0}" != 1 ]; then
 fi
 [ -z "$PARTS_DIR" ] || say "parts of $SOURCE_COMMIT: $PARTS_DIR (bundled with this release)"
 PARTS_ENV=()
-[ -z "$PARTS_DIR" ] || PARTS_ENV=(WA_UPGRADE_PARTS_DIR="$PARTS_DIR")
+# The pre-restart UI copy (including relocated UI) must use the signed tree too.
+[ -z "$PARTS_DIR" ] || PARTS_ENV=(WA_UPGRADE_PARTS_DIR="$PARTS_DIR" WA_SOURCE_UI_DIR="$PARTS_DIR/ui")
 
 say "upgrading: bash scripts/upgrade.sh $CANDIDATE --release $DIR"
 # THE TWO FACTS THE INSTALLER CANNOT COMPUTE ON A TREE-LESS NODE, handed to the one place that judges a cover
