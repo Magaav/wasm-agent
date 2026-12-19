@@ -6968,6 +6968,7 @@ pub extern "C-unwind" fn wake_changed(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.run_journal_arm(session)` returns a JSON string `{status}` for Lua to decode.
 /// Arm before the first snapshot and consume only the preceding wake. Input
 /// and journal dirtiness are separate: taking a line cannot lose an event.
 pub extern "C-unwind" fn run_journal_arm(l: *mut LuaState) -> c_int {

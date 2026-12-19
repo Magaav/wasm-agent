@@ -3252,6 +3252,8 @@
       "id": "wa-capabilities",
       "kind": "native",
       "paths": [
+        "wit/session-events/",
+        "scripts/lib/journal-console.lua",
         "rust/wa-capabilities/**"
       ],
       "wit": [
