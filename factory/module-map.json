@@ -3515,6 +3515,8 @@
       "kind": "native",
       "paths": [
         "rust/wa-mesh/**",
+        "scripts/fleet-bootstrap.py",
+        "scripts/test-fleet-bootstrap.py",
         "scripts/test-fleet-first-enroll.py"
       ],
       "wit": [
@@ -5908,28 +5910,6 @@
         "scratch-live"
       ],
       "note": "run by the fast.sh check scratch-live: changing it re-runs only that check"
-    },
-    {
-      "id": "row-vault-scratch-sh",
-      "kind": "test",
-      "paths": [
-        "scripts/test-vault-scratch.sh"
-      ],
-      "checks": [
-        "vault-scratch"
-      ],
-      "note": "run by the fast.sh check vault-scratch: changing it re-runs only that check"
-    },
-    {
-      "id": "row-vault-composer-cjs",
-      "kind": "test",
-      "paths": [
-        "scripts/test-vault-composer.cjs"
-      ],
-      "checks": [
-        "vault-composer"
-      ],
-      "note": "run by the fast.sh check vault-composer: changing it re-runs only that check"
     },
     {
       "id": "row-fast-skip-count-sh",
@@ -65214,6 +65194,28 @@
         "scripts/test-wake-mission-context.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-vault-scratch-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-vault-scratch.sh"
+      ],
+      "checks": [
+        "vault-scratch"
+      ],
+      "note": "run by the fast.sh check vault-scratch: changing it re-runs only that check"
+    },
+    {
+      "id": "row-vault-composer-cjs",
+      "kind": "test",
+      "paths": [
+        "scripts/test-vault-composer.cjs"
+      ],
+      "checks": [
+        "vault-composer"
+      ],
+      "note": "run by the fast.sh check vault-composer: changing it re-runs only that check"
     }
   ]
 }
