@@ -1486,17 +1486,8 @@ function M.run(argv)
   end
 
 
-  -- /LOGIN IS CHEAP BECAUSE THIS ALREADY ASKED ONCE (claude-inside-wa, slice 4b).
-  -- Measured on this node: the vault status that /login paints costs 51.6 ms per provider, and a paint pays it
-  -- before drawing anything - so the first /login of a session waited ~56 ms for information the session could
-  -- have gathered while the reader was reading the banner. This is that gather: one call, once, after the
-  -- session is drawn (not before it, so the first frame is unaffected), and the cache serves /login from it.
-  -- Wrapped: a provider store that cannot answer must not stop a chat from starting.
-  pcall(function()
-    local management = reload.require('lua/core/provider_management.lua')
-    if management and management.state then management.state('local-operator') end
-  end)
-
+  -- The idle child publishes /login. Warming it here would block the first input
+  -- poll on every configured vault route after the prompt is already visible.
   while true do
     -- WHAT THIS VIEW HAS NOT DRAWN IS DRAWN, NOT SKIPPED (D2, 05/12). This used to be `mark_seen()`: one jump to
     -- the newest row in the ledger, which swallowed every row ANOTHER process wrote while this one was in a turn
