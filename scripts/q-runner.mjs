@@ -218,13 +218,15 @@ export async function runTrain(db, opts = {}) {
       if (!next || attempted === next.id) return;
       const approval = await opts.previewGate(next);
       if (!approval.ok || finished) return;
-      attempted = next.id;
-      opts.preview({base: upstream, predecessors: members.map(member => member.sha), next});
+      // A previous train's preview can outlive its handoff. Busy is not an
+      // attempt: retry on the next tick after re-reading eligibility and gate.
+      const started = opts.preview({base: upstream, predecessors: members.map(member => member.sha), next});
+      if (started !== false) attempted = next.id;
     } catch (error) { log('queue preview unavailable: ' + error.message); }
     finally { looking = false; }
   }
   if (opts.preview && upstream) {
-    timer = setInterval(lookAhead, 5000);
+    timer = setInterval(lookAhead, opts.previewPollMs ?? 5000);
     timer.unref();
     void lookAhead();
   }
@@ -346,13 +348,15 @@ if (invokedDirectly) {
   const resume = async () => resumeInFlight(db, {repo, log});
   let activePreview;
   const preview = ({base, predecessors, next}) => {
-    if (activePreview) return;
+    if (activePreview) return false;
     const child = spawn(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'),
       'preview', '--repo', canonical, '--branch', next.branch, '--tip', next.sha, '--base', base,
       '--predecessors', predecessors.join(',')], {cwd: canonical, stdio: ['ignore', 'inherit', 'inherit']});
     activePreview = child;
     child.once('error', error => log('queue preview unavailable: ' + error.message));
     child.once('close', () => { activePreview = null; });
+    log(`queue preview: #${next.id} behind ${predecessors.length} admitted tip(s)`);
+    return true;
   };
   const loop = async () => {
     await resume();

@@ -634,3 +634,7 @@ can reuse or join the preview when the parent tree, branch tip, candidate tree a
 previously proved comparison commit all match. A conflict, a changed prediction or a
 failure forgiven against the predicted baseline leaves the ordinary proof path in
 charge. Set `WA_QUEUE_LOOKAHEAD=0` in the runner environment to stop starting previews.
+
+If the previous train still owns the preview process, the runner retries on its
+next five-second tick, checking the queue and approval again. A started preview
+is not retried just because its proof failed. Main still advances serially.
