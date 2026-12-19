@@ -1670,6 +1670,7 @@ WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
 # question, the sweeper asking it, and the record naming a binary that outlives the run.
 check scratch-live bash scripts/test-fast-scratch-live.sh
 check vault-scratch bash scripts/test-vault-scratch.sh
+check vault-composer node scripts/test-vault-composer.cjs
 check health-judges bash scripts/test-health-judges-a-finished-run.sh
 # ONE KEY DECIDES COVER, SKIP AND INSTALL (mission embedded-key-is-one-set).
 check embedded-key bash scripts/test-embedded-key-is-one-set.sh
