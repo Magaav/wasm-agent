@@ -453,9 +453,7 @@ do
   nodes.find, nodes.remote_call = saved_find, saved_remote
 end
 
--- 7. MIGRATION until P6 (mission peer-is-local, decision 2): a peer older than P2 answers the handle route with an
--- unsigned bad_request (its door reads a body without a capability that way), and the caller asks again on the old
--- wire, the `operation` capability, with the same action and id. P6 deletes the fallback and this check with it.
+-- 7. Unsigned bad_request cannot establish a legacy peer.
 do
   local bodies = {}
   local real_request, real_find, real_headers, real_mesh = nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled
@@ -467,15 +465,20 @@ do
     if #bodies == 1 then return { status = 200, body = '{"error":"bad_request"}' } end
     return { error = 'remote_unreachable' }
   end
-  nodes.handle_call('pil-old', { action = 'status', id = 'op-1-2-3', wait_ms = 0 })
+  for _, action in ipairs({"status", "read", "cancel"}) do
+    bodies = {}
+    local r = nodes.handle_call("pil-old", {action=action, id="op-1-2-3"})
+    check(#bodies == 1 and bodies[1].route == "handle" and not bodies[1].capability
+        and bodies[1].handle.action == action and bodies[1].handle.id == "op-1-2-3", action.." never replayed")
+    check(r.error == "remote_refused" and r.reason == "bad_request" and r.verified == false
+        and r.hint:find("peer versions",1,true), action.." retains unsigned refusal")
+    if action ~= "cancel" then
+      bodies = {}
+      local result = pending.handle_owner.call({}, {action=action,id="pil-old:op-1-2-3"})
+      check(#bodies == 1 and result.error:find("Unsigned handle bad_request",1,true), action.." pending diagnostic")
+    end
+  end
   nodes.request, nodes.find, nodes.signed_headers, nodes.mesh_enabled = real_request, real_find, real_headers, real_mesh
-  check(type(bodies[1]) == 'table' and bodies[1].route == 'handle' and bodies[1].capability == nil
-      and type(bodies[1].handle) == 'table' and bodies[1].handle.id == 'op-1-2-3',
-    'the handle route names the route and the op, and no capability: ' .. canonical(bodies[1]):sub(1, 200))
-  check(type(bodies[2]) == 'table' and bodies[2].capability == 'operation' and type(bodies[2].args) == 'table'
-      and bodies[2].args.action == 'status' and bodies[2].args.id == 'op-1-2-3',
-    'MIGRATION: an older peer is asked again on its operation capability: ' .. canonical(bodies[2]):sub(1, 200))
-  check(#bodies == 2, 'and only once: ' .. #bodies .. ' bodies')
   -- And the other direction: an older CALLER's `operation` capability is answered by the handle route (server.lua).
   local source = host.read_file('lua/core/server.lua') or ''
   check(source:find('elseif capability == "operation" then', 1, true) ~= nil
