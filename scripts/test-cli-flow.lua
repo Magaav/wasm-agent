@@ -2,11 +2,11 @@
 -- 17/11 - thinking, commentary, a run block, its result, thinking, the answer), replayed through the view on a
 -- transcript that keeps the host's rules (scripts/replay-events.lua). No model, no terminal, ~0.1 s.
 --
--- What the operator asked for (17/11 screenshots), one assertion each:
+-- Spacing within a step and around it:
 --   - one blank line between the reader's line and the first thought, never two;
 --   - thinking has no title and no mark, gray;
---   - thinking and commentary are never glued ("Let me send.Enviando"): one blank line between them;
---   - exactly one blank line above a code block, and one under it;
+--   - thinking, commentary and script start on consecutive rows, without gluing text together;
+--   - one blank line after the result;
 --   - the code starts at the band's left edge (no inset);
 --   - nowhere two blank rows in a row.
 WA_SCRIPT_LIBRARY = true
@@ -35,10 +35,10 @@ ok(reader and blank(rows[reader + 1]) and rows[reader + 2]:find("^The user wants
 ok(not shown:find("\226\156\187", 1, true), "thinking carries no mark")
 ok(not shown:find("Thinking\226\128\166", 1, true), "no Thinking… title")
 local say = find("^I'll run a tiny script")
-ok(say and blank(rows[say - 1]) and not blank(rows[say - 2]), "commentary starts its own row after one blank line")
+ok(say and rows[say - 1] == "Simple.", "commentary starts on the row after the last thought")
 local code = find("^return 6 %* 7;")
 ok(code ~= nil, "the code starts at the band's left edge (no inset): " .. tostring(code and rows[code]))
-ok(code and blank(rows[code - 1]) and not blank(rows[code - 2]), "exactly one blank line above the code block")
+ok(code and say and code == say + 1, "the fenced script starts directly below commentary")
 local result = find("^\226\142\191 42")
 ok(result and blank(rows[result + 1]) and not blank(rows[result + 2]), "exactly one blank line under it")
 local second = find("^The user wanted", (result or 1))
@@ -54,6 +54,30 @@ ok(seen == 1, "the streamed script is drawn exactly once, got " .. seen)
 local code_block
 for _, block in ipairs(blocks) do if block.code then code_block = block end end
 ok(code_block and code_block.rows[1]:find("^return 6 %* 7;") ~= nil, "it is the code block's first row")
+
+-- OpenAI Sub can close one part AND change summary_index on the next delta.
+-- Exercise the actual stream, including an item close after a partial commentary.
+do
+  local step = {}
+  local stream = dofile("lua/core/subscription_wire.lua").session({emit = function(event) step[#step + 1] = event end})
+  local function send(name, data) stream.event("response." .. name, json.encode(data)) end
+  send("output_item.added", {output_index=0, item={type="reasoning"}})
+  local parts = {}
+  for i, title in ipairs({"Checking commands", "Selecting helper"}) do
+    parts[i] = {type="summary_text", text="**" .. title .. "**"}
+    send("reasoning_summary_text.delta", {output_index=0, summary_index=i-1, delta=parts[i].text})
+    send("reasoning_summary_part.done", {output_index=0, summary_index=i-1, part=parts[i]})
+  end
+  send("output_item.done", {output_index=0, item={type="reasoning", summary=parts}})
+  send("output_item.added", {output_index=1, item={type="message", phase="commentary"}})
+  send("output_text.delta", {output_index=1, delta="Checking now.\n"})
+  send("output_item.done", {output_index=1, item={type="message", phase="commentary",
+    content={{type="output_text", text="Checking now.\n"}}}})
+  step[#step + 1] = {type="run_code_delta", text="return 7;\n"}
+  local text = table.concat(replay.flat(replay.rows(step)), "\n")
+  ok(text:find("Checking commands\nSelecting helper\nChecking now.\nreturn 7;", 1, true),
+    "summary parts, commentary and native script occupy consecutive rows: " .. text)
+end
 
 -- Commentary and the answer are markdown, rendered as they stream (17/11: `**What I verified**` printed raw).
 do
