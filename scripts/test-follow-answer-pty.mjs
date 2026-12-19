@@ -59,6 +59,8 @@ function check(name, condition, detail = '') {
 // ---- the answer: complete lines, then a last line with NO newline (as nearly every answer ends) ------------------
 const FIRST = 'firstlinemark';
 const LAST = 'lastlinemark';
+const push = process.argv.includes('--push');
+const sent = new Map(), visible = new Map();
 const PIECES = [];
 for (let line = 0; line < 6; line += 1) {
   for (let word = 0; word < 5; word += 1) {
@@ -66,11 +68,15 @@ for (let line = 0; line < 6; line += 1) {
     PIECES.push(mark + (word === 4 ? (line === 5 ? '' : '\n') : ' '));
   }
 }
+if (push) {
+  PIECES.splice(0, PIECES.length, '**' + FIRST + '** ', 'incomplete paragraph\n',
+    ...Array.from({length: 20}, (_, i) => '- **sample' + String(i).padStart(2, '0') + 'mark**\n'), LAST);
+}
 const GAP_MS = 120;
 const PROMPT = 'please answer the followed question';
 
 let requests = 0;
-let lastDeltaAt = 0;
+let lastDeltaAt = 0, newlineAt = 0;
 const server = http.createServer((req, res) => {
   if (req.method !== 'POST') { res.writeHead(200); res.end('{}'); return; }
   req.on('data', () => {});
@@ -79,8 +85,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
     const write = chunk => res.write('data: ' + JSON.stringify(chunk) + '\n\n');
     for (const piece of PIECES) {
+      if (!newlineAt && piece.includes('\n')) newlineAt = performance.now();
+      const mark = piece.match(/firstlinemark|sample\d+mark/);
+      if (mark) sent.set(mark[0], performance.now());
       write({id: 'fa-1', choices: [{index: 0, delta: {role: 'assistant', content: piece}}]});
-      await new Promise(resolve => setTimeout(resolve, GAP_MS));
+      await new Promise(resolve => setTimeout(resolve, push && piece.includes(FIRST) ? 1500 : GAP_MS));
     }
     lastDeltaAt = Date.now();
     write({id: 'fa-1', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]});
@@ -103,6 +112,7 @@ const CLIENT_PORT = await freePort();
 
 const ENV = {
   PATH: '/usr/bin:/bin',
+  WA_JOURNAL_PUSH: push ? '1' : '0',
   HOME,
   TERM: 'xterm-256color',
   LANG: 'C.UTF-8',
@@ -141,7 +151,7 @@ const {tmux} = tmuxSession('wa-follow-answer');
 // The whole pane, history included: "exactly once" is about everything the reader can scroll to.
 const pane = () => plain(String(tmux(['capture-pane', '-p', '-J', '-S', '-', '-t', 'console']).stdout || ''));
 
-let serve = null;
+let serve = null, idleProbe = null;
 let live = '';
 let ended = '';
 let later = '';
@@ -163,6 +173,13 @@ try {
   if (!up) throw new Error('wa serve did not answer /health: ' + fs.readFileSync(path.join(WORK, 'serve.log'), 'utf8').slice(-600));
 
   tmux(['kill-server']);
+  let idleCount;
+  if (push) {
+    idleProbe = spawn('python3', [path.join(REPO, 'scripts/lib/journal-idle-opens.py'), DB + '.run-journal.sqlite'], {stdio:['ignore','pipe','inherit']});
+    const lines = (await import('node:readline')).createInterface({input:idleProbe.stdout})[Symbol.asyncIterator]();
+    if ((await lines.next()).value !== 'armed') throw new Error('journal observer did not arm');
+    idleCount = lines.next();
+  }
   const command = [...envArgs, BIN, '--db', DB, 'chat'].join(' ');
   const started = tmux(['new-session', '-d', '-s', 'console', '-x', '120', '-y', '40', command]);
   if (started.status !== 0) throw new Error('tmux could not start the console: ' + started.stderr);
@@ -173,6 +190,10 @@ try {
   }
   if (!session) throw new Error('no session id on the console:\n' + pane());
 
+  if (push) {
+    const opens = (await idleCount).value;
+    check('idle journal opens over 5s: ' + opens, opens === '0');
+  }
   // The node runs the turn for the console's session.
   const body = JSON.stringify({text: PROMPT, thread: session});
   const reply = new Promise(resolve => {
@@ -187,11 +208,27 @@ try {
   // 1. Live: the first line, before the fixture's last delta.
   for (let deadline = Date.now() + 60000; Date.now() < deadline;) {
     const text = pane();
-    if (text.includes(FIRST)) { live = text; liveSeenBeforeLastDelta = lastDeltaAt === 0; break; }
-    if (lastDeltaAt) { live = text; break; }
-    await sleep(50);
+    if (push) {
+      const now = performance.now();
+      for (const mark of sent.keys()) if (!visible.has(mark) && text.includes(mark)) visible.set(mark, now);
+    }
+    if (!live && text.includes(FIRST)) {
+      live = text; liveSeenBeforeLastDelta = lastDeltaAt === 0;
+      if (!push) break;
+    }
+    if (lastDeltaAt) { live ||= text; break; }
+    await sleep(push ? 10 : 50);
   }
   await reply;
+  if (push) {
+    const ms = [...visible].filter(([k]) => k !== FIRST).map(([k,t]) => t - sent.get(k)).sort((a,b) => a-b);
+    const percentile = p => Math.round(ms[Math.ceil(ms.length * p) - 1]);
+    const first = Math.round(visible.get(FIRST) - sent.get(FIRST));
+    console.log('SSE write -> pane ms n=' + ms.length + ' p50=' + percentile(.50) + ' p95=' + percentile(.95) + ' first Markdown=' + first);
+    check('first Markdown fragment visible before first newline', visible.get(FIRST) < newlineAt);
+    check('all 20 Markdown lines visible during streaming', ms.length === 20);
+    check('push writer created the private signal', fs.existsSync(DB + '.run-journal.signal'));
+  }
   // 2. The run's end: the follower ends it, then draws the finished line.
   for (let deadline = Date.now() + 30000; Date.now() < deadline;) {
     ended = pane();
@@ -211,6 +248,7 @@ try {
   console.error('follow-answer-pty: the pty half FAILED - ' + error.message);
 } finally {
   try { tmux(['kill-server']); } catch {}
+  if (idleProbe) idleProbe.kill();
   if (serve) { serve.kill('SIGTERM'); await sleep(500); try { serve.kill('SIGKILL'); } catch {} }
 }
 

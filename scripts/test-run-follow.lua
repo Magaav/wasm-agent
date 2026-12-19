@@ -138,6 +138,31 @@ gone:step(draw, hooks)
 eq(#ended, count, "once")
 eq(next(gone.following), nil, "and nothing is left in following")
 
+-- A slow console has a backlog when the node exits or the run ages out.
+for _, reason in ipairs({"gone", "unlisted"}) do
+  local mod = dofile("lua/core/run_follow.lua")
+  mod.PAGE, mod.PAGES_PER_STEP = 2, 1
+  journal.node, journal.runs.tail, journal.events[81] = "alive", {{run_id=81,state="running"}}, {}
+  local f = mod.new("tail", {reader=reader})
+  local seen, ends = {}, 0
+  local function step()
+    return f:step(function(event) seen[#seen+1] = event.text end,
+      {ended=function(_, state) if state == "unknown" then ends = ends + 1 end end})
+  end
+  eq(step(), true, reason .. " initially live")
+  for i = 1, 5 do add(81, tostring(i)) end
+  if reason == "gone" then journal.node = "gone" else journal.runs.tail = {} end
+  eq(step(), true, reason .. " first page")
+  eq(#seen, 2, reason .. " bounded")
+  eq(step(), true, reason .. " next page")
+  eq(ends, 0, reason .. " no premature end")
+  eq(step(), false, reason .. " drained")
+  step()
+  eq(table.concat(seen), "12345", reason .. " exactly once")
+  eq(ends, 1, reason .. " single unknown end")
+end
+journal.node = "alive"
+
 -- 8. The first-sight race: the journal already holds the checkpoint of ledger row 6, the console has drawn row 5 only.
 journal.runs.s5 = { { run_id = 13, state = "running" } }
 add(13, "turn a"); add(13, nil, 5); add(13, "turn b"); add(13, nil, 6); add(13, "turn c")
@@ -255,4 +280,31 @@ add(62, "retained evidence")
 eq(observe(), false, "does not reopen or replay the unknown run")
 eq(#reports, 1, "no second stall after unknown end")
 
+do
+  local follow = dofile('lua/core/run_follow.lua')
+  local signal, reads, drawn, ended = 'snapshot', 0, 0, 0
+  local reader = {
+    arm = function() return {status = signal} end,
+    runs = function()
+      reads = reads + 1
+      return {node='alive', runs={{run_id=12, state=reads == 1 and 'running' or 'completed'}}}
+    end,
+    events = function(_, _, after)
+      return {events=reads == 1 and {} or {{seq=1, payload={type='reply', text='answer'}}}}
+    end,
+  }
+  local now, stalls = 0, 0
+  local f = follow.new('test', {reader=reader, clock=function() return now end})
+  local function step()
+    return f:step(function() drawn = drawn + 1 end, {ended=function() ended = ended + 1 end, stalled=function() stalls = stalls + 1 end})
+  end
+  assert(step())
+  signal = 'idle'
+  now = follow.STALL_MS
+  for _ = 1, 100 do assert(step()) end
+  assert(reads == 1 and drawn == 0 and stalls == 1)
+  signal = 'changed'
+  assert(not step() and not step())
+  assert(drawn == 1 and ended == 1)
+end
 print("PASS test-run-follow (" .. checks .. " checks)")

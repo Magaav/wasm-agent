@@ -1122,9 +1122,9 @@ function M.run(argv)
   -- A wake the NODE settles, a call that settles, a /wake cancel elsewhere: the count changes with no turn here, so
   -- an idle prompt re-reads the one fact on its slow tick and redraws the row only when the words changed (R4).
   local wake_text_seen = 0
-  local function refresh_wake_row()
+  local function refresh_wake_row(force)
     local now = host.now()
-    if now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
+    if not force and now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
     wake_text_seen = now
     if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
   end
@@ -1188,6 +1188,7 @@ function M.run(argv)
   -- with it, the way `answered` closes a run of this console (mission console-follow-answer).
   local followed_reply = {}
   local follow_hooks = {
+    wakes_changed = function() refresh_wake_row(true) end,
     stalled = function(id, elapsed)
       view:line(cli_view.paint(string.format(
         "  run %d: possible stalled decision (no journal progress for %ds); still following. Inspect before retrying.",
@@ -1211,6 +1212,10 @@ function M.run(argv)
   }
   local function follow_step()
     if not (view.editor and view.stdout) then return false end
+    if follower.session_id ~= tostring(agent.session_id) then
+      followed_reply = {}
+      follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
+    end
     return follower:step(function(event, mine, id)
       if event.type == "checkpoint" then return view:follow_checkpoint(agent.session_id, event.seq, mine) end
       if event.type == "reply" and id then followed_reply[id] = event.text or "" end
@@ -1259,7 +1264,7 @@ function M.run(argv)
       -- The third answer is WHEN THE HOST SAW THE LINE (cli_input:poll), nil on a host that cannot say:
       -- it travels with the line so the turn that runs it can record a keypress that may have happened
       -- long before this interpreter was free (change/chat-start-guard, item 3).
-      local line, eof, keypress_at = input:poll(following and run_follow.RUNNING_MS
+      local line, eof, keypress_at = input:poll(((follower.push and follower.retry) or (following and not follower.push)) and run_follow.RUNNING_MS
         or math.min(cli_input.WAIT_MS, cli_restart.CHECK_SECONDS * 1000))
       if line ~= nil then
         -- The reader's own line, into the transcript, before the input row is reused: the echo of
@@ -1479,17 +1484,8 @@ function M.run(argv)
   end
 
 
-  -- /LOGIN IS CHEAP BECAUSE THIS ALREADY ASKED ONCE (claude-inside-wa, slice 4b).
-  -- Measured on this node: the vault status that /login paints costs 51.6 ms per provider, and a paint pays it
-  -- before drawing anything - so the first /login of a session waited ~56 ms for information the session could
-  -- have gathered while the reader was reading the banner. This is that gather: one call, once, after the
-  -- session is drawn (not before it, so the first frame is unaffected), and the cache serves /login from it.
-  -- Wrapped: a provider store that cannot answer must not stop a chat from starting.
-  pcall(function()
-    local management = reload.require('lua/core/provider_management.lua')
-    if management and management.state then management.state('local-operator') end
-  end)
-
+  -- The idle child publishes /login. Warming it here would block the first input
+  -- poll on every configured vault route after the prompt is already visible.
   while true do
     -- WHAT THIS VIEW HAS NOT DRAWN IS DRAWN, NOT SKIPPED (D2, 05/12). This used to be `mark_seen()`: one jump to
     -- the newest row in the ledger, which swallowed every row ANOTHER process wrote while this one was in a turn

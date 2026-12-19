@@ -91,6 +91,9 @@ fn node_state(db: &Connection) -> &'static str {
     }
 }
 
+/// The local chat console is the master user (lua/core/chat.lua, USER). The
+/// scheduler stores user.id separately from conversation. Never take that
+/// authority from a Lua argument, even when checking a guessed run id.
 /// The runs of one conversation (a session id) that are queued or running, and those that changed in the
 /// last two minutes - so a follower that saw a run start also sees it end, and a console opened mid-run
 /// finds it - and whether the node that runs them is alive (`node`, see `node_state`).
@@ -99,7 +102,7 @@ pub fn runs(path: &Path, conversation: &str) -> Result<Value, String> {
     let read = db.transaction().map_err(query_error)?;
     let runs: Vec<Value> = {
         let mut statement = read.prepare(
-            "SELECT id, state, updated_at FROM admissions WHERE conversation=?1
+            "SELECT id, state, updated_at FROM admissions WHERE owner='master' AND conversation=?1
                AND (state IN ('queued','running') OR updated_at >= unixepoch() - 120) ORDER BY id")
             .map_err(query_error)?;
         let rows = statement.query_map(params![conversation], |row| {
@@ -124,9 +127,17 @@ pub fn events(path: &Path, conversation: &str, run_id: i64, after: i64, limit: i
     let mut db = open(path)?;
     let read = db.transaction().map_err(query_error)?;
     let mine: bool = read
-        .query_row("SELECT EXISTS(SELECT 1 FROM admissions WHERE id=?1 AND conversation=?2)", params![run_id, conversation], |row| row.get(0))
+        .query_row("SELECT EXISTS(SELECT 1 FROM admissions WHERE owner='master' AND id=?1 AND conversation=?2)", params![run_id, conversation], |row| row.get(0))
         .map_err(query_error)?;
     if !mine { return Err("run_journal_not_this_session".into()); }
+    // A replaced or truncated journal cannot certify a previously displayed
+    // prefix. Never silently rewind and display another run's output twice.
+    if drawn.is_none() && after != 0 {
+        let found: bool = read.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND seq=?2)",
+            params![run_id, after], |row| row.get(0)).map_err(query_error)?;
+        if after < 0 || !found { return Err("run_journal_stale_cursor".into()); }
+    }
     let start = match drawn {
         Some(drawn) => Some(read.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1 AND json_extract(payload,'$.type')='checkpoint'
@@ -201,6 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_cursor_never_rewinds_or_discloses_another_run() {
+        let (_dir, path) = journal();
+        for after in [-1, 4, i64::MAX] {
+            assert_eq!(events(&path, "s1", 1, after, 10, None).unwrap_err(), "run_journal_stale_cursor");
+            assert_eq!(events(&path, "s2", 1, after, 10, None).unwrap_err(), "run_journal_not_this_session");
+        }
+        assert_eq!(events(&path, "s1", 1, 3, 10, None).unwrap()["events"], json!([]));
+    }
+
+    #[test]
+    fn same_conversation_different_owner_is_not_console_evidence() {
+        let (_dir, path) = journal();
+        Connection::open(&path).unwrap().execute(
+            "UPDATE admissions SET owner='other' WHERE id=1", []).unwrap();
+        assert_eq!(runs(&path, "s1").unwrap()["runs"], json!([]));
+        assert_eq!(events(&path, "s1", 1, 0, 10, Some(7)).unwrap_err(),
+                   "run_journal_not_this_session");
+    }
+
+    #[test]
     fn another_sessions_run_is_refused_by_name() {
         let (_dir, path) = journal();
         assert_eq!(events(&path, "s1", 2, 0, 100, None).unwrap_err(), "run_journal_not_this_session");
@@ -260,4 +291,157 @@ mod tests {
         }
         impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
     }
+}
+
+// No payload or cursor crosses the signal channel. Never open an extra descriptor
+// on the SQLite files themselves: close could release process-wide locks.
+fn signal_path(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".run-journal.signal");
+    name.into()
+}
+
+#[cfg(target_os = "linux")]
+fn wake_file(db: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+    let path = signal_path(db).with_extension("wakes");
+    let file = std::fs::OpenOptions::new().read(true).write(create).create(create)
+        .truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0
+        || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wake_changed(db: &Path) {
+    if let Ok(file) = wake_file(db, false) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+pub(crate) fn signal_file(db: &Path) -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    if std::env::var("WA_JOURNAL_PUSH").as_deref() == Ok("1") {
+        use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(signal_path(db)).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o077 == 0
+            && meta.uid() == unsafe { libc::geteuid() } {
+            // Never trust a leftover inode as evidence of a push-capable node.
+            file.try_lock().ok()?;
+            wake_file(db, true).ok()?;
+            return Some(file);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub struct Subscription {
+    _watch: notify::RecommendedWatcher,
+    dirty: std::sync::mpsc::Receiver<()>,
+    wakes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Subscription {
+    /// Arm before snapshot. Consume the dirty bit BEFORE reading the next page,
+    /// never after: a concurrent commit must leave another wake pending.
+    pub fn new(db: &Path) -> notify::Result<Self> {
+        Self::with_wake(db, || {})
+    }
+
+    pub(crate) fn with_wake(db: &Path, wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
+        use notify::Watcher;
+        let (send, dirty) = std::sync::mpsc::sync_channel(1);
+        use notify::{EventKind, event::{AccessKind, AccessMode}};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let path = signal_path(db);
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(notify::Error::generic("unsafe journal signal"));
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        let wakes = Arc::new(AtomicBool::new(false));
+        let changed = wakes.clone();
+        let wake_path = path.with_extension("wakes");
+        let wake_name = wake_path.clone();
+        let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(ref hint) = event {
+                if hint.paths.contains(&wake_name) {
+                    if matches!(hint.kind, EventKind::Access(_)) { return; }
+                    changed.store(true, Ordering::Release);
+                }
+            }
+            match event.map(|event| event.kind) {
+                Ok(EventKind::Access(AccessKind::Close(AccessMode::Write))) |
+                Ok(EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))) |
+                Err(_) => stop.store(true, Ordering::Release),
+                Ok(EventKind::Access(_)) => return,
+                _ => (),
+            }
+            if send.try_send(()).is_ok() { wake(); }
+        })?;
+        watch.watch(&path, notify::RecursiveMode::NonRecursive)?;
+        if wake_file(db, false).is_ok() {
+            watch.watch(&wake_path, notify::RecursiveMode::NonRecursive)?;
+        }
+        // Arm first, then verify the writer is still present on this inode.
+        let current = std::fs::symlink_metadata(path)?;
+        if (meta.dev(), meta.ino()) != (current.dev(), current.ino())
+            || !matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)) {
+            return Err(notify::Error::generic("inactive journal signal"));
+        }
+        Ok(Self { _watch: watch, dirty, closed, wakes })
+    }
+
+    pub(crate) fn take_wakes(&self) -> bool {
+        self.wakes.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.dirty.try_recv().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait(&self) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        self.dirty.recv_timeout(std::time::Duration::from_secs(5))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn journal_push_close_rearm_and_stale_file() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger");
+    let path = signal_path(&db);
+    let writer = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap();
+    writer.try_lock().unwrap();
+    let sub = Subscription::new(&db).unwrap();
+    drop(writer);
+    sub.wait().unwrap();
+    assert!(sub.closed());
+    assert!(Subscription::new(&db).is_err());
+    let restarted = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    restarted.try_lock().unwrap();
+    let next = Subscription::new(&db).unwrap();
+    restarted.set_modified(std::time::SystemTime::now()).unwrap();
+    next.wait().unwrap();
+    assert!(!next.closed());
 }

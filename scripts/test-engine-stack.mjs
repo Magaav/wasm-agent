@@ -54,7 +54,10 @@ run('git', ['add', '-A'], {cwd: tree});
 run('git', ['-c', 'user.email=row@local', '-c', 'user.name=row', 'commit', '-qm', 'base'], {cwd: tree});
 const fixture = path.join(tree, 'fixtures', 'tz', 'zone.json');
 const theMap = path.join(tree, 'factory', 'module-map.json');
-const prove = () => run(engine, ['prove', '--tree', tree, '--map', theMap, '--toolchain', 'node-default', '--module', 'tz', '--store', store], {cwd: tree});
+// The cache exercise must not depend on a live host mount or the operator's time zone.
+const proofEnv = {...process.env};
+delete proofEnv.TZ;
+const prove = () => run(engine, ['prove', '--tree', tree, '--map', theMap, '--toolchain', 'node-default', '--module', 'tz', '--store', store], {cwd: tree, env: proofEnv});
 
 // ONE STORE FOR ALL HUNDRED: the cache is the point, so it is warmed by the first patch and shared by the rest.
 let ran = 0;
@@ -64,6 +67,7 @@ for (let i = 1; i <= N; i += 1) {
   if (i % 2 === 1) {
     // a TEST change: the fixture's own words move, so the proof key moves and the fixtures must run again
     const fixtureJson = JSON.parse(fs.readFileSync(fixture, 'utf8'));
+    fixtureJson.sandbox = {into: '/etc', files: {}};
     fixtureJson.why = 'patch ' + i + ' moves only the words of the fixture';
     fs.writeFileSync(fixture, JSON.stringify(fixtureJson, null, 2) + '\n');
   } else {

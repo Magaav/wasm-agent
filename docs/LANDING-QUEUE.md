@@ -623,3 +623,18 @@ node scripts/lane-owner.mjs status | revoke | clear             # clear (operato
   caller; what keeps a landing safe is the proof, the gates and the stop. Session end does not yet end the lease
   (expiry and revoke do).
 
+
+
+### Proving the next request during a landing
+
+While an admitted train runs, the owned queue runner can use a spare door proof slot
+to test the next admitted request on the tree that train would produce. Slot one stays
+available for foreground proofs. The static door still builds the actual merge. It
+can reuse or join the preview when the parent tree, branch tip, candidate tree and
+previously proved comparison commit all match. A conflict, a changed prediction or a
+failure forgiven against the predicted baseline leaves the ordinary proof path in
+charge. Set `WA_QUEUE_LOOKAHEAD=0` in the runner environment to stop starting previews.
+
+If the previous train still owns the preview process, the runner retries on its
+next five-second tick, checking the queue and approval again. A started preview
+is not retried just because its proof failed. Main still advances serially.

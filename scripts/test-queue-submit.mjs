@@ -112,7 +112,9 @@ transition(fixture, held, 'merging');
 transition(fixture, request('other'), 'needs_review');
 request('next');
 for (const branch of ['match', 'unproven']) {
-  verdict(fixture, request(branch), {verdict: 'landed', at: iso(900)});
+  const id = request(branch);
+  if (branch === 'match') transition(fixture, id, 'merging', null, null, iso(850));
+  verdict(fixture, id, {verdict: 'landed', at: iso(900)});
 }
 fixture.close();
 ok(delivery(journal, items, 1000).proofs_unavailable, 'missing proof history is explicit');
@@ -128,6 +130,14 @@ eq(flow.review, 1, 'review backlog');
 eq(flow.landed, 2, 'landings without matching proofs counted');
 eq(flow.matched, 1, 'same commit on another branch is not a match');
 eq(flow.median_s, 600, 'last matching green before submit, through verdict');
+eq(JSON.stringify(flow.stage_median_s), JSON.stringify({samples: 1, proof: 200, handoff: 200, admission: 150, integration: 50}), 'first admission splits only matched requests');
+const correction = openJournal(journal);
+for (const at of [null, iso(699), iso(901)]) {
+  correction.prepare("UPDATE transitions SET at=? WHERE state='merging' AND req=(SELECT id FROM requests WHERE branch='match')").run(at || 'invalid');
+  const incomplete = delivery(journal, items, 1000);
+  ok(!incomplete.stage_median_s && incomplete.matched === 1, 'invalid admission time is not a zero stage');
+}
+correction.close();
 eq(flow.p90_s, 600, 'nearest-rank p90');
 eq(delivery(journal, items, 100000).landed, 0, 'old verdicts outside the window');
 

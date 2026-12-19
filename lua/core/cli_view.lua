@@ -2381,6 +2381,16 @@ function METHODS:screen_on()
   if self.screen and self.screen.status == screen.status and self.screen.input == screen.input
     and (self.screen.region == screen.region) then return self.screen end
   local resized = self.screen ~= nil
+  if resized and self:transcript() then
+    -- The native reader already reflowed the transcript on resize. On the next
+    -- Enter the old box rows are chat rows: screen_off would erase them and
+    -- screen_on would scroll the new request away. Only sync Lua's geometry.
+    self:unanimate()
+    self.screen = screen
+    self.region_row = self:region_bottom() or screen.bottom
+    self:footer_draw()
+    return screen
+  end
   if resized then self:unanimate(); self:screen_off() end
   self.screen = screen
   -- The region first, then one newline inside it: the region's last row may hold output from
@@ -2731,11 +2741,27 @@ function METHODS:flow(kind, text)
     self:say_line(line)
   end
   if self.say_md then self:say_progress(false) end
-  local n = not self.say_md and plain_prefix(self.say_buf) or 0
+  -- Release only complete words and simple closed bold spans. The editable
+  -- commentary draft still uses plain_prefix before committing to this flow.
+  local n = 0
+  if not self.say_md and kind == "think" then
+    n = plain_prefix(self.say_buf)
+  elseif not self.say_md then
+    local bold = self.say_buf:match("^%*%*%a[%w .,;:!?']*%*%* ")
+    if bold then
+      self:say_emit(bold:sub(1, -2))
+      self.flow_held = 0
+      self:write(" ")
+      self.say_partial = true
+      self.say_buf = self.say_buf:sub(#bold + 1)
+    end
+    n = #(self.say_buf:match("^%a[%w .,;:!?']* ") or "")
+  end
   if n > 0 then
     if self.flow_held > 0 then self:write(string.rep("\n", self.flow_held)) end
     self.flow_held = 0
     self:write(paint(self.say_buf:sub(1, n), kind == "think" and "dim" or "commentaryText", self.live))
+    self.say_partial = true
     self.say_buf = self.say_buf:sub(n + 1)
   end
 end
@@ -2743,6 +2769,11 @@ end
 -- Commit complete lines only. Keep delimiters out of the body even on cancellation.
 function METHODS:say_line(line)
   line = line:gsub("\r$", "")
+  if self.say_partial then
+    self.say_partial = nil
+    if line == "" then self.flow_held = 1 else self:say_emit(line, true) end
+    return
+  end
   local md = self.say_md
   if md and md.kind == "fence" then
     if line:match("^%s*" .. md.mark:rep(3) .. "+%s*$") then self:say_progress(true)
@@ -2819,7 +2850,7 @@ function METHODS:say_progress(done)
   md.sent = #lines
 end
 
-function METHODS:say_emit(text)
+function METHODS:say_emit(text, continuation)
   local style = self.flow_kind == "think" and "dim" or "commentaryText"
   -- The held newlines go out FIRST: `markdown` hands the host a fence's copy marker for the NEXT write
   -- (transcript_copy), and a newline written after it took the marker - no copy icon on fences (17/11).
@@ -2830,7 +2861,7 @@ function METHODS:say_emit(text)
   else
     rendered = self:markdown(text, {
       paint = function(plain, token) return paint(plain, token, self.live) end,
-      width = self.limit - 2, indent = "", reflow = self:transcript(), style = style,
+      width = self.limit - 2, indent = "", reflow = self:transcript(), style = style, continuation = continuation,
     })
   end
   if rendered == "" then rendered = paint(text, style, self.live) end
@@ -2845,6 +2876,7 @@ function METHODS:flow_flush()
     self.say_buf = ""
     self:say_line(line)
   end
+  self.say_partial = nil
   if self.say_md then self:say_progress(true) end
 end
 

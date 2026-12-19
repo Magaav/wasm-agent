@@ -472,6 +472,12 @@ function M.render(report)
     out[#out + 1] = string.format("         requests: %d active%s, %d queued, %d need review, %d unknown; proof start -> landed (24h, %d/%d matched): %s",
       delivery.active, delivery.running_id and (" (#" .. delivery.running_id .. ")") or "", delivery.queued,
       delivery.review, delivery.unknown, delivery.matched, delivery.landed, timing)
+    local stages = delivery.stage_median_s
+    if stages then
+      local warning = stages.admission > t.ship.minutes * 60 and "; admission alone exceeds attempt target" or ""
+      out[#out + 1] = string.format("         stage medians (%d): proof %ss, handoff %ss, admission incl. review %ss, integration %ss%s",
+        stages.samples, stages.proof, stages.handoff, stages.admission, stages.integration, warning)
+    end
   end
   local items = report.items
   if items then

@@ -120,6 +120,9 @@ local builders = {
     return { command = "/options", captured_at = host.now(), views = dofile("lua/core/options_cli.lua").views(ctx) }
   end,
   ["/login"] = function(opts)
+    -- manager.state can issue one synchronous /status per provider. Leave the
+    -- previously published menu in place until the idle child refreshes it.
+    if opts.cached then return nil end
     local manager = dofile("lua/core/provider_management.lua")
     local pages = manager.login_views(manager.state("local-operator"), {})
     return { command = "/login", captured_at = host.now(), views = pages }

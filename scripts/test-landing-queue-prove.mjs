@@ -86,6 +86,29 @@ async function proveLane() {
       git(CANONICAL, 'rev-parse', name).trim() === tip && runsOf(shipped).length === 0 && !recorded(name), said);
   }
 
+  // The branch's structural rows report BEFORE a slot is occupied, even though none can
+  // settle the verdict: both findings and checker errors must leave the ship check in charge.
+  const early = 'change/structural';
+  withStub(early, 'scripts/new-file.sh', 'true\n', 'fixture: new script');
+  const earlyTree = path.join(WORK, 'worker-tree-structural');
+  git(CANONICAL, 'worktree', 'add', '-q', earlyTree, early);
+  const slots = path.join(CANONICAL, '.git', 'wa-factory', 'prove-slots');
+  for (const [file, status] of [['test-factory-locks', 1], ['check-module-map', 1], ['test-orphan-tests', 2]]) {
+    fs.writeFileSync(path.join(earlyTree, 'scripts', file + '.mjs'), `import fs from 'node:fs';
+      const slots = ${JSON.stringify(slots)};
+      const taken = fs.existsSync(slots) && fs.readdirSync(slots).some(f => f.startsWith('slot-'));
+      console.error(taken ? 'too late' : 'FAIL before slot: ${file}');
+      process.exitCode = ${status};\n`);
+  }
+  git(earlyTree, 'add', '-A');
+  git(earlyTree, 'commit', '-q', '-m', 'fixture: structural findings');
+  const earlyRuns = path.join(WORK, 'structural-runs');
+  const advised = prove(early, earlyTree, {STUB_SHIP_RUNS: earlyRuns});
+  check('structural feedback before taking a prove slot is advisory, including checker errors',
+    advised.status === 0 && runsOf(earlyRuns).length === 1 && /advisory/.test(advised.stderr)
+    && ['factory-locks', 'module-map', 'orphan-tests'].every(name => advised.stderr.includes(`FAIL before slot: ${name === 'module-map' ? 'check' : 'test'}-${name}`)),
+    advised.stdout + advised.stderr);
+
   // A BRANCH THAT PARSES IS PROVEN AS TODAY: the gate says what it judged, with which parsers, in what time.
   withStub('change/parse-green', 'lua/core/parse-green.lua', 'return 7\n', 'change/parse-green: a file that parses');
   const greenTree = path.join(WORK, 'worker-tree-parse-green');
