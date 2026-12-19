@@ -49,6 +49,9 @@ local function host_reader()
     return nil
   end
   return {
+    arm = host.run_journal_arm and function(session_id)
+      return decode(host.run_journal_arm(session_id))
+    end,
     runs = function(session_id) return decode(host.run_journal_runs(session_id)) end,
     events = function(session_id, run_id, after, limit, drawn)
       return decode(host.run_journal_events(session_id, run_id, after, limit, drawn))
@@ -81,6 +84,8 @@ local function pull(self, id, follow, draw)
     local first = follow.after == nil
     local got, page = pcall(self.reader.events, self.session_id, id, follow.after or 0, M.PAGE,
       first and (tonumber(self.drawn()) or 0) or nil)
+    if got and type(page) == "table" and (page.error == "run_journal_stale_cursor"
+        or page.error == "run_journal_not_this_session") then return nil end
     if not got or type(page) ~= "table" or page.error or type(page.events) ~= "table" then return false end
     if first then follow.after = tonumber(page.start_seq) or 0 end
     local events = page.events or {}
@@ -109,11 +114,34 @@ end
 -- Draw what is new. `hooks.started(run_id)` when a run starts being followed, `hooks.ended(run_id, state)` when it
 -- ends (`unknown` when its node is gone or the journal stopped listing it); `draw(event, mine, run_id)` for each event. Answers
 -- whether a followed run is still live - the caller polls at RUNNING_MS while it is.
+local function report_stall(follow, id, now, hooks)
+  if not follow.quiet_since or follow.stall_reported or not hooks.stalled then return end
+  local elapsed = now - follow.quiet_since
+  if elapsed >= M.STALL_MS then
+    follow.stall_reported = true
+    pcall(hooks.stalled, id, elapsed)
+  end
+end
+
 function Follower:step(draw, hooks)
   hooks = hooks or {}
   if not self.reader or self.session_id == "" then return false end
+  if self.reader.arm then
+    local armed, signal = pcall(self.reader.arm, self.session_id)
+    local wakes = armed and signal and signal.status == "wakes_changed"
+    if wakes and hooks.wakes_changed then pcall(hooks.wakes_changed) end
+    self.push = armed and signal and (wakes or signal.status == "snapshot" or signal.status == "changed" or signal.status == "idle")
+    if self.push and signal.status == "idle" and not self.retry then
+      for id, follow in pairs(self.following) do
+        if self.clock then report_stall(follow, id, self.clock(), hooks) end
+      end
+      return next(self.following) ~= nil
+    end
+  end
+  self.retry = false
   local ok, answer = pcall(self.reader.runs, self.session_id)
   if not ok or type(answer) ~= "table" or answer.error or type(answer.runs) ~= "table" then
+    self.retry = true
     for _, follow in pairs(self.following) do follow.quiet_since = nil end
     return false
   end
@@ -139,7 +167,8 @@ function Follower:step(draw, hooks)
       if follow then
         local before = follow.after
         local drained = pull(self, id, follow, draw)
-        if node ~= "alive" then
+        if drained == false then self.retry = true end
+        if drained == nil or (drained and node ~= "alive") then
           finish(self, id, "unknown", hooks)
         elseif drained and not live(run.state) then
           finish(self, id, run.state, hooks)
@@ -148,7 +177,7 @@ function Follower:step(draw, hooks)
           -- Advisory only: silence in a readable, drained journal is not proof of failure
           -- (a slow provider or tool can be quiet). Never time queued or unreadable work,
           -- end the follow, settle effects, or dispatch anything because of this signal.
-          if run.state ~= "running" or not drained or not self.clock then
+          if node ~= "alive" or run.state ~= "running" or not drained or not self.clock then
             follow.quiet_since = nil
           else
             local now = self.clock()
@@ -157,11 +186,7 @@ function Follower:step(draw, hooks)
             else
               follow.quiet_since = follow.quiet_since or now
             end
-            local elapsed = now - follow.quiet_since
-            if elapsed >= M.STALL_MS and not follow.stall_reported and hooks.stalled then
-              follow.stall_reported = true
-              pcall(hooks.stalled, id, elapsed)
-            end
+            report_stall(follow, id, now, hooks)
           end
         end
       end
@@ -171,8 +196,12 @@ function Follower:step(draw, hooks)
   -- what it wrote is drawn, then it ends as unknown - never left in `following`, never met again as new.
   for id, follow in pairs(self.following) do
     if not listed[id] then
-      pull(self, id, follow, draw)
-      finish(self, id, "unknown", hooks)
+      if pull(self, id, follow, draw) == false then
+        -- Even a disappearing run can have more than one step of durable tail.
+        busy, self.retry = true, true
+      else
+        finish(self, id, "unknown", hooks)
+      end
     end
   end
   return busy

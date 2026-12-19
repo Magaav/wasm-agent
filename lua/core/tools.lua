@@ -1804,11 +1804,9 @@ local function supervise_record(memory, args, role, ctx, cwd_provenance)
   -- product whose wait can be set by an env var has two owners again.
   do
     local act = tostring(args.action or "")
-    local state = type(answer) == "table" and tostring(answer.state or "") or ""
-    local running = (state == "running" or state == "accepted" or state == "pending" or state == "queued")
     local opid = answer.operation_id or args.id
-    if act == "status" and running and opid then
-      local pending = dofile("lua/core/codemode_pending.lua")
+    if act == "status" and pending_native.operation_waitable(answer) and opid then
+      local pending = pending_native
       local asked_s = tonumber(args.wait_ms)
       if asked_s ~= nil then asked_s = asked_s / 1000 end
       local settled = pending.wait_for_settle(function(step)

@@ -102,6 +102,37 @@ key_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_runner_code "$1" | sha25
 rows_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_row_keys "$1" ); }
 same() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
 
+# A popular proof must survive 24 cold branches, but its dependencies still bind.
+history="$base/history"; mkdir -p "$history"; echo green > "$history/leaf"
+printf 'o\t1\t1\t%s/leaf\n' "$history" > "$work/history.trace"
+hist_row() { "$L" "$1" --tree "$history" --name history --input "bin=$2" "${@:3}"; }
+for n in {1..24}; do hist_row store "$n" --trace "$work/history.trace" || exit 1; done
+same 'oldest variant still available' 0 "$(hist_row check 1 >/dev/null; echo "$?")"
+hist_row store 25 --trace "$work/history.trace" || exit 1
+same 'hot variant survives branch churn' 0 "$(hist_row check 1 >/dev/null; echo "$?")"
+same 'bounded history evicts a cold variant' 1 "$(hist_row check 2 >/dev/null; echo "$?")"
+echo red > "$history/leaf"
+same 'hot variant still revalidates its files' 1 "$(hist_row check 1 >/dev/null; echo "$?")"
+same 'miss names matching variant dependency, not another branch binary' 'leaf changed' "$(hist_row why 1 | grep -o 'leaf changed')"
+
+# Check the fast seam supplies both component keys and the full key.
+artifact() (
+  . "$ledger_lib"
+  WA_LEDGER_TOOL=$L WA_LEDGER_TREE=$history WA_LEDGER_RUNNER_SHA=runner WA_LEDGER_EMBEDDED_SHA=embedded
+  WA_LEDGER_BIN_MODE=tree WA_LEDGER_COMPILED=src WA_LEDGER_NOTES=notes WA_LEDGER_BIN_SHA=bin
+  WA_LEDGER_LUA_COPY='' WA_LEDGER_IGNORES='' WA_RETRY=''
+  cp "$work/history.trace" "$work/artifact.trace"
+  wa_ledger_store lua:artifact "$work/artifact.trace" 1
+  wa_ledger_check lua:artifact >/dev/null || exit 1
+  WA_LEDGER_COMPILED=new WA_LEDGER_BIN_SHA=new wa_ledger_check lua:artifact
+  WA_LEDGER_NOTES=new WA_LEDGER_BIN_SHA=new wa_ledger_check lua:artifact
+  WA_LEDGER_BIN_MODE=bytes WA_LEDGER_BIN_SHA=new wa_ledger_check lua:artifact
+  WA_LEDGER_BIN_SHA=new wa_ledger_check lua:artifact
+)
+same 'artifact misses distinguish sources, embeds, fallback and full key' \
+  $'artifact-sources changed\nartifact-non-lua-embeds changed\nartifact-mode changed\nbin changed' \
+  "$(artifact | sed -n 's/^ledger: MISS lua:artifact - \([^ ]* changed\).*/\1/p')"
+
 # The diagnostic reads explicit snapshots, including legacy records with no environment.
 compare_row=lua:scripts/test-example.lua
 prior="$work/prior.rec"; current="$work/current.rec"

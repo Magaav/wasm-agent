@@ -3300,6 +3300,8 @@
       "id": "wa-capabilities",
       "kind": "native",
       "paths": [
+        "wit/session-events/",
+        "scripts/lib/journal-console.lua",
         "rust/wa-capabilities/**"
       ],
       "wit": [
@@ -3512,7 +3514,8 @@
       "id": "wa-mesh",
       "kind": "native",
       "paths": [
-        "rust/wa-mesh/**"
+        "rust/wa-mesh/**",
+        "scripts/test-fleet-first-enroll.py"
       ],
       "wit": [
         "wit/mesh-transfer/",
@@ -14479,6 +14482,7 @@
         "features-registry",
         "fence-card-pty",
         "follow-answer-pty",
+        "journal-push-pty",
         "table-submit-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
@@ -14948,6 +14952,7 @@
         "fast-row-environment",
         "fence-card-pty",
         "follow-answer-pty",
+        "journal-push-pty",
         "table-submit-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
@@ -33089,6 +33094,41 @@
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
+      "id": "shell-fixtures-queue-scratch",
+      "kind": "shell",
+      "paths": [
+        "scripts/fixtures/queue-scratch.mjs"
+      ],
+      "checks": [
+        "cli-help",
+        "cli-leaves-no-supervisor",
+        "deploy-finds-release",
+        "factory-locks",
+        "fast-binary",
+        "fast-pin",
+        "fast-result",
+        "fast-rows",
+        "features-registry",
+        "instructions",
+        "land-free-requeue",
+        "lua-tree-manifest",
+        "prompt-docs",
+        "prove-environment",
+        "publish-artifacts",
+        "queue-rework",
+        "release-sign",
+        "required-rows",
+        "rollback-kept-tree",
+        "rollback-tree",
+        "scratch-home",
+        "ship-check",
+        "status-watcher-line",
+        "wave-ship-mutation",
+        "whatsapp-go-retired"
+      ],
+      "note": "Disposable scratch allocation shared by the two queue fixtures; never used by production journals."
+    },
+    {
       "id": "shell-fixtures-ship-wave-baseline",
       "kind": "shell",
       "paths": [
@@ -45232,12 +45272,14 @@
       "id": "shell-test-follow-answer-pty",
       "kind": "shell",
       "paths": [
-        "scripts/test-follow-answer-pty.mjs"
+        "scripts/test-follow-answer-pty.mjs",
+        "scripts/lib/journal-idle-opens.py"
       ],
       "checks": [
-        "follow-answer-pty"
+        "follow-answer-pty",
+        "journal-push-pty"
       ],
-      "note": "the pty row of a followed node run's answer (mission console-follow-answer); its one check is the fast.sh row of the same name"
+      "note": "the pty row of a followed node run's answer (mission console-follow-answer); compatibility and Linux push modes"
     },
     {
       "id": "shell-test-table-submit-pty",
