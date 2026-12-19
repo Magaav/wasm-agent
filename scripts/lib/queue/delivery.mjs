@@ -12,6 +12,8 @@ export function delivery(file, items, now) {
   try {
     requests = db.prepare(`SELECT r.id, r.branch, r.sha, unixepoch(r.submitted_at) AS submitted,
       unixepoch(v.at) AS landed, v.verdict,
+      (SELECT unixepoch(t.at) FROM transitions t WHERE t.req=r.id AND t.state='merging'
+        ORDER BY t.id LIMIT 1) AS admitted,
       (SELECT state FROM transitions t WHERE t.req=r.id ORDER BY t.id DESC LIMIT 1) AS state
       FROM requests r LEFT JOIN verdicts v ON v.req=r.id
       WHERE v.req IS NULL OR (v.verdict='landed' AND unixepoch(v.at) BETWEEN ? AND ?)
@@ -29,7 +31,12 @@ export function delivery(file, items, now) {
     if (!proofs.has(key)) proofs.set(key, []);
     proofs.get(key).push(p);
   }
-  const elapsed = [];
+  const elapsed = [], stages = [];
+  const median = values => {
+    values.sort((a, b) => a - b);
+    const mid = (values.length - 1) / 2;
+    return (values[Math.floor(mid)] + values[Math.ceil(mid)]) / 2;
+  };
   for (const r of requests) {
     if (r.verdict == null) {
       if (r.state === 'needs_review') out.review++;
@@ -47,13 +54,23 @@ export function delivery(file, items, now) {
     for (const p of proofs.get(`${r.branch}:${r.sha}`) || []) {
       if (p.ended_at <= r.submitted && (!best || p.ended_at > best.ended_at)) best = p;
     }
-    if (best) elapsed.push(r.landed - best.started_at);
+    if (!best) continue;
+    elapsed.push(r.landed - best.started_at);
+    // First admission keeps retries in integration. Review is part of admission,
+    // not idle time. An incomplete timeline still counts toward end-to-end.
+    if (Number.isFinite(r.admitted) && r.submitted <= r.admitted && r.admitted <= r.landed) {
+      stages.push([best.ended_at - best.started_at, r.submitted - best.ended_at,
+        r.admitted - r.submitted, r.landed - r.admitted]);
+    }
   }
   const n = out.matched = elapsed.length;
   if (n) {
-    elapsed.sort((a, b) => a - b);
-    out.median_s = (elapsed[Math.floor((n - 1) / 2)] + elapsed[Math.floor(n / 2)]) / 2;
+    out.median_s = median(elapsed);
     out.p90_s = elapsed[Math.ceil(n * 0.9) - 1];
+  }
+  if (stages.length) {
+    const [proof, handoff, admission, integration] = [0, 1, 2, 3].map(i => median(stages.map(s => s[i])));
+    out.stage_median_s = {samples: stages.length, proof, handoff, admission, integration};
   }
   return out;
 }

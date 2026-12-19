@@ -105,6 +105,11 @@ do
   local line = factory.render(measured)
   check(line:find('1 active (#55), 2 queued, 4 need review', 1, true), 'request backlog, not just the final queue')
   check(line:find('8/9 matched', 1, true) and line:find('median 777s, p90 1900s', 1, true), 'exact revision coverage')
+  check(not line:find('stage medians', 1, true), 'no fabricated stage timings on older journals')
+  measured.delivery.stage_median_s = { samples=7, proof=90, handoff=1, admission=241, integration=87 }
+  check(factory.render(measured):find('stage medians (7): proof 90s, handoff 1s, admission incl. review 241s, integration 87s; admission alone exceeds attempt target', 1, true), 'admission warning')
+  measured.delivery.stage_median_s.admission = 240
+  check(not factory.render(measured):find('admission alone exceeds', 1, true), 'at budget is not over budget')
   check(factory.render(report):find('requests unavailable', 1, true), 'no journal must not look like no requests')
 end
 local screen = factory.render(report)
