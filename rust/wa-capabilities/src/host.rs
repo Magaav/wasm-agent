@@ -41,6 +41,17 @@ pub struct Host {
 // entire config file was ignored and the agent ran with "no model configured".
 static ENV_OVERRIDES: OnceLock<HashMap<String, String>> = OnceLock::new();
 
+/// The variables this image took from ~/.wasm-agent/env (rust/wa-host/src/main.rs load_env_file). An exec carries the
+/// process environment, and the next image's load_env_file never overwrites a variable that is already set - so a
+/// value read from the file before a /restart shadowed the file for ever after (13/12, avell). `cli_reexec` drops
+/// these, and the next image reads the file again.
+static ENV_FILE_KEYS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Rust-side setter, once, by the binary that read the env file.
+pub fn set_env_file_keys(keys: Vec<String>) {
+    let _ = ENV_FILE_KEYS.set(keys);
+}
+
 /// Set once the process has run the schema migration. Every interpreter opens its
 /// own connection, so a second interpreter booting while another holds a write
 /// transaction must NOT replay the DDL - it would block on the write lock and fail.
@@ -2612,43 +2623,64 @@ fn start_ticker(spec: TickerSpec) -> bool {
     let thread = {
         let spec = std::sync::Arc::clone(&spec);
         let stop = std::sync::Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let (flag, signal) = &*stop;
-            let mut ticks = 0usize;
-            // How many columns the last frame drew. A frame may rewrite those and no others, so
-            // this is the only state the motion needs - see `ticker_frame`.
-            let mut drawn = 0usize;
-            loop {
-                let (text, spec_row) = {
-                    let guard = spec.lock().unwrap_or_else(|error| error.into_inner());
-                    (ticker_render(&guard, ticks), guard.row)
-                };
-                // Resizing a ConPTY resets its margins. Reclaim the editor and
-                // footer while Lua is blocked, before drawing on the new last row.
-                let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
-                let (frame, cols) = ticker_frame(&text, drawn, spec_row);
-                drawn = cols;
-                if panel_open() || !status_visible() { ticks = ticks.wrapping_add(1); std::thread::sleep(std::time::Duration::from_millis(TICKER_INTERVAL_MS)); continue; }
-                // Never erase to the end of the row: the reader's own typing starts one column
-                // after this line ends, and erasing from the cursor to the right takes it with it.
-                // Flushed every time: this text has no newline to flush it.
-                let _ = write_at_editor(&frame);
-                ticks = ticks.wrapping_add(1);
-                let guard = flag.lock().unwrap_or_else(|error| error.into_inner());
-                if *guard {
-                    break;
-                }
-                let (guard, _) = signal
-                    .wait_timeout(guard, std::time::Duration::from_millis(TICKER_INTERVAL_MS))
-                    .unwrap_or_else(|error| error.into_inner());
-                if *guard {
-                    break;
-                }
-            }
-        })
+        std::thread::spawn(move || ticker_thread(&spec, &stop, ticker_gives_way))
     };
     *slot = Some(Ticker { spec, stop, thread });
     true
+}
+
+/// Whether the live line gives way on this tick: an open panel or a hidden status has its row, and a
+/// short console has no row for it at all.
+///
+/// THE LIVE TICKER GIVES WAY AT A SHORT CONSOLE (Fable, 03/12): with the box below its floor there is no
+/// row of its own - the pinned request has the first rows and the status bar the last - and a frame
+/// written here would take one of theirs. The clock still ticks; only the drawing waits for a console
+/// that has room for it.
+fn ticker_gives_way() -> bool {
+    panel_open() || !status_visible() || !status_line_has_a_row()
+}
+
+/// The ticker thread's whole life: one frame per interval until `stop` is raised.
+///
+/// GIVING WAY IS NOT A WAY PAST THE STOP (04/12, found by `scripts/test-cli-ticker.lua` hanging). A tick
+/// that gave way used to `continue` before the stop check, so a ticker that gave way on EVERY tick - a
+/// console under the box's floor - never read the flag again and `stop_ticker`'s join never returned:
+/// the end of the run hung. Every tick now ends at the same wait, drawn or not, and `gives_way` decides
+/// the drawing only. It is a parameter so a test can hold it true without a console.
+fn ticker_thread(spec: &Mutex<TickerSpec>, stop: &(Mutex<bool>, std::sync::Condvar), gives_way: fn() -> bool) {
+    let (flag, signal) = stop;
+    let mut ticks = 0usize;
+    // How many columns the last frame drew. A frame may rewrite those and no others, so
+    // this is the only state the motion needs - see `ticker_frame`.
+    let mut drawn = 0usize;
+    loop {
+        let (text, spec_row) = {
+            let guard = spec.lock().unwrap_or_else(|error| error.into_inner());
+            (ticker_render(&guard, ticks), guard.row)
+        };
+        // Resizing a ConPTY resets its margins. Reclaim the editor and
+        // footer while Lua is blocked, before drawing on the new last row.
+        let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
+        let (frame, cols) = ticker_frame(&text, drawn, spec_row);
+        drawn = cols;
+        if !gives_way() {
+            // Never erase to the end of the row: the reader's own typing starts one column
+            // after this line ends, and erasing from the cursor to the right takes it with it.
+            // Flushed every time: this text has no newline to flush it.
+            let _ = write_at_editor(&frame);
+        }
+        ticks = ticks.wrapping_add(1);
+        let guard = flag.lock().unwrap_or_else(|error| error.into_inner());
+        if *guard {
+            break;
+        }
+        let (guard, _) = signal
+            .wait_timeout(guard, std::time::Duration::from_millis(TICKER_INTERVAL_MS))
+            .unwrap_or_else(|error| error.into_inner());
+        if *guard {
+            break;
+        }
+    }
 }
 
 /// host.ticker(spec_json) -> true | nil
@@ -2745,6 +2777,35 @@ mod ticker_tests {
         // A clock is not allowed to read backwards, whatever it is handed.
         assert_eq!(ticker_duration(-4.0), "0.0s");
         assert_eq!(ticker_duration(f64::NAN), "0.0s");
+    }
+
+    /// GIVING WAY IS NOT A WAY PAST THE STOP (04/12). The real loop, with a `gives_way` that is true on
+    /// every tick - what a console under the box's floor is: raising the stop must end the thread. Before,
+    /// the tick that gave way never reached the stop check and the join in `stop_ticker` never returned.
+    #[test]
+    fn a_ticker_that_gives_way_on_every_tick_still_stops() {
+        let line = std::sync::Arc::new(Mutex::new(spec("  {m}short {t}", 0)));
+        let stop = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = {
+            let (line, stop) = (std::sync::Arc::clone(&line), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                ticker_thread(&line, &stop, || true);
+                let _ = done.send(());
+            })
+        };
+        // A few ticks first: the failure was a loop that had stopped reading the flag, not a slow start.
+        std::thread::sleep(std::time::Duration::from_millis(3 * TICKER_INTERVAL_MS));
+        {
+            let (flag, signal) = &*stop;
+            *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
+            signal.notify_all();
+        }
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "a ticker that gives way on every tick never read its stop flag: the end of the run hangs on the join"
+        );
+        let _ = thread.join();
     }
 
     #[test]
@@ -3042,6 +3103,12 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     };
     let status = response.status().as_u16();
     stream_control.received_headers();
+    // Publish before the first SSE line: Lua may be busy inside this call for minutes.
+    if status == 200 && url == "https://chatgpt.com/backend-api/codex/responses" {
+        if let Some(scope) = arg_string(l, 7) {
+            crate::limits::subscription::observe(&scope, response.headers(), epoch_seconds() as u64);
+        }
+    }
     let limit_headers = unified_limit_headers(response.headers());
     if status != 200 {
         let retry_after = retry_after_ms(response.headers());
@@ -4231,6 +4298,7 @@ impl TypedLine {
 
 #[derive(Default)]
 struct ConsoleInput {
+    journal_wake: bool,
     lines: Vec<TypedLine>,
     /// Lines Lua took from `lines` but holds for later (`input_held`): still queued on screen.
     held: Vec<String>,
@@ -4302,6 +4370,10 @@ struct ConsoleInput {
     opening_scale: f32,
     /// The restore-on-panic hook armed for the opening, put back when it ends.
     opening_hook: Option<crate::screen_guard::PanicRestore>,
+    /// `host.terminal_run` asked the reader to stop reading (the terminal is a command's for a while)...
+    park: bool,
+    /// ...and the reader said it has (`park_while_asked`).
+    parked: bool,
 }
 
 
@@ -4351,10 +4423,21 @@ fn gesture_applies(gesture: crate::screen::Gesture, region: Region) -> bool {
 /// pointer that left the box - up into the chat, or down over the footer - keeps the selection the
 /// box's and clamps it to the draft's first or last character, the way every editor does, instead of
 /// freezing it or handing the drag to the chat.
+const PAST_ANY_ROW: usize = u32::MAX as usize;
+
+/// Whether Enter draws the line itself (phase 2): at an idle prompt, for any line but a `/vault` one
+/// (chat.lua masks its value before the transcript sees it; the input side must not show it first).
+fn echo_at_enter(text: &str, running: bool) -> bool {
+    !running && !text.trim().is_empty() && !text.trim_start().starts_with("/vault")
+}
+
 fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
     let (top, bottom) = state.editor.as_ref()?.box_rows()?;
     if row < top { state.transcript.editor_index_at(top + 1, 0) }
-    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), usize::MAX) }
+    // The end of the row is a column past any screen, not usize::MAX: the wire carries numbers as JSON
+    // and the program reads a signed 64-bit one, so usize::MAX was refused and the refusal stopped the
+    // program (plan item 11.7: a drag below the box killed wa-term).
+    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), PAST_ANY_ROW) }
     else { state.transcript.editor_index_at(row, col) }
 }
 
@@ -4704,8 +4787,14 @@ fn current_region(state: &ConsoleInput, editor: &crate::screen::EditorState) -> 
 /// The rows the chat occupies on screen now (`1..=` this): the terminal minus the bottom - the
 /// input box with its status, menu and footer rows, or an open panel.
 fn output_rows(panel: Option<&crate::screen::PanelState>, editor: &crate::screen::EditorState) -> usize {
+    let rows = editor.row + 1;
     match panel {
-        Some(panel) => (editor.row + 1).saturating_sub(panel.height.max(7)),
+        Some(panel) => rows.saturating_sub(panel.height.max(7)),
+        // THE ROWS A SHORT CONSOLE HAS (Fable, 03/12). Below the box's floor the editor answers
+        // `out_bottom == 0` - there is no status line and no box to reserve anything above - and the frame
+        // is the status bar on the last row plus the transcript above it. The transcript is given every
+        // one of those rows rather than none: its own first row is where the pinned request is drawn.
+        None if editor.out_bottom() == 0 => short_region_rows(rows),
         None => editor.out_bottom(),
     }
 }
@@ -4723,19 +4812,26 @@ fn page_rows(state: &mut ConsoleInput) -> isize {
 /// newline at the old region's last row - so nothing already written is drawn over; shrinking blanks
 /// the rows it hands back to the output.
 fn layout_frame(state: &mut ConsoleInput) -> String {
+    let started = crate::frame_trace::start();
     let Some(editor) = state.editor.as_ref().filter(|editor| editor.row > 0) else { return String::new() };
     let rows = editor.row + 1;
     let want = output_rows(state.panel.as_ref(), editor);
     let have = current_region(state, editor);
     let width = editor.width;
     let mut frame = String::from("\x1b[?25l");
+    let trace = started.map(|at| (at, crate::frame_trace::Layout {
+        width, rows, editor: editor.height, have, want, invalidated: want >= 1 && want != have,
+    }));
     if want >= 1 && want != have {
         frame.push_str(&format!("\x1b[1;{want}r"));
         for row in want + 1..=rows { frame.push_str(&format!("\x1b[{row};1H\x1b[2K")); }
         state.transcript.mark_dirty();
     }
+    let begin = frame.len();
+    let mut end = begin;
     if state.transcript.dirty() && want >= 1 {
         frame.push_str(&state.transcript.render(width, want));
+        end = frame.len();
         if let Some(selection) = state.selection.as_ref() {
             frame.push_str(&crate::selection::overlay(&selection.rows, selection.anchor, selection.head, selection.cols));
             // The overlay cleared every row it touched - the bar's column with them - so the track
@@ -4755,6 +4851,7 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
         None => state.transcript.editor_render(),
     };
     state.region = want.max(1);
+    if let Some((at, layout)) = trace { layout.finish(at, &frame[begin..end]); }
     frame
 }
 
@@ -4831,6 +4928,24 @@ fn expire_notice() {
     let _ = crate::tty::write(&frame);
 }
 
+/// Whether the run's status line has a row of its own: only on a console tall enough to hold the framed
+/// editor. Below `EDITOR_MIN_ROWS` the frame is the status bar and the chat, and the line gives way.
+fn status_line_has_a_row() -> bool {
+    size_holds_the_status_line(console_size())
+}
+
+/// The rule `status_line_has_a_row` applies to what the console answered. Pure, so a test decides it
+/// without a terminal.
+///
+/// NO SIZE IS NOT A SHORT CONSOLE (04/12, found by `scripts/test-cli-ticker.lua`). `console_size` answers
+/// `None` when stdout is not a terminal - a capture, a pipe, a file - and that used to read as "too
+/// short": the line never drew, so a captured run showed one frame and a clock at 0.0s. A console that
+/// answers nothing has no pinned request and no status bar to protect, so the line draws there exactly
+/// as it did before the floor existed; only a console that ANSWERS fewer rows than the box needs gives way.
+fn size_holds_the_status_line(size: Option<(i32, i32)>) -> bool {
+    size.map_or(true, |(_, rows)| rows >= EDITOR_MIN_ROWS)
+}
+
 fn status_visible() -> bool {
     console_input().0.lock().map(|state| state.editor.as_ref().map(|e| e.row == 0 || e.status).unwrap_or(true)).unwrap_or(true)
 }
@@ -4839,18 +4954,111 @@ fn panel_open() -> bool {
     console_input().0.lock().map(|state| state.panel.is_some()).unwrap_or(false)
 }
 
+/// The geometry a frame is laid out for, from the console's and the rows the editor already has.
+///
+/// THE WIDTH IS THE CONSOLE'S AT EVERY HEIGHT (found 03/12 by the pinned-request-pty row). Below
+/// `EDITOR_MIN_ROWS` nothing is laid out again - the box and its rows stay where they were - but the
+/// WIDTH is not the height's business: this used to throw the columns away with the rows (`return None`),
+/// so a 100-column window shrunk to 60x3 kept drawing a 100-column frame. The footer's own write puts
+/// the model at `width - right_width + 1` (`rust/wa-term/src/terminal_editor.rs`, the session status
+/// bar), which on a 60-column terminal is column 77: the terminal clamps the cursor and WRAPS, so the
+/// bar's numbers landed on the row under it - and the next write on a clamped row (the run's status
+/// line) erased them. Measured on this node, idle, no key sent: the frame was rewritten every ~2 s at
+/// the pre-resize geometry and never at the console's, so waiting cannot fix it.
+///
+/// `EDITOR_MIN_ROWS` is the floor for the BOX, not for the frame: below it the frame is still laid out
+/// for the console's own rows, and what it holds is the status bar on the last row and the chat
+/// (the pinned request first) above it (`short_region_rows`, `wa_term`'s `footer_frame`).
+///
+/// Pure, so the rule is a decision a test makes without a terminal. The height is the CONSOLE's at
+/// every height: that is what makes the tick a fixed point - there is no number carried from the last
+/// layout (`editor.row + 1`) to feed back, so a shrink cannot walk the box up a row per tick.
+fn editor_geometry(columns: i32, rows: i32) -> (usize, usize) {
+    (columns.max(1) as usize, rows.max(1) as usize)
+}
+
+/// The rows the transcript gets at a console too short for the box: everything above the session
+/// status bar, the bar keeping the last row. At 3 rows that is 2 - the pinned request on the first and
+/// the chat's own last row under it - and it is never 0, because a frame with no row is no frame.
+fn short_region_rows(rows: usize) -> usize {
+    rows.saturating_sub(1).max(1)
+}
+
 /// Keep the raw editor's rows attached to the current viewport while Lua is
 /// blocked. All redraws take the input lock before the shared output lock.
 fn refresh_editor_size() -> Option<usize> {
     let (columns, rows) = console_size()?;
-    if rows < EDITOR_MIN_ROWS { return None; }
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if state.editor.as_ref()?.row == 0 { return None; }
-    resize_console(&mut state, columns as usize, rows as usize);
+    let (columns, rows) = editor_geometry(columns, rows);
+    resize_console(&mut state, columns, rows);
     refresh_build(&mut state);
     refresh_tool_progress(&mut state);
+    refresh_children(&mut state);
     Some(state.editor.as_ref()?.status_row())
+}
+
+#[cfg(test)]
+mod editor_geometry_tests {
+    use super::*;
+
+    /// The frame is laid out for the console it is ON, at every height: the pinned-request-pty row's
+    /// shrink (60x3) must not leave the editor believing it has 100 columns and 40 rows, which is what
+    /// wrote the model past the terminal and wrapped the status bar.
+    #[test]
+    fn the_frame_is_laid_out_for_the_console_at_every_height() {
+        assert_eq!(editor_geometry(60, 3), (60, 3), "60x3: both numbers are the console's");
+        assert_eq!(editor_geometry(100, 40), (100, 40), "a console that holds the box is used whole");
+        assert_eq!(editor_geometry(70, 9), (70, 9), "9 rows is below the box's floor and still laid out");
+        assert_eq!(editor_geometry(0, 0), (1, 1), "a console that answers nothing is one row, never zero");
+    }
+
+    /// A TICK IS A FIXED POINT, STRUCTURALLY (Fable, 03/12 11:13Z). `refresh_editor_size` runs on every
+    /// tick of the reader thread and the key path runs it again on every key. It used to feed back a
+    /// height derived from the LAST layout (`editor.row + 1`), so the ruling had to be a fixed point; the
+    /// height now comes from the console on every tick, so a short window can never walk the box up.
+    /// Three ticks at 60x3: the geometry, and the editor row it puts the box on, are the same each time.
+    #[test]
+    fn three_ticks_at_a_short_console_do_not_move_the_box() {
+        let mut after = Vec::new();
+        for tick in 1..=3 {
+            let (columns, rows) = editor_geometry(60, 3);
+            assert_eq!((columns, rows), (60, 3), "tick {tick}: the console's own geometry, every time");
+            after.push((rows, rows - 1));   // (the height the frame is laid out for, the editor row)
+        }
+        assert_eq!(after[0], after[2], "the box creeps up the screen: {after:?}");
+        assert_eq!(after[0].1, 2, "three rows put the editor's last row on row index 2");
+    }
+
+    /// THE ROWS A SHORT CONSOLE HAS (Fable, 03/12): everything above the status bar, the bar keeping the
+    /// last row. At 3 rows the transcript gets 2 - the pinned request on the first and the chat's own
+    /// last row under it - and a frame never gets zero rows.
+    #[test]
+    fn a_short_console_gives_the_transcript_the_rows_above_the_bar() {
+        assert_eq!(short_region_rows(3), 2, "3 rows: the pinned request and the chat, the bar under them");
+        assert_eq!(short_region_rows(2), 1);
+        assert_eq!(short_region_rows(4), 3);
+    }
+
+    /// The run's line has a row of its own only on a console that can hold the box: on a shorter one the
+    /// ticker gives way instead of writing over the pinned request. (`status_line_has_a_row` asks the
+    /// console; `size_holds_the_status_line` is the rule it applies, asked here.)
+    #[test]
+    fn the_box_floor_is_the_status_lines_floor() {
+        assert_eq!(EDITOR_MIN_ROWS, 10);
+        for (rows, has_a_row) in [(3, false), (9, false), (10, true), (40, true)] {
+            assert_eq!(size_holds_the_status_line(Some((80, rows))), has_a_row, "rows {rows}");
+        }
+    }
+
+    /// NO SIZE IS NOT A SHORT CONSOLE (04/12): stdout that is not a terminal answers no size, and the line
+    /// draws there as it always did. Reading `None` as "too short" is what left a captured run with one
+    /// frame and a clock at 0.0s (`scripts/test-cli-ticker.lua`).
+    #[test]
+    fn a_console_that_answers_no_size_keeps_its_status_line() {
+        assert!(size_holds_the_status_line(None), "no terminal is not a short terminal");
+    }
 }
 
 /// After a call that can move the box (a key, a resize, a session line): the editor's own numbers,
@@ -4867,6 +5075,18 @@ fn editor_setup_of(state: &ConsoleInput) -> crate::screen::EditorSetup {
         Some(editor) => editor.setup(),
         None => crate::screen::EditorSetup::default(),
     }
+}
+
+/// ONE TICK OF THE SPAWNED-AGENTS STRIP'S CAROUSEL, on the tick the status row is drawn on: the reader
+/// thread's idle wait and the live ticker both call `refresh_editor_size`, and this rides along with the
+/// rebuild row and the tool-progress line. Nothing is drawn when nothing moved - `Editor::tick` answers
+/// whether a commentary is actually wider than its row - so a strip whose words fit costs no frame at all.
+fn refresh_children(state: &mut ConsoleInput) {
+    if state.editor.is_none() { return }
+    if !state.transcript.editor_tick() { return }
+    sync_editor(state);
+    let frame = layout_frame(state);
+    let _ = crate::tty::write(&frame);
 }
 
 /// Send the state and keep what the editor answers with.
@@ -4918,6 +5138,11 @@ fn refresh_tool_progress(state: &mut ConsoleInput) {
 /// The framed layout, bottom up (the twin of `cli_view.screen_rows` with an editor):
 /// footer on the last row, the input box's bottom border above it, `height` draft rows and the
 /// top border above that, then the status line, and the output region above everything.
+///
+/// THE FLOOR IS THE BOX's, NOT THE FRAME's (Fable, 03/12): below `EDITOR_MIN_ROWS` a console still gets a
+/// frame - the session status bar on its last row and the transcript (the pinned request first) above
+/// it - and what it loses is the box and the run's status line. `short_region_rows` is the region and
+/// `wa_term`'s `footer_frame` is the bar; `status_line_has_a_row` is what the ticker asks.
 const EDITOR_MIN_ROWS: i32 = 10;
 
 fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
@@ -5048,6 +5273,7 @@ fn console_reader() {
             // write is held (crate::tty::write) and goes out when it ends.
             #[cfg(unix)]
             loop {
+                park_while_asked();
                 if byte_ready(opening_wait()) { break; }
                 let (lock, wake) = console_input();
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5067,6 +5293,9 @@ fn console_reader() {
             while limits_waiting() && !byte_ready(150) {
                 limit_tick();
             }
+            // A hand-over asked after the wait saw a byte: the byte is the command's, so it is not read here.
+            #[cfg(unix)]
+            if console_input().0.lock().unwrap_or_else(|e| e.into_inner()).park { continue; }
             let mut chunk = [0u8; 512];
             let read = read_chunk(&mut handle, &mut chunk);
             let (lock, wake) = console_input();
@@ -5083,8 +5312,11 @@ fn console_reader() {
                     // is what "the animation stops and your key is in the input" means.
                     if state.opening.is_some() { finish_opening(&mut state); }
                     if state.editor.as_ref().is_some_and(|input| input.row > 0) {
-                        if let Some((columns, rows)) = console_size().filter(|(_, rows)| *rows >= EDITOR_MIN_ROWS) {
-                            resize_console(&mut state, columns as usize, rows as usize);
+                        // The same rule as `refresh_editor_size`: the columns at every height, the rows
+                        // only when the console can hold the frame (`editor_geometry`).
+                        if let Some((columns, rows)) = console_size() {
+                            let (columns, rows) = editor_geometry(columns, rows);
+                            resize_console(&mut state, columns, rows);
                         }
                     }
                     // Mouse reports (crate::selection) are taken out first; the rest is keys, as before.
@@ -5191,7 +5423,9 @@ fn console_reader() {
                                             // The panel opens the read now, off the turn, at once. The
                                             // URL is the host's to resolve; the snapshot names only the
                                             // provider.
-                                            let _ = crate::limits::start(&provider);
+                                            if provider != "openai-sub" {
+                                                let _ = crate::limits::start(&provider);
+                                            }
                                         }
                                         continue;
                                     }
@@ -5237,6 +5471,16 @@ state.panel = None;
                                 if submit_interrupt(send_now, running) { raise_cli_interrupt(3); }
                                 else { clear_cli_interrupt(); }
                                 state.transcript.to_bottom();
+                                // THE LINE IS ON SCREEN AT ENTER (console-stream phase 2): drawn here, in
+                                // the frame this keystroke ends with, and adopted by the turn's own
+                                // `accepted` instead of written a second time. Only at an idle prompt - a
+                                // line queued behind a run is shown when the run takes it - and never a
+                                // `/vault` line, whose value the turn writes masked.
+                                if echo_at_enter(&text, running) {
+                                    if let Some(width) = state.editor.as_ref().map(|editor| editor.width) {
+                                        state.transcript.request_pending(&text, width);
+                                    }
+                                }
                                 // The image tokens this draft carries, and only those: the next
                                 // draft starts with none, so `[Image #1]` typed into it is text.
                                 state.submitted_images = submitted_tokens(&state.draft_images, &text);
@@ -5419,8 +5663,9 @@ pub extern "C-unwind" fn input_start(l: *mut LuaState) -> c_int {
             // this process takes the screen: a program that is missing, or that speaks another
             // protocol, is refused BY NAME here, never discovered mid-frame. Today's path
             // (`Screen::Local`) never returns one, so this is dead on the default path.
-            if let Some(failure) = state.transcript.attach_error() {
-                eprintln!("wa: {}", failure.line());
+            // The refusal was already printed, once, where it was recorded (`screen.rs` `Inner::stop`,
+            // with what to do about a mismatched pair); printing it here too said it twice.
+            if state.transcript.attach_error().is_some() {
                 unsafe { wa_host_support::lua::lua_pushnil(l) };
                 return 1;
             }
@@ -5771,6 +6016,65 @@ pub extern "C-unwind" fn editor_wakes(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.editor_children(json, error, focus)`: THE AGENTS THIS SESSION SPAWNED, on the rows between the
+/// self-wake fact and the session-status-content row - one row each, `<child id> | <state> | <last
+/// commentary>`, at most three slots and the third of them the `...` affordance once there are more.
+///
+/// `json` is the session read's `children` block, `[{id, state, commentary}]` (`lua/core/memory.lua`'s
+/// `children_of`, which also collapses the commentary onto one line and cuts it to 300 characters). `error`
+/// is what the read answered WITH instead when it failed: it keeps one row of its own, because "this session
+/// spawned nothing" (an empty list, no row at all) and "the node could not tell" are different facts and the
+/// operator must not read the first when the node has the second. A body that is neither a list nor empty is
+/// named `children_unreadable` here rather than taken as "no children". The third argument is the focus:
+/// while the strip holds the keys Up/Down move its window, and nowhere else do those keys leave the draft.
+///
+/// Redraws only when the rows, the error or the focus changed: this runs on the footer path, which runs on
+/// every event of a run, and a frame per call would be a frame per token.
+pub extern "C-unwind" fn editor_children(l: *mut LuaState) -> c_int {
+    let raw = arg_string(l, 1).unwrap_or_default();
+    let error = arg_string(l, 2).unwrap_or_default();
+    // The focus is OPTIONAL and is only set when the caller states it: the periodic hand-over leaves it
+    // alone, because the reader gives the strip the keys with Tab inside the program, and a call every
+    // second that said "not focused" would take them back under them.
+    let focus = if unsafe { wa_host_support::lua::lua_gettop(l) } >= 3 {
+        Some(unsafe { wa_host_support::lua::lua_toboolean(l, 3) } != 0)
+    } else { None };
+    let listed: Option<Vec<crate::screen::ChildRow>> = serde_json::from_str::<Value>(&raw).ok().and_then(|value| {
+        let items = value.as_array()?.clone();
+        Some(items.iter().filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            Some(crate::screen::ChildRow {
+                id: id.to_string(),
+                state: item.get("state").and_then(Value::as_str).unwrap_or_default().to_string(),
+                commentary: item.get("commentary").and_then(Value::as_str).unwrap_or_default().to_string(),
+            })
+        }).collect())
+    });
+    let (rows, error) = match listed {
+        Some(rows) => (rows, error),
+        None if raw.trim().is_empty() => (Vec::new(), error),
+        None => (Vec::new(), if error.is_empty() { "children_unreadable".to_string() } else { error }),
+    };
+    let (lock, _) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = match state.editor.as_ref() {
+        Some(editor) => editor.children != rows || editor.children_error != error
+            || focus.is_some_and(|on| editor.children_focus != on),
+        None => false,
+    };
+    if changed {
+        set_editor(&mut state, crate::screen::EditorSetup {
+            children: Some(rows), children_error: Some(error), children_focus: focus, ..Default::default()
+        });
+    }
+    let ok = if changed {
+        let frame = layout_frame(&mut state);
+        frame.is_empty() || crate::tty::write(&frame).is_ok()
+    } else { true };
+    unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
+    1
+}
+
 /// `host.editor_notice(text)`: the standing update notice on the editor's own row between the box and the
 /// footer, or "" to take the row away. ONE drawer (14/11): the notice used to be painted by the Lua view at
 /// a row it reserved itself while the editor, never told, put the box's bottom border on that same row -
@@ -5818,14 +6122,16 @@ fn spec_lines(spec: &Value) -> Vec<Value> {
 /// rows did not change, so an idle panel costs one `row_texts` call per tick and no frame.
 fn refresh_panel_limits(state: &mut ConsoleInput) {
     let Some((provider, _url, spec)) = state.panel_limits.clone() else { return };
-    if let Some(path) = std::env::var_os("WA_LIMITS_DEBUG").filter(|path| !path.is_empty()) {
+    if let Some(path) = std::env::var_os("WA_LIMITS_DEBUG").filter(|path| provider != "openai-sub" && !path.is_empty()) {
         use std::io::Write as _;
         if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(log, "[limits] tick provider={provider} poll={}", crate::limits::poll(&provider));
         }
     }
     if state.panel.is_none() { state.panel_limits = None; state.panel_lines.clear(); return }
-    let fresh = crate::limits::expand_rows(&spec, epoch_seconds() as u64);
+    // An open panel may span a new snapshot (including a login change).
+    let template = state.status_snapshot.as_ref().unwrap_or(&spec);
+    let fresh = crate::limits::expand_rows(template, epoch_seconds() as u64);
     // What the panel is SHOWING is the yardstick, not the spec: the spec keeps its marker (it is the
     // template this repaint reads), so comparing with it would repaint once and then never again
     // once the drawn rows were stored over it.
@@ -6619,6 +6925,111 @@ pub extern "C-unwind" fn transcript_head(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.transcript_adopt(said, rows)`: the turn's `accepted` taking the line Enter already drew
+/// (phase 2). True = adopted (its rows replaced the provisional ones in place, and one frame shows
+/// them); false = nothing was pending for this line, and the caller writes it as before.
+pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
+    let said = arg_string(l, 1).unwrap_or_default();
+    let rows = arg_string(l, 2).unwrap_or_default();
+    let (lock, _) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = state.transcript.request_adopt(&said, &rows);
+    if ok && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
+        let frame = layout_frame(&mut state);
+        let _ = crate::tty::write(&frame);
+    }
+    unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static FOLLOW: std::cell::RefCell<Option<(String, crate::session_events::Events)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn journal_wake() {
+    let (lock, wake) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.journal_wake = true;
+    wake.notify_all();
+}
+
+/// Advisory only. Never publish an uncommitted transaction or accept a path from Lua.
+pub extern "C-unwind" fn wake_changed(l: *mut LuaState) -> c_int {
+    #[cfg(target_os = "linux")]
+    if std::env::var("WA_JOURNAL_PUSH").as_deref() == Ok("1")
+        && host_of(l).db.lock().is_ok_and(|db| db.is_autocommit()) {
+        if let Some(db) = std::env::var_os("WASM_AGENT_DB") {
+            crate::run_journal_read::wake_changed(std::path::Path::new(&db));
+        }
+    }
+    unsafe { wa_host_support::lua::lua_pushnil(l) };
+    1
+}
+
+/// `host.run_journal_arm(session)` returns a JSON string `{status}` for Lua to decode.
+/// Arm before the first snapshot and consume only the preceding wake. Input
+/// and journal dirtiness are separate: taking a line cannot lose an event.
+pub extern "C-unwind" fn run_journal_arm(l: *mut LuaState) -> c_int {
+    #[cfg(target_os = "linux")]
+    let status = FOLLOW.with(|slot| {
+        let session = arg_string(l, 1).unwrap_or_default();
+        let mut slot = slot.borrow_mut();
+        if session.is_empty() || std::env::var("WA_JOURNAL_PUSH").as_deref() != Ok("1") {
+            slot.take();
+            return "fallback";
+        }
+        if let Some((current, sub)) = slot.as_mut() {
+            if current == &session && !sub.closed() { return sub.lua_status(); }
+        }
+        slot.take();
+        let Some(db) = std::env::var_os("WASM_AGENT_DB") else { return "fallback" };
+        let Ok(mut sub) = crate::session_events::Events::open(db.into(), journal_wake)
+            else { return "fallback" };
+        let first = sub.lua_status();
+        *slot = Some((session, sub));
+        first
+    });
+    #[cfg(not(target_os = "linux"))]
+    let status = "fallback";
+    push_json(l, &json!({"status": status}));
+    1
+}
+
+/// `host.run_journal_runs(session)` -> JSON `{runs:[{run_id,state,updated_at}], node}` | `{error}`: the runs the
+/// node is running (or ran in the last two minutes) for this session, read from its run journal
+/// (`crate::run_journal_read`). A console follows them live (mission console-stream, end state 7). The answer is
+/// one JSON-text string the caller decodes (lua/core/run_follow.lua uses lua/vendor/json.lua), never a Lua table.
+pub extern "C-unwind" fn run_journal_runs(l: *mut LuaState) -> c_int {
+    let session = arg_string(l, 1).unwrap_or_default();
+    let answer = match crate::run_journal_read::journal_path() {
+        Some(path) => crate::run_journal_read::runs(&path, &session),
+        None => Err("run_journal_missing".to_string()),
+    };
+    push_json(l, &answer.unwrap_or_else(|error| json!({ "error": error })));
+    1
+}
+
+/// `host.run_journal_events(session, run_id, after, limit[, drawn])` -> JSON `{events:[{seq,payload}][, start_seq]}`
+/// | `{error}`: one page of a node run's events after a cursor, read-only, for that session's own run only
+/// (`run_journal_not_this_session` otherwise). `drawn` (first sight only) is the newest ledger seq the console
+/// drew; the page then starts after the run's last checkpoint at or below it (`start_seq`). One JSON-text string,
+/// decoded by the caller, never a Lua table.
+pub extern "C-unwind" fn run_journal_events(l: *mut LuaState) -> c_int {
+    let session = arg_string(l, 1).unwrap_or_default();
+    let run_id = arg_integer(l, 2).unwrap_or(0);
+    let after = arg_integer(l, 3).unwrap_or(0);
+    let limit = arg_integer(l, 4).unwrap_or(200);
+    let drawn = arg_integer(l, 5);
+    let answer = match crate::run_journal_read::journal_path() {
+        Some(path) => crate::run_journal_read::events(&path, &session, run_id, after, limit, drawn),
+        None => Err("run_journal_missing".to_string()),
+    };
+    push_json(l, &answer.unwrap_or_else(|error| json!({ "error": error })));
+    1
+}
+
 /// `host.editor_status(on)`: whether the status line row exists. It is there only while a run is in
 /// flight, so between runs the chat sits directly on the input.
 pub extern "C-unwind" fn editor_status(l: *mut LuaState) -> c_int {
@@ -6706,7 +7117,7 @@ fn wait_for_input(
     mut state: std::sync::MutexGuard<'static, ConsoleInput>,
     deadline: std::time::Instant,
 ) -> std::sync::MutexGuard<'static, ConsoleInput> {
-    while state.lines.is_empty() && !state.eof && !state.stop {
+    while state.lines.is_empty() && !state.eof && !state.stop && !state.journal_wake {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
@@ -6737,6 +7148,7 @@ pub extern "C-unwind" fn input_take(l: *mut LuaState) -> c_int {
         Err(poisoned) => poisoned.into_inner(),
     };
     let mut state = wait_for_input(wake, state, deadline);
+    state.journal_wake = false;
     let typed: Vec<TypedLine> = state.lines.drain(..).collect();
     // The kinds travel beside the texts, index for index: a caller older than this field sees
     // "lines" exactly as it always did, and one that reads "now" can tell a queued Enter from a
@@ -6775,6 +7187,8 @@ pub extern "C-unwind" fn input_take(l: *mut LuaState) -> c_int {
 /// answer than leaving one thread to die with the process it belongs to. A caller that stops and
 /// starts again gets its lines, never a second reader.
 pub fn restore_input() {
+    #[cfg(target_os = "linux")]
+    FOLLOW.with(|slot| slot.borrow_mut().take());
     let (lock, wake) = console_input();
     if let Ok(mut state) = lock.lock() {
         state.stop = true;
@@ -6873,6 +7287,8 @@ pub extern "C-unwind" fn cli_reexec(l: *mut LuaState) -> c_int {
     // come back looking for its thread in the default ledger.
     if let Ok(db) = std::env::var("WASM_AGENT_DB") { if !db.is_empty() { command.arg("--db").arg(db); } }
     command.args(&args);
+    // The next image reads ~/.wasm-agent/env itself, as it stands now (ENV_FILE_KEYS).
+    for key in ENV_FILE_KEYS.get().into_iter().flatten() { command.env_remove(key); }
     for (key, value) in env { command.env(key, value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())); }
     #[cfg(unix)]
     {
@@ -6898,6 +7314,183 @@ pub extern "C-unwind" fn input_stop(l: *mut LuaState) -> c_int {
     restore_input();
     push_json(l, &json!({"stopped": true}));
     1
+}
+
+// ---- the reader's own command, on the reader's own terminal ----------------------------------------
+
+/// The console reader stops reading while `host.terminal_run` has handed the terminal to a command: every
+/// byte typed then (a sudo password, a y/n) is the command's, and a second reader would split them. Called at
+/// the top of the reader's wait; it answers at once unless a hand-over asked for the park, and then it says so
+/// (`parked`) and sleeps until the terminal comes back (or the reader is stopped).
+fn park_while_asked() {
+    let (lock, wake) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.park { return }
+    state.parked = true;
+    wake.notify_all();
+    while state.park && !state.stop {
+        state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.parked = false;
+    wake.notify_all();
+}
+
+/// The most of each stream `terminal_run` keeps for the caller; the screen shows all of it either way.
+const TERMINAL_RUN_KEEP: usize = 1 << 20;
+
+/// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
+/// `host.terminal_run(command, cwd)` -> `{code, ok, stdout, stderr, terminal:true, ms}`, or `nil` when there is no
+/// live console to hand over (a pipe, `WASM_AGENT_CLI_EDITOR=off`, a component run) - the caller then runs the
+/// command the supervised way (`host.exec`).
+///
+/// THE CLI'S `!` MODE (14/12: `!sudo ...` froze the TUI). A command the reader typed is run the way a shell
+/// runs it: in the FOREGROUND of the reader's terminal, so a password prompt (sudo, ssh, a git credential) is
+/// asked and answered there. Before this the command was a supervised operation in a background process group of
+/// the same tty: sudo opened /dev/tty, was stopped by SIGTTOU (state T), and the chat waited on it until the exec
+/// timeout with every line typed meanwhile queued behind it.
+///
+/// The hand-over, in order: the reader thread parks (`park_while_asked`) so no key is stolen; every other write to
+/// the screen is held (`crate::tty::hold`); the chat's screen is left for the ALTERNATE screen, with paste and
+/// mouse reports off and the terminal back in its own (cooked) mode; the command runs as its own process group,
+/// made the terminal's foreground group, stdin the terminal itself, stdout and stderr shown as they come AND kept
+/// (bounded) for the transcript and the model. When it exits the foreground group, raw mode, the reports and the
+/// main screen come back, the held writes are dropped and the chat is drawn again from its state. Ctrl+C reaches
+/// the command only (it is the foreground group); Ctrl+Z is ignored in it, since nothing here could resume it.
+pub extern "C-unwind" fn terminal_run(l: *mut LuaState) -> c_int {
+    let command = arg_string(l, 1).unwrap_or_default();
+    let cwd = arg_string(l, 2).unwrap_or_default();
+    #[cfg(unix)]
+    if let Some(value) = terminal_run_unix(&command, &cwd) { push_json(l, &value); return 1; }
+    let _ = (&command, &cwd);
+    unsafe { wa_host_support::lua::lua_pushnil(l) };
+    1
+}
+
+#[cfg(unix)]
+fn terminal_run_unix(command: &str, cwd: &str) -> Option<Value> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let (lock, wake) = console_input();
+    {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.editor.is_none() || state.raw.is_none() || unsafe { libc::isatty(0) } != 1 { return None; }
+        state.park = true;
+        wake.notify_all();
+        // The reader looks between waits of at most 150 ms; a reader that never answers is not stolen from.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.running && !state.parked {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() { break; }
+            state = wake.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if state.running && !state.parked { state.park = false; wake.notify_all(); return None; }
+        crate::tty::hold();
+        let _ = crate::tty::write_now(&format!("\x1b[?2004l{}\x1b[r\x1b[?1049h\x1b[H\x1b[2J\x1b[0m\x1b[?25h", crate::selection::DISABLE));
+        if let Some(raw) = state.raw.as_ref() { raw.cooked(); }
+    }
+    let _ = crate::tty::write_now(&format!("\x1b[2m$ {command}\x1b[0m\r\n"));
+    let started = std::time::Instant::now();
+    // A background group may only take the terminal (and, under TOSTOP, write to it) with SIGTTOU ignored. Put
+    // back right after the terminal is ours again; the command gets the default back before it runs.
+    let old_ttou = unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+    let (program, flag) = shell_config();
+    let mut child = std::process::Command::new(program);
+    child.arg(flag).arg(command).stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if !cwd.is_empty() { child.current_dir(cwd); }
+    wa_operation::scrub_env(&mut child);
+    unsafe {
+        child.pre_exec(|| {
+            libc::setpgid(0, 0);
+            libc::tcsetpgrp(0, libc::getpid());
+            for signal in [libc::SIGTTOU, libc::SIGTTIN, libc::SIGINT, libc::SIGQUIT, libc::SIGPIPE] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let echo = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+    let outcome = match child.spawn() {
+        Ok(mut running) => {
+            let pid = running.id() as i32;
+            // Both sides set the group and the foreground: whichever runs first, the command never reads the
+            // terminal from a background group.
+            unsafe { libc::setpgid(pid, pid); libc::tcsetpgrp(0, pid); }
+            if let Some(out) = running.stdout.take() { terminal_tee(0, out, echo.clone(), tx.clone()); }
+            if let Some(err) = running.stderr.take() { terminal_tee(1, err, echo.clone(), tx.clone()); }
+            drop(tx);
+            let status = running.wait();
+            let code = match &status {
+                Ok(status) => status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                Err(_) => -1,
+            };
+            // A descendant left holding the pipes does not hold the chat: one second for the rest of the
+            // output, then the screen is the chat's again and anything later is dropped.
+            let mut kept: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            for _ in 0..2 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left) { Ok((index, bytes)) => kept[index] = bytes, Err(_) => break }
+            }
+            echo.store(false, Ordering::SeqCst);
+            let [out, err] = kept;
+            let mut stderr = String::from_utf8_lossy(&err).to_string();
+            if let Err(error) = status { stderr.push_str(&format!("wait failed: {error}")); }
+            json!({"code": code, "ok": code == 0, "stdout": String::from_utf8_lossy(&out), "stderr": stderr})
+        }
+        Err(error) => json!({"code": -1, "ok": false, "stdout": "", "stderr": format!("spawn failed: {error}")}),
+    };
+    unsafe {
+        libc::tcsetpgrp(0, libc::getpgrp());
+        libc::signal(libc::SIGTTOU, old_ttou);
+    }
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(raw) = state.raw.as_ref() { raw.raw_again(); }
+    let _ = crate::tty::release(); // the chat is drawn again from its state below
+    let mut frame = format!("\x1b[?1049l\x1b[?2004h{}", crate::selection::ENABLE);
+    if state.region > 0 { frame.push_str(&format!("\x1b[1;{}r", state.region)); }
+    state.transcript.mark_dirty();
+    frame.push_str(&layout_frame(&mut state));
+    let _ = crate::tty::write(&frame);
+    state.park = false;
+    wake.notify_all();
+    let mut value = outcome;
+    value["terminal"] = json!(true);
+    value["ms"] = json!(started.elapsed().as_millis() as u64);
+    Some(value)
+}
+
+/// One of the command's streams: shown on the terminal as it arrives (while `echo` holds) and kept, bounded,
+/// for the caller, which is handed the kept bytes when the stream closes.
+#[cfg(unix)]
+fn terminal_tee(index: usize, mut from: impl std::io::Read + Send + 'static, echo: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                tx: std::sync::mpsc::Sender<(usize, Vec<u8>)>) {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let n = match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if echo.load(Ordering::SeqCst) {
+                let mut at = 0;
+                while at < n {
+                    let wrote = unsafe { libc::write(1, buffer[at..n].as_ptr() as *const libc::c_void, n - at) };
+                    if wrote <= 0 { break }
+                    at += wrote as usize;
+                }
+            }
+            let room = TERMINAL_RUN_KEEP.saturating_sub(kept.len());
+            kept.extend_from_slice(&buffer[..n.min(room)]);
+        }
+        let _ = tx.send((index, kept));
+    });
 }
 
 #[cfg(test)]
@@ -7806,6 +8399,7 @@ mod heartbeat_tests {
                     sockets: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     owner: "run:provenance-test".into(),
                     provenance,
+                    build_lock: false,
                 }),
                 None => crate::subagents::leave_task(),
             }

@@ -97,7 +97,7 @@ wa-email-index = { path = "../wa-email-index" }
 # dev-dependency because the tests assert the contract's own rules beside the seam.
 wa-email-outbox = { path = "../wa-email-outbox" }
 wa-whatsapp-outbox = { path = "../wa-whatsapp-outbox" }
-# The seam `whatsapp_index_component` mirrors the contract's op names and its op -> effect table, because a
+# The routing module `whatsapp_route` mirrors the contract's op names and its op -> effect table, because a
 # caller has to name an op locally. That mirror is the one place the two can drift (28/11: `backfill` was
 # called read-only here and the call went to the wrong door), so the crate is a dev-dependency: the tests
 # compare the two tables and nothing else may use it.

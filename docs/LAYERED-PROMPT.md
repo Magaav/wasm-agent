@@ -82,7 +82,7 @@ than as new prefix bytes. A section's change is still named in the guard's words
 
 <!-- generated:bootstrap-tools (scripts/sync-prompt-docs.lua) -->
 New operator sessions declare 13 tools from the start (`lean`, the default): `bash`, `edit`, `read`, `recall`, `remember`, `session_worktree`, `skill`, `time`, `tool_call`, `tool_search`, `web_read`, `web_search`, `write`.
-`codemode` is also declared when code mode is admitted for the run. Orchestration mode adds `route_task`, `subagent`.
+`codemode` is also declared when code mode is admitted for the run. Orchestration mode adds `subagent`.
 `WASM_AGENT_BOOTSTRAP_MODE=classic` adds `capabilities`, `tool_result` (15 in all).
 Every other permitted tool is called on demand with `tool_call`; the system prompt lists it with its cue.
 <!-- /generated -->

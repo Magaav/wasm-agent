@@ -20,6 +20,16 @@ VMs/handles stay interpreter-thread local and require a scope hash for every act
 
 Admission rechecks deadline/cancellation before every queued native call, including after a slow prior tool. A native dispatcher exception has an explicitly unknown effect and forbids replay. All call attempts, including refusals, retain raw argument/result references and a separate journal; admitted native tool spans remain distinguishable from attempts. Nested full originals are hash-addressed and nested tool start/end events are durable. Only selected script output enters the model-facing result; ordinary50KiB output projection remains. Filtering is an opt-in awareness risk, not lossless compression; hidden acceptance and late-caveat fixtures must demonstrate task outcomes. Stores are snapshot/scoped derived state and commit only on successful script completion.
 
+## A child start is the script's last effect (factory-boring item 28, 14/12)
+
+A script may start a child (`tools.subagent({action:"start"})` / `spawn`), but once the start has made its effect
+the script makes no further effect of its own: a later write, bash, edit or send is refused by name
+(`codemode_after_last`, `effect:"none"`) and does not run. Reads still run - awaiting the child just started is
+the point. The rule is `script='last'` in `lua/core/tool_policy.lua` (the child owns the work after the start,
+so the parent cannot race it in the same script). Put effects BEFORE the start, or make them in the next script.
+This rule was kept, not widened to "independent calls", because which effect is independent of a child's work
+is not something the fence can know.
+
 ## A run block, and the fences that are only text
 
 A turn acts by writing a fence: a line-initial `js run` (or `javascript run`) block, which the loop turns into one
@@ -69,11 +79,13 @@ script's own line 1 is line 2 of the compiled source.
   every call to the loop in one round (asserted from the sandbox's own event stream in
   `scripts/test-codemode-promises.lua`), where two `await`s hand one each.
 * `searchTools(...)` is ONE tool with one answer shape: every form returns a plain ARRAY of
-  `{name, description, parameters, schema, execution, callable, route}` - the catalogue listing
-  (`"*"`, `""` or nothing) paged with `{limit, offset}` and without `schema`,
-  the keyword hits, and an exact batch (`{names:[...]}` or `"select:a,b"`) which adds each one's full
-  `schema`. The guest's own names (`searchTools`, `results`, `showCall`) are selectable the same way and
-  carry their help as the entry's `schema`. A name that is not there is a MEMBER of that array
+  `{name, description, parameters, execution, callable, route}` - the catalogue listing
+  (`"*"`, `""` or nothing) paged with `{limit, offset}` and without parameters,
+  the keyword hits (compact parameters), and an exact batch (`{names:[...]}` or `"select:a,b"`) which
+  carries each one's full description and parameters. The schema is said ONCE: no entry repeats it under
+  a `schema` key (10/12: `select:subagent` was 7868 B with the copy, 3961 B without). The guest's own
+  names (`searchTools`, `results`, `showCall`) are selectable the same way and carry their help as the
+  entry's own fields. A name that is not there is a MEMBER of that array
   (`found:false`, its reason, the nearest permitted names), never a throw, so `.map` works on every
   form. A keyword search that matches nothing is a member too (found:false, its reason), and its
   reason names the command-line program the query means - with the path it lives at - when this machine
@@ -143,8 +155,8 @@ from the row in the shared `run_script` (`lua/core/codemode.lua`, `session_vars`
 
 ## What a command's answer carries (22/11)
 
-`tools.bash` - and a peer's `bash` through `tools.remote`, as one call or as an entry of a read-only
-batch - answers what a caller ACTS on, and nothing else:
+`tools.bash` - and a peer's `bash`, `tools.at(node).bash` (the same call with one argument more, mission
+peer-is-local P3) - answers what a caller ACTS on, and nothing else:
 
 `stdout`, `stderr`, `code`, `ok`, `node` (the machine that ran it: a peer's answer names the peer,
 and a LOCAL one names this node since 23/11 - measured at 12 bytes on a 261-byte direct answer in a
@@ -183,6 +195,13 @@ a caller acts on - a third of the window was bookkeeping, 179 bytes per call of 
 filesystem layout. A command that prints `hi` cost 1,408 bytes of JSON on the base and costs 261 now
 (`scripts/test-slim-bash-result.lua` measures both from recorded answers). pi and Claude Code answer the
 same way: the text and the exit code, one pointer to the rest.
+
+A command that RAN and exited non-zero THROWS in a script (bash contract item D, `lua/core/bash_fails.lua`):
+the error carries `code`, `stdout`, `stderr` and `command`, and uncaught it is the run's answer (the exit, the
+stderr tail, the stdout tail). Exit 1 from a line whose last command is grep, rg, egrep, fgrep, diff, test, `[`,
+find, git diff or git grep is an answer and returns; `nothrow: true` (script-only) returns any exit. A timeout,
+a kill and a refusal keep their own codes; the plain tool call is unchanged; `wait(op)` on a handle returns the
+settled exit as before. Proof: `scripts/test-bash-fails-loudly.lua`.
 
 Two rules keep it honest. A shape that is not a command envelope - a transport refusal, a
 `{state:"pending", op}` handle, a page a `read` returned - is passed through UNTOUCHED: unknown is not
@@ -236,6 +255,16 @@ never told "still running" with nothing it can do about it.
   sees them: default 60 s, 0..300 s, and effectively `min(wait_s, 300, the script's remaining time minus
   a margin)`. A wait never outlives the script that started it; a `wait_s` that is not a number is
   refused by name (`invalid_wait_s`), never quietly replaced with the default.
+* ONE COMMAND TOOL, ONE HANDLE (bash contract step 5, 15/12): a model starts work with
+  `tools.bash({command, wait_s:0})` and resumes the handle with `wait(op)`, `read(op, {offset, limit, stream})`,
+  `cancel(op)` and `pending()` - on a peer's handle the same calls, routed by the handle's record.
+  `wait(op)` with no `wait_s` BLOCKS until the op settles (no early pending answer, no poll loop), and a
+  command that exited non-zero throws exactly as the direct call does (lua/core/bash_fails.lua; `nothrow`
+  on the start or the wait returns it). `read(op)` is one page of the supervisor's read (`tools.read_op` is the
+  same call: `tools.read` is the file tool). `operation` is no tool any more (mission peer-is-local P2, Victor
+  16/12): it is refused by name with one line naming this spelling (lua/core/retired.lua M.TOOLS), and
+  `describeTool("operation")` answers that line. An op on a peer is named by its node (`<node>:op-...`) and
+  every one of these calls answers it the same way (lua/core/handle.lua, the one handle owner).
 * `wait(op | [ops], {wait_s, until:"all"|"any"})` is the one resume: 1..20 ops, one entry per op in the
   order asked, **in the same shape a direct call answers** (21/11, "one result shape"; true for a
   command since 23/11, above). A settled entry
@@ -260,8 +289,8 @@ never told "still running" with nothing it can do about it.
   stopped it answers `not_cancellable` with the reason, because a sent message stays sent. The other
   stop is the run's own: Esc, `/stop`, a steering cancel and a turn's deadline end the call the run is
   blocked on, with its whole process group (TERM, then KILL after the node's stated grace), and the
-  answer says `stopped: <command>, after <n> s (...)`. A call the script left at `wait_s: 0`, and
-  anything the `operation` tool started, is NOT ended that way - it is named as still running instead. At most 16 pending calls
+  answer says `stopped: <command>, after <n> s (...)`. A call the script left at `wait_s: 0` is NOT
+  ended that way - it is named as still running instead. At most 16 pending calls
   per session, refused by name past that; a settled result stays in `results`, so `results.get(op)`
   re-reads it without re-running anything.
 * Nothing holds a lock: every wait is a bounded slice of its executor's own wait (<= 1 s) plus a status
@@ -298,7 +327,7 @@ A missing global that is NOT a typo - the script is running in the wrong runtime
 own name instead of "Change line N". The allow-list is `GLOBAL_FIX` in `lua/core/codemode.lua`, and the
 measured reach it was written from is: `setTimeout` 40, `Buffer` 17, `HOME` 16, `location` 12,
 `require` 6. `Buffer` answers with the way a body travels here (a string to `tools.write`, the flat
-`tools.remote` write for a peer, the run call's `raw` argument for bytes that must not pass through
+`tools.at(node).write` for a peer, the run call's `raw` argument for bytes that must not pass through
 JavaScript, and `btoa`/`atob`), a timer with `sleep`, `require`/`fs`/`process` with "this is not Node",
 `location`/`window`/`document` with "there is no browser in a script", `HOME` with the `printenv`
 command, and `fetch` with `curl`. A name outside the list keeps the generic sentence, because nothing
@@ -307,31 +336,32 @@ there can say what the script meant.
 **The executors** (`M.EXECUTORS` in `lua/core/codemode_pending.lua`) are how a call becomes a handle,
 and they are the whole difference between "can be resumed" and "cannot":
 
-* `operation` - the managed operations (`docs/OPERATIONS.md`). The handle *is* the operation id, so the
-  record on disk, `operation read`, `/operations` and the supervisor's deadline are the ones already
-  documented; `bash` starts one through the tool's own serial path (path guard included, which now
-  covers `operation start` too), and `operation await` becomes a bounded wait on the id the caller has.
+* `bash` (and a peer's `bash`) - the managed operations (`docs/OPERATIONS.md`). The handle *is* the operation
+  id (`<node>:op-...` on a peer), so the record on disk, `/operations` and the supervisor's deadline are the ones
+  already documented; `bash` starts one through the tool's own serial path (path guard included), and every
+  later status, wait, read and cancel is asked through lua/core/handle.lua, which routes the id to its node
+  (a peer's signed handle route, `wa_peer_handle`).
 * `outbox` - a WhatsApp send's durable queue job (land6). The id the connector answers is the handle
   (`msg-<id>`), a wait reads the queue through the connector's own bounded loop, and `cancel` answers
   `not_cancellable` with `a sent message stays sent`. Inside a script the send's `wait_s` is the same
   knob every call has; the connector's `{id}`/`{ids}` resume stays as a hidden alias for a call made
   outside a script, and the answer's `resume` field names it there.
 
-**A remote call is never killed for waiting.** A relayed `bash` that outlives the relay's hold is
-*adopted*, not stopped: the peer starts it as a managed operation on itself and answers
-`{state:"pending", op, node, ...}` inside the relay's own deadline. The handle names the peer's operation
-id and the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node through
-short relayed `operation await` calls - the relay never carries a long wait, so no call depends on
-holding a connection open. A command that fits its budget answers its own result, exactly as before. The
-call is either still running (a handle), finished (a result) or cancelled by name; a resume never re-runs
-it, so a command that appends a line appends it once. The budget travels in the signed body
-(`nodes.lua RELAY_PEER_BUDGET_MS`), so a peer adopts by the caller's own number and nothing on the path
-can raise it. `scripts/test-remote-pending.lua` pins the adoption, the resume, the cancel and the
-exactly-once append.
+**A remote call is never killed for waiting, and it is the local call.** The peer serves a relayed `bash`
+through the same path a local script's `bash` takes (`lua/core/server.lua` `wa_peer_dispatch` ->
+`codemode_pending.invoke`, mission peer-is-local P1): a managed operation on itself, waited for at most the
+transport's hold (`nodes.lua RELAY_PEER_BUDGET_MS`, the receiving node's own constant - nothing is added to
+the call's args), then the same `{state:"pending", op, ...}` handle a local long call answers. The caller's
+bash executor (with a peer start, `tools.at(node).bash`) names the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node
+through short relayed `operation await` calls - the relay never carries a long wait, so no call depends on
+holding a connection open. A command that fits the hold answers its own result. The call is either still
+running (a handle), finished (a result) or cancelled by name; a resume never re-runs it, so a command that
+appends a line appends it once. `scripts/test-peer-is-local.lua` compares the peer's answers with the local
+ones byte for byte; `scripts/test-remote-pending.lua` pins the resume, the cancel and the exactly-once append.
 
 **The limitation, named.** Work that runs *inside* this interpreter cannot be moved off it, so a call
-becomes pending only where the node has an executor. Today that is `bash`, `operation`, the WhatsApp
-send and a relayed `bash`. Every other tool without one is answered synchronously and cannot be
+becomes pending only where the node has an executor. Today that is `bash`, the WhatsApp
+send and a relayed `bash` (the same executor). Every other tool without one is answered synchronously and cannot be
 resumed - it is never turned into a handle that cannot settle.
 `scripts/test-codemode-pending.lua` asserts all of the above on both loops,
 `scripts/test-codemode-component.sh` runs that same suite through the component and compares the check
@@ -345,34 +375,35 @@ scope, so a model with nothing else to do never learned its build had finished. 
 (21/11, copying Claude Code) is that a settled handle starts a model step by itself - with the
 terminal open, or with only the node serving.
 
+Since R1 (15/12) a settle is NEWS, not a wake: it is an item in the session's inbox
+(`lua/core/session_inbox.lua`), and the inbox owns delivery.
+
 * **The sweep** (`lua/core/handle_wake.lua`) is a read: for every scope of pending handles whose
   records name a live session, it polls each open handle with no wait
-  (`codemode_pending.wake_settled`) and, for each one that just settled, schedules ONE durable wake.
-* **The wake** is a `self_wakes` row - the table the model's own wakes live in, claimed by the node's
-  placement tick (`wa_orchestrator_tick`) and by the interactive CLI's idle prompt
-  (`lua/core/chat.lua`). Nothing new claims it: the two surfaces that already start a turn with
-  nobody typing do the work, so a session no terminal is on still wakes as soon as a node serves it.
-* **The row says** the answer itself, in the same flat, allow-listed shape `wait(op)` answers (see "one
-  result shape" and "What a command's answer carries" above), and the list of handles that are STILL
-  pending with their op, tool, state and age -
-  so a model that restarts or is compacted needs no memory of what it left running. The state is
-  named per handle (`running` or `unknown`, both open, not the same news), not implied by the header.
-  It is labelled as automated node state (`[self-wake · a pending call settled]`), never as the
-  operator's words.
-* **Every wake carries it, not only a settlement** (22/11, seat list item 5): a timer, event or probe
-  wake appends the same list for the session's own handles (`handle_wake.pending_for` /
-  `pending_text`, read in `selfloop.run_wake`), after the two lines the wake always had. A handle
-  wake keeps its one list; a session with nothing open reads exactly as it did before.
-* **Exactly once.** The wake's id is derived from the operation id (`handle:<op>`), so a second sweep
-  - in this process, in another, or after a restart - is an `INSERT OR IGNORE` no-op; the handle
-  record is marked `woke_at` only after the insert answered, and `reported` with it so the next
-  script's `pending_settled` does not repeat the same news. No effect is ever re-run: a wake reads
-  the retained result.
-* `scripts/test-handle-wake.lua` pins the sweep, the row's words, the still-pending list with each
-  handle's own state, the exactly-once behaviour across a reloaded module, and that the row is
-  claimable by the same route both surfaces use. `scripts/test-handle-wake-turn.lua` runs the turn
-  itself with a stubbed provider: two handles pending, a settlement claimed and run, then a SCHEDULED
-  wake whose input lists both handles with their state.
+  (`codemode_pending.wake_settled`) and, for each one that just settled, writes ONE `session_inbox` row
+  (session, source op, scope, quiet). The payload is not copied: the words are built from the op's
+  record at delivery.
+* **One read mark.** `wait(op)`, the in-script announce, `cancel(op)`, a call that settled inside its own
+  wait and `results.get(op)` all close the item (`codemode_pending.read_mark` -> `session_inbox.mark_read`).
+  A result the model already read is never delivered.
+* **Two doors, one function.** (a) every turn that starts carries every unread item as its own user row
+  after the message (`session_inbox.carry`, called from `agent.lua`'s turn start), written in the SAME
+  transaction that marks them `read_by='carried'`: a kill before the commit leaves them unread, a kill
+  after leaves them read and in the transcript. (b) an idle session with unread LOUD items gets ONE turn: the
+  tick (`session_inbox.idle`, after a 2 s gather) writes one `inbox:<session>:<first item>` wake row, and a
+  claimed one whose items were read meanwhile is closed without a turn (`selfloop.close_spent`).
+* **Quiet or loud** (Victor 15/12). A handle whose command only reads - judged once, when it opens, by
+  `orchestration_mode.read_only_command` (loops and sequences of reads included; unknown is loud) - or the
+  `sleep` tool is quiet: it rides the next boundary and never starts a turn by itself.
+* **The words** lead with tool, node, op, exit code and elapsed, then the command's first line and the
+  stdout TAIL (`bash_result.wake_view`), bounded at `handle_wake.PROMPT_BYTES` and never cut below it.
+* **Every wake lists what is still running** (22/11, seat list item 5): a timer, event or probe wake appends
+  the session's own open handles (`handle_wake.pending_text`, read in `selfloop.run_wake`).
+* **Migration.** A pending `handle:<op>` row left by the deleted writer becomes one inbox item, once
+  (`session_inbox.migrate`, removal date in the file).
+* `scripts/test-wake-inbox.lua` pins each rule (quiet, one turn, read never delivered, a kill between gather
+  and persist, the words, the migration, and the user-row splice); `scripts/test-handle-wake-turn.lua` runs
+  the idle door's turn itself with a stubbed provider.
 
 **A line typed during a run** is queued unless the reader says otherwise: plain Enter is delivered at
 the next context boundary and ends nothing, and Ctrl+Enter (or Ctrl+G where the terminal cannot tell
@@ -385,7 +416,7 @@ the two apart) is "now" - it ends the run's wait and the reader's line is the mo
 
 | counter | what it counts | where it is counted |
 | --- | --- | --- |
-| `wake_only_round` | a model step whose only input was a settled handle | `selfloop.run_wake`, on a `handle:` wake |
+| `wake_only_round` | a model step whose only input was unread results | `selfloop.run_wake`, on an `inbox:` wake |
 | `script_cut_at_cap` | a script that was told "not yet" (a pending answer) | `codemode`'s end, once per script |
 | `handle_mishandled` | a script that used a pending answer as a result, or ended on the wait-never-settles bound | `codemode`'s end |
 
@@ -408,8 +439,8 @@ day book and its bound, and the command itself read from another process on the 
 
 Where that policy lives - keep these four in step, and `scripts/test-codemode-boundary.lua` asserts both the
 behaviour and the wording: the refused-name list and the multi-action seam are `lua/core/codemode.lua`
-(`forbidden`, `action_refusal`); the peer fence for the `calls` batch is `tools.remote_read_refusal` with
-`REMOTE_READ` in `lua/core/tools.lua`; the model-facing copy of the rule is the guidance text in
+(`forbidden`, `action_refusal`); a peer call has no fence of its own since mission peer-is-local P5 (the `calls`
+batch, `tools.remote_read_refusal` and `REMOTE_READ` are gone: it meets the rules a local call meets); the model-facing copy of the rule is the guidance text in
 `lua/core/codemode_policy.lua`; and the behaviour is exercised by `scripts/test-codemode-boundary.lua`
 (callable/refused sets, the peer path, both suites' routing hint) and `scripts/test-federation.lua`
 (a nested remote effect runs, a batch still refuses one). A change that touches one of them and not the

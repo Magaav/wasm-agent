@@ -30,6 +30,7 @@
 // and it is outside the working tree so it can never dirty main), holding `queue.sqlite`, the
 // `leases/` locks and nothing that needs a process to be alive. A node replacement restarts the
 // queue from the same rows; there is no watcher, scheduler or recurring wake anywhere in this file.
+import {MERGE_DRIVERS} from './merge-drivers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -87,18 +88,40 @@ export function testRelevant(file) {
   return true;
 }
 
-// The compiled-inputs rule, verbatim from scripts/lib/node-binaries.sh (wa_compiled_input), which is
-// the one definition the node-binary publisher and the deploy share. Kept as a second
-// implementation ON PURPOSE and pinned by a parity test (scripts/test-landing-queue.mjs compares
-// this function with the shell one over real paths), because the shell function is the authority and
-// a silent divergence here would change which landings publish a binary.
-export function compiledInput(file) {
-  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts)\//.test(file)) {
-    return /^scripts\/(codemode|build-|provision-codemode)/.test(file);
+// The compiled-inputs rule is NOT written here. Its one owner is WA_COMPILED_INPUT_RULES in
+// scripts/lib/node-binaries.sh (the string wa_compiled_input interprets for the deploy, the release digest
+// and the node-binary publisher), and this module reads that string out of the node-binaries.sh beside it
+// (law 17: one owner). Until 14/12 this was a hand copy "pinned by a parity test"; a change that edited
+// only the shell copy (rust/wa-engine/ is not a node input) was refused by the deploy gate as
+// "queue-only rust/wa-engine/...". Reading the rules removes the second copy instead of guarding it.
+// A missing or unreadable rule string is a refusal, never a fallback to a guess.
+const NODE_BINARIES_LIB = new URL('./node-binaries.sh', import.meta.url);
+let compiledRules = null;
+export function compiledInputRules(source) {
+  const text = source === undefined ? fs.readFileSync(NODE_BINARIES_LIB, 'utf8') : source;
+  const match = /^WA_COMPILED_INPUT_RULES='([^']*)'$/m.exec(text);
+  if (!match) {
+    throw new QueueError('compiled-inputs: scripts/lib/node-binaries.sh carries no WA_COMPILED_INPUT_RULES, so a compiled input cannot be classified', 76, 'compiled_rules_missing');
   }
-  if (file.includes('/')) return true;
-  if (/\.md$/.test(file)) return false;
-  return true;
+  const rules = [];
+  for (const line of match[1].split('\n')) {
+    if (!line) continue;
+    const rule = /^([+-]) (\S+)$/.exec(line);
+    if (!rule) throw new QueueError(`compiled-inputs: rule line ${JSON.stringify(line)} is not "<+|-> <glob>"`, 76, 'compiled_rules_malformed');
+    if (/[?[\]\\]/.test(rule[2])) {
+      throw new QueueError(`compiled-inputs: glob ${JSON.stringify(rule[2])} uses a metacharacter other than "*"`, 76, 'compiled_rules_malformed');
+    }
+    const pattern = rule[2].split('*').map(part => part.replace(/[.+^${}()|]/g, '\\$&')).join('.*');
+    rules.push({compiled: rule[1] === '+', glob: rule[2], regex: new RegExp(`^${pattern}$`, 's')});
+  }
+  if (rules.length === 0) throw new QueueError('compiled-inputs: WA_COMPILED_INPUT_RULES is empty', 76, 'compiled_rules_missing');
+  return rules;
+}
+export function compiledInput(file) {
+  if (!file) return false;
+  if (!compiledRules) compiledRules = compiledInputRules();
+  for (const rule of compiledRules) if (rule.regex.test(file)) return rule.compiled;
+  return false;
 }
 
 // One list of path classes, so `status`, the log line and the JSON all say the same thing.
@@ -117,7 +140,8 @@ export function pathClass(file) {
 // The digest's own identity, hashed as the first line: a change to the classifier above MUST
 // invalidate every digest already recorded in the queue rather than silently re-match (the same rule
 // as WA_COMPILED_INPUTS_SCHEMA in scripts/lib/node-binaries.sh).
-export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/1';
+// /3 (14/12): the compiled half follows WA_COMPILED_INPUTS_SCHEMA /4 (rust/wa-engine/ is not a node input).
+export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/3';
 
 // ---- git ---------------------------------------------------------------------------------------
 export function git(repo, args, options = {}) {
@@ -150,7 +174,7 @@ export function mainWorktree(repo) {
   throw new QueueError(`no worktree recorded for ${repo}`, 76, 'no_worktree');
 }
 export function gitCommonDir(repo) {
-  return path.resolve(repo, gitOk(repo, ['rev-parse', '--git-common-dir']).trim());
+  return path.resolve(repo, gitOk(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
 }
 export function resolveCommit(repo, ref) {
   const result = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
@@ -161,7 +185,7 @@ export function resolveCommit(repo, ref) {
 // checkout: `git merge-tree --write-tree` answers "which tree would the landing push". An empty
 // string means the merge conflicts, which is a named blocked input, never a retest question.
 export function candidateTree(repo, base, branch) {
-  const result = git(repo, ['merge-tree', '--write-tree', base, branch]);
+  const result = git(repo, [...MERGE_DRIVERS, 'merge-tree', '--write-tree', base, branch]);
   if (result.status === 0) return String(result.stdout).split('\n')[0].trim();
   if (result.status === 1) {
     return {conflict: true, detail: String(result.stdout || result.stderr || '').split('\n').slice(0, 6).join(' | ')};
@@ -180,7 +204,8 @@ export function candidateTree(repo, base, branch) {
 // about the tree.
 export function treeDigest(repo, treeish) {
   const tree = gitOk(repo, ['rev-parse', '--verify', '-q', `${treeish}^{tree}`]).trim();
-  const listing = new TextDecoder().decode(git(repo, ['ls-tree', '-r', '-z', '--full-tree', tree], {encoding: 'buffer'}).stdout);
+  // A missing subtree can leave a partial listing. Never match a proof on that prefix.
+  const listing = gitOk(repo, ['ls-tree', '-r', '-z', '--full-tree', tree]);
   const retest = [];
   const compiled = [];
   for (const entry of listing.split('\0')) {
@@ -305,6 +330,12 @@ CREATE TABLE IF NOT EXISTS baselines(
 CREATE TABLE IF NOT EXISTS log(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, queue_id INTEGER NOT NULL,
   action TEXT NOT NULL, detail TEXT NOT NULL);
+-- THE ORCHESTRATOR SEATS (mission model-free-seat, 03/12): one row per orchestrator:<uuid> held by a live
+-- landing-queue.mjs seat process - its pid, boot, host and the heartbeat it refreshes. The process deletes its row
+-- when it ends; a row left by a killed one is read as ended (dead pid) or stale (old heartbeat), never as a seat.
+CREATE TABLE IF NOT EXISTS seats(
+  seat TEXT PRIMARY KEY, pid INTEGER NOT NULL, boot TEXT NOT NULL, host TEXT NOT NULL,
+  started_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, beat_seconds INTEGER NOT NULL, hold_until INTEGER);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state,id);
 CREATE INDEX IF NOT EXISTS log_queue ON log(queue_id,id);
 `;
@@ -331,8 +362,9 @@ export function openQueue(dir) {
   return db;
 }
 
+// -> the row's id (factory-visibility: an act names the row it wrote).
 export function logRow(db, id, action, detail) {
-  db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(now(), id, action, detail);
+  return Number(db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(now(), id, action, detail).lastInsertRowid);
 }
 
 // A boot identity, so a pid recorded before a node replacement is never read as a live owner after
@@ -369,6 +401,7 @@ export const hostName = () => os.hostname();
 //     ledger (WASM_AGENT_DB): the session must exist, must not be ended, and must have been active
 //     within `ownerMaxAge` seconds. A worktree name, a scratch directory or `$(basename $PWD)` is not
 //     a uuid and is refused by name, before anything is queued.
+//  3. `seat-process`: `--owner orchestrator:<uuid>`, held by a running `landing-queue.mjs seat` process (below).
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REFUSED_OWNER = [
   'The queue will not guess who you are: a wrong owner attributes the lease (and any reclaim of it)',
@@ -380,6 +413,105 @@ const REFUSED_OWNER = [
 // The row that names the process serving this session, or null. Read defensively: a ledger written
 // by a binary older than this one has no `session_presence` table, and an unreadable ledger must not
 // turn into a queue refusal about liveness that is really about schema.
+// THE ORCHESTRATOR SEAT, HELD BY A PROCESS (mission model-free-seat, 03/12). The orchestrator is not a harness
+// session: it "held" one (41854e66) by sending it a MODEL turn that ran `sleep 3600`, so owning a landing spent a
+// provider and failed the moment the provider was out of quota (03/12 14:20Z, OpenCode Go 429; 16:05Z the renewal
+// answered on the anthropic route instead). Pasting a session id into WASM_AGENT_SESSION_ID would lie to the check.
+// The pending idea for this (mission-start-carries-its-brief, item g) named the seat `orchestrator:<uuid>` and
+// checked its SHAPE only; a shape is not a presence, so here the seat is served by a PROCESS the way a session is:
+// `landing-queue.mjs seat --owner orchestrator:<uuid>` runs for as long as the seat is held, writes its pid, boot and
+// a heartbeat into the queue's own sqlite (`seats`, never wa's memory.db), refreshes it, and deletes it on exit.
+// The owner is accepted while that pid is alive on this boot, its command line still names the seat, and its
+// heartbeat is fresh; every other case refuses BY NAME. No model, no turn, no ledger row.
+export const ORCHESTRATOR_SEAT = /^orchestrator:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+export const SEAT_BEAT_SECONDS = 30;
+// A SEAT PROCESS PROVES ONLY THAT IT LIVES, not that its orchestrator does (Fable's read of 50660fb19): an abandoned
+// seat would own landings forever. So every seat has a hold, at most two hours, and is renewed by starting another.
+export const SEAT_HOLD_MAX = 7200;
+// Four missed beats, and never under a minute: a loaded node may skip one, a stopped seat skips them all.
+export const seatStaleAfter = beat => Math.max(60, 4 * Math.max(1, Number(beat) || SEAT_BEAT_SECONDS));
+const START_SEAT = 'start one: node scripts/landing-queue.mjs seat --owner <seat> --hold <s, at most 7200> --repo <canonical> (it holds the seat while it runs, until its hold ends; renew it by starting another)';
+export function seatMalformed(owner) {
+  return new QueueError(`owner_orchestrator_seat_malformed: '${owner}' is not a named orchestrator seat; the shape is orchestrator:<uuid>`, 75, 'owner_orchestrator_seat_malformed');
+}
+// The command line of a pid, when this platform shows one; null when it does not (then pid + boot + heartbeat decide).
+function cmdlineOf(pid) {
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '); } catch { return null; }
+}
+// Is this row a live seat? {live: true, age} or {live: false, code, why, age}. One owner for the answer: the
+// owner check reads it, and the seat command reads it before it claims a uuid.
+export function seatVerdict(row) {
+  if (!row) return {live: false, code: 'owner_seat_none', why: 'no seat process holds it'};
+  const age = Math.max(0, now() - Math.floor(Number(row.heartbeat_at || 0)));
+  const pid = Number(row.pid);
+  if (row.boot !== bootId()) {
+    return {live: false, age, code: 'owner_seat_ended', why: `its seat pid ${pid} was recorded on boot ${row.boot}, and this is boot ${bootId()}`};
+  }
+  if (!pidAlive(pid)) return {live: false, age, code: 'owner_seat_ended', why: `its seat pid ${pid} is not alive (last heartbeat ${age}s ago)`};
+  const cmdline = cmdlineOf(pid);
+  if (cmdline !== null && !cmdline.includes(row.seat)) {
+    return {live: false, age, code: 'owner_seat_ended', why: `pid ${pid} is alive but is no longer its seat process (it runs: ${cmdline.trim().slice(0, 120)})`};
+  }
+  const holdUntil = Number(row.hold_until || 0);
+  if (!holdUntil || now() > holdUntil) {
+    return {live: false, age, code: 'owner_seat_ended', why: holdUntil
+      ? `its hold ended at ${new Date(holdUntil * 1000).toISOString()} (pid ${pid} is still there; a seat is renewed by starting another)`
+      : `its row has no hold (pid ${pid}); a seat is held for --hold seconds and renewed by starting another`};
+  }
+  const limit = seatStaleAfter(row.beat_seconds);
+  if (age > limit) return {live: false, age, code: 'owner_seat_stale', why: `its seat pid ${pid} is alive but its heartbeat is ${age}s old (limit ${limit}s)`};
+  return {live: true, age};
+}
+export function seatRow(db, seat) {
+  return db.prepare('SELECT seat,pid,boot,host,started_at,heartbeat_at,beat_seconds,hold_until FROM seats WHERE seat=?').get(seat) || null;
+}
+// Claim a seat for THIS process: refused while another process holds it live; a row left by an ended or stale
+// seat is taken over, and the takeover is logged with what it rested on.
+export function claimSeat(db, {seat, beat = SEAT_BEAT_SECONDS, holdUntil = null}) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = seatRow(db, seat);
+    const verdict = seatVerdict(row);
+    if (row && verdict.live && Number(row.pid) !== process.pid) {
+      throw new QueueError(`seat_held: ${seat} is already held by pid ${row.pid} on ${row.host} (heartbeat ${verdict.age}s ago, since ${new Date(row.started_at * 1000).toISOString()}); one seat, one process. Nothing was written.`, 75, 'seat_held');
+    }
+    const at = now();
+    db.prepare('INSERT OR REPLACE INTO seats(seat,pid,boot,host,started_at,heartbeat_at,beat_seconds,hold_until) VALUES(?,?,?,?,?,?,?,?)')
+      .run(seat, process.pid, bootId(), hostName(), at, at, beat, holdUntil);
+    logRow(db, 0, 'seat', `${seat} held by pid ${process.pid} on ${hostName()} (boot ${bootId()})${row ? `, taking over a row that was not live: ${verdict.code} - ${verdict.why}` : ''}`);
+    db.exec('COMMIT');
+    return {seat, pid: process.pid, boot: bootId(), host: hostName(), took_over: row ? verdict.code : null};
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+}
+// The heartbeat: true while the row is still this process's own; false when it was taken over or removed.
+export function beatSeat(db, seat) {
+  return Number(db.prepare('UPDATE seats SET heartbeat_at=? WHERE seat=? AND pid=?').run(now(), seat, process.pid).changes) > 0;
+}
+export function endSeat(db, seat, why) {
+  const removed = Number(db.prepare('DELETE FROM seats WHERE seat=? AND pid=?').run(seat, process.pid).changes) > 0;
+  if (removed) logRow(db, 0, 'seat', `${seat} released by pid ${process.pid}: ${why}`);
+  return removed;
+}
+function resolveSeat({owner, repo, dir}) {
+  if (!ORCHESTRATOR_SEAT.test(owner)) throw seatMalformed(owner);
+  const queue = queueDir(path.resolve(repo || process.cwd()), dir);
+  let db;
+  try { db = openQueue(queue); }
+  catch (error) {
+    if (error instanceof BusyError || isBusy(error)) throw new QueueError(error.message, 75, 'db_busy');
+    throw new QueueError(`owner_unverifiable: seat ${owner} cannot be checked: ${queue}/queue.sqlite does not open: ${error.message}`, 75, 'owner_unverifiable');
+  }
+  try {
+    const row = seatRow(db, owner);
+    const verdict = seatVerdict(row);
+    if (!verdict.live) {
+      throw new QueueError(`${verdict.code}: seat ${owner} is not held: ${verdict.why}; a landing is owned by a live seat - ${START_SEAT.replace('<seat>', owner)}`, 75, verdict.code);
+    }
+    return {id: owner, source: 'seat-process', evidence: {queue, pid: Number(row.pid), boot: row.boot, host: row.host,
+      heartbeat_seconds_ago: verdict.age, held_since: row.started_at}};
+  } finally { try { db.close(); } catch {} }
+}
+
 function presenceOf(db, owner) {
   try {
     const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_presence'").get();
@@ -388,7 +520,15 @@ function presenceOf(db, owner) {
   } catch { return null; }
 }
 
-export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false} = {}) {
+//  4. `lane-admitted` (land-free, Victor 15/12): `land --owner <uuid> --lane-admitted <request id>`, which only the
+//     lane's own unit runs (requireTheLane: no session, and it holds land.token). The lane admitted that request on a
+//     proven tip (lib/lane-lease.mjs admit) and owns it to the end, so the owner's LIVENESS is never asked again here:
+//     #205 was approved and then rejected `owner_stale: session 9346380d has not been active for 3631s` - the lane
+//     waited on a session that had nothing left to do. The id must still be a session of this node's ledger.
+export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false, repo, dir, laneAdmitted = null} = {}) {
+  // A named seat is proven by its own process (resolveSeat), so it is asked before the harness marker: the
+  // orchestrator names the seat it holds, and that - not whatever session its environment carries - is the owner.
+  if (owner && String(owner).startsWith('orchestrator:')) return resolveSeat({owner: String(owner), repo, dir});
   const marker = env.WASM_AGENT_SESSION_ID || env.WA_SESSION_ID;
   if (marker) {
     if (owner && owner !== marker) {
@@ -436,6 +576,10 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
     if (!session) {
       throw new QueueError(`owner_unknown_to_harness: no session ${owner} in ${ledgerPath}; that id is not a session on this node`, 75, 'owner_unknown_to_harness');
     }
+    if (laneAdmitted) {
+      return {id: owner, source: 'lane-admitted', evidence: {ledger: ledgerPath, request: String(laneAdmitted),
+        ended_at: session.ended_at ?? null, why: 'the lane admitted this request on its proven tip and owns it to the end; the owner\'s liveness is not re-checked at merge'}};
+    }
     // Liveness is a running process, never a row's `ended_at` (measured 10/11: the queue refused a
     // live session because its ledger row was closed when the node restarted; a duplicate wake
     // closed another row while its turn was running; a piped `wa chat` closed its caller's own row
@@ -448,9 +592,33 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
       return {id: owner, source: 'live-process', evidence: {ledger: ledgerPath, pid: Number(presence.pid),
         boot: presence.boot || '', heartbeat_seconds_ago: heartbeat_age, role: presence.role || ''}};
     }
+    // A SESSION SERVING TURNS IS LIVE BETWEEN THEM (05/12). Presence beats once per turn, so a session whose
+    // turns are minutes apart looks dead to a check that lands in the gap - and the lane refused the work of a
+    // session that was visibly running: owner_ended, on an ended_at a RESTART had written. The comment above
+    // already says liveness is a process, never a row's ended_at; this is that sentence with the one exception
+    // that is a decision: 'wa session end' leaves a self_wake_pauses row (kind='end'), a restart leaves none.
     if (session.ended_at !== null && session.ended_at !== undefined) {
+      const operatorEnd = (() => {
+        try { return Boolean(db.prepare("SELECT 1 AS held FROM self_wake_pauses WHERE session_id=? AND kind='end'").get(owner)); }
+        catch { return false; }
+      })();
+      const quiet = Math.max(0, now() - Math.floor(Number(session.updated_at || session.started_at || 0)));
+      // ONLY WHEN NO PRESENCE ROW EXISTS DOES THE LEDGER SPEAK FOR A SESSION (measured 05/12, and case 2 of
+      // scripts/test-session-liveness.mjs holds the other half): a presence row naming a dead pid is evidence
+      // the serving process went away, and that stays a refusal. A session with NO row at all is one whose
+      // writer never ran - a turn served by a process that does not claim presence - and there the ledger's
+      // own activity is the only evidence left, which is what this asks.
+      if (!presence && !operatorEnd && quiet <= ownerMaxAge) {
+        return {id: owner, source: 'ledger-live-session', evidence: {ledger: ledgerPath, ended_at: session.ended_at,
+          ended_by: 'no operator end, so this is a restart', active_seconds_ago: quiet}};
+      }
+      // THE REAL REASON (06/12): this said "which is not alive" for a pid that was running - the heartbeat was past
+      // the limit, and a reader chasing a dead process found none.
+      const holderAlive = presence ? pidAlive(Number(presence.pid)) : false;
       const why = presence
-        ? `its last heartbeat was ${heartbeat_age}s ago from pid ${presence.pid}, which is not alive`
+        ? (holderAlive
+            ? `its last heartbeat was ${heartbeat_age}s ago (limit ${ownerMaxAge}s) from pid ${presence.pid}, which is running: the process that holds its presence row is not the one serving its turns`
+            : `its last heartbeat was ${heartbeat_age}s ago from pid ${presence.pid}, which is not alive`)
         : 'no session_presence row names a running process';
       throw new QueueError(`owner_ended: session ${owner} ended at ${new Date(Number(session.ended_at) * 1000).toISOString()} and ${why}; a lease is held by a live session`, 75, 'owner_ended');
     }
@@ -507,6 +675,11 @@ export function recoverUnpushed({canonical, db, apply = true, say = () => {}}) {
   const upstream = resolveCommit(canonical, 'origin/main');
   if (!head || !upstream || head === upstream) return {action: 'none'};
   if (git(canonical, ['merge-base', '--is-ancestor', upstream, head]).status !== 0) {
+    // ONLY BEHIND IS NOT DIVERGED (04/12): a checkout that origin/main already contains has nothing of its own to
+    // recover - another lander (or a release's channel commit) moved main, and the lander fast-forwards it under its
+    // lease. Measured 04/12: HEAD 15bb4b160acc, one commit behind origin/main 3beda0e140a1, was refused as diverged and
+    // the lane stopped on a proven request (#4).
+    if (git(canonical, ['merge-base', '--is-ancestor', head, upstream]).status === 0) return {action: 'none'};
     return {action: 'refused', code: 'diverged', head, upstream,
       reason: `HEAD ${head.slice(0, 12)} and origin/main ${upstream.slice(0, 12)} have diverged`};
   }
@@ -712,6 +885,29 @@ export function classOf({kind, requested, branch}) {
     return requested;
   }
   return /^factory\/revert-[0-9a-f]{12}$/.test(branch || '') ? 'revert' : 'feature';
+}
+
+// ---- the merge train's rules -------------------------------------------------------------------------------------
+// ONE OWNER for what may ride: scripts/landing-queue.mjs takes riders by it, and the lane runner (scripts/q-runner.mjs)
+// hands the queue every request that can ride by it, so the two cannot disagree about who rides.
+export const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
+// THE LANDING PATH: the queue itself, the ship check's selection and the sentinel. It is what the check table calls the
+// landing path (`landing-paths`, scripts/lib/fast-rows.sh @landing-paths), and a narrow ship that touches it arrives
+// proven off the lease. It is NOT what rides alone any more (land-free-fleet item 2, below).
+export const LANDING_PATH = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+// WHAT RIDES ALONE (land-free-fleet item 2, Victor 15/12): only what decides HOW a train lands - the lane's own runner
+// (landing-queue, q-runner and its steps/journal under lib/queue/), its admission (lane-lease, lane-owner, the lease),
+// deploy.sh and the sentinel. MEASURED 15/12: 10 of 23 lane requests were sent alone by the wider LANDING_PATH rule, 8
+// of them only for scripts/fast*, scripts/lib/fast-rows or ship-check - check selection, which a train judges like any
+// other change: the checks run once on the merged tip, and a red rider is bisected out. Everything else rides.
+export const TRAIN_ALONE = /^(scripts\/(landing-queue|q-runner|lane-owner)\b|scripts\/lib\/(landing-queue|lane-lease|sqlite-lease)\b|scripts\/lib\/queue\/|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+export const TRAIN_ALONE_WHY = "it touches the landing path (the lane's own runner or admission, deploy.sh or the sentinel)";
+export const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
+export function touchesTrainAlone(canonical, upstream, branch) {
+  try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
+}
+export function touchesLandingPath(canonical, upstream, branch) {
+  try { return changedPaths(canonical, upstream, branch).some(p => LANDING_PATH.test(p)); } catch { return true; }
 }
 
 export function queuePosition(db, id) {

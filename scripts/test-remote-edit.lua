@@ -40,6 +40,13 @@ do
 end
 
 local json = dofile("lua/vendor/json.lua")
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 -- One module instance for this script, tools.lua and server.lua, so the stand-in below is the one they
 -- call (the pattern scripts/test-remote-refusals.lua uses). The first loads of file_tools and changeset
 -- are tools.lua's, and those are the instances whose state this file asserts on.
@@ -98,7 +105,7 @@ nodes.remote_call = transport
 
 local sid = memory.start_session("", "remote edit", { user_id = "master" })
 local ctx = { session_id = sid, user_id = "master", changes = changeset.new() }
-local function remote(args) return tools.dispatch(memory, "remote", args, "master", ctx) end
+local function remote(args) return at_dispatch(tools, memory, args, "master", ctx) end
 
 local root = paths.data() .. "/remote-edit"
 local big = root .. "/big.txt"
@@ -119,7 +126,7 @@ check(read.truncated == true and type(read.version) == "string", "the peer page 
 --    peer's record is keyed by the caller node and refused exactly this edit.
 local other = { session_id = memory.start_session("", "remote edit two", { user_id = "master" }),
   user_id = "master", changes = changeset.new() }
-local stranger = tools.dispatch(memory, "remote",
+local stranger = at_dispatch(tools, memory,
   { node = PEER, capability = "edit", path = big,
     edits = { { old_text = "line 2500", new_text = "line 2500 TWO" } } }, "master", other)
 check(stranger.applied == true,
@@ -143,19 +150,16 @@ local inside = remote({ node = PEER, capability = "edit", path = big,
 check(inside.applied == true, "an anchor inside the page this session read is applied: " .. json.encode({ error = inside.error }))
 check(tostring(host.read_file(big)):find("line 5 EDITED", 1, true) ~= nil, "and it landed on the peer")
 
--- 3b. A page read in a BATCH is also a page this session was served. Without the record, the edit
---     below would state "this session was served nothing" and the fence would have a hole exactly
---     where the cheapest read is (measured while building this change).
+-- 3b. A page read on the peer is a page this session was served (the caller-side batch that also served pages
+--     was the retired remote tool's, P3): an anchor outside it is refused by name.
 local deep = root .. "/deep.txt"
 assert(host.write_file(deep, table.concat(lines, "\n") .. "\n"))
-local batch = remote({ node = PEER, capability = "batch",
-  calls = { { capability = "read", path = deep, offset = 1, limit = 10 } } })
-check(batch.ok == true and type(batch.results[1]) == "table" and batch.results[1].truncated == true,
-  "a batch read answers its page")
+local paged = remote({ node = PEER, capability = "read", path = deep, offset = 1, limit = 10 })
+check(type(paged) == "table" and paged.truncated == true, "a peer read answers its page")
 local outside_batch = remote({ node = PEER, capability = "edit", path = deep,
   edits = { { old_text = "line 2800", new_text = "line 2800 BATCH" } } })
 check(outside_batch.error == "edit_anchor_outside_read_page",
-  "an anchor outside a page a BATCH served is refused by name, got " .. json.encode({ error = outside_batch.error }))
+  "an anchor outside the page a peer read served is refused by name, got " .. json.encode({ error = outside_batch.error }))
 check(tostring(host.read_file(deep)):find("line 2800 BATCH", 1, true) == nil, "and nothing was written")
 
 -- 4. This node's own record of what that session was served there: the new symbol (page_snapshot) is
@@ -293,16 +297,13 @@ check(envelope.record_change == true, "and so does the request for the change te
 check(envelope.args and envelope.args.read_pages == nil and envelope.args.record_change == nil,
   "neither of them travels inside args, which is the model's own text")
 
--- 11. The description names the edit, with one example beside the two that exist.
-local remote_schema
-for _, schema in ipairs(tools.all("master")) do
-  if schema["function"].name == "remote" then remote_schema = schema["function"] end
-end
-check(remote_schema ~= nil, "the remote tool has a schema")
-check(remote_schema.description:find('"capability":"edit"', 1, true) ~= nil,
-  "the remote description shows an edit on a peer")
-check(remote_schema.description:find('"edits":[{', 1, true) ~= nil, "with the edits shape in it")
-check(remote_schema.description:find('"capability":"bash"', 1, true) ~= nil
-  and remote_schema.description:find('"capability":"read"', 1, true) ~= nil, "beside the two that were there")
+-- 11. One spelling (mission peer-is-local, P3): an edit on a peer is the edit tool on that node,
+--     tools.at(node).edit({path, edits}) - the edit schema IS its description; remote has no schema left and is
+--     refused by name with the spelling that works.
+local listed = {}
+for _, schema in ipairs(tools.all("master")) do listed[schema["function"].name] = true end
+check(not listed.remote and listed.edit, "no remote schema; the edit tool is the one an edit on a peer uses")
+check(dofile("lua/core/retired.lua").text("remote"):find("tools.at(node).<tool>(args)", 1, true) ~= nil,
+  "remote is refused by name, naming tools.at")
 
 print("remote edit ok (" .. checks .. " checks)")

@@ -71,7 +71,7 @@ local function profile(id)
   end
 end
 check(profile('opencode-go') ~= nil, 'the shipped route must be discoverable')
-check(profile('openai-sub') == nil and profile('gpt') == nil, 'the removed GPT routes stay removed')
+check(profile('openai-sub').transport == 'native-codex-responses' and profile('gpt') == nil, 'ChatGPT uses the native Responses transport')
 -- A route this node does not ship, to ask the "only another route lists it" question.
 local other = {id='other', transport='openai-completions'}
 check(provider.active().id == 'opencode-go', 'this test drives the opencode-go route, got ' .. tostring(provider.active().id))
@@ -155,6 +155,9 @@ overrides.WASM_AGENT_LLM_MODEL = 'deepseek-v4.1-flash'
 local memory = dofile('lua/core/memory.lua')
 memory.setup()
 local subagents = dofile('lua/core/subagents.lua')
+local before_catalogue_child=#sent
+local catalogue_child=assert(subagents.selection({model='glm-5.3'},{model='deepseek-v4.1-flash'},{}))
+check(catalogue_child.model=='glm-5.3' and #sent==before_catalogue_child,'local route catalogue grants a sibling without HTTP')
 local function write_profile(name, body)
   assert(host.write_file(paths.config() .. '/subagent-profiles/' .. name .. '.json', json.encode(body)),
     'write profile ' .. name)

@@ -231,7 +231,7 @@ visibility and queued-cancellation view recovery. No live user input is replayed
 > landing does not reserve it (focused checks plus `integrate`, see `AGENTS.md`).
 
 The lanes above are the runtime's: node-thread index ranges, the interactive reserve, and
-`WASM_AGENT_SUBAGENT_CONCURRENCY` (the node's env sets **4**; the pool clamps 1..16). The
+`WASM_AGENT_SUBAGENT_CONCURRENCY` (the default is **6**, `DEFAULT_MAX_CONCURRENT` in `rust/wa-capabilities/src/subagents.rs`; the pool clamps 1..16). The
 **integration lanes** - producer, reviewer, gate, merge - are roles a *run* takes, and what each may
 and may not do is stated once in `skills/git-orchestrator/SKILL.md` ("The integration protocol").
 What this section owns is how many of them fit, and what is serial.
@@ -392,7 +392,7 @@ what happens at it, can an operator see it, and what does a cancel do to it. `dr
 | Relayed peer runs -> node thread | the same node-thread queue | `503 node_busy` to the peer, run completed | journal + peer answer | the relayed run's own flag |
 | One conversation's run backlog (`scheduler.rs`) | `WASM_AGENT_SESSION_QUEUE_DEPTH`, default 4 | `503 session_queue_full` | `/health run_limits.session_queue_depth` | a queued run cancelled before start settles once and never executes |
 | Background lane (`scheduler.rs`) | `WASM_AGENT_BACKGROUND_MAX`, `WASM_AGENT_BACKGROUND_BACKLOG` default 8 | `503 background_queue_full` | `/health run_limits` | as above |
-| Subagent execution (`subagents.rs`) | `WASM_AGENT_SUBAGENT_CONCURRENCY`, clamp 1..16 (node env: 4) | a queued child waits; `capacity` is a condvar, not a busy loop | `/health subagents`, `subagent_counts` | a child cancelled before it starts settles `cancelled_before_start` |
+| Subagent execution (`subagents.rs`) | `WASM_AGENT_SUBAGENT_CONCURRENCY`, default 6, clamp 1..16 | a queued child waits; `capacity` is a condvar, not a busy loop | `/health subagents`, `subagent_counts` | a child cancelled before it starts settles `cancelled_before_start` |
 | Subagent HTTP await (`subagents.rs`) | `WASM_AGENT_SUBAGENT_AWAIT_MS`, default 10000 | the wait returns the child's state | child record | interrupts the *wait*; the child keeps its own rules |
 | Client bridge commands (`client_bridge.rs`) | `MAX_QUEUED` = 16 | `client_queue_full`, counted | `client{action:'status'}` `.queued` / `.queue_refused` | withdrawn if no client took it (`effect:"none"`), else `effect:"unknown"` with the id |
 | Client bridge results (`client_bridge.rs`) | `KEEP_RESULTS` = 8 | oldest dropped | `.results_kept` | - |

@@ -56,13 +56,14 @@ check(host.read_file(marker) == nil, 'the refused command never ran')
 local wrong = bash({ command = 'cat', stdin = 5 })
 check(wrong.error == 'invalid_stdin' and wrong.effect == 'none', 'a non-text stdin is refused: ' .. json.encode(wrong):sub(1, 200))
 
--- 7. The ADOPTED path a peer reaches (budget_ms) carries it: same field, same executor, one hop away.
+-- 7. The path a peer reaches (lua/core/server.lua wa_peer_dispatch, the local handle path) carries it: same
+-- field, same executor, one hop away.
 local caller = { node_id = 'peer-stdin-probe', role = 'master' }
-local adopted = wa_peer_dispatch('bash', { command = 'cat', stdin = 'hello', budget_ms = 8000 }, caller, 'master')
-check(type(adopted) == 'table' and tonumber(adopted.code) == 0,
-  'adopted bash runs the command: ' .. json.encode(adopted):sub(1, 240))
-check(tostring(adopted.stdout or '') == 'hello',
-  'and the adopted command reads the same text: ' .. json.encode(adopted.stdout):sub(1, 120))
+local served = wa_peer_dispatch('bash', { command = 'cat', stdin = 'hello' }, caller, 'master')
+check(type(served) == 'table' and tonumber(served.code) == 0,
+  'a peer bash runs the command: ' .. json.encode(served):sub(1, 240))
+check(tostring(served.stdout or '') == 'hello',
+  'and the peer command reads the same text: ' .. json.encode(served.stdout):sub(1, 120))
 
 print(('bash stdin: %d check(s), %d failed'):format(checks, failed))
 if failed > 0 then os.exit(1) end

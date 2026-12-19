@@ -41,7 +41,11 @@ local function keys(value)
 end
 -- The handle's own facts, which a settled entry carries BESIDE the command's fields (M.flat_entry).
 local HANDLE = { op = true, tool = true, state = true, state_name = true, reason = true,
-  result_sha256 = true, result_error = true, value = true }
+  result_sha256 = true, result_error = true, value = true,
+  -- THE ANNOUNCED ROW NAMES ITS OWN COMMAND (mission remote-waiting-costs-no-turns, items 2+3, Fable 03/12): a result
+  -- read in a LATER script carries the command it answers, when that command started, and that it is an earlier
+  -- command's result (lua/core/codemode_pending.lua M.announce), so it is never an unlabelled answer to the next script.
+  command = true, started_at = true, earlier_command = true }
 local function outside(value) -- keys neither the command allow-list nor the handle names, sorted
   local list = {}
   for key in pairs(type(value) == 'table' and value or {}) do
@@ -131,9 +135,11 @@ check(settled.node == here, 'and so does a settled local answer: ' .. tostring(s
 check(direct.stdin == nil and direct.timing == nil, 'and nothing else was added to it')
 
 -- 5. Nothing was dropped: the operation record still answers every field the answer stopped carrying.
-local record = script('const h = await tools.bash({command:"sleep 1; echo later", wait_s:0});'
-  .. ' await wait(h.op, {wait_s:60});'
-  .. ' const s = await tools.operation({action:"status", id:h.op}); text(JSON.stringify(s));')
+-- Since peer-is-local P2 the operation tool is retired: the full record is the node's own, read through the supervisor
+-- (lua/core/tools.lua M.supervise, the internal owner the node's callers use), never by a model.
+local started = script('const h = await tools.bash({command:"sleep 1; echo later", wait_s:0});'
+  .. ' await wait(h.op, {wait_s:60}); text(JSON.stringify({op: h.op}));')
+local record = tools.supervise(memory, { action = 'status', id = started.op, wait_ms = 0 }, 'master', ctx) or {}
 for _, key in ipairs({ 'timing', 'owner_boot', 'effective_cwd', 'stdout_path', 'stderr_path',
     'containment', 'cpu_priority', 'session' }) do
   check(record[key] ~= nil, 'the record still answers a field the entry stopped carrying: ' .. key)
@@ -145,7 +151,9 @@ check(#outside(record) > 15, 'and the record is untouched by the allow-list: ' .
 -- 6. A handle nobody waited for settles, and the row that announces it is the same shape.
 local orphan = script('const h = await tools.bash({command:"sleep 1; echo nobody watched", wait_s:0});'
   .. ' text(JSON.stringify(h));')
-if host.sleep then host.sleep(2600) else dispatch('bash', { command = 'sleep 2.6' }) end
+-- Observe only the underlying operation; leave the handle unread for the very next script.
+local status = tools.supervise(memory, { action = 'status', id = orphan.op, wait_ms = 2600 }, 'master', ctx) or {}
+check(status.settled == true, 'the un-waited operation settled before announcement: ' .. json.encode(status):sub(1, 300))
 local announced = select(2, script('text(JSON.stringify({ok:true}));'))
 local rows = type(announced) == 'table' and type(announced.pending_settled) == 'table'
   and announced.pending_settled or {}

@@ -16,6 +16,20 @@
     {"glob": "rust/wa-tls/**", "why": "the trust anchors"},
     {"glob": "rust/wa-capabilities/src/host.rs", "why": "the host's tool boundary"}
   ],
+  "person_why": "THE LANE-POLICY GUARD, IN ONE PLACE (land-free, Victor 15/12): every needs_review is satisfied by an independent machine review (lane-owner.mjs review) EXCEPT a diff that touches a path in `person` - the land lane's own rules, its admission and this file. Those wait for a person (queue.mjs approve), and the machine review refuses them by name.",
+  "person": [
+    {"glob": "scripts/landing-queue.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/lib/landing-queue.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/lib/lane-guard.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/lib/lane-lease.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/lane-owner.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/q-runner.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/queue.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "scripts/lib/queue/**", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": ".githooks/**", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "lane-policy.json", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"},
+    {"glob": "policies/landing-policy.json", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane); only a person reviews it (land-free 15/12)"}
+  ],
   "never": [
     {"glob": ".git/**", "why": "history is not a landing"},
     {"glob": "_orch/**", "why": "the orchestrator's own state is not a branch"}

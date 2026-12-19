@@ -1,0 +1,3 @@
+# F9 — production sibling verification (owner: dec17 coordinator)
+
+e511e39be is already on main. Do not reimplement. Confirm the active lane runs the fix. Match a pre-fix production train with a post-fix train where a named sibling finished after shared handoff but over 120 seconds before the late member entered gatherRiders. Solo #287 is ineligible. Save request IDs, SHAs, timestamps, arrival evidence and actual gather delay versus the old timeout. Verify no stale wait and no missing rider; report a regression if present. Without a qualifying train keep open, not passed. Save evidence in ~/wa-review/dec17/local/PROGRESS.md.

@@ -40,10 +40,14 @@
 -- What a handle does NOT do, named rather than hidden: work that runs *inside* this interpreter
 -- cannot be moved off it, so a call becomes pending only where the node has a detached executor
 -- (`M.EXECUTORS`). A tool with no executor answers exactly as it did before this file existed; it is
--- never turned into a handle that cannot settle. A `remote`/peer call has no executor yet: the call
--- is answered synchronously and cannot be resumed (named in docs/CODEMODE.md).
+-- never turned into a handle that cannot settle. A `remote`/peer call has an executor for a bash
+-- command (peer_bash, below - the bash executor): a command that outlives the peer's hold answers
+-- the peer's own handle, named by node ("<node>:op-..."), and is resumed with wait(op). Any other remote capability is answered synchronously and cannot be resumed
+-- (named in docs/CODEMODE.md).
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
+-- The one redactor the transcript uses (remote-waiting-costs-no-turns, item 1): every emit of a handle's command goes through it.
+local redact = dofile("lua/core/redact.lua")
 local output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
 -- ONE instance, so the pause budget below can be moved in a fixture and every reader sees it: dofile
 -- re-evaluates a file, which would give each caller its own numbers and make the shared budget
@@ -53,7 +57,12 @@ if package.loaded['codemode_pending'] then return package.loaded['codemode_pendi
 -- a handle is slimmed by the same function the dispatcher uses, so wait(op) and a direct call answer
 -- one shape (this module's script_result, mission slim-settled-handle).
 local bash_result = dofile("lua/core/bash_result.lua")
+-- The one handle owner (mission peer-is-local, P2): every question this layer asks about an op goes there, which
+-- answers a local id from this node's supervisor and a "<node>:op-..." id from that node.
+local handle_lib = dofile("lua/core/handle.lua")
 local M = {}
+-- The handle owner this layer asks (a fixture swaps its `peer` transport for an in-process stand-in).
+M.handle_owner = handle_lib
 
 -- The wait a call gets when it names none, and the ceiling on any wait. There is no third bound from
 -- bound any more (18/11): a script is never killed for waiting, so there is no "remaining
@@ -79,6 +88,14 @@ function M.clamp_wait_s(seconds)
   return math.max(0, math.min(M.MAX_WAIT_S, seconds))
 end
 
+-- Process exit can precede pipe cleanup. Both the initial status and each
+-- bounded wait slice can observe draining before the final result is ready.
+function M.operation_waitable(record)
+  if type(record) ~= "table" or record.settled == true then return false end
+  local state = record.state
+  return state == "running" or state == "accepted" or state == "pending" or state == "queued" or state == "draining"
+end
+
 -- Wait for ONE operation to settle inside the shared budget, and return its record.
 --
 -- <call> is the caller's own dispatch (it carries the session; a bare host.operation answers operation_not_yours),
@@ -95,11 +112,10 @@ function M.wait_for_settle(call, id, wait_s)
     local left = deadline - now()
     if left <= 0 then break end
     local slice = math.min(1000, math.max(1, left))
-    local decoded = call({ action = "wait", id = id, wait_ms = slice, tool = "operation" })
+    local decoded = call({ action = "wait", id = id, wait_ms = slice })
     if type(decoded) ~= "table" or decoded.error ~= nil then break end
     answer = decoded
-    local st = tostring(decoded.state or "")
-    if decoded.settled == true or (st ~= "running" and st ~= "accepted" and st ~= "pending" and st ~= "queued") then break end
+    if not M.operation_waitable(decoded) then break end
   end
   return answer
 end
@@ -120,14 +136,24 @@ M.MAX_LIST = 50
 -- direct bash answer must clip at the same byte and report the same `stdout_bytes`: two copies of
 -- "24 KB" drifting apart is how a result reads complete on one path and truncated on the other
 -- (item 4). tools.lua's operation schema and its adopted-tree result read these too.
-M.STDOUT_PAGE_BYTES = 24 * 1024
-M.STDERR_PAGE_BYTES = 8 * 1024
+M.STDOUT_PAGE_BYTES = bash_result.VIEW.stdout.page  -- one owner of the budget: lua/core/bash_result.lua M.VIEW
+M.STDERR_PAGE_BYTES = bash_result.VIEW.stderr.page
 -- Records kept per scope once they are closed: a settled handle is kept so `results.get(op)` can
 -- re-read it, but the index cannot grow without bound in a long session.
 M.KEEP_CLOSED = 256
--- The longest single blocking slice. The node does the blocking natively, so this is not a relay
--- limit; it is what keeps a wait interruptible by a stop/steer without a long call to unwind.
+-- ONE PACE FOR EVERY HANDLE (mission peer-is-local P4/P5; laws 7 and 17). A wait is spent in slices, and the slice
+-- schedule is this file's alone, the same for an op of this node and an op on a peer: the first slice is SLICE_MS, each
+-- next one doubles, up to SLICE_MAX_MS. The node blocks natively inside a slice and answers the moment the op settles
+-- (or the run is stopped, `interrupted`), so a longer slice delays no answer; what it saves is the asking - on a peer
+-- every slice is one signed round trip. Until P4 a peer op was asked in flat 10 s slices of its own (PEER_SLICE_MS):
+-- a second pace, and a stop that waited up to 10 s for the slice in flight. SLICE_MAX_MS stays under the supervisor's
+-- own wait_ms ceiling (10 s), so a slice is never clamped into a different one.
 M.SLICE_MS = 1000
+M.SLICE_MAX_MS = 8000
+function M.slice_ms(n)
+  n = math.max(1, math.floor(tonumber(n) or 1))
+  return math.floor(math.min(M.SLICE_MAX_MS, M.SLICE_MS * 2 ^ math.min(n - 1, 16)))
+end
 -- How many times ONE script may be told the same op is still pending WITHOUT PROGRESS before the
 -- script ends by name (18/11 round 2, finding 7; narrowed 18/11 round 3, item 2).
 --
@@ -216,6 +242,23 @@ end
 local function open_record(record)
   return record.state == "running" or record.state == "unknown" or record.state == "pending"
     or (record.reported == false)
+end
+
+-- THE READ MARK (R1, ruling 2). Every path that shows the model a handle's outcome comes here: the record is
+-- reported, and the session's inbox item for it (lua/core/session_inbox.lua) is closed by the same act, so a
+-- result already read is never delivered. A ledger this process cannot reach is not in the reader's way.
+local function read_mark(record, by)
+  record.reported = true
+  local session = tostring(record.session or "")
+  pcall(function() dofile("lua/core/session_inbox.lua").mark_read(session ~= "" and session or nil, record.op, by or "wait") end)
+end
+M.read_mark = read_mark
+
+local function read_only_call(name, command)
+  if name ~= "bash" then return false end
+  if type(command) ~= "string" or command == "" then return false end
+  local ok, answer = pcall(function() return dofile("lua/core/orchestration_mode.lua").read_only_command(command) end)
+  return ok and answer == true
 end
 
 local function open_count(index)
@@ -439,29 +482,30 @@ local function cancelled()
   return decoded_ok and type(decoded) == "table" and decoded.cancelled == true
 end
 
-local function operation_call(dispatch, action, args)
-  local ok, value = pcall(dispatch, "operation", args, json.encode(args))
+-- <env> is the caller's pending options (opts): its ctx is the session that owns the op.
+local function operation_call(env, action, args)
+  local ok, value = pcall(handle_lib.call, type(env) == "table" and env.ctx or nil, args)
   if not ok then return nil, tostring(value) end
   if type(value) ~= "table" then return nil, "operation_" .. action .. "_malformed" end
   if value.error and not value.operation_id then return nil, tostring(value.error) end
   return value, nil
 end
 
-local function snapshot(dispatch, op)
+local function snapshot(env, op)
   -- A PLAIN SNAPSHOT, ON DEMAND (29/11). A status of a RUNNING operation now blocks up to wait_ms (default 5 s) so a
   -- model's look replaces N polls - but this call is the PENDING LAYER's own read, and the layer already owns the wait:
   -- it spends the caller's wait_s in slices in `operation_poll`. Without wait_ms=0 every `wait_s: 0` call burned the
   -- 5 s default inside its first snapshot, so a script that started work and resumed it got a SETTLED record instead of
   -- a handle (`wait` was then called with no op), and three rows on main were red for it. One budget, one owner (law 17):
   -- the tool waits for a model, the layer waits for a script.
-  return operation_call(dispatch, "status", { action = "status", id = op, wait_ms = 0 })
+  return operation_call(env, "status", { action = "status", id = op, wait_ms = 0 })
 end
 
-local function tail(dispatch, op, state)
+local function tail(env, op, state)
   local bytes = tonumber(type(state) == "table" and state.output_bytes or nil) or 0
   if bytes <= 0 then return nil end
   local from = math.max(0, bytes - M.PROGRESS_BYTES)
-  local page = operation_call(dispatch, "read", { action = "read", id = op, stream = "stdout",
+  local page = operation_call(env, "read", { action = "read", id = op, stream = "stdout",
     offset = from, limit = M.PROGRESS_BYTES })
   local content = type(page) == "table" and page.content or nil
   if type(content) ~= "string" or content == "" then return nil end
@@ -472,25 +516,15 @@ end
 -- byte what `bash` already answers for an adopted tree (`operations::foreground` returns the same
 -- snapshot): stdout, stderr, `output_complete`, `code`/`ok` and the timing all come from the record,
 -- so a call that finished inside its wait reads exactly as it did before handles existed.
-local function operation_result(dispatch, op, state)
+local function operation_result(env, op, state)
   local out = {}
   for key, value in pairs(type(state) == "table" and state or {}) do out[key] = value end
   out.operation_id = out.operation_id or op
-  local stdout = operation_call(dispatch, "read", { action = "read", id = op, stream = "stdout",
-    offset = 0, limit = M.STDOUT_PAGE_BYTES })
-  if type(stdout) == "table" and type(stdout.content) == "string" then
-    out.stdout = stdout.content
-    -- available_bytes is the stream's real size, so the count is the whole output's, not the page's.
-    out.stdout_bytes = tonumber(stdout.available_bytes) or #out.stdout
-    out.stdout_truncated = out.stdout_bytes > M.STDOUT_PAGE_BYTES
-  end
-  local stderr = operation_call(dispatch, "read", { action = "read", id = op, stream = "stderr",
-    offset = 0, limit = M.STDERR_PAGE_BYTES })
-  if type(stderr) == "table" and type(stderr.content) == "string" then
-    out.stderr = stderr.content
-    out.stderr_bytes = tonumber(stderr.available_bytes) or #out.stderr
-    out.stderr_truncated = out.stderr_bytes > M.STDERR_PAGE_BYTES
-  end
+  -- Both streams through the one view (lua/core/bash_result.lua attach_streams): the beginning AND the end of a
+  -- stream that passed its page, the marker between them, and a hint only when bytes were left out.
+  bash_result.attach_streams(out, op, function(stream, offset, limit)
+    return operation_call(env, "read", { action = "read", id = op, stream = stream, offset = offset, limit = limit })
+  end)
   if out.code == nil then out.code = tonumber(out.process_exit_code) or tonumber(out.command_code) or -1 end
   if out.ok == nil then out.ok = out.code == 0 end
   if out.output_complete == nil then out.output_complete = out.output_streams_closed == true end
@@ -502,17 +536,25 @@ end
 -- THE STOP (defined below, after the executors: it needs their own cancel/relay paths).
 local stop_work
 
+local function supervisor_id(record)
+  return handle_lib.qualify(record.node, record.op)
+end
+
 local function operation_poll(dispatch, opts, record, ms)
-  local op = record.op
+  local op = supervisor_id(record)
   local left = math.max(0, math.floor(tonumber(ms) or 0))
-  local state, reason = snapshot(dispatch, op)
+  local state, reason = snapshot(opts, op)
   if not state then return nil, reason end
   if state.settled == true then return state, nil end
+  local asked = 0
+  local overdue = false
   while left > 0 do
     if cancelled() then return stop_work(dispatch, opts, record, state) end
-    local slice = math.min(left, M.SLICE_MS)
-    local waited, wait_reason = operation_call(dispatch, "wait",
-      { action = "wait", id = op, wait_ms = slice, tool = "operation" })
+    -- The one pace (M.slice_ms): a local op and a peer op are asked on the same schedule.
+    asked = asked + 1
+    local slice = math.min(left, M.slice_ms(asked))
+    local waited, wait_reason = operation_call(opts, "wait",
+      { action = "wait", id = op, wait_ms = slice, tool = record.tool })
     if not waited then return state, wait_reason end
     state = waited
     left = left - slice
@@ -520,9 +562,20 @@ local function operation_poll(dispatch, opts, record, ms)
     -- THE STOP LANDS HERE (week 1, items 1-2): the wait woke because the run was cancelled - not
     -- because its slice ran out - and the node's answer says so with `interrupted`.
     if state.interrupted == true then return stop_work(dispatch, opts, record, state) end
-    if state.overdue == true then return state, "operation_supervisor_overdue" end
+    -- OVERDUE IS NEWS, NOT A STOP, FOR AN OP ON THIS NODE. `overdue` is the supervisor's snapshot saying the op is
+    -- past its deadline plus the 1 s cleanup budget (rust/wa-operation CLEANUP_MS) and not settled yet: a killed
+    -- command still draining its pipes, or a queue timeout not yet written, on a loaded node. This node's wait blocks on
+    -- the supervisor's own condvar (or sleeps its slice for a foreign record), so asking again is no hot loop - and
+    -- stopping at the first overdue snapshot handed a script a handle where the direct call (and the same call on a
+    -- peer, test-peer-is-local P3 "bash timeout") waits it out and settles; measured red under load in
+    -- test-codemode-queue-timeout and the P3 parity row. The wait keeps its budget and names overdue if it runs out.
+    -- A PEER's op still stops at once: there each answer is a signed round trip (review r3 item 1).
+    if state.overdue == true then
+      if record.node ~= nil then return state, "operation_supervisor_overdue" end
+      overdue = true
+    end
   end
-  return state, "still_running"
+  return state, overdue and "operation_supervisor_overdue" or "still_running"
 end
 
 local function operation_progress(dispatch, opts, record, state)
@@ -552,7 +605,7 @@ local function operation_progress(dispatch, opts, record, state)
       entry.blocked_note = state.blocked_note
     end
   end
-  local line = tail(dispatch, record.op, state)
+  local line = tail(opts, supervisor_id(record), state)
   if line then entry.tail = line end
   return entry
 end
@@ -574,9 +627,16 @@ end
 -- operation that never settles claims nothing, and a caller with no listener pays nothing.
 local bash_changes = dofile("lua/core/bash_changes.lua")
 
+-- A caller on ANOTHER node that asked for the change list (ctx.record_change on a peer call, lua/core/server.lua
+-- wa_peer_dispatch): its bash takes this same handled path, so the list is computed here when the handle settles.
+local function for_peer(ctx)
+  return type(ctx) == "table" and ctx.peer_call == true and ctx.record_change == true
+end
+
 local function watch_before(opts, params)
   local ctx = type(opts) == "table" and opts.ctx or nil
-  if type(ctx) ~= "table" or type(ctx.emit) ~= "function" or not ctx.watch_changes then return nil end
+  if type(ctx) ~= "table" then return nil end
+  if not for_peer(ctx) and (type(ctx.emit) ~= "function" or not ctx.watch_changes) then return nil end
   local command = type(params) == "table" and tostring(params.command or "") or ""
   if command == "" then return nil end
   local cwd = type(params) == "table" and tostring(params.cwd or "") or ""
@@ -588,7 +648,7 @@ local function watch_before(opts, params)
   return watched
 end
 
-local function watch_settle(opts, record, state)
+local function watch_settle(opts, record, state, result)
   local ctx = type(opts) == "table" and opts.ctx or nil
   local watched = type(record) == "table" and record.watch or nil
   if type(watched) ~= "table" or type(ctx) ~= "table" then return end
@@ -598,6 +658,7 @@ local function watch_settle(opts, record, state)
   if type(state) ~= "table" or state.settled ~= true then return end
   local files, refused = bash_changes.changed(watched)
   if #files == 0 and #refused == 0 then return end
+  if for_peer(ctx) and type(result) == "table" then result.changes = bash_changes.summary(files, refused) end
   local event = { type = "bash_changes", command = watched.command, files = files, refused = refused }
   local queue = type(ctx.change_queue) == "table" and ctx.change_queue or nil
   if queue then queue[#queue + 1] = event
@@ -616,9 +677,8 @@ local function watch_settle(opts, record, state)
   end
 end
 
--- The managed-operation family: `bash` starts one through the tool's own serial path, and the
--- `operation` tool's `start` registers the receipt it just answered while `await` becomes a bounded
--- wait on the id the caller already has.
+-- The managed-operation family: `bash` starts one through the tool's own serial path; every later question about
+-- it (status, wait, read, cancel, background) goes to the handle owner (lua/core/handle.lua).
 do
   M.EXECUTORS["bash"] = {
     kind = "operation",
@@ -659,71 +719,28 @@ do
       return { result = result }
     end,
   }
-  M.EXECUTORS["operation"] = {
-    kind = "operation",
-    applies = function(params)
-      local action = type(params) == "table" and tostring(params.action or "") or ""
-      return action == "await" or action == "start"
-    end,
-    start = function(dispatch, opts, params, raw)
-      if params.action == "start" then
-        local ok, result = pcall(dispatch, "operation", params, raw)
-        if not ok then return { result = { error = tostring(result) } } end
-        if type(result) == "table" and type(result.operation_id) == "string" then
-          return { op = result.operation_id, register = true, result = result }
-        end
-        return { result = result }
-      end
-      local id = tostring(params.id or "")
-      if id == "" then
-        -- AN AWAIT WITH NO ID, IN A SCRIPT THAT STARTED EXACTLY ONE THING (28/11). A model that starts an
-        -- operation and then awaits it wrote the id once and forgot it once, and the refusal cost the whole
-        -- turn (`operation needs an id`, measured in the detached scenario). The store already knows which
-        -- calls this script started, so the unambiguous case is answered instead of refused: one open
-        -- operation started in this scope, and nothing else. Two candidates stay a refusal - guessing between
-        -- someone else's work is exactly the ambiguity the id exists for.
-        local scope = type(opts) == "table" and opts.scope or nil
-        local only = nil
-        local index = M.open(scope)
-        for _, record in pairs(index.ops or {}) do
-          if type(record) == "table" and record.state == "running"
-              and (record.tool == "operation" or record.kind == "operation") then
-            if only ~= nil then only = false break end
-            only = record
-          end
-        end
-        if type(only) == "table" and type(only.op) == "string" then
-          id = only.op
-          params.id = id
-          -- AND IT LOOKS, IT DOES NOT WAIT (28/11): an await that had to be given an id names work the script
-          -- is not waiting for - the handle is the answer. Without this the default 60 s wait overran the
-          -- code-mode budget every time the reader stopped such a script (`TimeoutError: the script ran past
-          -- the budget`, measured in the detached scenario). A caller that wants to wait says the id and the
-          -- seconds it wants, which is unchanged.
-          if params.wait_s == nil then params.wait_s = M.LOOK_WAIT_S end
-        else
-          return { result = { error = "id_required" } }
-        end
-      end
-      -- `wait_for=settled` and the adoption rules are the operation tool's; the wait here only
-      -- decides how long this call watches before it hands back a handle.
-      return { op = id, attach = true }
-    end,
-  }
 end
-for _, name in ipairs({ "bash", "operation" }) do
+for _, name in ipairs({ "bash" }) do
   M.EXECUTORS[name].poll = operation_poll
   M.EXECUTORS[name].progress = operation_progress
   M.EXECUTORS[name].settle = function(dispatch, opts, record, state)
-    return operation_result(dispatch, record.op, state)
+    local result = operation_result(opts, supervisor_id(record), state)
+    if record.node ~= nil and type(result) == "table" then result.node = record.node end
+    return result
   end
-  -- One step below the node, after the fact (18/11 round 3, item 5): the operation tool action
-  -- "background" re-nices a running operation in its own process group and answers the record with
-  -- the priority it now runs at. Best effort by design - a node that cannot renice keeps running the
-  -- work at the node's priority and the wait still works - so a refusal is recorded, never thrown.
-  M.EXECUTORS[name].demote = function(dispatch, record)
-    local answer, why = operation_call(dispatch, "background", { action = "background", id = record.op })
-    if not answer then record.demote_error = tostring(why) return nil, why end
+  -- One step below the node, after the fact (18/11 round 3, item 5): the handle owner's demote (the supervisor's
+  -- re-nice) puts a running operation of THIS node in its own process group a step down and answers the record with
+  -- the priority it now runs at. Best effort by design - a node that cannot renice keeps running the work at the
+  -- node's priority and the wait still works - so a refusal is recorded, never thrown. An op on a peer is that node's
+  -- process: nothing is sent for it (lua/core/handle.lua M.demote), and the refusal is recorded the same way.
+  M.EXECUTORS[name].demote = function(opts, record)
+    local ok, answer = pcall(handle_lib.demote, type(opts) == "table" and opts.ctx or nil, supervisor_id(record))
+    if not ok then record.demote_error = tostring(answer) return nil, answer end
+    if type(answer) ~= "table" then record.demote_error = "handle_demote_malformed" return nil, record.demote_error end
+    if answer.error and not answer.operation_id then
+      record.demote_error = tostring(answer.error)
+      return nil, record.demote_error
+    end
     if type(answer) == "table" and answer.cpu_priority ~= nil then
       record.cpu_priority = tostring(answer.cpu_priority)
     end
@@ -736,7 +753,7 @@ do
   local shared = M.EXECUTORS["bash"].settle
   M.EXECUTORS["bash"].settle = function(dispatch, opts, record, state)
     local result = shared(dispatch, opts, record, state)
-    watch_settle(opts, record, state)
+    watch_settle(opts, record, state, result)
     return result
   end
 end
@@ -897,228 +914,30 @@ do
   end
 end
 
--- The peer family (change/remote-pending, item 1): a remote bash is ADOPTED, not killed.
---
--- The call itself is dispatched first, exactly as it always was, and it now comes back as either the
--- command's own result (it fitted in the peer's budget) or {state:"pending", op, node, ...}: the peer
--- started a managed operation on ITSELF and kept it running. From here on the handle is the peer's
--- operation id plus the node it lives on, and every wait and cancel is a SHORT relayed
--- operation call to that node - never one long relay connection (item 2). The effect already ran
--- once, on the peer, and no path here dispatches it again.
---
--- Only bash is adopted: it is the one effectful capability whose work can outlive the relay's hold.
--- A batch is read-only on the wire and an operation start answers a receipt at once, so neither is
--- turned into work nobody can collect.
-do
-  -- One slice is a bounded relayed wait (review r1, SHOULD 2). It must stay under BOTH bounds: the
-  -- operation tool's own wait_ms maximum (nodes.OPERATION_AWAIT_MAX_MS, 10 s - a larger number is refused
-  -- by the peer's schema, so the 15 s this used to name was a slice no call could ask for) and the
-  -- relay's hold (nodes.RELAY_PEER_BUDGET_MS). The smaller of the two, in one place, so a change to
-  -- either number cannot leave a slice the peer will not accept.
-  local nodes_lib = dofile("lua/core/nodes.lua")
-  local REMOTE_SLICE_MS = math.min(nodes_lib.OPERATION_AWAIT_MAX_MS, nodes_lib.RELAY_PEER_BUDGET_MS)
-
-  -- One relayed operation call: the peer's own operation tool, reached through the same remote call
-  -- everything else uses, so the peer keeps its own admission, its own session and its own answer.
-  local function remote_operation(dispatch, record, args)
-    local params = { node = record.node, capability = "operation" }
-    for key, value in pairs(args) do params[key] = value end
-    local ok, answer = pcall(dispatch, "remote", params, json.encode(params))
-    if not ok then return nil, tostring(answer) end
-    if type(answer) ~= "table" then return nil, "remote_operation_malformed" end
-    if answer.error and answer.operation_id == nil then return nil, tostring(answer.error) end
-    return answer, nil
-  end
-
-  M.EXECUTORS["remote"] = {
-    kind = "remote",
-    applies = function(params)
-      if type(params) ~= "table" then return false end
-      if params.capability ~= "bash" then return false end
-      return params.node ~= nil and params.node ~= ""
-    end,
+-- A PEER'S BASH IS THE SAME HANDLE (mission peer-is-local, P2-P3). `tools.at(node).bash(args)` is the same call as
+-- bash, dispatched with the node (lua/core/tools.lua M.dispatch's `where`) and run by the peer's own dispatch
+-- (lua/core/server.lua wa_peer_dispatch): it answers the command's result, or the peer's {state:"pending", op}
+-- handle, whose op the node arm has already named by node ("<node>:op-...", lua/core/handle.lua qualify_answer).
+-- From there the record is a bash record - tool "bash", plus its node: the SAME poll, progress, settle, read and
+-- cancel, every one of them asked through the handle owner, which routes the op to the node it lives on. Only the
+-- start differs - it dispatches the call that was written, to its node - so this is the bash executor with that
+-- one function. The effect ran once, on the peer, and nothing here dispatches it again.
+local function peer_bash(node)
+  return setmetatable({
     start = function(dispatch, opts, params, raw)
-      local ok, result = pcall(dispatch, "remote", params, raw)
+      local ok, result = pcall(dispatch, "bash", params, raw, node)
       if not ok then
         return { result = { error = tostring(result), effect = "unknown", replay_allowed = false } }
       end
-      if type(result) ~= "table" then return { result = result } end
-      if result.state == "pending" and type(result.op) == "string" and result.op ~= "" then
-        -- The peer adopted it: the handle is its operation id, and the node is what routes every later
-        -- wait and cancel back to the machine the work is actually on.
-        return { op = result.op, node = tostring(result.node or params.node),
+      if type(result) == "table" and result.state == "pending" and type(result.op) == "string" and result.op ~= "" then
+        local where = handle_lib.parse(result.op) or result.node or node
+        return { op = handle_lib.qualify(where, result.op), node = where,
           command = type(params.command) == "string" and params.command ~= "" and params.command or nil }
       end
       -- A refusal, a settled command, an unreachable peer: an answer, never a second attempt.
       return { result = result }
     end,
-    poll = function(dispatch, opts, record, ms)
-      local left = math.max(0, math.floor(tonumber(ms) or 0))
-      local last, reason = nil, "still_running"
-      local function elapsed_ms() return tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0 end
-      -- A wait is only asked for when there is a wait to spend: a POLL (wait_s:0, or a batch sibling
-      -- that settled early) asks the peer for its STATUS instead of an await with no budget, because a
-      -- zero-length await is not a glance - it is a call whose stop condition the peer decides.
-      -- A CAP, A MINIMUM CHARGE **AND A PAUSE** (review r2 MUST 3, review r3 item 1).
-      --
-      -- The charge alone lowered the budget but never waited: a peer that answers AT ONCE without
-      -- settling (an overdue supervisor, an interrupted await, an old peer) still got up to
-      -- min(40, budget/250) relayed awaits back to back - the burst this fix removes. Two things change:
-      --
-      --   * every call is followed by a real pause before the next one, whole milliseconds with a
-      --     doubling backoff (200 -> 400 -> ... capped at 2 s), so N calls cost N pauses of wall time and
-      --     can never be a burst;
-      --   * operation_supervisor_overdue STOPS the wait at once and is named, because that answer means
-      --     the peer's own supervisor has stopped making progress: asking it again is the hot loop.
-      --
-      -- host.sleep takes whole MILLISECONDS (rust/wa-capabilities: "Block this interpreter for a bounded
-      -- number of milliseconds"), so a fractional value would be 0 ms and this pause would not exist.
-      local REMOTE_MAX_CALLS = 40
-      local REMOTE_MIN_CHARGE_MS = 250
-      local REMOTE_MIN_PAUSE_MS = 200
-      local REMOTE_MAX_PAUSE_MS = 2000
-      local pause = REMOTE_MIN_PAUSE_MS
-      local calls = 0
-      while left > 0 and calls < REMOTE_MAX_CALLS do
-        calls = calls + 1
-        if cancelled() then return stop_work(dispatch, opts, record, last) end
-        local slice = math.min(left, REMOTE_SLICE_MS)
-        local before = elapsed_ms()
-        local answer, why = remote_operation(dispatch, record,
-          { action = "await", id = record.op, wait_ms = slice, output = true, max_bytes = 24576, tool = "operation" })
-        -- Decrement by the time the call ACTUALLY spent, not by the slice asked for (review r1, SHOULD 2):
-        -- a peer that answered at once used to be charged the whole slice, so a budget bought fewer
-        -- round trips than it paid for.
-        left = math.max(0, left - math.max(REMOTE_MIN_CHARGE_MS, elapsed_ms() - before))
-        if not answer then
-          -- AN UNREACHABLE PEER IS NOT A FAILED COMMAND (review r1, SHOULD 3). A transport error during
-          -- one slice says nothing about the operation: it may still be running there, and marking the
-          -- local record final would hide work nobody stopped. Report it as PENDING with the reason; the
-          -- next wait(op) - or the caller's own next step - asks the peer again.
-          if cancelled() then return stop_work(dispatch, opts, record, last) end
-          if last ~= nil and last.settled == true then return last, nil end
-          return last, tostring(why)
-        end
-        last = answer
-        if answer.settled == true then return answer, nil end
-        if tostring(answer.error or "") == "operation_supervisor_overdue" then
-          -- STOP, and say why: the peer's supervisor has stopped making progress on this operation, so
-          -- another await would be the hot retry this loop exists to avoid. The handle stays resumable.
-          return answer, "operation_supervisor_overdue"
-        end
-        if answer.error ~= nil and tostring(answer.error) ~= "await_interrupted" then
-          -- The peer answered with an error that is not the harness interrupting its own wait: still not
-          -- a settled command. Carry the word, keep the handle alive.
-          reason = tostring(answer.error)
-        end
-        -- THE PAUSE: after every call that did not settle, before the next one. Bounded by what is left
-        -- of the caller's own budget, so a pause never overshoots the wait it belongs to.
-        if left > 0 and calls < REMOTE_MAX_CALLS then
-          local wait = math.min(pause, left)
-          if host.sleep then host.sleep(wait) end
-          left = math.max(0, left - wait)
-          pause = math.min(pause * 2, REMOTE_MAX_PAUSE_MS)
-        end
-      end
-      if last == nil then
-        local state, why = remote_operation(dispatch, record, { action = "status", id = record.op, wait_ms = 0 })
-        if not state then return nil, why end
-        last = state
-      end
-      return last, reason
-    end,
-    settle = function(dispatch, opts, record, state)
-      local out = {}
-      for key, value in pairs(type(state) == "table" and state or {}) do out[key] = value end
-      out.operation_id = out.operation_id or record.op
-      out.node = record.node
-      out.adopted = true
-      if out.code == nil then out.code = tonumber(out.process_exit_code) or tonumber(out.command_code) or -1 end
-      if out.ok == nil then out.ok = out.code == 0 end
-      return out
-    end,
-    progress = function(dispatch, opts, record, state)
-      state = state or {}
-      local entry = { state = tostring(state.state or "running"), node = record.node,
-        op = record.op }
-      if state.elapsed_ms ~= nil then entry.elapsed_ms = tonumber(state.elapsed_ms) end
-      if state.output_bytes ~= nil then entry.output_bytes = tonumber(state.output_bytes) end
-      if type(state.stdout) == "string" and state.stdout ~= "" then
-        local tail = state.stdout:sub(-M.PROGRESS_BYTES)
-        entry.tail = tail
-      end
-      return entry
-    end,
-    cancel = function(dispatch, opts, record)
-      -- UNKNOWN IS NOT YES (review r1, MUST 1). The peer's cancel answer has four shapes and only one of
-      -- them is a stop it observed: cancelled:true. A refusal and an already-settled operation both come
-      -- back carrying the operation_id (operations.rs: the caller's own refusal, and "finished"), so an
-      -- answer with an id is NOT proof of a stop - the earlier "answer.cancelled ~= false" read a refusal
-      -- as a success and left the command running while the script had been told it was dead.
-      local answer, why = remote_operation(dispatch, record, { action = "cancel", id = record.op })
-      if not answer then
-        return { op = record.op, tool = "remote", node = record.node, cancelled = false,
-          error = "not_cancellable", why = tostring(why) }
-      end
-      if answer.error ~= nil then
-        -- "finished" is news (the outcome is retained: wait(op) re-reads it), never a cancel.
-        return { op = record.op, tool = "remote", node = record.node, cancelled = false,
-          error = tostring(answer.error), state = answer.state,
-          note = answer.note or (tostring(answer.error) == "finished"
-            and "the call had finished first; wait(op) re-reads its retained result, and nothing was re-run"
-            or nil) }
-      end
-      if answer.cancelled == true then
-        return { op = record.op, tool = "remote", node = record.node, cancelled = true,
-          state = "cancelled" }
-      end
-      -- The peer's cancel is a REQUEST: it sets the flag and answers the operation's own snapshot
-      -- (rust/wa-operation/src/lib.rs "pub fn cancel" -> self.snapshot(id)), so the snapshot still says
-      -- "running" for as long as the supervisor takes to notice. That is not a failure and not a success:
-      -- watch it, briefly and by observation, and answer what was SEEN.
-      -- OBSERVED, NOT SPUN (review r2, MUST 2). host.sleep takes whole MILLISECONDS (rust/wa-capabilities:
-      -- "Block this interpreter for a bounded number of milliseconds"), so 0.2 was 0 ms and the old loop
-      -- sent back-to-back relayed status calls for three seconds. Now: whole milliseconds, a doubling
-      -- pause between calls, and a HARD CALL CAP, so the observation is a handful of calls by construction.
-      local clock = function() return tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0 end
-      local CALL_CAP = 5
-      local stop_by = clock() + 3000
-      local pause = 200
-      local state = answer
-      local calls = 0
-      while calls < CALL_CAP and clock() < stop_by do
-        calls = calls + 1
-        local observed, why_state = remote_operation(dispatch, record, { action = "status", id = record.op, wait_ms = 0 })
-        if not observed then
-          return { op = record.op, tool = "remote", node = record.node, cancelled = false,
-            cancel_requested = true, error = "cancel_not_confirmed", state = state.state,
-            why = tostring(why_state), calls = calls,
-            note = "the stop was requested and the peer could not be asked again; the operation may still "
-              .. "be running - check status on that node" }
-        end
-        state = observed
-        local name = tostring(observed.state or "")
-        if observed.cancelled == true or name == "cancelled" then
-          return { op = record.op, tool = "remote", node = record.node, cancelled = true,
-            state = "cancelled", calls = calls }
-        end
-        if observed.settled == true then
-          return { op = record.op, tool = "remote", node = record.node, cancelled = false,
-            error = "finished", state = name, calls = calls,
-            note = "the call had finished first; wait(op) re-reads its retained result, and nothing was re-run" }
-        end
-        if clock() >= stop_by then break end
-        if host.sleep then host.sleep(pause) end
-        pause = math.min(pause * 2, 800)
-      end
-      return { op = record.op, tool = "remote", node = record.node, cancelled = false,
-        cancel_requested = true, error = "cancel_not_confirmed", state = tostring(state.state or "running"),
-        note = "the stop was requested and the operation had not settled when this answer was formed; it "
-          .. "may still be running - check status on that node, then cancel again" }
-    end,
-  }
-  -- The stop path (below) relays through the same one call this family already uses.
-  M.EXECUTORS["remote"].relay = remote_operation
+  }, { __index = M.EXECUTORS["bash"] })
 end
 
 -- ---------------------------------------------------------------------------- the stop
@@ -1153,8 +972,8 @@ local function stop_clock()
   return tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0
 end
 local function stop_command(record)
-  local text = type(record.command) == "string" and record.command or nil
-  if text == nil and type(record.watch) == "table" then text = record.watch.command end
+  local text = M.identity_command(record.command)
+  if text == nil and type(record.watch) == "table" then text = M.identity_command(record.watch.command) end
   if type(text) ~= "string" or text == "" then return nil end
   text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
   if #text > M.STOP_COMMAND_MAX then text = text:sub(1, M.STOP_COMMAND_MAX - 1) .. "…" end
@@ -1166,24 +985,26 @@ local function stop_seconds(state, record)
   if ms == nil then return nil end
   return math.floor(ms / 100) / 10
 end
+-- A node alone does not turn a different tool into a command.
+local function legacy_peer_command(record)
+  return (record.tool == "remote" or record.tool == "operation")
+    and type(record.node) == "string" and record.node ~= ""
+end
+
+local function executor_of(record)
+  if record.tool == "operation" or legacy_peer_command(record) then return M.EXECUTORS.bash end
+  return M.EXECUTORS[record.tool]
+end
+
 -- One entry per family whose work a stop can end. `request` sends the stop and `read` answers the
 -- operation's state as it stands; neither waits for anything, so the stop's own bound stays the caller's.
 local STOPPERS = {
   operation = {
-    request = function(dispatch, record)
-      return operation_call(dispatch, "cancel", { action = "cancel", id = record.op })
+    -- One stopper for a command on any node: the handle owner routes the cancel to the node the op lives on.
+    request = function(opts, record)
+      return operation_call(opts, "cancel", { action = "cancel", id = supervisor_id(record) })
     end,
-    read = function(dispatch, record) return snapshot(dispatch, record.op) end,
-  },
-  remote = {
-    -- The peer's own operation tool, relayed exactly as every other remote call is: the stop is the
-    -- peer's supervisor's to carry out, on the machine the work is actually running on.
-    request = function(dispatch, record)
-      return M.EXECUTORS["remote"].relay(dispatch, record, { action = "cancel", id = record.op })
-    end,
-    read = function(dispatch, record)
-      return M.EXECUTORS["remote"].relay(dispatch, record, { action = "status", id = record.op, wait_ms = 0 })
-    end,
+    read = function(opts, record) return snapshot(opts, supervisor_id(record)) end,
   },
 }
 
@@ -1211,21 +1032,22 @@ stop_work = function(dispatch, opts, record, state)
     -- never a sentence that says `op` twice (`still running: op op-...`), which is what the reader got.
     -- THE RECORD'S OWN COMMAND, never the watch's (28/11): `watch.command` is a display string, and using it here
     -- produced `still running: op op-<id>`. When the record has none, its op id names it once.
-    local named = type(record.command) == "string" and record.command ~= "" and record.command or nil
+    local named = M.identity_command(record.command)
     note = "still running: " .. tostring(named or record.op) .. span
       .. " (op " .. tostring(record.op) .. where
-      .. "), left alone because it was started detached (wait_s:0, or the operation tool)"
+      .. "), left alone because it was started detached (wait_s:0)"
   else
     -- A record names its FAMILY in `kind`: a `bash` record IS the operation family (M.EXECUTORS["bash"]
     -- is registered below with kind="operation"), so the stopper is looked up by kind, and by name for
     -- a family that carries no kind of its own.
     local head = "stopped: " .. name .. span
     local stopper = STOPPERS[record.kind or record.tool] or STOPPERS[record.tool]
+    if executor_of(record) == M.EXECUTORS.bash then stopper = STOPPERS.operation end
     local _, why = nil, nil
-    if stopper ~= nil then _, why = stopper.request(dispatch, record) end
+    if stopper ~= nil then _, why = stopper.request(opts, record) end
     local deadline = stop_clock() + stop_confirm_ms()
     while stop_clock() < deadline do
-      local read = stopper ~= nil and stopper.read and stopper.read(dispatch, record) or nil
+      local read = stopper ~= nil and stopper.read and stopper.read(opts, record) or nil
       if type(read) == "table" then
         observed = read
         if read.settled == true or tostring(read.state or "") == "cancelled" then
@@ -1258,7 +1080,7 @@ stop_work = function(dispatch, opts, record, state)
       note = head .. " (its group was already gone when the stop arrived)"
     end
     record.state = "cancelled"
-    record.reported = true
+    read_mark(record)
   end
   record.stop = {
     command = command, after_s = after, detached = record.detached == true, note = note,
@@ -1271,10 +1093,6 @@ stop_work = function(dispatch, opts, record, state)
   -- call, never a done one (a settled state would be read as the command's own result and the reason
   -- would be lost). The facts of the stop travel in record.stop.
   return state, "run_cancelled"
-end
-
-local function executor_of(record)
-  return M.EXECUTORS[record.tool]
 end
 
 local function executor_poll(executor, dispatch, opts, record, ms)
@@ -1398,6 +1216,25 @@ end
 -- on the PEER and spent two round-trips - remote operation list, then await - on a call that
 -- `wait(op)` answers in one. So every pending answer - bash, operation, remote, outbox, one shape -
 -- carries ONE plain field naming the next step, with its own id in it.
+-- ONE OWNER OF A HANDLE'S IDENTITY (mission remote-waiting-costs-no-turns, items 2+3). A handle read later says
+-- WHICH command it is (its first line, cut at 80 bytes), WHEN it started (UTC) and WHERE it runs (the node).
+-- The record holds all three; nothing else builds them.
+local IDENTITY_LINE_BYTES = 80
+function M.identity_command(text)
+  if type(text) ~= "string" or text == "" then return nil end
+  local line = redact.text(text:match("([^\n]*)") or "")
+  if #line > IDENTITY_LINE_BYTES then line = line:sub(1, IDENTITY_LINE_BYTES) .. "..." end
+  return line
+end
+local function identity_started(epoch)
+  local seconds = tonumber(epoch)
+  if not seconds or seconds <= 0 then return nil end
+  return os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor(seconds))
+end
+function M.identity(record)
+  return { command = M.identity_command(record.command), started_at = identity_started(record.started_at), node = record.node }
+end
+
 local function next_step(record)
   local op = tostring(record.op)
   if stoppable(record) then
@@ -1412,6 +1249,11 @@ local function handle(record, waited_s, state)
   -- A remote op names the node it lives on: wait(op) and cancel(op) route there, and a caller that
   -- holds only the handle can always tell WHICH machine is still running its work (item 1).
   if record.node ~= nil then out.node = record.node end
+  -- Items 2+3: the handle says WHICH command it runs and WHEN it started, so a result read later is never an
+  -- unlabelled answer. M.identity is the one builder of these fields.
+  local identity = M.identity(record)
+  out.command = identity.command
+  out.started_at = identity.started_at
   -- The query family reports milliseconds BESIDE seconds (whatsapp-read-slow-is-not-an-error, item 4a): a
   -- call that waited 2.4 s and one that waited 59 s are the same shape, and the caller deciding whether to
   -- wait again needs the finer number. Other kinds keep the shape they always had.
@@ -1451,11 +1293,18 @@ end
 -- path, bash_result.rg_replace). A peer's handle is slimmed with the capability its executor only ever
 -- adopts for a command (`bash`), so a peer that answers fat costs the caller nothing new. A handle whose
 -- tool is neither is answered exactly as its executor built it.
+-- Pre-P3 peer bash records say "remote". Use bash semantics for their script
+-- result without changing the stored tool, scope or handle key.
+local function result_tool(record)
+  if legacy_peer_command(record) then return "bash" end
+  return tostring(record.tool or "")
+end
+
 local function script_result(record, result)
   if type(result) ~= "table" or type(record) ~= "table" then return result end
-  local tool = tostring(record.tool or "")
-  if tool ~= "bash" and tool ~= "remote" then return result end
-  return bash_result.slim_for(tool, { command = record.command, capability = tool == "remote" and "bash" or nil }, result)
+  local tool = result_tool(record)
+  if tool ~= "bash" then return result end
+  return bash_result.slim_for(tool, { command = record.command }, result)
 end
 
 -- ONE RESULT SHAPE (21/11). A call that settles inside its wait answers the tool's own result - stdout,
@@ -1495,9 +1344,24 @@ end
 
 -- ---------------------------------------------------------------------------- the call itself
 -- Where the loop dispatches a tool, it calls this instead. No executor, or a tool whose executor does
--- not apply to these arguments, takes exactly the old path: `dispatch(name, params, raw)`.
-function M.invoke(dispatch, opts, name, params, raw, wait_s)
-  local executor = M.EXECUTORS[name]
+-- not apply to these arguments, takes exactly the old path: `dispatch(name, params, raw)`. `node` is the one
+-- argument more of a call on a peer (`tools.at(node).<tool>(args)`, mission peer-is-local P3): a bash there is the
+-- bash handle with a peer start; every other tool is its own call, dispatched to that node.
+function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
+  -- Self-addressed bash uses the ordinary local start/adoption path and its
+  -- session context, rather than passing a peer-only wait_s to a local tool.
+  if name == "bash" and handle_lib.is_this_node(node) then node = nil end
+  if node ~= nil and node ~= "" then
+    if name ~= "bash" then return dispatch(name, params, raw, node) end
+    -- The caller's own wait travels as the call's own argument: the peer answers within it, or its handle.
+    if type(wait_s) == "number" then
+      local sent = {}
+      for key, value in pairs(params) do sent[key] = value end
+      sent.wait_s = wait_s
+      params = sent
+    end
+  end
+  local executor = (node ~= nil and node ~= "") and peer_bash(node) or M.EXECUTORS[name]
   if not executor then return dispatch(name, params, raw) end
   if executor.applies and not executor.applies(params) then return dispatch(name, params, raw) end
   local scope = opts.scope
@@ -1508,15 +1372,8 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
         M.MAX_OPEN .. " pending calls per session; pending() lists them)" }
   end
   local started_at = now_seconds()
-  -- AN AWAIT THAT NAMES NO ID ONLY LOOKS (28/11): the id it attaches to is the one call this script started,
-  -- so the call is a look at a handle, not a wait for it. Without this the default 60 s wait spent the whole
-  -- code-mode budget and the reader's stop found a dead script (`TimeoutError: the script ran past the budget`,
-  -- measured twice in the detached scenario). A caller that wants to wait names the id and the seconds.
-  if name == "operation" and type(params) == "table" and tostring(params.action or "") == "await"
-      and (params.id == nil or params.id == "") and wait_s == nil then
-    wait_s = M.LOOK_WAIT_S
-  end
   local budget = M.effective_ms(wait_s, remaining_of(opts))
+  local clock = host.monotonic_ms and host.monotonic_ms() or nil
   -- The call starts at the node's own priority, whatever wait it named (18/11 round 3, item 5). The
   -- priority of work nobody waits for is applied at the ONE boundary where that becomes a fact - the end
   -- of the script that left the handle behind (M.background, called by lua/core/codemode.lua): at spawn
@@ -1526,24 +1383,6 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
   if type(started) ~= "table" then return dispatch(name, params, raw) end
   if started.result ~= nil then
     -- The call finished as it always did: a refusal, a guarded command, an immediate answer.
-    if started.op and started.register then
-      index.ops[started.op] = { op = started.op, tool = name, kind = executor.kind, scope = scope,
-        started_at = started_at, state = "running", reported = false, node = started.node,
-        -- THE WORK ITS OWN NAME (28/11): a stop that leaves this running says `still running: sleep 30 (op ...)`, and
-        -- the command was never carried onto the record, so the answer could only say `op op-...`. The name is the
-        -- caller's own, taken at the moment it was given.
-        -- THE COMMAND THE RECEIPT CARRIES (28/11): a `start` answers the node's own record of the work, which
-        -- names its command even when the call did not. Reading it here makes `still running: <command> (op <id>)`
-        -- the same sentence on every run instead of depending on how the caller spelled the call.
-        command = (type(started.result) == "table" and type(started.result.command) == "string"
-          and started.result.command ~= "" and started.result.command)
-          or (type(params) == "table" and type(params.command) == "string" and params.command ~= ""
-            and params.command) or nil,
-        -- Started by the `operation` tool: the caller asked for work that outlives the call, so a
-        -- stop leaves it running and says so.
-        detached = true }
-      M.save(scope, index)
-    end
     return started.result
   end
   local record = { op = started.op, tool = name, kind = executor.kind or "operation", scope = scope,
@@ -1554,19 +1393,32 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
     watch = started.watch,
     -- What a STOP needs, taken at the moment the call STARTED (never at the moment of the stop): the
     -- command it can name, and whether this call was left running on purpose. A call left with
-    -- wait_s:0, and anything the `operation` tool started or attached to, is work no turn owns any
+    -- wait_s:0 is work no turn owns any
     -- more - a background server the person asked for - and a stop must not kill it.
-    command = (name == "bash" or name == "remote") and type(params) == "table"
-      and type(params.command) == "string" and params.command ~= "" and params.command or nil,
-    detached = (type(wait_s) == "number" and wait_s <= 0) or name == "operation" or nil,
+    detached = (type(wait_s) == "number" and wait_s <= 0) or nil,
     session = tostring(opts.session or ""), args = tostring(host.sha256(raw or "{}")),
     node = started.node,
-    -- The command this handle is running, for the settled answer's own note (script_result).
+    -- ONE WRITER OF THE COMMAND (items 2+3): the executor names the command it started (a local and a peer bash both
+    -- do, from the call's own text). This constructor sets it here and nowhere else; it used to be set twice.
     command = started.command,
+    -- QUIET NEWS (Victor 15/12): a command that only reads is judged ONCE, here, by the one classifier
+    -- (lua/core/orchestration_mode.lua); its settle rides the next turn and never starts one. Unknown is loud.
+    read_only = read_only_call(name, started.command) or nil,
     -- An outbox handle can be a DRAFT, and a draft is the one outbox handle a cancel can stop
     -- (`stoppable`): the executor answers it in `started.draft`, so the record keeps it.
-    draft = started.draft }
+    draft = started.draft,
+    -- The script's `nothrow` on the call that started it: wait(op) on this handle returns a failed exit
+    -- instead of throwing it, as the direct call would have (M.thrown, lua/core/bash_fails.lua).
+    nothrow = nothrow == true or nil }
   index.ops[record.op] = record
+  -- ONE DEADLINE (mission peer-is-local P4): the call's wait is spent once, from the moment it started. A peer start
+  -- already waited on that node (it carries wait_s and answers its handle when the transport's hold ends - the
+  -- peer's own RELAY_PEER_BUDGET_MS); what is left of the caller's wait is polled here, so a peer bash and a local one
+  -- answer a handle after the same wait_s. Before P4 the poll spent the whole budget again after a peer start.
+  local asked_ms = budget
+  if clock and host.monotonic_ms then
+    budget = math.max(0, budget - math.max(0, math.floor(host.monotonic_ms() - clock)))
+  end
   local state, reason = executor_poll(executor, dispatch, opts, record, budget)
   if not state then
     record.state = "unknown"
@@ -1579,7 +1431,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
   end
   if state.settled == true then
     local result = settle(executor, dispatch, opts, scope, index, record, state)
-    record.reported = true
+    read_mark(record)
     M.save(scope, index)
     return result
   end
@@ -1589,7 +1441,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
   -- The script is being told "not yet": that is the fact the script_cut_at_cap counter counts, once
   -- per script (opts is this script's own table), never once per call (lua/core/counters.lua).
   opts.cut_at_cap = true
-  return handle(record, math.floor(budget / 1000), state)
+  return handle(record, math.floor(asked_ms / 1000), state)
 end
 
 -- ---------------------------------------------------------------------------- background(scope)
@@ -1611,11 +1463,13 @@ function M.background(scope, dispatch, opts)
     local executor = executor_of(record)
     if open_record(record) and record.state == "running" and executor
       and type(executor.demote) == "function" then
-      local ok, why = pcall(executor.demote, dispatch, record)
-      if ok then
+      local ok, answer, why = pcall(executor.demote, opts, record)
+      -- Lowered only when the node said so: a demote that answered nil (a refusal, a peer's op) is a failure on the
+      -- record (demote_error), never counted as done.
+      if ok and answer ~= nil then
         lowered[#lowered + 1] = tostring(id)
       else
-        record.demote_error = tostring(why)
+        record.demote_error = record.demote_error or tostring(ok and why or answer)
         failed[#failed + 1] = tostring(id)
       end
     end
@@ -1666,6 +1520,97 @@ end
 -- `wait` is a READ. It dispatches nothing with an effect, takes no lock, and answers one entry per op
 -- in the order asked - including every op `until:"any"` did not have to wait for, which is what lets
 -- a step drop the finished ones, add new calls and wait again.
+--
+-- WAIT(OP) WAITS (one-command-tool, Victor 30/11 + 15/12; law 7). With no `wait_s` it BLOCKS until the op
+-- settles: no early "still running" answer that sends the script round a poll loop, and no model turn spent on
+-- it. Measured on the base: a 90 s command answered `state:"pending"` after the 60 s default, so one wait was
+-- never one result. The pause is the host's (the sandbox's computing clock is stopped while a host call runs),
+-- it is cut in passes of BLOCK_PASS_MS so a stop or a steer lands within one slice, and it has a cap with a
+-- reason (law 15): the op's own deadline ends a command, and an op that shows NO progress at all for
+-- M.block_quiet_ms() ends the script by name (WAIT_BOUND_CODE) - the same bound as twenty whole 300 s waits,
+-- kept in one call instead of twenty. `wait_s` still asks for a bounded look: wait_s:0 is a poll, wait_s:N waits
+-- at most N s (capped at MAX_WAIT_S) and keeps the whole-budget rule below.
+M.BLOCK_PASS_MS = 5000
+function M.block_quiet_ms()
+  return M.pending_answer_limit() * M.full_wait_ms() * math.floor(M.MAX_WAIT_S * 1000 / M.FULL_WAIT_MS)
+end
+
+-- One op, one look of at most `allowance` ms. Answers the entry and whether it settled. `counted` is false for
+-- a blocking wait's passes: their bound is the quiet clock, not the whole-budget count.
+local function wait_one(dispatch, opts, scope, index, id, allowance, used, counted)
+  local record = index.ops[id]
+  if type(record) ~= "table" then
+    -- `reason`, not `error`: a failed entry is an answer a script branches on, not a refusal that
+    -- throws. A refusal (a malformed request, 21 ops) still throws, because that is a bug in the
+    -- script rather than news about a call.
+    return { op = id, state = "failed", reason = "unknown_op",
+      note = "no handle with this id in this scope; op ids come from {state:\"pending\", op} or pending()" }, true
+  end
+  local executor = executor_of(record)
+  if not executor then
+    return { op = id, tool = record.tool, state = "failed", reason = "no_executor",
+      note = "this handle's tool has no detached executor in this build, so it cannot be resumed" }, true
+  end
+  -- How much of its budget THIS op was given, and how much of it the poll really spent: the ground of the
+  -- bound below. A wait that returned early (a short op of the same batch settled) spent only part of what
+  -- the call asked for, and a poll was given none of it.
+  local poll_started = now_seconds()
+  local state, reason = executor_poll(executor, dispatch, opts, record, allowance)
+  local spent_ms = math.max(0, math.floor((now_seconds() - poll_started) * 1000))
+  if not state then
+    return { op = id, tool = record.tool, state = "pending", waited_s = 0,
+      progress = { state = "unknown", reason = tostring(reason) } }, false, true
+  end
+  if state.settled == true then
+    local result = settle(executor, dispatch, opts, scope, index, record, state)
+    read_mark(record)
+    M.save(scope, index)
+    -- The same flat shape a direct call answers (M.flat_entry): the tool's result fields at the top level,
+    -- the handle's facts beside them.
+    return M.flat_entry(id, record.tool, record.state, script_result(record, result),
+      record.state ~= "done" and record.error or nil), true
+  end
+  record.progress = executor_progress(executor, dispatch, opts, record, state)
+  record.reason = reason
+  M.save(scope, index)
+  opts.cut_at_cap = true
+  local entry = { op = id, tool = record.tool, state = "pending",
+    waited_s = math.floor((tonumber(used()) or 0) / 1000), progress = record.progress }
+  if record.node ~= nil then entry.node = record.node end
+  local stuck = reason ~= nil and reason ~= "still_running"
+  if stuck then entry.reason = reason end
+  if not counted then return entry, false, stuck end
+  -- One op that never settles is bounded (18/11 round 2, finding 7): after the limit the script ends BY NAME
+  -- instead of looping on a handle that will not change, and the sandbox slot comes back. The handle itself is
+  -- untouched and still resumable - nothing is lost but this script's loop.
+  --
+  -- The count only moves for a wait that SPENT ITS WHOLE BUDGET and saw NO PROGRESS (18/11 round 3, item 2): a
+  -- poll spends none of it, a wait cut short by a settled sibling did not use what it asked for, and any change
+  -- in the op's own progress fields resets the count.
+  local answers = opts.pending_answers
+  if type(answers) ~= "table" then answers = {}; opts.pending_answers = answers end
+  local seen = answers[id]
+  if type(seen) ~= "table" then seen = { count = 0, progress = nil }; answers[id] = seen end
+  local fingerprint = M.progress_fingerprint(record.progress)
+  if seen.progress ~= fingerprint then
+    seen.count = 0
+    seen.progress = fingerprint
+  elseif allowance >= M.full_wait_ms() and spent_ms + M.WHOLE_WAIT_SLACK_MS >= allowance then
+    seen.count = seen.count + 1
+  end
+  local limit = M.pending_answer_limit()
+  if seen.count >= limit then
+    error(string.format("%s: op %s (%s) was waited on %d times in this script for its whole "
+      .. "budget without progress: no output, no counter, no state change. The call itself is "
+      .. "still running and its handle is kept. This is not a CPU stop and not a wall-clock "
+      .. "limit on waiting, and a wait that saw any progress does not count: it is the bound "
+      .. "on ONE op that never settles and never moves. Take the handle to a new step "
+      .. "(pending() lists it, wait(op) resumes it there) or stop it with cancel(%s).",
+      M.WAIT_BOUND_CODE, id, tostring(record.tool or "call"), seen.count, id), 0)
+  end
+  return entry, false, stuck
+end
+
 function M.wait(dispatch, opts, asked, wait_opts)
   wait_opts = type(wait_opts) == "table" and wait_opts or {}
   local single = type(asked) == "string"
@@ -1676,8 +1621,17 @@ function M.wait(dispatch, opts, asked, wait_opts)
   if #list > M.MAX_BATCH then
     return { error = "wait_accepts_at_most_" .. M.MAX_BATCH .. "_ops", asked = #list, effect = "none" }
   end
+  -- The options a wait takes, by name: an undeclared one is refused, never ignored (law 6).
+  for key in pairs(wait_opts) do
+    if key ~= "wait_s" and key ~= "until" and key ~= "nothrow" then
+      return { error = "wait_unknown_option", option = tostring(key), accepted = { "wait_s", "until", "nothrow" }, effect = "none" }
+    end
+  end
   if wait_opts.wait_s ~= nil and tonumber(wait_opts.wait_s) == nil then
     return { error = "invalid_wait_s", got = tostring(wait_opts.wait_s), effect = "none" }
+  end
+  if wait_opts.nothrow ~= nil and type(wait_opts.nothrow) ~= "boolean" then
+    return { error = "invalid_nothrow", got = tostring(wait_opts.nothrow), effect = "none" }
   end
   local until_kind = tostring(wait_opts["until"] or "all")
   if until_kind ~= "all" and until_kind ~= "any" then
@@ -1685,98 +1639,130 @@ function M.wait(dispatch, opts, asked, wait_opts)
   end
   local scope = opts.scope
   local index = M.open(scope)
-  local budget = M.effective_ms(wait_opts.wait_s, remaining_of(opts))
   local answered = {}
-  -- One budget for the whole batch, spent by what the batch waited: five ops in one `wait` do not
-  -- buy five waits, they share the one the call asked for.
   local started = now_seconds()
-  local function remaining()
-    return math.max(0, budget - math.floor((now_seconds() - started) * 1000))
+  local function used_ms() return math.floor((now_seconds() - started) * 1000) end
+  if wait_opts.wait_s ~= nil then
+    -- A BOUNDED LOOK. One budget for the whole batch, spent by what the batch waited: five ops in one
+    -- `wait` do not buy five waits, they share the one the call asked for.
+    local budget = M.effective_ms(wait_opts.wait_s, remaining_of(opts))
+    local stop_waiting = false
+    for _, op in ipairs(list) do
+      local id = tostring(op)
+      local allowance = stop_waiting and 0 or math.max(0, budget - used_ms())
+      local entry, settled = wait_one(dispatch, opts, scope, index, id, allowance,
+        function() return math.min(budget, used_ms()) end, true)
+      if settled and until_kind == "any" and index.ops[id] ~= nil then stop_waiting = true end
+      answered[#answered + 1] = entry
+    end
+    if single then return answered[1] end
+    return answered
   end
-  local stop_waiting = false
-  for _, op in ipairs(list) do
-    local id = tostring(op)
-    local record = index.ops[id]
-    local entry
-    if type(record) ~= "table" then
-      -- `reason`, not `error`: a failed entry is an answer a script branches on, not a refusal that
-      -- throws. A refusal (a malformed request, 21 ops) still throws, because that is a bug in the
-      -- script rather than news about a call.
-      entry = { op = id, state = "failed", reason = "unknown_op",
-        note = "no handle with this id in this scope; op ids come from {state:\"pending\", op} or pending()" }
-    else
-      local executor = executor_of(record)
-      if not executor then
-        entry = { op = id, tool = record.tool, state = "failed", reason = "no_executor",
-          note = "this handle's tool has no detached executor in this build, so it cannot be resumed" }
+  -- BLOCKING: passes over the ops still open until the call's condition holds (all settled, or one under
+  -- until:"any"), the run is stopped, an op answers something other than "still running" (a peer that cannot
+  -- be reached, an overdue supervisor - honest news, never a silent retry), or one op stays quiet past the
+  -- bound. A settled op is answered once and not polled again.
+  local open = {}
+  for position, op in ipairs(list) do
+    answered[position] = nil
+    open[#open + 1] = position
+  end
+  local quiet = {}
+  local quiet_limit = M.block_quiet_ms()
+  while true do
+    local still, halted, settled_any = {}, false, false
+    local pass = (until_kind == "any" and #open > 1) and M.SLICE_MS or M.BLOCK_PASS_MS
+    for _, position in ipairs(open) do
+      local id = tostring(list[position])
+      local allowance = (until_kind == "any" and settled_any) and 0 or pass
+      local entry, settled, stuck = wait_one(dispatch, opts, scope, index, id, allowance, used_ms, false)
+      answered[position] = entry
+      if settled then
+        settled_any = true
       else
-        -- `until:"any"` stops *waiting* after the first op that settled; the ops after it are still
-        -- answered, with the state they have now, so the caller can see its whole pool.
-        -- How much of its budget THIS op was given, and how much of it the poll really spent: the
-        -- ground of the bound below. A wait that returned early (a short op of the same batch settled)
-        -- spent only part of what the call asked for, and a poll was given none of it.
-        local allowance = stop_waiting and 0 or remaining()
-        local poll_started = now_seconds()
-        local state, reason = executor_poll(executor, dispatch, opts, record, allowance)
-        local spent_ms = math.max(0, math.floor((now_seconds() - poll_started) * 1000))
-        if not state then
-          entry = { op = id, tool = record.tool, state = "pending", waited_s = 0,
-            progress = { state = "unknown", reason = tostring(reason) } }
-        elseif state.settled == true then
-          local result = settle(executor, dispatch, opts, scope, index, record, state)
-          record.reported = true
-          M.save(scope, index)
-          -- The same flat shape a direct call answers (M.flat_entry): the tool's result fields at the
-          -- top level, the handle's facts beside them.
-          entry = M.flat_entry(id, record.tool, record.state, script_result(record, result),
-            record.state ~= "done" and record.error or nil)
-          if until_kind == "any" then stop_waiting = true end
-        else
-          record.progress = executor_progress(executor, dispatch, opts, record, state)
-          record.reason = reason
-          M.save(scope, index)
-          opts.cut_at_cap = true
-          entry = { op = id, tool = record.tool, state = "pending",
-            waited_s = math.floor((budget - remaining()) / 1000), progress = record.progress }
-          if reason and reason ~= "still_running" then entry.reason = reason end
-          -- One op that never settles is bounded (18/11 round 2, finding 7): after the limit the
-          -- script ends BY NAME instead of looping on a handle that will not change, and the sandbox
-          -- slot comes back. The handle itself is untouched and still resumable - nothing is lost but
-          -- this script's loop.
-          --
-          -- The count only moves for a wait that SPENT ITS WHOLE BUDGET and saw NO PROGRESS
-          -- (18/11 round 3, item 2): a poll spends none of it, a wait cut short by a settled sibling
-          -- did not use what it asked for, and any change in the op's own progress fields resets the
-          -- count. A long build watched for an hour, and the pool loop that finishes short calls
-          -- beside it, therefore survive; a silent op that is re-waited forever still ends here.
-          local answers = opts.pending_answers
-          if type(answers) ~= "table" then answers = {}; opts.pending_answers = answers end
-          local seen = answers[id]
-          if type(seen) ~= "table" then seen = { count = 0, progress = nil }; answers[id] = seen end
-          local fingerprint = M.progress_fingerprint(record.progress)
-          if seen.progress ~= fingerprint then
-            seen.count = 0
-            seen.progress = fingerprint
-          elseif allowance >= M.full_wait_ms() and spent_ms + M.WHOLE_WAIT_SLACK_MS >= allowance then
-            seen.count = seen.count + 1
-          end
-          local limit = M.pending_answer_limit()
-          if seen.count >= limit then
-            error(string.format("%s: op %s (%s) was waited on %d times in this script for its whole "
-              .. "budget without progress: no output, no counter, no state change. The call itself is "
-              .. "still running and its handle is kept. This is not a CPU stop and not a wall-clock "
-              .. "limit on waiting, and a wait that saw any progress does not count: it is the bound "
-              .. "on ONE op that never settles and never moves. Take the handle to a new step "
-              .. "(pending() lists it, wait(op) resumes it there) or stop it with cancel(%s).",
-              M.WAIT_BOUND_CODE, id, tostring(record.tool or "call"), seen.count, id), 0)
-          end
+        still[#still + 1] = position
+        if stuck then halted = true end
+        local fingerprint = M.progress_fingerprint(entry.progress)
+        local seen = quiet[id]
+        if type(seen) ~= "table" or seen.fingerprint ~= fingerprint then
+          quiet[id] = { fingerprint = fingerprint, since = now_seconds() }
+        elseif (now_seconds() - seen.since) * 1000 >= quiet_limit then
+          error(string.format("%s: op %s (%s) showed no progress for %d s while wait(op) blocked on it: no "
+            .. "output, no counter, no state change. The call itself is still running and its handle is kept. "
+            .. "This is not a CPU stop and not a wall-clock limit on waiting - a wait that sees any progress "
+            .. "never ends here: it is the bound on ONE op that never settles and never moves. Take the handle "
+            .. "to a new step (pending() lists it, wait(op) resumes it there) or stop it with cancel(%s).",
+            M.WAIT_BOUND_CODE, id, tostring((index.ops[id] or {}).tool or "call"),
+            math.floor(quiet_limit / 1000), id), 0)
         end
       end
     end
-    answered[#answered + 1] = entry
+    open = still
+    if #open == 0 or (until_kind == "any" and settled_any) or halted or cancelled() then break end
   end
   if single then return answered[1] end
   return answered
+end
+
+-- ---------------------------------------------------------------------------- the failure rule of a wait
+-- ONE FAILURE RULE (bash contract step 5, item 4). A command handle that settles with a non-zero exit is
+-- answered through wait(op) exactly as the same command called directly in the script: it THROWS with code,
+-- stdout and stderr, an expected "no" (grep, diff, test ... exiting 1) returns, and `nothrow` - given to the
+-- call that started it, or to the wait - returns it. The rule itself is lua/core/bash_fails.lua's `thrown`,
+-- never a copy here: this only names the command the handle ran. Answers the thrown value or nil. A list
+-- wait throws for its first failed command, as Promise.all of the same direct calls rejects with its first.
+local bash_fails = dofile("lua/core/bash_fails.lua")
+function M.thrown(opts, value, nothrow)
+  if nothrow == true or type(value) ~= "table" then return nil end
+  local index = M.open(opts and opts.scope)
+  local entries = value.state ~= nil and { value } or value
+  for _, entry in ipairs(entries) do
+    local record = type(entry) == "table" and index.ops[tostring(entry.op)] or nil
+    if type(record) == "table" and record.nothrow ~= true and (entry.state == "done" or entry.state == "failed") then
+      local tool = result_tool(record)
+      local params = { command = record.command, node = record.node }
+      local thrown = bash_fails.thrown(tool, params, entry, false)
+      if thrown then return thrown end
+    end
+  end
+  return nil
+end
+
+-- ---------------------------------------------------------------------------- read(op): the stream
+-- ONE HANDLE (bash contract step 5, item 2). `read(op, {offset, limit, stream})` pages a command's output from
+-- a byte cursor: the page `operation read` answers, field for field (lua/core/bash_result.lua owns the
+-- request and the page; this only routes it). A handle started on a peer is read ON that peer, through the
+-- handle's own record - the same call, the same answer, plus the node. An id this scope never held is read
+-- locally (the operation layer refuses another session's operation by name), or on `node` when the caller
+-- names one: the id a peer's direct answer carries in `operation_id`.
+function M.read(dispatch, opts, asked, read_opts)
+  if type(asked) ~= "string" or asked == "" then
+    return { error = "read_requires_an_op", effect = "none",
+      note = "read(op, {offset, limit, stream}) takes one op id: the one a call answered as op or operation_id" }
+  end
+  local request, refused = bash_result.page_request(read_opts)
+  if not request then return refused end
+  local index = M.open(opts and opts.scope)
+  local record = index.ops[asked]
+  -- A node the CALLER names that is this node's own is not a peer: a local answer names its node too
+  -- (bash_result.slim_for). A handle's own record decides by itself: its node is where the peer adopted it.
+  local node = request.node
+  if node ~= nil and node == bash_result.this_node() then node = nil end
+  if type(record) == "table" then node = record.node end
+  if type(record) == "table" then
+    local executor = executor_of(record) or {}
+    if executor.kind ~= "operation" then
+      return { error = "read_not_a_stream", op = asked, tool = record.tool, effect = "none",
+        note = "only a command handle has a stream to read; wait(op) answers this call's result" }
+    end
+  end
+  -- One spelling of where: the id itself ("<node>:op-..."), or a plain id the caller named a node for.
+  local where = handle_lib.qualify(node, asked)
+  if node == nil then node = handle_lib.parse(asked) end
+  local args = { action = "read", id = where, stream = request.stream, offset = request.offset, limit = request.limit }
+  local page, why = operation_call(opts, "read", args)
+  if not page then return { error = tostring(why), op = asked, node = node, effect = "none" } end
+  return bash_result.page_answer(page, asked, node)
 end
 
 -- ---------------------------------------------------------------------------- cancel(op)
@@ -1799,7 +1785,7 @@ function M.cancel(dispatch, opts, asked)
     local record = index.ops[id]
     if type(record) ~= "table" then
       out[#out + 1] = { op = id, cancelled = false, error = "unknown_op" }
-    elseif (executor_of(record) or {}).cancel == false then
+    elseif not executor_of(record) or executor_of(record).cancel == false then
       -- The kind says its effect cannot be stopped once it started: the answer is the reason, in the
       -- kind's own vocabulary, never a silent success (`a sent message stays sent`).
       local executor = executor_of(record) or {}
@@ -1811,26 +1797,39 @@ function M.cancel(dispatch, opts, asked)
       out[#out + 1] = ok and answer or { op = id, tool = record.tool, cancelled = false,
         error = "not_cancellable", why = tostring(answer) }
       if ok and type(answer) == "table" and answer.cancelled then
-        record.state = "cancelled"; record.reported = true; record.progress = nil
+        record.state = "cancelled"; read_mark(record, "cancel"); record.progress = nil
         M.save(scope, index)
       end
+    elseif record.state == "cancelled" then
+      -- A STOP IS CLAIMED ONCE (review r1, MUST 1, kept from the peer executor this one replaced): the handle was
+      -- already stopped, and the supervisor's answer to a second cancel is the op's snapshot - not a stop it made.
+      out[#out + 1] = { op = id, tool = record.tool, cancelled = false, state = "cancelled", error = "already_cancelled",
+        note = "this handle was stopped already; nothing new was stopped" }
     else
-      local state = snapshot(dispatch, id)
+      local state = snapshot(opts, supervisor_id(record))
       if type(state) == "table" and state.settled == true then
         out[#out + 1] = { op = id, tool = record.tool, cancelled = false, state = record.state,
           error = "finished",
           note = "the call had finished first; the outcome is retained and wait(op) re-reads it" }
       else
-        local stopped, reason = operation_call(dispatch, "cancel", { action = "cancel", id = id })
-        if not stopped then
+        local stopped, reason = operation_call(opts, "cancel", { action = "cancel", id = supervisor_id(record) })
+        -- Manager.cancel returns a snapshot even without an attached child.
+        -- Never consume the handle on refusal, reattachment or a finish race.
+        if stopped and stopped.settled == true and stopped.state ~= "cancelled" then
           out[#out + 1] = { op = id, tool = record.tool, cancelled = false,
-            error = "not_cancellable", why = tostring(reason) }
+            error = "finished", state = stopped.state, why = stopped.error }
+        elseif not stopped or stopped.cancelled == false or stopped.reattached == true
+            or (stopped.error and stopped.state ~= "cancelled")
+            or not (stopped.operation_id or stopped.cancelled == true) then
+          out[#out + 1] = { op = id, tool = record.tool, cancelled = false,
+            error = "not_cancellable", why = tostring(reason or (stopped and stopped.error)
+              or (stopped and stopped.reattached and "operation_not_attached") or "cancel_not_confirmed") }
         else
           record.state = "cancelled"
-          record.reported = true
+          read_mark(record)
           record.progress = nil
           M.save(scope, index)
-          out[#out + 1] = { op = id, tool = record.tool, cancelled = stopped.cancelled ~= false,
+          out[#out + 1] = { op = id, tool = record.tool, cancelled = true,
             state = "cancelled" }
         end
       end
@@ -1882,7 +1881,7 @@ function M.native_open(scope, tool, params, detached)
   index.ops[id] = record
   index.count = open_count(index)
   M.save(scope, index)
-  return { scope = scope, id = id, started = record.started, command = record.command, detached = record.detached }
+  return { scope = scope, id = id, started = record.started, command = M.identity_command(record.command), detached = record.detached }
 end
 
 -- CLOSED FROM THE UNWIND, not from the tool call (measured 27/11: a stop tears the tool call down and neither the
@@ -1890,7 +1889,7 @@ end
 -- place a live interpreter still exists after a stop is lua/core/agent.lua's run_body, where `run_cancelled` is
 -- caught; it calls this with the sentence it also prints. Facts are asked of the operations layer here, off the
 -- tool's path, so nothing the reader waits for pays for them.
-function M.close_open_native(scope, dispatch, note, tool)
+function M.close_open_native(scope, env, note, tool)
   local index = M.open(scope)
   local closed = 0
   local last_note, last_tool, last_id = nil, nil, nil
@@ -1910,14 +1909,14 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- this call actually runs, so the sentence can name the work (`still running: sleep 30 (op ...)`) even
       -- when the record was registered without one. A failed read changes nothing: the op id still names it.
       local named = nil
-      if type(record.command) == "string" and record.command ~= "" then named = record.command
-      elseif dispatch ~= nil and type(record.op) == "string" then
-        local ok_read, observed = pcall(snapshot, dispatch, record.op)
+      if type(record.command) == "string" and record.command ~= "" then named = M.identity_command(record.command)
+      elseif env ~= nil and type(record.op) == "string" then
+        local ok_read, observed = pcall(snapshot, env, supervisor_id(record))
         if ok_read and type(observed) == "table" and type(observed.command) == "string"
-            and observed.command ~= "" then named = observed.command end
+            and observed.command ~= "" then named = M.identity_command(observed.command) end
       end
       local name = named or tostring(record.op)
-      record.stop = { command = record.command, after_s = now_seconds() - (record.started or now_seconds()),
+      record.stop = { command = M.identity_command(record.command), after_s = now_seconds() - (record.started or now_seconds()),
         detached = true, confirmed = nil, signal = nil, survivors = nil,
         note = "still running: " .. tostring(name) .. " (op " .. tostring(record.op)
           .. "), left alone because it was started detached" }
@@ -1933,7 +1932,7 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- the record at the kill (spec.stop_record), and a reader merges them on demand. The stop line needs the
       -- count and the id, and nothing else here may cost the reader a millisecond.
       local signal, facts = nil, nil
-      record.stop = { command = record.command, after_s = now_seconds() - (record.started or now_seconds()),
+      record.stop = { command = M.identity_command(record.command), after_s = now_seconds() - (record.started or now_seconds()),
         detached = record.detached == true, note = note,
         confirmed = (record.detached == true) and nil or true,
         signal = (record.detached == true) and nil or signal,
@@ -1944,9 +1943,9 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- wrong work twice: a settled-looking `echo warm` record carried the `sleep 30` sentence, and the count said
       -- "stopped 2" for one command. Each closed record now says its own tool and its own id.
       if record.detached == true then
-        record.stop.note = 'still running: ' .. tostring(record.command) .. ' (op ' .. tostring(record.op) .. ')'
+        record.stop.note = 'still running: ' .. tostring(M.identity_command(record.command)) .. ' (op ' .. tostring(record.op) .. ')'
       else
-        record.stop.note = 'stopped: ' .. tostring(record.command)
+        record.stop.note = 'stopped: ' .. tostring(M.identity_command(record.command))
       end
       closed = closed + 1
       last_note = record.stop.note
@@ -1970,7 +1969,7 @@ function M.close_open_native(scope, dispatch, note, tool)
   return 0, nil
 end
 
-function M.native_settle(handle, dispatch, outcome)
+function M.native_settle(handle, env, outcome)
   if type(handle) ~= "table" or handle.id == nil then return nil end
   local index = M.open(handle.scope)
   local record = index.ops[handle.id]
@@ -1988,7 +1987,7 @@ function M.native_settle(handle, dispatch, outcome)
     -- reader's prompt budget: asking and waiting inside the stop made the prompt late (measured: 20/9 with the
     -- wait, against 22/7 without). The record is written at once with what IS known, and the facts are read on
     -- demand from the record - which is what `snapshot` below fills the moment the node reports them.
-    local observed = (id ~= nil and dispatch ~= nil) and snapshot(dispatch, tostring(id)) or nil
+    local observed = (id ~= nil and env ~= nil) and snapshot(env, tostring(id)) or nil
     local facts = type(observed) == "table" and type(observed.stop) == "table" and observed.stop or nil
     local survivors = facts and facts.survivors or outcome.survivors
     local signal = facts and facts.signal or outcome.signal
@@ -1998,7 +1997,7 @@ function M.native_settle(handle, dispatch, outcome)
     -- survived) are read from the store by whoever wants them.
     local head
     if record.detached then
-      head = "still running: " .. tostring(record.command) .. " (op " .. tostring(record.op)
+      head = "still running: " .. tostring(M.identity_command(record.command)) .. " (op " .. tostring(record.op)
         .. "), left alone because it was started detached"
       signal = nil   -- nothing was signalled for it; saying otherwise is the lie the row checks for
     else
@@ -2011,7 +2010,7 @@ function M.native_settle(handle, dispatch, outcome)
       note = head .. " (it did not end on the stop, so its group was killed after the "
         .. tostring(grace or M.STOP_CONFIRM_MS) .. " ms grace)"
     end
-    record.stop = { command = record.command, after_s = after, detached = record.detached == true,
+    record.stop = { command = M.identity_command(record.command), after_s = after, detached = record.detached == true,
       note = note, confirmed = (record.detached and nil) or true, signal = signal, survivors = survivors }
     record.state = record.detached and "running" or "cancelled"
     M.save(handle.scope, index)
@@ -2055,55 +2054,43 @@ function M.begin(dispatch, opts)
   return index
 end
 
--- The wake that carried this handle's news, as the store sees it - one of selfloop.STATUS_* ("pending",
--- "dispatching", "delivered", "cancelled", "failed", "unknown") or nil when no wake was ever scheduled.
--- Resolved lazily: this module is loaded BY lua/core/handle_wake.lua, which loads
--- selfloop, so a top-level require would be a cycle; a read that cannot reach the store answers nil, which
--- means "no wake", the same as no wake at all.
--- dofile RE-EXECUTES the file on every call, and announce() asks this once per settled handle at the end of
--- every script, so the module is resolved once and kept (re-loading a 1400-line module per handle is a cost
--- nobody asked for). A module that cannot be loaded is remembered as "not there" and answers nil, which reads
--- as "no wake" - the same thing no wake at all means.
-local selfloop_module
-local function wake_store()
-  if selfloop_module ~= nil then return selfloop_module or nil end
-  local ok, module = pcall(dofile, "lua/core/selfloop.lua")
-  selfloop_module = (ok and type(module) == "table") and module or false
-  return selfloop_module or nil
+-- THE HANDLE A SCRIPT RECEIVED, KEPT FOR THE RUN'S ANSWER (items 2+1). A call answered pending carries its op,
+-- node, command, start and the ONE call that waits for the end. codemode.lua keeps this view on the call.
+function M.open_view(value)
+  if type(value) ~= "table" or value.state ~= "pending" or type(value.op) ~= "string" then return nil end
+  return { op = value.op, tool = value.tool, node = value.node, command = value.command,
+    started_at = value.started_at, waited_s = value.waited_s, next = value.next }
 end
 
-function M.handle_wake_state(op)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.handle_wake_state) ~= "function" then return nil end
-  local called, status = pcall(selfloop.handle_wake_state, op)
-  return called and status or nil
+-- Is this handle still open at the end of the script? A handle the script waited to the end is answered by its
+-- result, not by a pending note.
+function M.still_running(scope, op)
+  local index = M.open(scope)
+  local record = type(index) == "table" and type(index.ops) == "table" and index.ops[op] or nil
+  return type(record) == "table" and (record.state == "running" or record.state == "unknown")
 end
 
--- Withdraw the pending wake for a handle this script has just announced (never an error for the caller: a
--- wake that cannot be reached is a wake the runner's own idempotence still protects).
--- Both questions are answered by the store that writes the statuses (selfloop.STATUS_*, wake_is_notice,
--- wake_is_owed), so this module cannot drift from it. A store this process cannot load answers "not the
--- notice" - the side that still tells the model: one announcement too many is cheaper than silence, and the
--- withdrawal is then a no-op the store ignores anyway.
-function M.wake_is_notice(status)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.wake_is_notice) ~= "function" then return false end
-  local called, answer = pcall(selfloop.wake_is_notice, status)
-  return called and answer == true
+-- The pending handles this script returned and did NOT show: nothing in its printed output or its returned value
+-- names the op. The measured failure was "remote 202" beside an empty console (42 of 54 pending answers in 7 days,
+-- STEP 0 of this mission). Returns nil when every open handle is already visible.
+function M.open_unseen(calls, result, scope)
+  if type(calls) ~= "table" then return nil end
+  local okj, shown = pcall(json.encode, { items = result.items, returned = result.returned, value = result.value })
+  if not okj or type(shown) ~= "string" then shown = "" end
+  local out = {}
+  for _, call in ipairs(calls) do
+    local open = call.pending
+    if type(open) == "table" and not shown:find(open.op, 1, true) and M.still_running(scope, open.op) then
+      out[#out + 1] = open
+    end
+  end
+  if #out == 0 then return nil end
+  return out
 end
 
-function M.wake_is_owed(status)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.wake_is_owed) ~= "function" then return false end
-  local called, answer = pcall(selfloop.wake_is_owed, status)
-  return called and answer == true
-end
-
-function M.withdraw_wake(op)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.withdraw_handle_wake) ~= "function" then return false end
-  local called, done = pcall(selfloop.withdraw_handle_wake, op)
-  return called and done == true
+local function carried_already(record)
+  local ok, carried = pcall(function() return dofile("lua/core/session_inbox.lua").was_carried(record.op) end)
+  return ok and carried == true
 end
 
 function M.announce(scope)
@@ -2112,16 +2099,10 @@ function M.announce(scope)
   local out, changed = {}, false
   for _, record in pairs(index.ops) do
     if record.state ~= "running" and record.state ~= "unknown" and record.reported == false then
-      -- THE IN-TURN NOTICE AND THE WAKE ARE ONE NOTICE (G blocker, Fable 24/11). Three orders are possible,
-      -- and each must tell the model exactly once:
-      --   * the wake is IN FLIGHT ('dispatching': a turn holds it and is running now) or DELIVERED: that turn is
-      --     the notice, so this script says nothing and marks it reported. In flight is the case that was
-      --     missed first - the wake's own turn's scripts would otherwise repeat the news in pending_settled;
-      --   * a wake is still PENDING: this script is the notice, so the row is withdrawn here and delivers
-      --     nothing new - zero extra turns;
-      --   * no wake at all: this script is the notice, as it always was.
-      local wake = M.handle_wake_state(record.op)
-      if M.wake_is_notice(wake) then
+      -- ONE NOTICE (R1). A turn boundary that already CARRIED this result (lua/core/session_inbox.lua) was the
+      -- notice: the record is marked and nothing is said twice. Otherwise this script is the notice, and the
+      -- inbox item is closed here - the same read mark every reader calls - so no boundary carries it.
+      if carried_already(record) then
         record.reported = true
         changed = true
       else
@@ -2132,11 +2113,17 @@ function M.announce(scope)
         local value, why = M.retained(record.op, scope)
         local entry = M.flat_entry(record.op, record.tool, record.state, script_result(record, value),
           record.state ~= "done" and record.error or nil, record.result)
+        -- Items 2+3: a settled result read in a LATER script names its own command and start, and says it is an
+        -- EARLIER command's result. It is never an unlabelled answer to the script that happens to run next.
+        local identity = M.identity(record)
+        entry.command = identity.command
+        entry.started_at = identity.started_at
+        entry.node = identity.node
+        entry.earlier_command = true
         if value == nil and why then entry.result_error = tostring(why) end
         out[#out + 1] = entry
-        record.reported = true
+        read_mark(record, "announced")
         changed = true
-        if M.wake_is_owed(wake) then M.withdraw_wake(record.op) end
       end
     end
   end
@@ -2168,7 +2155,9 @@ function M.record_gone(why)
     or text == "invalid_operation_id"
 end
 
-function M.wake_settled(dispatch, opts, scope, on_settled)
+-- on_running observes the same zero-wait supervisor answer, never a second read. It is advisory:
+-- a missing or failed observer must not stop settlement of the other handles in this scope.
+function M.wake_settled(dispatch, opts, scope, on_settled, on_running)
   local index = M.open(scope)
   if index.count == 0 then return 0, index end
   local woken, changed = 0, false
@@ -2178,6 +2167,10 @@ function M.wake_settled(dispatch, opts, scope, on_settled)
       local executor = executor_of(record)
       if executor then
         local state, why = executor_poll(executor, dispatch, opts, record, 0)
+        if on_running and type(state) == "table" and state.settled == false and state.state == "running" then
+          local ok, err = pcall(on_running, record, state, supervisor_id(record))
+          if not ok then pcall(host.log, "handle sweep: running observer failed: " .. tostring(err)) end
+        end
         if state == nil and M.record_gone(why) then
           -- THE NODE HAS NO RECORD OF IT ANY MORE (29/11): the handle can never settle, and it was polled on every
           -- 2 s tick for days (34 such handles on the live node, the oldest eleven days). It is CLOSED as failed with
@@ -2236,8 +2229,17 @@ end
 -- in one place.
 M.WAIT_HELP = {
   name = "wait",
-  description = "Resume one pending call, or a batch of up to 20, that answered {state:\"pending\", op}. Answers one entry per op in the order asked, in the SAME shape a direct call answers: a settled op answers the call's own fields at the top level (stdout, code, ok, ...) with op, tool and state:\"done\" beside them; a failed one the same with state:\"failed\" and reason; a still-running one {state:\"pending\", op, tool, waited_s, progress}. It answers results, not handles - there is no result key to reach through. It dispatches nothing and never re-runs an effect, so it batches with anything. wait_s defaults to 60 and is capped at 300 (a script has no clock for a wait to outlive). A wait on one op that never settles ends the script by name (codemode_wait_never_settles) after " .. tostring(M.PENDING_ANSWER_LIMIT) .. " waits that each spent their whole budget - 30 s or more - WITHOUT PROGRESS: no change in that op's output, counters or state. A shorter poll does not count, and any progress resets the count. The handle survives, so the next script resumes it. until:\"any\" stops waiting at the first op that settled and still answers every op, finished or not, so a step can drop the finished, add new calls and wait again - a work pool that grows and shrinks, e.g. const open = (await pending()).ops.map(o => o.op); const done = (await Promise.all(open.map(op => wait(op, {wait_s:0})))).filter(e => e.state !== 'pending').map(e => e.op);",
-  code = "const first = await tools.bash({command:'bash scripts/fast.sh'});\nif (first.state === 'pending') {\n  const [log, resumed] = await Promise.all([tools.read({path:'fast.log'}), wait(first.op, {wait_s:120})]);\n  return {resumed: resumed.state, tail: first.progress && first.progress.tail};\n}\nreturn {code: first.code};",
+  description = "Resume one pending call, or a batch of up to 20, that answered {state:\"pending\", op}. With no wait_s it WAITS until the call settles - one wait, one result, no poll loop - and answers one entry per op in the order asked, in the SAME shape a direct call answers: a settled op answers the call's own fields at the top level (stdout, code, ok, ...) with op, tool and state:\"done\" beside them; a failed one the same with state:\"failed\" and reason. A command that exited non-zero throws exactly as the direct call does (code, stdout, stderr; an expected no such as grep exiting 1 returns; nothrow:true on the call or the wait returns it). It answers results, not handles - there is no result key to reach through. It dispatches nothing and never re-runs an effect, so it batches with anything. wait_s:N is a bounded look instead (wait_s:0 a poll, capped at 300) and a still-running op answers {state:\"pending\", op, tool, waited_s, progress}. A blocking wait ends early only when the run is stopped, when the work cannot be asked (an unreachable peer: the entry says why and stays pending), or when the op shows NO progress for " .. tostring(math.floor(M.PENDING_ANSWER_LIMIT * M.MAX_WAIT_S / 60)) .. " minutes (codemode_wait_never_settles; the handle survives). until:\"any\" stops waiting at the first op that settled and still answers every op, finished or not, so a step can drop the finished, add new calls and wait again.",
+  code = "const build = await tools.bash({command:'bash scripts/fast.sh', wait_s:0});\nconst first = await read(build.op, {offset:0});\nconst done = await wait(build.op);\nreturn {code: done.code, head: first.content.slice(0, 200)};",
+}
+
+-- `read(op, {offset, limit, stream})`: the one stream view of a handle. Described under `read_op`, the name it
+-- also answers as `tools.read_op(...)`: `read` is the file tool's name in the catalogue, and a discovery entry
+-- under it would answer for the wrong thing.
+M.READ_HELP = {
+  name = "read_op",
+  description = "read(op, {offset, limit, stream}) - also tools.read_op(op, {...}) - reads one page of a command's output from a byte cursor, while it runs or after: {op, operation_id, stream, offset, next_offset, content, available_bytes, text_lossy} and content_base64 when text_lossy is true. stream is stdout (default) or stderr, offset defaults to 0, and limit (at most 24576 bytes, one page) defaults to what operation read reads. Follow next_offset to read on. A handle started on a peer is read on that peer and the page names its node. It dispatches nothing with an effect.",
+  code = "const h = await tools.bash({command:'make all', wait_s:0});\nlet page = await read(h.op);\nwhile (page.next_offset < page.available_bytes) page = await read(h.op, {offset: page.next_offset});\nreturn page.content.slice(-400);",
 }
 
 M.PENDING_HELP = {

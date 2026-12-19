@@ -101,5 +101,18 @@ ok(type(unsigned.observed) == "string" and unsigned.observed:find("release_unsig
 ok(type(unsigned.observed) == "string" and unsigned.observed:find("SHA256SUMS.sig", 1, true) ~= nil,
   "naming the file the operator has to look at")
 
+-- ---- ONE HOME, CARRIED INTO THE UNIT (mission installer-writes-only-its-own-home, 02/12) ------------------
+-- The update unit is a transient `systemd-run --user` unit: it does NOT inherit the caller environment, it gets the
+-- user manager one, whose HOME is the PASSWD home. On 01/12 a scratch install therefore wrote the operator real
+-- home. The fix is a string in the argv, so the assertion is about the string: HOME (and the XDG directories and
+-- WASM_AGENT_HOME when they are set) travel as --setenv=, and they name THIS process home - the one every writer
+-- in this process would write.
+local carried = update.carried_environment()
+local here = tostring(host.paths().home or "")
+ok(type(carried) == "string", "the update unit carries an environment at all (got " .. tostring(carried) .. ")")
+ok(type(carried) == "string" and carried:find("--setenv=", 1, true) ~= nil, "and it is passed with systemd-run --setenv=")
+ok(type(carried) == "string" and here ~= "" and carried:find("HOME=" .. here, 1, true) ~= nil,
+  "naming this process own home (" .. here .. "), which is the home every writer here would write - got " .. tostring(carried))
+
 if failed > 0 then print("update release updater: " .. failed .. " failed of " .. checks .. " checks"); os.exit(1) end
 print("update release updater ok (" .. checks .. " checks)")

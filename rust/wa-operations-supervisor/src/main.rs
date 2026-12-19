@@ -53,7 +53,7 @@ fn starting_parent() -> u32 {
 /// The owner is gone: stop every operation this supervisor still holds, give each record a moment to say so,
 /// and exit. Nobody can wait on these operations any more, and a record left "accepted" or "running" would
 /// read as live work to every later reader of the operations directory.
-fn settle_and_exit(why: String) -> ! {
+pub(crate) fn settle_and_exit(why: String) -> ! {
     let manager = wa_operations_runner::operations::manager();
     let open = |listing: &serde_json::Value| -> Vec<String> {
         listing.as_array().map(|states| states.iter()
@@ -98,11 +98,37 @@ fn watch(parent: u32, owner: Option<u32>) {
     });
 }
 
+/// THE OWNER'S IMAGE IS GONE (13/12): stdin is a pipe only the starting image writes, close-on-exec, so EOF means it
+/// exec'd (a /restart) or exited. A restarted process starts its own supervisor with its own environment and never
+/// adopts this one, so nothing new will arrive here: the operations already running finish - they are not cancelled,
+/// an exec is not a death - and then this process exits.
+fn watch_owner_image() {
+    std::thread::spawn(|| {
+        use std::io::Read;
+        let mut stdin = std::io::stdin();
+        let mut buffer = [0u8; 64];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let manager = wa_operations_runner::operations::manager();
+        let open = || manager.list().as_array().map(|states| states.iter().filter(|state| state["settled"] != true).count()).unwrap_or(0);
+        let held = open();
+        while open() > 0 { std::thread::sleep(std::time::Duration::from_millis(200)); }
+        eprintln!("[operations-supervisor] the owner's image is gone (exec or exit); {held} operation(s) were open and have settled; exiting");
+        std::process::exit(0);
+    });
+}
+
 fn main() {
     let parent = starting_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("usage: wa-operations-supervisor [--port 8791] [--rendezvous <file>] [--owner-pid <pid>]\n  own this node's supervised operations (blocks until stopped)\n  the node reaches it through <home>/.wasm-agent/operations-supervisor.json, which this program writes (no environment variable decides it)");
+        println!("usage: wa-operations-supervisor [--port 8791] [--rendezvous <file>] [--owner-pid <pid>] [--owner-exec <id>]\n  own this node's supervised operations (blocks until stopped)\n  the node reaches it through <home>/.wasm-agent/operations-supervisor.json, which this program writes (no environment variable decides it)");
         return;
     }
     let port = flag(&args, "--port").and_then(|value| value.parse().ok()).unwrap_or(8791);
@@ -114,8 +140,10 @@ fn main() {
     // progress row and check no disk cap, which is a silent difference from the node's own path.
     wa_operations_runner::node::install(&facts::SupervisorFacts);
     let owner = flag(&args, "--owner-pid").and_then(|value| value.parse::<u32>().ok());
+    let owner_exec = flag(&args, "--owner-exec");
     watch(parent, owner);
-    if let Err(error) = server::serve(rendezvous, port, owner) {
+    if owner_exec.is_some() { watch_owner_image(); }
+    if let Err(error) = server::serve(rendezvous, port, owner, owner_exec) {
         eprintln!("operations-supervisor: {error}");
         std::process::exit(1);
     }

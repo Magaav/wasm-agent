@@ -39,28 +39,53 @@ M.ACTING = {
     "usage: wa land --ready | --branches a,b [--dry-run] [--no-deploy]   the landing pipeline, as one machine",
     "       wa land --resume | status [--run <id>] | ready <branch> <sha>   continue, read, or record a READY line",
     "  it merges, gates, pushes, moves main, publishes, deploys and publishes the public channel" } },
-  { verb = "factory", lines = {
-    "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
-    "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck",
-    "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
-    "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue",
-    "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
-    "       wa factory artifact [--repo <checkout>]  build and sign the newest health-green commit (release environment)" } },
+  -- THE FACTORY'S VERBS, ONCE (Victor 07/12: "make --help work. wa factory should work flawlessly"). MEASURED:
+  -- `wa factory land --help` answered the usage of status/health/measure with exit 0 - a question about a verb
+  -- that does not exist, answered as if it did - and `wa factory status --help` answered for all three. Each
+  -- sub-verb carries its own lines here, the whole-verb answer is DERIVED from them below (so the two cannot
+  -- drift), and lua/core/factory.lua refuses an unknown verb with the words this file builds (M.no_such_sub).
+  { verb = "factory", subs = {
+    -- THE THREE DOORS AND THE QUESTION (lua/core/factory_door.lua, 07/12). Each reads where its stage stands, does
+    -- the one step that is due, and ends with "next: <command>"; none of them waits.
+    { name = "land", lines = {
+      "usage: wa factory land <branch> [--check] [--approve] [--again] [--session <id>]   a committed branch onto main:",
+      "  --check previews the local merge offline. Omit it to prove and queue. --approve records self-review" } },
+    -- THE CUT IS THIS VERB AND THERE IS NO SECOND SPELLING (EVOLUTION-PLAN.md section 5, 12/12): `wa factory
+    -- release` absorbs the cut, so the cut's own flags travel through it and no other verb cuts a release.
+    { name = "release", lines = {
+      "usage: wa factory release [--commit <sha>]   a release of main's tip: health, then the cut;",
+      "  the cut's own flags travel through the same verb: --dry-run, --no-deploy, --until <step>, --signer <node|local>;",
+      "  asking it again continues a stopped cut (there is no --resume/--again here)" } },
+    { name = "deploy", lines = {
+      "usage: wa factory deploy [--commit <sha>] [--again] [--session <id>]   install the release on this node" } },
+    { name = "next", lines = {
+      "usage: wa factory next   the one command that is due on this node, and why; it changes nothing" } },
+    { name = "status", lines = {
+      "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
+      "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck" } },
+    { name = "health", lines = {
+      "usage: wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
+      "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue" } },
+    { name = "measure", lines = {
+      "usage: wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel" } },
+  }, valued = { ["--repo"] = true, ["--session"] = true, ["--commit"] = true } },
   { verb = "release", lines = {
-    "usage: wa release cut --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
-    "       wa release trust-key ... --node <peer>   another node's trust set",
-    "  a release writes a commit on main (the public channel's index) and it cannot be undone quietly" } },
+    "usage: wa release trust-key ... --node <peer>   another node's trust set",
+    "       wa release rehearse   the gates a cut depends on, asked of the real fleet; it changes nothing",
+    "  the CUT itself is wa factory release (one spelling per verb: this verb no longer cuts a release)" } },
   { verb = "clean", lines = {
     "usage: wa clean [--dry-run] [--days N] [--pin <path>] [--cap <percent>] [--status]",
     "  reclaims this node's one build root: landed worktrees, old operations/logs/temp, and the cap" } },
   { verb = "session", lines = {
     "usage: wa session park <id> [--reason <text>] [--mission <name>]   hold a session's schedule",
     "       wa session release <id> | status [<id>]",
+    "       wa session note <id> \"<text>\" [--by <entity>] [--label <word>]   leave a note for its next turn; starts none",
+    "       wa session handover <from> [<to>] [--reason <text>] [--force]   take over its notes, wakes and ops",
     "       wa session start <node> --prompt <text> [--cwd <dir>]   start a session on another node" } },
   { verb = "steer", lines = {
     "usage: wa steer <session> \"<note>\" [--status]   queue a note for a session whose run is in flight" } },
   { verb = "bind", lines = {
-    "usage: wa bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>",
+    "usage: wa bind [service|status|check <peer>|renew|run] | unbind | nodes pending | accept <pairing-code>",
     "  a binding is a pairing this node accepts and acts on; it is written where the runtime reads it" } },
   { verb = "unbind", lines = { "usage: wa unbind [service|status]   stop acting on a binding this node holds" } },
   { verb = "accept", lines = { "usage: wa accept <pairing-code>   accept a pending pairing request" } },
@@ -71,6 +96,7 @@ M.ACTING = {
     "usage: wa network role <node-id> master|guest | forget <node-id> | remove <node-id> | approve <node-id>",
     "  administrator-controlled changes to who this network is" } },
   { verb = "fleet", lines = {
+    "usage: wa fleet recovery-check --help   check signed snapshots offline; no trust changes",
     "usage: wa fleet push-roster <node> [--replace-key <hex>]   install this fleet's roster on a node, then verify it" } },
   { verb = "approve", lines = {
     "usage: wa approve [on|off|status|list|only|except|send|edit|reject|cancel]   the gate on outgoing drafts",
@@ -78,6 +104,9 @@ M.ACTING = {
   { verb = "call", lines = { "usage: wa call <node> <capability> [args-json]   run work on another node" } },
   { verb = "whatsapp", lines = {
     "usage: wa whatsapp archive list|cut|restore|unload|push|expire [YYYY-MM]   the index's monthly archives" } },
+  { verb = "mcp", lines = {
+    "usage: wa mcp list [--all] [--refresh] [--width <columns>]   the MCP connectors this node can use",
+    "       wa mcp add <name> <url | program [args...]> [--tools a,b] [--read a,b]   add one, probe it and turn it on" } },
   { verb = "services", lines = {
     "usage: wa services list|status|start|stop|enable|disable <name>   service components, no turn required" } },
   { verb = "eval", lines = {
@@ -103,11 +132,11 @@ M.DELEGATES = {
     local second = tostring((args or {})[2] or "")
     return second ~= "" and second:sub(1, 1) ~= "-"
   end,
-  -- `wa release <sub>` is a table of subcommands whose ACTING one is `cut`; every other form is answered by the
-  -- binary's own release CLI (rust/wa-host/src/release.rs, `wa release verify` / `wa release trust-key`), which
-  -- prints its usage and runs nothing before the interpreter boots. So this file answers for `release cut --help`
-  -- alone - the one form that would cut a release.
-  release = function(args) return tostring((args or {})[2] or "") ~= "cut" end,
+  -- EVERY `wa release` form is answered by the binary's own release CLI (rust/wa-host/src/release.rs, `wa
+  -- release verify` / `wa release trust-key`), which prints its usage and runs nothing before the interpreter
+  -- boots - or, for the retired `cut`, by the refusal in lua/core/init.lua. So this file answers for no form of
+  -- it: a verb that is a question either way has nothing to guard here.
+  release = function(args) local _ = args; return true end,
 }
 
 -- The verbs whose bare `--help` is answered by another layer that already had the words (the binary's release
@@ -115,8 +144,39 @@ M.DELEGATES = {
 -- text, which is the background for their acting form.
 M.OWNS_HELP = { release = true }
 
+-- A verb with sub-verbs answers for all of them with the sub-verbs' own lines, in order: the first keeps its
+-- "usage:", the others stand under it (the same six columns, as spaces), then the verb's tail. Derived, so the
+-- whole-verb answer and a sub-verb's answer are one text.
+for _, entry in ipairs(M.ACTING) do
+  if entry.subs then
+    entry.lines = {}
+    for index, sub in ipairs(entry.subs) do
+      for row, line in ipairs(sub.lines) do
+        if row == 1 and index > 1 then line = (line:gsub("^usage:", "      ")) end
+        entry.lines[#entry.lines + 1] = line
+      end
+    end
+    for _, line in ipairs(entry.tail or {}) do entry.lines[#entry.lines + 1] = line end
+  end
+end
+
 local by_verb = {}
 for _, entry in ipairs(M.ACTING) do by_verb[entry.verb] = entry end
+
+-- The sub-verbs of a verb, by name, in the order they are listed: {} for a verb that has none.
+function M.subs(verb)
+  local names = {}
+  local entry = by_verb[tostring(verb or "")]
+  for _, sub in ipairs(entry and entry.subs or {}) do names[#names + 1] = sub.name end
+  return names
+end
+
+-- The refusal for a sub-verb that does not exist: it is named, and the ones that do exist are listed. One
+-- sentence, built here, so the help path and the verb's own dispatch say the same thing.
+function M.no_such_sub(verb, sub)
+  return "wa " .. tostring(verb) .. ": no such verb '" .. tostring(sub) .. "' - the verbs are: "
+    .. table.concat(M.subs(verb), " | ") .. " (wa " .. tostring(verb) .. " --help)"
+end
 
 -- Is this a question? <args> -> true when args[1] is a verb that ACTS and a --help/-h is asked of it, unless the
 -- verb answers that flag itself for this shape of arguments.
@@ -135,11 +195,38 @@ function M.asked(args)
   return true
 end
 
--- The lines that answer for args[1], joined the way print() prints them.
-function M.text(args)
+-- The lines that answer for args[1], joined the way print() prints them, and the exit status of the answer.
+-- A verb with sub-verbs answers for the ONE that was asked about (the first argument that is not a flag); with
+-- none named it answers for all of them; a sub-verb it does not have is refused by name, status 2.
+function M.answer(args)
   local entry = by_verb[tostring((args or {})[1] or "")]
   if entry == nil then return nil end
-  return table.concat(entry.lines, "\n")
+  if entry.subs then
+    local asked
+    -- A flag's VALUE is not a verb: `wa factory --repo <dir> --help` asks about the factory, not about <dir>.
+    local index = 2
+    while index <= #args do
+      local arg = tostring(args[index] or "")
+      if entry.valued and entry.valued[arg] then index = index + 1
+      elseif arg:sub(1, 1) ~= "-" then asked = arg break end
+      index = index + 1
+    end
+    if asked then
+      for _, sub in ipairs(entry.subs) do
+        if sub.name == asked then return table.concat(sub.lines, "\n"), 0 end
+      end
+      return M.no_such_sub(entry.verb, asked), 2
+    end
+  end
+  return table.concat(entry.lines, "\n"), 0
+end
+
+-- The answer's TEXT alone - one value, as it always was, so `print(help.text(args))` prints the lines and
+-- nothing after them (scripts/lib/cli-help-verbs.lua does exactly that; a second return value put a tab and the
+-- status on the last line of every verb's help, which the cli-help row caught, 07/12).
+function M.text(args)
+  local text = M.answer(args)
+  return text
 end
 
 function M.verbs()

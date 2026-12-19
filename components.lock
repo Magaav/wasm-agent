@@ -239,8 +239,21 @@ agent-core b24672b26ae4585f53bb6d4f5d9ab3cde61a663148385099eba4951ce8b57d53 3925
 # before a step is handed out, which is the documented rule for a mismatch.
 # Built by scripts/build-components.sh codemode: rustc 1.99.1, build root /tmp/wa-component-build/src, two
 # builds in two target dirs, same sha256 both times. 242,422 bytes.
-codemode 541bbba1ec2db6b71af48456a24544ab4ef9aa12d3bb724bb88cde9f8fdb1b26 242422
-graph e6588e4c0d669f63a899416532d6868a581a41e54d405c0eeba81dacd3cc9e6b 8187125
+# 08/12 repin of codemode alone (change/subagent-in-script, mission harness-tool-policy phase 4): `subagent`
+# leaves the component's FORBIDDEN/DIRECT_ONLY copy, as it leaves lua/core/codemode.lua's DIRECT_ONLY - a
+# top-level script may start a child, and the node hands a worker's catalogue the entry blocked by status
+# (lua/core/tool_policy.lua). The wit/codemode interface is unchanged. Built by scripts/build-components.sh
+# codemode, two builds in two output dirs from this checkout, same sha256 both times: 242,270 bytes.
+# 10/12 repin of codemode alone (change/wa-session-childsubagent-redesign, phase 0): the `select` entry
+# says its schema once instead of twice (rust/components/codemode/src/logic.rs), as lua/core/codemode.lua does.
+# The wit/codemode interface is unchanged. Built by scripts/build-components.sh codemode, two builds in two
+# output dirs from this checkout, same sha256 both times: 242,270 -> 241,988 bytes.
+# 15/12 repin of codemode alone (change/one-command-tool, bash contract step 5): the sandbox lists gain the
+# `read` global (read(op) pages an operation; rust/components/codemode/src/lib.rs, logic.rs). The wit/codemode
+# interface is unchanged. Built by scripts/build-components.sh codemode into a scratch dir, twice: same sha256,
+# 241,988 -> 242,005 bytes.
+codemode 17edc682e39f309b89f5ea89c53254164a4323ba75b6b4d5104f1a720b6d3006 242424
+graph 28e1a1998491596555c3e62bcc1e7f0c90a76f783b9560514761e695bf5970b3 8187125
 hooks f5fef7083eedac3269aecb50590297935be53e522d282f70bfa97e4bfa7e3e30 215897
 memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
 # 18/11 repin of mesh alone (change/components-toolchain: wa-mesh-core's peer-address rule - the
@@ -261,7 +274,12 @@ model-gateway 827afeb60f67991c832acc6f5c62dc346582ee0cbb6fd0d89f4ca517bbcb40b8 4
 # and its bytes are the ones published in components-880aef087fa4. Built on avell by
 # `scripts/build-components.sh selfloop`, and twice (a real rebuild and a warm second run) for the same
 # sha256, with the toolchain and build root this file pins.
-selfloop 949c657d3dcd365095425133d755e6023ddc3fe7bd5735d87064872346cff0a8 247835
+# 16/12 repin of selfloop alone (change/wake-core: replace-by-key, close-the-loop and the honest wake_list cross
+# the seam - schedule-request.key, schedule-report, wake.key/prompt-cut/current/note, list(current),
+# finish-report.superseded-by, error.key-too-long). 247835 -> 262111 bytes; every other pin is unchanged. Built on
+# avell in /home/victor/Work/missions/wake-core/wt by `scripts/build-components.sh selfloop` (rustc 1.99.1,
+# wasi-sdk 34), twice into two artifact dirs for the same sha256. Nothing was published for this lock.
+selfloop cd41ec2f8fb563adea0c83a8c5410ca5337f06d36324cd29d94de8d2fea01d46 262111
 # 26/11 first pin of stt (change/stt-becomes-a-component): the speech queue's wire layer becomes a
 # component - wit/stt's async world (wa:stt: admit, encode, signature-message, reply-ok, sanitize) over
 # wa-stt-remote, which is pure and builds for wasip2 as it is. The node asks the feature resolver
@@ -320,7 +338,9 @@ wa-email 44c73d1b1df0f3d62362b5f99d56b183f5793f7f6ec2343aac5180d7e9890db8 565827
 # downloaded file into the directory the node grants it (`/downloads`, capabilities.dirs) instead of
 # pushing the bytes through the job's progress stream, so media is bounded by what the node KEEPS
 # (64 MB) and not by the queue (1 MiB). Built at the pinned root with the tree's OWN toolchain.
-wa-whatsapp 82caf707d0ab899460db2b12f41822156b933c99481989243777ea51af344b82 9004375
+# 15/12 repin of wa-whatsapp (change/whatsapp-finds-the-person): a person is found by a word of the name, from takes a name,
+# media is quotable. Built by scripts/build-components.sh wa-whatsapp from this branch: 9,004,375 -> 9,011,969 bytes.
+wa-whatsapp dd797fb258036a4e58bd4c9d11a5bf18892c110a7b2361b56ec6079175f6e65f 9011969
 # 27/11 first pin of vision (change/vision-is-a-component): the reading of an image becomes a component
 # (wit/vision: async read -> words, boxes and confidence; models.lock carries the model pins). The engine is
 # rten 0.28 on the PP-OCRv3 det+rec pair the node already ships, and the model bytes are HOST-SUPPLIED - they
@@ -363,20 +383,20 @@ email-index 7c41a91aed440e1507504f3f7f0fa55a9df0f4381f358dc95f40dc31b0aa252e 209
 browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES agent-core 7e841b7234b00801ecee490bc07f5c702b596d68228a5bf8c5298040d7f5fd4a
 # SOURCES browser b7fef9ceaea4b116ef85954d2e0dd84729194b2a769396e960e0ce1d9bcefb03
-# SOURCES codemode a88a41d057f15ead5266aec40cbce9cd6079a96b9c697af8bf65fe60c0aa0544
+# SOURCES codemode 0d6896d43534f861c8d26da2a5ccc2fcb34bcf3e6549895ca24fbf74bd409dac
 # SOURCES email-index 92fb33a0b0a008878cc39408142ba67c90f4641d163b261fb2de6cc728f2dc7d
-# SOURCES email-outbox 3c491d84441a05def2eeafe2a14aed2e2eec1ceecbeee80f93ba834bf22463ae
-# SOURCES graph 5eb45945e25b5b9bbb23ceec599964fb4116160fb69218a4fac3fdafb6c15e3d
+# SOURCES email-outbox b7e709660f8d11194ae240a586fed09316abd2276c959541aa3430e3bbf22dab
+# SOURCES graph 8670cfbd47a66a1a811520f84e2ba28ba5659d52026a1509465fb9d89b84bc97
 # SOURCES hooks c2e4583da7364bc8963e3e0d79bc2749c6d93412eaabd3229e7b5422eed3a143
 # SOURCES memory 0f970ab90801c636a5ed6d7beeacabe43df5d725c068a08ad7f35517d26d9eeb
 # SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3
 # SOURCES model-gateway 3f958b4c710cbd34113e9c38496c606098ea4a9df39c248a5adffd829644279e
-# SOURCES outbox 0cd47fc389a68b9f9b5b514815f950bb22616598fddb8f6fa82e26ca707e8732
-# SOURCES selfloop c7f20da9dd79111ffadd87479a13034f92f56d632e143454ba03940af7f21baf
-# SOURCES stt 0550a02c4f613d5bc240b3ad622204a0d22d0c5b84f8a7caff991d2cdc9f21f8
+# SOURCES outbox 45364b3f980a1e6b9bd7fa42a554574abdd7bb446dbc9737345fcf5671ad585f
+# SOURCES selfloop c198705ceb7cceca0cc22ce30a0733aead8923db3c1bb72c25f777df6deb9587
+# SOURCES stt ce8238b0d34ade268eccd636b4e68bbf6d07fbbf85d18fe93f26d3690726e977
 # SOURCES telemetry-sink a05024a258ef6d406635aad7f2926e88056001d725c280c619c14c12f3b75849
 # SOURCES tz 17fd8338658791a7a8f7f6ba30b36bdb42bc41bdb6b0bfce17cb447fffa2e338
 # SOURCES vision 0c48d53fb519eb5a26700f4fff10caa2336a7c2c3b693f1b7c4dbd40a669fd2b
-# SOURCES wa-email 5f36201ac47e9bb47bc32569c791e05ba42f2d18dde9cef107d415a0defa2d6a
-# SOURCES wa-whatsapp 9a75188a58d4b773dc7c0ec839b24f2442d98ad0204c998012fc9be57fbf0dd7
+# SOURCES wa-email f2349dcd08e052fed3ef037235a1a061effbb4245056f053a25164a8e5ea081d
+# SOURCES wa-whatsapp 304038c3d31f811f365bfdff374e893f80f5855e2f93c61604bc824235d5cb86
 # SOURCES whatsapp-archive add9204be1fe4b0f7be6dfbbdfcd1bd59796695883c391cd6d4b4fd62e7b56a8

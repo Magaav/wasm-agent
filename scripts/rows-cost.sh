@@ -1,19 +1,21 @@
 #!/bin/bash
 # What the gate costs, per row and per run - the command gate-stays-fast asks for.
 #
-#   bash scripts/rows-cost.sh [--rows N] [--runs N] [--dir <archive>]
+#   bash scripts/rows-cost.sh [--rows N] [--runs N] [--dir <archive>] [--breakdown]
 #
 # Prints, in one screen:
 #   * the TOTAL seconds of each of the last N archived runs, and whether it is under the budget;
 #   * the N slowest rows of the NEWEST run, with their share of its total;
 #   * the rows over 20 s, named apart (the brief requires a one-line reason in such a row's header).
 #
+# --breakdown replaces the summary with per-row evidence for all rows in the selected runs.
 # Data: every fast.sh run archives its own lua.tsv (columns: exit, ms, row, last line, kind) under
 # $WA_ROWS_ARCHIVE, default ~/.wasm-agent/main-health/rows, named by UTC stamp and commit. Budget:
 # WA_SUITE_BUDGET_S, default 600 s (Victor's quiet-machine number).
 set -uo pipefail
 ROWS=30
 RUNS=20
+BREAKDOWN=0
 DIR=${WA_ROWS_ARCHIVE:-$HOME/.wasm-agent/main-health/rows}
 BUDGET=${WA_SUITE_BUDGET_S:-600}
 while [ $# -gt 0 ]; do
@@ -21,7 +23,8 @@ while [ $# -gt 0 ]; do
     --rows) ROWS=$2; shift 2 ;;
     --runs) RUNS=$2; shift 2 ;;
     --dir) DIR=$2; shift 2 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    --breakdown) BREAKDOWN=1; shift ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "rows-cost: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -30,6 +33,38 @@ files=()
 if [ -d "$DIR" ]; then
   # The names carry their UTC stamp, so sorting by NAME is exact where mtime is not.
   while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done < <(ls -1 "$DIR"/*.tsv 2>/dev/null | sort -r | head -"$RUNS")
+fi
+
+# The legacy summary sums row durations. Keep it out of this report: workers overlap.
+if [ "$BREAKDOWN" = 1 ]; then
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "rows-cost: no archived run under $DIR; no per-row timing evidence"
+    exit 0
+  fi
+  echo "== per-row timing evidence (ms; no totals)"
+  echo "retry: no attempt IDs or separate retry timings; a serial retry can replace the original elapsed value."
+  echo "wait: no enqueue, dispatch or retry-wait timings."
+  echo "execution: no execution-only boundaries; recorded elapsed can include setup and result handling."
+  echo "A ledger hit is not a timed execution; the archive does not establish cold/warm state."
+  for f in "${files[@]}"; do
+    printf '\n== %s\n' "$(basename "$f")"
+    awk -F '\t' '
+      BEGIN { OFS="\t"; print "row", "kind", "recorded_elapsed_ms", "retry_ms", "wait_ms", "execution_ms" }
+      NF == 0 { next }
+      NF != 5 || $3 == "" { print "  unrecognized row record at line " FNR; next }
+      {
+        elapsed = "unknown"
+        if ($5 == "notrun") elapsed = "not run"
+        else if ($1 == "0" && $2 == "0" && $5 == "ok" && index($4, "ledger: HIT lua:" $3 " - ") == 1)
+          elapsed = "ledger hit (not run)"
+        else if ($2 ~ /^[0-9]+$/ && $2 ~ /[1-9]/) elapsed = $2
+        else if ($2 ~ /^0+$/) elapsed = "ambiguous recorded zero"
+        print $3, $5, elapsed, "unknown", "unknown", "unknown"
+      }
+      END { if (NR == 0) print "  no row records" }
+    ' "$f" || exit $?
+  done
+  exit 0
 fi
 
 if [ "${#files[@]}" -eq 0 ]; then

@@ -131,6 +131,20 @@ function M.view(sid)
     WHERE run.session_id=? AND inbox.state<>'read'
     ORDER BY inbox.ordinal LIMIT 128]],{sid})
 end
+-- THE RUN IN FLIGHT FOR A SESSION, READ WITHOUT JUDGING IT (the prompt's question, lua/core/chat.lua
+-- live_foreign_run). `control` answers the same question through `recover`, which WRITES its verdict: a run it
+-- finds dead becomes `unknown` and its queued notes `deferred`. That is right for a caller about to queue a note
+-- and wrong for one that is only looking - a reader pressing Enter must not be able to settle another process's
+-- run. Same rule, no write: the row when it is `active` and either this process's own or served by a process whose
+-- presence heartbeat is within the tolerance and carries the run's boot; nil otherwise.
+function M.live_target(owner,sid)
+  local r=query('SELECT * FROM steering_runs WHERE owner=? AND session_id=?',{owner,tostring(sid or '')})[1]
+  if not r or r.state~='active' then return nil end
+  if r.boot==boot() then return r end
+  local live=memory.presence_live and memory.presence_live(sid,RECOVER_LIVE_SECONDS)
+  if live and tostring(live.boot or '')==tostring(r.boot or '') then return r end
+  return nil
+end
 function M.pending(owner,sid,rid)
   return query("SELECT id FROM steering_inbox WHERE owner=? AND session_id=? AND run_id=? AND state='queued' LIMIT 1",{owner,sid,rid})[1]~=nil
 end

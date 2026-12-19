@@ -1,5 +1,12 @@
--- Worker-owned ordinary Git integration; cooperative repository claim serializes main.
+-- Ordinary Git integration for whoever HOLDS the `may_land` lock; cooperative repository claim serializes main.
 -- No installer/Sentinel entrypoint. Conflicts refuse before canonical mutation.
+--
+-- LANDING FOLLOWS THE LOCK (subagent redesign step 4, GOAL "Decisions" 5). It used to follow a profile:
+-- only `orchestration-worker` could land. A profile is a saved lock preset now, and the worker preset is
+-- simply the one that carries may_land - so a worker still lands, a child spawned with may_land lands, and
+-- a child without it does not, whatever profile it runs. may_land itself is granted only by a parent that
+-- holds it (lua/core/subagents.lua, M.narrow), and no lock grants deploy, Sentinel or /update: those stay
+-- operator guards.
 local json=dofile('lua/vendor/json.lua')
 local resources=dofile('lua/core/resources.lua')
 local platform=dofile('lua/core/platform.lua')
@@ -9,7 +16,13 @@ local git_repository=dofile('lua/core/git_repository.lua')
 local M={}
 local function quote(s) return "'"..tostring(s):gsub("'","'\\''").."'" end
 function M.run(memory,ctx)
-  if not ctx.subagent or ctx.subagent.id~='orchestration-worker' or not ctx.run_id or ctx.run_id=='' then return {error='integration_worker_only',effect='none'} end
+  if type(ctx.subagent)~='table' or ctx.subagent.may_land~=true then
+    return {error='landing_requires_may_land',effect='none',
+      message='landing needs the may_land lock, which only a parent that holds it can grant; this session holds it: '
+        ..(type(ctx.subagent)=='table' and (ctx.subagent.may_land==true and 'yes' or 'no') or 'no')..'.',
+      fix='ask your parent for locks={may_land=true}, or land from the session that holds it.'}
+  end
+  if not ctx.run_id or ctx.run_id=='' then return {error='landing_run_required',effect='none'} end
   local workspace=memory.session_workspace(ctx.session_id)
   if not workspace or not workspace.required or workspace.state~='allocated' then return {error='session_workspace_unavailable',effect='none'} end
   local own=workspace.worktree

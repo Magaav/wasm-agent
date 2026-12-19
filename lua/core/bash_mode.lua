@@ -58,7 +58,17 @@ function M.run(command, opts)
   local view = opts.view
   local args = { command = command }
   if view then view:event({ type = "tool", name = "bash", arguments = args, quiet = true }) end
-  local exec = opts.exec or function(text, cwd) return host.exec(text, cwd or "") end
+  -- The reader's own command gets the reader's terminal (`host.terminal_run`): a password prompt is asked and
+  -- answered there, as in a shell. It answers nil where there is no live console to hand over (a pipe, an older
+  -- binary), and the supervised exec runs the command as before - with no terminal, so a prompt fails at once
+  -- instead of stopping the command and the chat with it (14/12, `!sudo ...` froze the TUI).
+  local exec = opts.exec or function(text, cwd)
+    if type(host.terminal_run) == "function" then
+      local raw = host.terminal_run(text, cwd or "")
+      if raw ~= nil then return raw end
+    end
+    return host.exec(text, cwd or "")
+  end
   local ok, raw = pcall(exec, command, opts.cwd)
   local result
   if not ok then result = { code = -1, stdout = "", stderr = tostring(raw) }

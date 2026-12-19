@@ -24,6 +24,16 @@ local nodes=dofile('lua/core/nodes.lua')
 local workspaces=dofile('lua/core/workspaces.lua')
 local M={}
 local scan_after=0
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). The child's lifecycle is on its session
+-- row (phase 1) and this outbox READS it through the capability - its settled result, its lease and its ONE
+-- delivery - never by dofileing the row store: the outbox is a caller of subagents, not a second owner of
+-- their state. Loaded at first use, like the settlement policy below (the implementation loads this module
+-- too, so a load-time cycle would never end).
+local subagent_module
+local function subagent()
+  subagent_module=subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
+end
 -- The outbox is written on the node's placement tick every two seconds while runs, lanes and the CLI
 -- write the same ledger, so its statements take the node's contention policy
 -- (`lua/core/sqlite_busy.lua`). Measured 2026-11-12: `[placement] lua/core/completions.lua:28:
@@ -70,7 +80,7 @@ local function settlement_of(profile_id,api)
   local policy=type(api)=="table" and api.settlement
   if type(policy)~="function" then
     if settlement_policy==nil then
-      local ok,module=pcall(dofile,'lua/core/subagents.lua')
+      local ok,module=pcall(dofile,'lua/core/subagent.lua')
       settlement_policy=(ok and type(module)=="table") and module or false
     end
     policy=settlement_policy and settlement_policy.settlement
@@ -123,6 +133,12 @@ local function evaluation_packet(row,result,profile_id)
   -- indistinguishable from one that crashed, was cut off by the provider, or was cancelled. Without
   -- it a recovery decision is made blind - "unknown, no_child_report" says nothing about whether the
   -- run died at call 2 or at call 86. Every field is a measurement or an explicit absence.
+  -- THE REPORT IS READ FROM THE SESSION ROW when the receipt does not carry it (measured: a `status` receipt never
+  -- carries `result`, so every packet said report=absent/delivery_unreported although the child's reply was full).
+  if result.result==nil and result.subagent_id then
+    local ok,value=pcall(function() return subagent().result_of(tostring(result.subagent_id)) end)
+    if ok and value~=nil then result.result=value end
+  end
   local inner=type(result.result)=="table" and result.result or {}
   local report=(result.result~=nil and (inner.reply~=nil or inner.truncated~=nil)) and "present" or "absent"
   -- The marker a consumer branches on without parsing the note. A child that settled with NO report is
@@ -165,7 +181,7 @@ end
 -- only when the checkout still holds something (partial commits, uncommitted files).
 local function classify(state,profile_id,settlement,facts,report)
   local current=tostring(state or "")
-  if current=="failed" or current=="unknown" then
+  if current=="failed" or current=="unknown" or current=="lost" then
     return true,"recovery","child_"..current.."_needs_recovery_decision"
   end
   -- A refused attempt is not a settled child: no run of it was ever started, so the coordinator owes
@@ -218,6 +234,16 @@ local function deferred_detail(row,error)
   -- new and the answer is byte-identical when it is not - which is what lets the deploy gate below skip its
   -- UPDATE instead of rewriting 32 rows on every tick.
   if detail == note or detail:sub(-#note) == note then return detail end
+  -- Compare only the last deploy reminder, ignoring its changing display age.
+  -- Keep the first observation intact. A different request or target still adds a note.
+  if note:find('wake not started: deploy_waiting:', 1, true) == 1 then
+    local function stable(text)
+      return (text:gsub(', asked %d+[smhd] ago%)', ', asked earlier)')
+        :gsub('a deploy has been running %d+[smhd] ago%)', 'a deploy is running)'))
+    end
+    local last = detail:match('.* | (wake not started: deploy_waiting:.*)$') or detail
+    if stable(last) == stable(note) then return detail end
+  end
   return detail=='' and note or (detail..' | '..note)
 end
 
@@ -231,6 +257,18 @@ local function deliver(row,boot)
   -- second tick (or a second interpreter) unable to dispatch one settlement twice.
   local claimed=exec("UPDATE child_completions SET state='dispatching',boot=? WHERE child_id=? AND state='ready'",{boot,row.child_id})
   if claimed.changes~=1 then return end
+  -- ONE DELIVERY PER SETTLEMENT, across every path (subagent redesign phase 1): the notice claims the child's
+  -- `delivered_at` with the same compare-and-set an await or a result uses. A settlement an await already handed back
+  -- is not announced again; a notice that was claimed and then deferred (capacity, a deploy) finds its own claim.
+  -- A child with no session row (a peer's, a record older than the rows) has nothing to claim and is delivered as before.
+  do
+    local ok,won,child=pcall(function() return subagent().claim_delivery(tostring(row.target_id or ''),'notice') end)
+    if ok and child and not won and child.delivered_via~='notice' then
+      exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='dispatching'",
+        {'already delivered via '..tostring(child.delivered_via)..'; no second notice',row.child_id})
+      return
+    end
+  end
   local receipt=json.decode(host.enqueue_completion(json.encode({id=row.child_id,owner=row.owner,session_id=row.parent_session,packet=row.packet or ''})))
   if receipt.accepted then
     exec("UPDATE child_completions SET state='accepted',run_id=? WHERE child_id=? AND state='dispatching'",{tostring(receipt.run_id),row.child_id})
@@ -279,6 +317,51 @@ local function give_back(row, api, result, user)
   end
 end
 
+-- A PAUSED CHILD THAT NOTHING WATCHES IS GIVEN BACK OR NAMED LOST AFTER A RESTART (factory-boring item 20, 13/12).
+--
+-- MEASURED 14/12 on avell: two child sessions of 6ac85601 (f785f3b9, 71560bc3) had sat in `sessions.state='paused'`
+-- since 13/12 12:55-12:59Z, across `wa serve` restarts. `give_back` above only reaches a child through a
+-- `child_completions` row in `watching`, and a paused child with no such row (never watched, or its row already
+-- settled) was owed a resume nobody would ever ask for. This pass runs once per boot, after the deploy hold is clear:
+-- every paused child with no watching row is handed back to the runtime under its parent's session, and one the
+-- runtime refuses is settled `lost` with "resume lost" and its reason - by name, on the row and in the log.
+local swept_boot=nil
+function M.sweep_paused(api,boot)
+  if swept_boot==boot then return 0 end
+  swept_boot=boot
+  local rows=query("SELECT s.id AS session_id,s.child_id,s.user_id,s.parent_session_id FROM sessions s "..
+    "WHERE s.kind='child' AND s.state='paused' AND NOT EXISTS (SELECT 1 FROM child_completions c "..
+    "WHERE c.target_id=s.child_id AND c.state='watching') ORDER BY s.rowid LIMIT 64")
+  local handled=0
+  for _,row in ipairs(rows) do
+    local user=users.find(row.user_id)
+    local why
+    if not user then
+      why='its owner '..tostring(row.user_id)..' is not a user of this node'
+    elseif tostring(row.parent_session_id or '')=='' then
+      why='it names no parent session to resume it under'
+    else
+      local called,resumed=pcall(api.control,{action='resume',id=row.child_id},
+        {user_id=row.user_id,role=user.role,session_id=row.parent_session_id})
+      if called and type(resumed)=='table' and resumed.resumed then
+        pcall(host.log,'paused child resumed after restart: child '..tostring(row.child_id)..' (session '..
+          tostring(row.session_id)..', parent '..tostring(row.parent_session_id)..')')
+      else
+        why='the runtime did not give it back: '..tostring(called and type(resumed)=='table' and (resumed.error or json.encode(resumed)) or resumed):sub(1,200)
+      end
+    end
+    if why then
+      local text='resume lost after a restart: child '..tostring(row.child_id)..' (session '..tostring(row.session_id)..
+        ', parent '..tostring(row.parent_session_id)..'): '..why
+      local settled,problem=pcall(function() return subagent().settle(row.session_id,'lost',nil,text) end)
+      if not settled or problem~=true then text=text..' (the row could not be settled: '..tostring(problem)..')' end
+      pcall(host.log,text)
+    end
+    handled=handled+1
+  end
+  return handled
+end
+
 -- One watched row, from its child's status to a decision about that child. The packet is written
 -- first and the wake is claimed from it, so both the skip and the delivery carry the same evidence.
 local function settle(row,api,boot)
@@ -288,6 +371,18 @@ local function settle(row,api,boot)
     return
   end
   local result=api.control({action='status',id=row.target_id},{user_id=row.owner,role=user.role,session_id=row.parent_session})
+  -- A settlement the parent already received (an await or a result returned it) owes no notice and no wake.
+  if result.subagent_id and result.settled and result.delivered_via==nil then
+    local ok,child=pcall(function() return subagent().row(tostring(result.subagent_id)) end)
+    if ok and child and child.delivered_at and tostring(child.delivered_via or '')~='notice' then
+      result.delivered_via=child.delivered_via
+    end
+  end
+  if result.subagent_id and result.settled and result.delivered_via and result.delivered_via~='notice' then
+    exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='watching'",
+      {'already delivered via '..tostring(result.delivered_via)..'; no second notice',row.child_id})
+    return
+  end
   if not (result.subagent_id and (result.settled or result.state=='unknown')) then
     -- A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A SETTLEMENT. It is owed its own run back, and the parent is
     -- owed the completion that run will produce - so the row stays `watching` and this pass hands the run back
@@ -318,6 +413,19 @@ local function settle(row,api,boot)
   -- It is evidence only; never coordinator acceptance or queue authority.
   if profile=='orchestration-worker' then
     packet.install=dofile('lua/core/wave_autoflush.lua').settlement(result,row.owner,row.parent_session)
+  end
+  -- THE DEPLOY VERDICT, MEASURED ONCE, HERE (operator decision 13/12/2026: this outbox is the one owner of
+  -- "tell the parent a child settled", and it absorbed the retired onSubagentReturn hook's deterministic rule).
+  -- lua/core/deploy_verdict.lua: "deploy required" / "no install impact" / "cannot be computed", with the
+  -- shipped paths named; never "no install impact" without the measurement. Stored in the packet, so a skip and a
+  -- delivery carry the same verdict and the notice prints it rather than re-deriving it.
+  do
+    local loaded,verdicts=pcall(dofile,'lua/core/deploy_verdict.lua')
+    if loaded then
+      packet.deploy=verdicts.for_artifacts(packet.artifacts)
+    else
+      packet.deploy={verdict='cannot be computed',reason='deploy_verdict_unavailable: '..tostring(verdicts),shipped={},shipped_count=0}
+    end
   end
   local needs,kind,why=classify(packet.child.state,profile,settlement_of(profile,api),packet.artifacts,
     (packet.cause and packet.cause.report) or "absent")
@@ -356,6 +464,20 @@ function M.tick(api)
     return
   end
   local boot=json.decode(host.runtime_info()).boot_id
+  -- The session rows: filled once from the runtime's records, and every expired lease whose host is gone settled
+  -- `lost` - so a child whose process died is a settlement this tick delivers, not a row that watches for ever.
+  do
+    local ok,why=pcall(function()
+      local capability=subagent()
+      capability.backfill(memory)
+      capability.reap_expired()
+    end)
+    if not ok then pcall(host.log,'completion outbox: child session rows: '..tostring(why)) end
+  end
+  do
+    local swept,why=pcall(M.sweep_paused,api,boot)
+    if not swept then pcall(host.log,'completion outbox: paused-child sweep: '..tostring(why)) end
+  end
   -- An accepted/dispatching wake from another boot is ambiguous, never replayed.
   exec("UPDATE child_completions SET state='unknown',detail='interrupted wake; inspect parent transcript before continuing' WHERE state IN ('dispatching','accepted','running') AND boot<>?",{boot})
   -- A settlement that already carries a verdict of "needs judgement" is claimed in its own pass,
@@ -402,27 +524,26 @@ function wa_completion_run(raw)
     return json.encode({error='completion_forbidden'})
   end
   exec("UPDATE child_completions SET state='running' WHERE child_id=?",{row.child_id})
-  -- The hook's own wake supersedes this notice while it is enabled: `onSubagentReturn` carries the same
-  -- measured facts (its block has a notification line built from this same packet) *and* the deploy
-  -- instruction this path never had. The marker is written by the sentinel from the job store's own enabled
-  -- state (`Runner::tick` in rust/wa-sentinel/src/jobs.rs, for a definition that declares
-  -- "supersedes": "completion_wake"), so it is a fact about the installation rather than a second setting
-  -- that can disagree with the job list. Without the marker this path behaves exactly as before.
-  local superseded=host.read_file(dofile('lua/core/paths.lua').config()..'/sentinel/completion-wake-superseded')
-  local parsed_ok,parsed=pcall(json.decode,tostring(row.packet or ''))
-  local ordinary=parsed_ok and type(parsed)=='table' and type(parsed.child)=='table' and parsed.child.profile=='orchestration-worker'
-  if not ordinary and superseded and tostring(superseded)~='' then
-    exec("UPDATE child_completions SET state='superseded',detail=? WHERE child_id=?",
-      {'onSubagentReturn is enabled; the child-return notification and its instruction live in that hook',row.child_id})
-    return json.encode({superseded=true,marker='completion-wake-superseded'})
-  end
   -- The packet rides the wake body; the row is the fallback for a wake queued before this existed.
   local packet=tostring(args.packet or '')
   if packet=='' then packet=tostring(row.packet or '') end
   if packet=='' then packet=json.encode({available=false,reason='packet_missing'}) end
+  -- The verdict measured at settlement, printed as it was stored. A packet without one (queued before the
+  -- verdict existed, or unreadable) prints "cannot be computed" - this line never re-measures and never
+  -- defaults to a clean result.
+  local deploy_line
+  do
+    local decoded,parsed=pcall(json.decode,packet)
+    local verdict=decoded and type(parsed)=='table' and parsed.deploy or nil
+    local loaded,verdicts=pcall(dofile,'lua/core/deploy_verdict.lua')
+    deploy_line=loaded and verdicts.line(verdict) or 'cannot be computed (deploy_verdict_unavailable)'
+  end
   local bot=dofile('lua/core/agent.lua').new(row.parent_session,function(event) host.stream(json.encode(event)) end,user.role,row.owner,'')
+  -- An automated notice, not the user coming back: it never lifts the parent's park (session-control A2).
+  bot.lift_park=false
   local prompt='[Child completion notice] Task '..row.target_id..' settled. Reported state: '..row.detail
     ..'. Evaluation packet, assembled from its receipt when it settled - state, session, model, duration, usage and cost, and the artifact facts of its own checkout. Measured values only: anything absent says so rather than reading as a clean zero: '..packet
+    ..'. Deploy verdict (measured once at settlement against the shipped set, scripts/deploy-shipped.json): '..deploy_line
     ..'. Inspect its result and bounded original session evidence before accepting work. This is an automated status notification, not a human request or authorization to merge, deploy, expand permissions or start unrelated work. Continue only the already authorized task; report failures and uncertainty. Do not create recursive feedback work.'
   local ok,result=pcall(bot.run,bot,prompt)
   -- A TURN THE NODE REFUSED IS NOT A DELIVERY (23/11). MEASURED: the run gate answers a waiting deploy with a
@@ -442,7 +563,6 @@ function wa_completion_run(raw)
     if next_detail ~= tostring(row.detail or '') then
       exec('UPDATE child_completions SET detail=? WHERE child_id=?',{next_detail,row.child_id})
     end
-    exec('UPDATE child_completions SET detail=? WHERE child_id=?',{deferred_detail(row,result),row.child_id})
     return json.encode({not_started=true,deploy_waiting=result})
   end
   if not ok then host.stream(json.encode({type='error',error=tostring(result)})) end

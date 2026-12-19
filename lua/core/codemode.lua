@@ -44,6 +44,8 @@ end
 --     when it is JSON);
 --   * a command that RAN and exited non-zero is a result, not an exception: {ok:true, status:200, code,
 --     stdout, stderr, ...}. A timeout, a cancel or a process that never started stays a failure.
+--     (That is this function's view; for a command, lua/core/bash_fails.lua then decides whether the script
+--     receives it or catches it - bash contract item D.)
 local function script_value(value,success)
  if type(value)~='table' then return value,success end
  local result=value.result
@@ -118,9 +120,15 @@ local function cancel_error(ctx)
 end
 -- What a command's answer keeps for the caller, in one allow-list (lua/core/bash_result.lua).
 local bash_result=dofile('lua/core/bash_result.lua')
+-- Which failed command throws in a script, and the script-only `nothrow` (lua/core/bash_fails.lua).
+local bash_fails=dofile('lua/core/bash_fails.lua')
 -- What a connector answers, learned from its settled answers for the connector index (keys only).
 local return_shapes=dofile('lua/core/return_shapes.lua')
+-- The one owner of what a run ANSWERS (mission run-never-answers-undefined): its `shape_of` is recorded
+-- per settled call below, so an answer that came back empty can name the fields its results DID carry.
+local run_answer=dofile('lua/core/run_answer.lua')
 local connector_name=dofile('lua/core/codemode_policy.lua').connector
+local tool_policy=dofile('lua/core/tool_policy.lua')
 -- Discovery spellings are parsed in one place: searchTools({names={...}}) and searchTools("select:a,b") are
 -- the same request as tool_search, so the guest cannot drift from the outer facade (07/11).
 local envelope=dofile('lua/core/envelope.lua')
@@ -145,13 +153,15 @@ local DIRECT_ONLY={
  codemode='a script does not nest: a second sandbox inside the first would hide one effect stream behind another',
  tool_call='the outer facade pins definitions into this session\'s loadout; a script calls await tools.<name>(args) directly instead',
  tool_search='the outer facade pins definitions into this session\'s loadout; searchTools answers the same question inside without changing it',
- subagent='delegation spends model calls and creates a child session: one reviewable call, never a step inside a script',
+ -- `subagent` is NOT here (phase 4, 08/12): its fact is in lua/core/tool_policy.lua - a top-level script may
+ -- start a child (the session's slots, then the script's own effects end), a worker's script is refused by name.
  integrate='landing a worker tip is a single receipted integration action, never a script step',
  session_worktree='it allocates and owns this session\'s worktree; a bound root that re-points mid-script would change what every later call means',
  resume_session='it folds another session into the conversation the script is already running in',
  session_debug='it sets this session\'s recording mode: changing what is recorded mid-script makes the script its own unrecorded effect',
  session_fixture='it exports this session as a fixture while the script is still writing that session',
  wave_autoflush='it installs a durable wave-end obligation for the coordinator; installation is a direct receipted action',
+ -- In a script it files ONE operator request instead of refusing (item 29: lua/core/approve.lua REQUESTABLE).
  node_update='it updates and restarts a node: a deployment, not a script step',
  -- `mcp_whatsapp_send` is NOT here (11/12): it is one callable tool with two shapes, and both belong
  -- inside a script - the send form is an effect the dispatcher runs one at a time (operator decision,
@@ -306,12 +316,20 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
   -- `wait(op|[ops], {wait_s, until})` and `cancel(op|[ops])`: the one resume and the one stop for a
   -- call that answered a handle. A READ and an effect-stopper, both over managed operations, both
   -- answered by the same module for this loop and the component's.
-  if name == 'wait' or name == 'cancel' or name == 'pending' then
+  if name == 'wait' or name == 'cancel' or name == 'pending' or name == 'read' then
     if not popts then return { error = 'codemode_global_not_available' }, false end
     local asked = type(params) == 'table' and params[1] or nil
     local value
+    if name == 'read' then
+      -- `read(op, {offset, limit, stream})`: one page of the handle's stream, routed by its record
+      -- (a peer's handle is read on that peer). A refusal of the read itself carries `error` and throws.
+      value = pending_calls.read(popts.dispatch, popts, asked, type(params) == 'table' and params[2] or nil)
+      if type(value) ~= 'table' then return { error = 'codemode_global_not_available' }, false end
+      return value, value.error == nil
+    end
     if name == 'wait' then
-      value = pending_calls.wait(popts.dispatch, popts, asked, type(params) == 'table' and params[2] or nil)
+      local wait_opts = type(params) == 'table' and params[2] or nil
+      value = pending_calls.wait(popts.dispatch, popts, asked, wait_opts)
       -- A wait answers ENTRIES, and since the one-result-shape change (21/11) a settled entry IS the
       -- tool's own result - so a failed call's own 'error' field sits at the entry's top level, where
       -- the generic 'a global that answers an error failed' rule below would read it as this call's
@@ -319,7 +337,12 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
       -- answer that throws is a real REFUSAL of the wait itself (a malformed request), and a refusal
       -- is the one answer with no 'state': an entry always carries one.
       local refusal = type(value) == 'table' and value.state == nil and value.error ~= nil
-      return value, not refusal
+      if refusal then return value, false end
+      -- ONE FAILURE RULE: a command handle that settled with a non-zero exit throws here exactly as the
+      -- direct call throws in settle_call (lua/core/bash_fails.lua through pending_calls.thrown).
+      local thrown = pending_calls.thrown(popts, value, type(wait_opts) == 'table' and wait_opts.nothrow == true)
+      if thrown then return thrown, false end
+      return value, true
     elseif name == 'pending' then
       -- The whole pool this scope holds: a read, so a later step or turn needs no memory of handles.
       value = pending_calls.list(popts.dispatch, popts)
@@ -375,15 +398,15 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
 end
 
 -- The guest's own names - `searchTools`, `results`, `showCall` - are discovery entries like any other,
--- and their help is both the entry's `schema` and the entry's own fields (name, description,
--- parameters, code). That keeps `searchTools("select:showCall")[0]` and the compatibility alias
--- `describeTool("showCall")` the same object, and keeps the help text in one place.
+-- and their help is the entry's own fields (name, description, parameters, code). That keeps
+-- `searchTools("select:showCall")[0]` and the compatibility alias `describeTool("showCall")` the same
+-- object, and keeps the help text in one place. The help is NOT repeated under a `schema` key: an entry
+-- says each thing once (measured 10/12: a `select:subagent` entry was 7868 B with the copy, 3961 B without).
 local function builtin_entries()
  local entries={}
  local function add(help)
   local entry={}
   for key,value in pairs(help)do entry[key]=value end
-  entry.schema=help
   entry.execution={status='available',scope='codemode',workspace_binding='none'}
   entry.callable=true
   entry.builtin=true
@@ -394,6 +417,7 @@ local function builtin_entries()
  add(pending_calls.WAIT_HELP)
  add(pending_calls.PENDING_HELP)
  add(pending_calls.CANCEL_HELP)
+ add(pending_calls.READ_HELP)
  add(presentation.help)
  table.sort(entries,function(a,b)return a.name<b.name end)
  return entries
@@ -423,6 +447,10 @@ local SANDBOX_GLOBALS={
   what='resumes a call that answered {state:"pending", op} and returns its result'},
  {name='cancel',spread=true,form='cancel(op | [ops])',what='stops a call that is still running'},
  {name='pending',spread=true,form='pending()',what='lists the calls this session still holds'},
+ -- `read` is also the FILE tool's name, so a query for it is the tool's (`discover=false`): the global is
+ -- described under its alias `read_op` (pending_calls.READ_HELP), the spelling `tools.read_op(...)` answers.
+ {name='read',spread=true,form='read(op, {offset, limit, stream})',discover=false,
+  what='reads one page of a call\'s output from a byte cursor, while it runs or after'},
  {name='sleep',spread=true,form='await sleep(ms)',
   what='pauses the script: 5 s in one call, 30 s in one script'},
  {name='describeTool',spread=false,form='describeTool(name)',
@@ -451,7 +479,7 @@ end
 -- and it carries `form` so a script can be written from the answer alone.
 local function global_answer(name)
  local g=sandbox_global(name)
- if not g then return nil end
+ if not g or g.discover==false then return nil end
  local echo=envelope.echo_name(name)
  return {name=echo,found=false,missing=true,query=echo,global=true,form=g.form,calling=g.form,
   reason="'"..echo.."' is not a tool: it is a global of this sandbox, called exactly as "..g.form
@@ -459,16 +487,6 @@ local function global_answer(name)
 end
 local function tool_lookup(catalog,execution,dispatch)
  local builtins=builtin_entries()
- -- THE ONE OWNER OF A FEDERATED NAME (mission peer-tools-say-where-they-live, Fable's read of 49f75388a,
- -- changes 1 and 3). Two questions about a peer tool are answered only there - is this the spelling from
- -- before the name rule changed (it still resolves, and the answer names the spelling to use now), and does
- -- this name stand for more than one tool (then it is refused by name, never answered for one of them).
- -- Loaded once per lookup, so a `select:` costs no dofile and cannot disagree with a call.
- local federation_owner=nil
- do
-  local ok,module=pcall(dofile,'lua/core/federation.lua')
-  if ok and type(module)=='table' then federation_owner=module end
- end
  local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
  local function names()
   local list={}
@@ -484,8 +502,8 @@ local function tool_lookup(catalog,execution,dispatch)
    reason="no name like '"..echo.."' in this script's catalogue",
    suggestions=envelope.nearest(echo,set,3),retired=retired_text(echo)}
  end
- -- One name, one object: {name, description, parameters, schema, execution, callable, route} - the
- -- shape `describeTool(name)` has always answered, plus the `schema` a batch entry carries. A name the
+ -- One name, one object: {name, description, parameters, execution, callable, route} - the
+ -- shape `describeTool(name)` has always answered; the schema is said once, never copied under `schema`. A name the
  -- script cannot see is a MEMBER of the answer (found:false, the reason, the nearest permitted names),
  -- never a throw and never a second envelope, so `.map` works on every form.
  -- A connector name without its hash suffix names the one tool it stems (14/11: the model typed
@@ -504,44 +522,20 @@ local function tool_lookup(catalog,execution,dispatch)
  end
  local function entry(name,list)
   local wanted=tostring(name)
-  -- ONE NAME, SEVERAL TOOLS: refused here too, by name and with both candidates, so `select:`/`describeTool`
-  -- never silently answer for one of two tools the catalogue lists under one name.
-  if federation_owner and type(federation_owner.claimants)=='function' then
-   local claims=federation_owner.claimants(wanted)
-   if #claims>1 then
-    local candidates={}
-    for _,claim in ipairs(claims)do candidates[#candidates+1]=tostring(claim.peer.name)..': '..tostring(claim.tool.name) end
-    table.sort(candidates)
-    return {name=wanted,found=false,missing=true,error='federation_name_collision',callable=false,
-      candidates=candidates,reason=federation_owner.collision_text(wanted,claims)}
-   end
-  end
   local exact=false
   for _,schema in ipairs(catalog)do if schema['function'].name==wanted then exact=true break end end
-  local renamed_from=nil
   if not exact then
    wanted=stem(wanted) or wanted
-   -- THE SPELLING BEFORE THE NAME RULE CHANGED kept `-` (`peer_work__mcp_colmeio-cloud_search`): a saved
-   -- spell or an old transcript that asks for it gets the tool, and the answer's own `name` is the spelling
-   -- to use from now on - said once, by being the answer.
-   if federation_owner and type(federation_owner.renamed)=='function' then
-    local now=federation_owner.renamed(wanted)
-    if now then
-     for _,schema in ipairs(catalog)do
-      if schema['function'].name==now then renamed_from=wanted;wanted=now break end
-     end
-    end
-   end
   end
   for _,schema in ipairs(catalog)do
    local f=schema['function']
    if f.name==wanted then
     local status=execution(f.name)
     local fenced=forbidden[f.name] or status.status=='blocked' or status.status=='unknown'
+    -- name/description/parameters ARE the schema: the whole `function` object is not sent a second time.
     local out={name=f.name,description=tostring(f.description or ''),parameters=f.parameters,
-      schema=schema,execution=status,callable=not fenced}
+      execution=status,callable=not fenced}
     if fenced then out.route=route_of(f.name,status) end
-    if renamed_from then out.renamed_from=renamed_from end
     return out
    end
   end
@@ -712,8 +706,7 @@ local function take_result_images(state,call,value,params)
  -- peer named and stored in THIS node's store before it arrived here (lua/core/tools.lua,
  -- lua/core/remote_image.lua), so it is this node's own reference and not a remote claim. Every other
  -- name - a plugin's, a connector's - keeps its `_images` as ordinary JSON.
- local peer_read = call.tool == 'remote' and type(params) == 'table' and params.capability == 'read'
- if not (call.tool == 'read' or peer_read) or type(value) ~= 'table' then return end
+ if call.tool ~= 'read' or type(value) ~= 'table' then return end
  local references = value._images
  -- The node's private transport, never a script's data: it carries an absolute path in THIS node's
  -- attachment store. The read's own answer keeps path, type, mime, bytes, sha256 and version, which is
@@ -760,26 +753,102 @@ local function attach_result_images(result,images)
  return result
 end
 
--- The operation actions that only READ a record (see settle_call): their answer's `ok`/`error` are facts
--- about the operation, never a failed delivery of the read itself.
-local OPERATION_READ_ACTIONS = { status = true, read = true, await = true, wait = true, list = true }
-
+-- After a call whose fact is `script='last'` (lua/core/tool_policy.lua) made its effect, the script's own
+-- effects stop: reads still run (awaiting the child it just started is the point), and an effect is
+-- refused by name with effect:none. What counts as an effect is the node's own classifiers: the
+-- governed tool's own actions, the WhatsApp send/read split, and orchestration_mode.effectful; a
+-- connector whose effect this layer cannot know is refused rather than guessed a read.
+local orchestration_mode_lib
+local function effect_after_last(name,params)
+ local kind=tool_policy.kind(name,params)
+ if kind then return kind=='effect' end
+ local ok_wa,whatsapp=pcall(dofile,'lua/core/whatsapp.lua')
+ if ok_wa and type(whatsapp.effect)=='function' then
+  local effect=whatsapp.effect(name,params)
+  if effect then return effect~='read' end
+ end
+ if connector_name(name) then return true end
+ orchestration_mode_lib=orchestration_mode_lib or dofile('lua/core/orchestration_mode.lua')
+ return orchestration_mode_lib.effectful(name,params)==true
+end
+local function call_params(call)
+ local ok,params=pcall(json.decode,normalize_args(call.args) or '{}')
+ return ok and type(params)=='table' and params or {}
+end
+local approve_module
+local function approve_lib() approve_module=approve_module or dofile('lua/core/approve.lua'); return approve_module end
+-- ONE SPELLING (mission peer-is-local, P3): `tools.at(node).<tool>(args)` is the tool's own call with one argument
+-- more. The harness (lua/core/codemode_harness.lua, both loops) sends it as the tool's own call whose argument text
+-- ends with `"$node":"<node>"`; it is taken out here, before anything reads the arguments, so the schema, the
+-- validation, the wait and the answer are the local call's, and the node travels beside them to the dispatcher.
+local function at_strip(text)
+ if type(text)~='string' then return text,nil end
+ local root,problem=contract.parse(text)
+ if not root then return text,nil,{error=problem,effect='none'} end
+ local selector=root.kind=='object' and root.children['$node']
+ if not selector then return text,nil end
+ local node=selector.value
+ if selector.kind~='string' or node=='' or node:find('%c') then
+  return text,nil,{error='at_node_required',effect='none'}
+ end
+ local fields={}
+ for _,key in ipairs(root.keys) do
+  if key~='$node' then fields[#fields+1]=json.encode(key)..':'..contract.raw(text,root.children[key]) end
+ end
+ return '{'..table.concat(fields,',')..'}',node
+end
+-- The catalogue name of a tool only `node` serves (federation's kept catalogue), by its guest (JS) name, or nil.
+local function peer_tool(s,js,node)
+ local ok,federation=pcall(dofile,'lua/core/federation.lua')
+ if not ok or type(federation)~='table' then return nil end
+ for _,schema in ipairs(s.current_catalog())do
+  local name=schema['function'].name
+  if (name==js or name:gsub('[^%w_]','_')==js) and federation.tool_on(node,name) then return name end
+ end
+ return nil
+end
 local function settle_call(s,call)
- local value,success,admitted
+ local value,success,admitted,pending_now
  local ctx=s.ctx
+ local args_text,at_node,at_error=call.args,nil,nil
+ if not call.global then args_text,at_node,at_error=at_strip(normalize_args(call.args)) end
+ -- A tool only that node serves is listed here fenced, with its route (tools.at); called THERE it runs.
+ if at_node and call.refused and not call.tool then
+  local name=peer_tool(s,call.name,at_node)
+  if name then call.refused=nil;call.tool=name;call.peer_only=true end
+ end
+ -- The tool that ended the effects keeps its own rules (a further `subagent` start is the session's slots'
+ -- to answer, so a raised limit can fan out from one script); every OTHER effect of the parent stops.
+ if s.last_effect and call.tool and call.tool~=s.last_effect.name and not call.global and not call.refused
+   and effect_after_last(call.tool,call_params(call)) then
+  call.refused={error='codemode_after_last: '..tostring(call.tool)..' was not run - '..s.last_effect.name
+    ..' started a child earlier in this script ('..tostring(s.last_effect.why)..'). Reads still run in this script; make this effect in the next one, or put it before the start (docs/CODEMODE.md, "A child start is the script\'s last effect").',
+    tool=call.tool,effect='none'}
+ end
  if call.global then
   value,success=host_global(call.name,call.params,s.calls,s.selected,s.lookup,ctx,s.journal,s.popts)
+ elseif at_error then
+  value,success=at_error,false
+ elseif call.refused and approve_lib().REQUESTABLE[call.name] then
+  -- Item 29 (operator 14/12): a requestable direct-call-only tool runs nothing here; the script's call files
+  -- ONE operator request (lua/core/approve.lua owns the queue, the decision and the wake) and gets its id.
+  local parsed_ok,params=pcall(json.decode,normalize_args(call.args) or '{}')
+  value=approve_lib().file_request(ctx,s.role,call.name,parsed_ok and type(params)=='table' and params or {})
+  success=value.error==nil
  elseif call.refused then
   value,success=call.refused,false
  else
   local current
   for _,schema in ipairs(s.current_catalog())do if schema['function'].name==call.tool then current=schema;break end end
-  if not current or host.sha256(json.encode(current))~=call.hash then value,success={error='tool_definition_changed'},false
+  if not current or (not call.peer_only and host.sha256(json.encode(current))~=call.hash) then value,success={error='tool_definition_changed'},false
   else
    -- `wait_s` on any call: taken out of the arguments before the tool's own schema sees them,
    -- because it is a property of this call's *wait* and not an argument of the tool. A call that
    -- names none keeps its original text and its original answer.
-   local stripped,wait_s,wait_error=pending_calls.strip(normalize_args(call.args))
+   local stripped,wait_s,wait_error=pending_calls.strip(normalize_args(args_text))
+   -- `nothrow` on a command: the script-only opt-out of the throw below (lua/core/bash_fails.lua).
+   local nothrow
+   if not wait_error then stripped,nothrow,wait_error=bash_fails.strip(call.tool,stripped) end
    if wait_error then value,success={error=wait_error,effect='none'},false
    else
     stripped=contract.normalize_names(current['function'].parameters,stripped)
@@ -801,10 +870,11 @@ local function settle_call(s,call)
      if call.tool~='run' then
        span=telemetry.start(ctx,'tool',{name=call.tool,nested=true,codemode_call=call.id,arguments_hash=host.sha256(call.args or '{}')})
      end
-     live(ctx,{type='codemode_call',id=call.id,name=call.tool,arguments=params,state='running'})
+     live(ctx,{type='codemode_call',id=call.id,name=call.tool,node=at_node,arguments=params,state='running'})
      local live_started=tonumber(host.now()) or 0
-     local called,result=pcall(pending_calls.invoke,s.dispatch,s.popts,call.tool,params,stripped,wait_s);admitted=true
+     local called,result=pcall(pending_calls.invoke,s.dispatch,s.popts,call.tool,params,stripped,wait_s,nothrow,at_node);admitted=true
      live_settled(ctx,call.id,call.tool,result,called,live_started)
+     if called then pending_now=pending_calls.open_view(result) end
      -- The stop's sentence, kept on this run's ctx for the cancel error below (see cancel_error).
      if called and type(result)=='table' and type(result.stop_note)=='string' and type(ctx)=='table' then
        ctx.stop_notice=result.stop_note
@@ -822,45 +892,6 @@ local function settle_call(s,call)
       end
       result=bash_result.slim_for(call.tool,params,result)
       value=result;success=type(value)~='table' or (not value.error and value.ok~=false)
-      -- A READ-ONLY OPERATION ANSWER IS A RECORD, NOT A FAILED CALL (P1, 23/11). `operation status/read/
-      -- await/wait/list` answers the OPERATION's own record, and that record's `ok`/`error` describe the
-      -- WORK - a handle whose owner process is gone is `ok:false` with `error` naming why, and a failed
-      -- command's record carries its own. Marking that delivery failed made the guest REJECT the promise,
-      -- so the script raised with the record as its error text instead of being handed it: measured on a
-      -- build containing this mission's work, five raises in one worker's log
-      -- (`tools.operation({action:"status",id})` -> "raised instead of answering: operation_owner_not_attached"),
-      -- which cost that worker four re-runs of its rows because "what did that run print" had no answer.
-      --
-      -- An ALLOW-LIST, not a "not an effect" guess: these five actions are reads. `start`/`cancel` keep the
-      -- strict rule, because they report about an effect the script asked for, and a refusal there must
-      -- still be a refusal.
-      -- MEASURED, and this is the whole rule: the sandbox rejects a delivered payload that carries an
-      -- `error` key (a `read` on a missing operation raised "No such file or directory (os error 2)" at the
-      -- script while a `read` with bytes answered). A dead handle's record carries `ok:false` AND `error`
-      -- naming why the owner is gone, so it was raised instead of handed over.
-      --
-      -- The call SUCCEEDED - it read the record. So for these five read-only actions the record travels
-      -- with the OPERATION's own failure under `operation_error` (and the same sentence under `reason`,
-      -- because a reader looks for that word), and without an `error` key. `start`/`cancel` are NOT in
-      -- this allow-list: a refused start is a refusal of what the script asked for and must still raise.
-      if call.tool=='operation' and OPERATION_READ_ACTIONS[tostring(params and params.action or 'status')] then
-        -- ONLY A RECORD travels this way. A refusal OF THE READ ITSELF is not a record: "operation <id> is not
-        -- your operation" carries `not_your_operation` and no `state`, and it must stay a refusal of the call
-        -- (otherwise a session could read another session's log by catching the answer instead of the raise).
-        local is_record = type(value)=='table' and value.state~=nil and value.not_your_operation~=true
-        if is_record then success=true end
-        if is_record and (value.error~=nil or value.ok==false) then
-          local record={}
-          for key,item in pairs(value) do record[key]=item end
-          if value.error~=nil then
-            record.operation_error=value.error
-            record.reason=value.reason or value.error
-            record.error=nil
-          end
-          if value.ok==false then record.operation_ok=false; record.ok=nil end
-          value=record
-        end
-      end
       -- Journaled before it is encoded: a fresh read-only call that repeats an identical earlier one
       -- comes back with `prior:{call, age_s, same}`, and the repeat is counted in telemetry.
       value=session_results.record(ctx,s.journal,{id=call.id,tool=call.tool,args=host.sha256(call.args or '{}'),
@@ -884,6 +915,14 @@ local function settle_call(s,call)
      -- non-zero-exit rewrite above marks it `ok:true, status:200`; a status is the same fact as ok, and the
      -- caller acts on the ok/code pair). The evidence stored above is the native answer, unchanged.
      value=bash_result.slim_for(call.tool,params,value)
+     -- The one field a call on a peer adds to the local call's answer: the node it ran on.
+     if at_node and type(value)=='table' and value.node==nil then value.node=at_node end
+     -- A COMMAND THAT RAN AND FAILED THROWS (bash contract item D): the script catches it with code, stdout and
+     -- stderr, or the run answers it. An expected "no" (grep, diff, test ... exiting 1) and nothrow return.
+     local thrown_params=params
+     if at_node and type(params)=='table' then thrown_params={};for key,item in pairs(params)do thrown_params[key]=item end;thrown_params.node=at_node end
+     local thrown=bash_fails.thrown(call.tool,thrown_params,value,nothrow)
+     if thrown then value,success=thrown,false end
      -- The shape the SCRIPT saw, recorded once per change (lua/core/return_shapes.lua never raises).
      if success and connector_name(call.tool) then return_shapes.learn(call.tool,current['function'].parameters,value) end
      -- Item 4 (round 3): a bash/shell call the DIRECT path would call a read (git status, rg, ls) is
@@ -902,9 +941,16 @@ local function settle_call(s,call)
        if #line>160 then line=line:sub(1,160)..'...' end
        stderr_first=line
      end
-     s.calls[#s.calls+1]={id=call.id,name=call.tool,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
+     local record={id=call.id,name=call.tool,node=at_node,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
        exit=(exit_code~=nil and exit_code~=0) and exit_code or nil,
-       stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first}
+       stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first,pending=pending_now}
+     s.calls[#s.calls+1]=record
+     -- AND THE SHAPE THIS RESULT HAD (keys only, never a value): a script that read a field the answer
+     -- does not carry got nothing, silently, and the cost of that silence was the next round's guess. Held
+     -- in the loop's state, never in the record (the records are model-read on every run); the result
+     -- carries it only when its answer is empty (run_answer.attach_shapes, Fable 03/12).
+     s.shapes=s.shapes or {}
+     s.shapes[#s.calls]=run_answer.shape_of(value)
      if span then
        telemetry.finish(span,{ok=success,name=call.tool,nested=true,codemode_call=call.id,result_bytes=#encoded,result_hash=host.sha256(encoded)})
      end
@@ -922,6 +968,14 @@ local function settle_call(s,call)
  -- scripts/test-tool-search-names-codemode.lua asserts the alias IS its batch element.
  if not (call.global and (call.name=='searchTools' or call.name=='describeTool')) then
   value=refusal.finalize(value,{tool=call.name,input=call.args,role=s.role,site='the code-mode script loop'})
+ end
+ -- A `script='last'` call that made its effect ends this script's own effects (see effect_after_last).
+ if success and call.tool and not call.global and not call.refused and not s.last_effect
+   and type(value)=='table' and value.error==nil and value.not_started==nil then
+  local params=call_params(call)
+  if tool_policy.ends_effects(call.tool,params,ctx) then
+   s.last_effect={name=call.tool,why=tool_policy.why(call.tool,ctx)}
+  end
  end
  local argument_reference=output.store(call.args or '{}');local result_reference=output.store(json.encode(value))
  local attempt={id=call.id,name=call.name,target=call.target,admitted=admitted or false,ok=success,arguments=argument_reference,result=result_reference}
@@ -1045,6 +1099,9 @@ local function native_run(policy,memory,args,role,ctx,catalog,current_catalog,di
  local result={ok=ok and done and done.ok==true or false,error=not ok and tostring(problem) or done and not done.ok and done.error or nil,
   items=items,value=done and done.value,calls=calls,attempts=attempts,unexecuted=skipped,backend=response.backend or 'rust-wasmtime-quickjs-wasi',context_policy='only script output is model-facing; complete nested originals are retained by hash'}
  attach_result_images(result,state.images)
+ -- THE EMPTY ANSWER'S FIELDS, STORED WITH IT (lua/core/run_answer.lua attach_shapes): only a script that printed
+ -- and returned nothing gets `call_shapes`, so every other result's bytes are main's (scripts/test-codemode-seam-bytes.lua).
+ run_answer.attach_shapes(result,state.shapes)
  local presented,view=pcall(presentation.finish,result,selected)
  if presented then return view end
  result.ok=false;result.presentation_partial=true;result.presentation_error=tostring(view)
@@ -1186,6 +1243,9 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
   sandbox_calls=report.sandbox_calls,
   context_policy='only script output is model-facing; complete nested originals are retained by hash'}
  attach_result_images(result,state.images)
+ -- THE EMPTY ANSWER'S FIELDS, STORED WITH IT (lua/core/run_answer.lua attach_shapes): only a script that printed
+ -- and returned nothing gets `call_shapes`, so every other result's bytes are main's (scripts/test-codemode-seam-bytes.lua).
+ run_answer.attach_shapes(result,state.shapes)
  session_results.save(memory,scope,journal)
  local presented,view=pcall(presentation.finish,result,selected)
  if presented then return view end
@@ -1255,12 +1315,12 @@ local NO_BROWSER = 'There is no browser in a script: no window, document, locati
   ..'node with tools.read, tools.ls and tools.bash, get its time with tools.time, and the user\'s own browser '
   ..'is the client tool.'
 local NO_NET = 'A script has no network: fetch an address with await tools.bash({command: "curl -s <url>"}), '
-  ..'and reach another node with the nodes and remote tools - a remote call is how a script runs a tool on a peer.'
+  ..'and run a tool on another node with tools.at("<node>").<tool>(args) - tools.nodes() lists them.'
 local GLOBAL_FIX = {
-  Buffer = 'There is no Buffer in this sandbox: a file body is a string, so tools.write({path, content}) '
-    ..'writes it here and tools.remote({node: "<name>", capability: "write", path: "<path>", content: "<text>"}) '
-    ..'puts it on a peer in one call. Bytes that must not pass through JavaScript go in the run call\'s raw '
-    ..'argument (raw: {script: "..."}) and reach the script as raw.script. Base64 is built in: btoa, atob.',
+  Buffer = 'There is no Buffer in this sandbox: base64 is built in as btoa and atob, and a file body is a '
+    ..'string - tools.write({path, content}) writes it here and tools.at("<node>").write({path, content}) '
+    ..'puts it on a peer in one call. Bytes that must not pass through '
+    ..'JavaScript go in the run call\'s raw argument (raw: {script: "..."}) and reach the script as raw.script.',
   HOME = 'There are no environment variables in a script: read one with '
     ..'await tools.bash({command: "printenv HOME"}) - a command runs with this node\'s environment.',
 
@@ -1563,6 +1623,10 @@ local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,
   if type(result)=='table' and result.summary==nil then result.summary=summary_of(result.calls) end
   local settled=pending_calls.announce(scope)
   if settled then result.pending_settled=settled end
+  -- A handle this script returned and did not show (its console and value never name the op) is answered by name here, so
+  -- a "remote 202" beside an empty console never stands alone (mission remote-waiting-costs-no-turns, item 2).
+  local open_now=pending_calls.open_unseen(result.calls,result,scope)
+  if open_now then result.pending_open=open_now end
   -- Every handle this script stops waiting for is work nobody is waiting for any more: its CPU
   -- priority is lowered HERE, once, at the boundary where the harness stops waiting (18/11 round 3,
   -- item 5). Never at the spawn (the wait_s a caller named is a guess about the future) and never on
@@ -1602,6 +1666,38 @@ end
 -- sandbox refuses an admission after the same instant - a wait that spent it would turn a queued message
 -- into a dead script, the one outcome worse than `pending`. Restored afterwards, so a ctx shared by
 -- later calls carries no stale deadline.
+-- THE FENCE READS THE POLICY FACT (lua/core/tool_policy.lua) for every tool that fact governs, not a
+-- name list. A tool this caller's role may not run in a script is handed to BOTH loops as a blocked
+-- entry carrying the fact's own sentence - the status the native fence and the component's fence
+-- already honour - so the refusal, `searchTools` and `describeTool` name it and say why. A governed tool
+-- the caller's catalogue does not carry at all (a worker's profile never lists `subagent`) is added as
+-- that blocked entry, so a worker's `tools.subagent(...)` is refused by name, not as an unknown member.
+-- A top-level session's catalogue passes through untouched: nothing it may call is fenced here.
+local function policy_fence(catalog,execution,ctx)
+ local fenced,any={},false
+ for name in pairs(tool_policy.FACTS)do
+  local route=tool_policy.fence(name,ctx)
+  if route then fenced[name]=route;any=true end
+ end
+ if not any then return catalog,execution end
+ local present,out={},{}
+ for _,schema in ipairs(catalog or {})do out[#out+1]=schema;present[schema['function'].name]=true end
+ local names={};for name in pairs(fenced)do if not present[name] then names[#names+1]=name end end
+ table.sort(names)
+ for _,name in ipairs(names)do
+  out[#out+1]={type='function',['function']={name=name,description=fenced[name],parameters={type='object',properties={}}}}
+ end
+ local function fenced_execution(name)
+  local route=fenced[name]
+  if not route then return execution(name) end
+  local ok,base=pcall(execution,name)
+  local status={}
+  if ok and type(base)=='table' then for key,value in pairs(base)do status[key]=value end end
+  status.status='blocked';status.reason=route;status.next='Nothing ran.'
+  return status
+ end
+ return out,fenced_execution
+end
 function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
   local budget_ms=tonumber(args and args.timeout_ms)
   if budget_ms then budget_ms=math.max(1,math.min(300000,budget_ms)) end
@@ -1611,6 +1707,7 @@ function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
     -- message into a dead script for a clock nobody set.
     ctx.codemode_deadline=budget_ms and ((tonumber(host.now()) or 0)+budget_ms/1000) or nil
   end
+  catalog,execution=policy_fence(catalog,execution,ctx)
   local ok,answer=pcall(run_script,memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
   if type(ctx)=='table' then ctx.codemode_deadline=previous end
   if not ok then error(answer,0) end

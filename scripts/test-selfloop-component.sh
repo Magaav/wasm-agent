@@ -41,7 +41,13 @@ echo "building rust/components/selfloop (wasm32-wasip2) ..."
 
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 home=$(mktemp -d "${TMPDIR:-/tmp}/wa-selfloop-component-XXXXXX")
-trap 'rm -rf "$home"' EXIT
+# THE PARITY RUN GETS ITS OWN LEDGER (mission wake-core 16/12). MEASURED on the base 46b325df: sharing one home with
+# the native suite left that suite's notes-owning session in the store, and the parity tick phases - which cancel
+# every pending row to start clean - let the node's D1 re-arm pick it up on the native phase and not on the
+# component phase once REARM_LIMIT was reached: 'PARITY: an unchanged probe skips the turn differs' on loop_rearmed
+# alone. `scripts/fast.sh` runs each row in its own home and never met it; this wrapper now does the same.
+seam_home=$(mktemp -d "${TMPDIR:-/tmp}/wa-selfloop-component-XXXXXX")
+trap 'rm -rf "$home" "$seam_home"' EXIT
 
 # `run <script> [EXTRA=value ...]`: one hermetic run - its own temp home, no node, no network, no real
 # store - and the extra variables only for that run.
@@ -63,7 +69,7 @@ native_status=$?
 # 2. The parity suite, with the component reachable.
 echo "== scripts/test-selfloop-component.lua (native + component) =="
 seam_log="$home/seam.log"
-run scripts/test-selfloop-component.lua "WA_SELFLOOP_COMPONENT_WASM=$(native "$artifact")" | tee "$seam_log"
+home=$seam_home run scripts/test-selfloop-component.lua "WA_SELFLOOP_COMPONENT_WASM=$(native "$artifact")" | tee "$seam_log"
 seam_status=${PIPESTATUS[0]}
 # A SKIP is not a pass: if the parity comparisons did not run, this wrapper has not tested the seam -
 # usually because the binary it found predates the capability (point WA_BIN or CARGO_TARGET_DIR at a

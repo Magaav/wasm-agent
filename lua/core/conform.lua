@@ -78,6 +78,43 @@ function M.harness(memory, role, ctx)
   return { system = table.concat(parts, "\n\n"), tools = list }
 end
 
+-- WHAT A TASK'S CHECK READS: the adapter's record, built from the seam's answer, in ONE place.
+--
+-- MEASURED 02/12 on the paid route (published binary, real key): four text-dependent tasks reported
+-- `no answer [answer=0 reasoning=0 calls=0 finish=stop]` while the day book showed 48-50 output tokens on
+-- every one of those calls - the reply had arrived and its text was dropped HERE. The checks below are
+-- written against the adapter's record (`answer_text`, lua/core/adapters/normalize.lua), and the seam they
+-- are actually driven through - `provider.complete_with`, lua/core/provider.lua (the whole-body reply
+-- carries `content`/`reasoning`/`tool_calls`/`finish_reason`, the streamed one the same) - never answered
+-- `answer_text` at all. So every text task measured an empty string on EVERY route, and a route with a
+-- perfectly good answer scored zero for a defect of the harness.
+--
+-- The seam's field wins when it carries bytes, the normalized record is the fallback, and `cut` is the
+-- stream's own fact about a reply that ended before its message_stop.
+function M.as_record(value)
+  if type(value) ~= 'table' then return nil end
+  local normalized = type(value.normalized) == 'table' and value.normalized or {}
+  local function pick(seam, record)
+    local one, other = value[seam], normalized[record]
+    if type(one) == 'string' and one ~= '' then return one end
+    if type(other) == 'string' and other ~= '' then return other end
+    return type(one) == 'string' and one or (type(other) == 'string' and other or '')
+  end
+  local calls = type(value.tool_calls) == 'table' and value.tool_calls
+    or (type(normalized.tool_calls) == 'table' and normalized.tool_calls or {})
+  local finish = value.finish_reason or normalized.finish_reason or 'stop'
+  return {
+    answer_text = pick('content', 'answer_text'),
+    reasoning = pick('reasoning', 'reasoning'),
+    tool_calls = calls,
+    finish_reason = tostring(finish),
+    -- A CUT REPLY IS STILL THE REPLY (conform_tasks.lua, survives_cut): the seam says it with
+    -- `stream_complete == false`, the streamed adapter record with `cut`.
+    cut = (value.stream_complete == false) or normalized.cut == true or nil,
+    usage = type(value.usage) == 'table' and value.usage or normalized.usage,
+  }
+end
+
 function M.run(model, complete, say, prepare)
   say = say or function() end
   local profile = { model = model, transport = nil, tasks = {}, rates = {}, at = os.time and os.time() or nil }
@@ -108,13 +145,16 @@ function M.run(model, complete, say, prepare)
         end
       end
     end
+    -- THE ANSWER THE SEAM GAVE, IN THE SHAPE THE CHECKS READ (M.as_record). Reading the adapter's own
+    -- field off the seam's reply is what made an answer that arrived measure as nothing at all.
+    local answered = ok and M.as_record(record) or nil
     local result = { id = task.id, passed = false, why = nil, retried = retried_once or nil }
     if not ok then
       result.why = "the call failed: " .. tostring(record)
     elseif type(record) ~= "table" then
       result.why = "no normalized answer"
     else
-      local checked, why = task.check(record, raw_code)
+      local checked, why = task.check(answered, raw_code)
       result.passed = checked == true
       if result.passed then
         result.why = nil
@@ -122,11 +162,14 @@ function M.run(model, complete, say, prepare)
         result.why = tostring(why or "the check did not pass")
       end
     end
-    if not result.passed and type(record) == "table" then
-      -- What the record actually held, so a failure is a measurement and not a mystery.
-      result.detail = string.format("answer=%d reasoning=%d calls=%d finish=%s",
-        #tostring(record.answer_text or ""), #tostring(record.reasoning or ""),
-        #(record.tool_calls or {}), tostring(record.finish_reason))
+    if not result.passed and answered then
+      -- What the answer actually held, so a failure is a measurement and not a mystery. Read from
+      -- `answered`, the SAME table the check read: a detail line built from a different shape than the
+      -- check measured is how "answer=0" was printed over a reply that carried 48 tokens.
+      result.detail = string.format("answer=%d reasoning=%d calls=%d finish=%s%s",
+        #tostring(answered.answer_text or ""), #tostring(answered.reasoning or ""),
+        #(answered.tool_calls or {}), tostring(answered.finish_reason),
+        answered.cut and " cut" or "")
     end
     if result.passed then passed = passed + 1 end
     profile.tasks[#profile.tasks + 1] = result

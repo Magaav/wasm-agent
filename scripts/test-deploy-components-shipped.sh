@@ -45,7 +45,7 @@ absent() { if printf '%s' "$1" | grep -qF -- "$2"; then fail "$3: '$2' should no
 # creates one. This list was one behind the lock (24/11, found while landing
 # change/landing-is-installable-by-download: the row was red on main itself), which is exactly the
 # silent drift the row exists to catch - the lock is the truth and the expectation moves with it.
-SHIPPED="agent-core codemode graph hooks memory mesh model-gateway selfloop telemetry-sink wa-email wa-whatsapp"
+SHIPPED="agent-core browser codemode email-index email-outbox graph hooks memory mesh model-gateway outbox selfloop stt telemetry-sink tz vision wa-email wa-whatsapp whatsapp-archive"
 
 # ---------------------------------------------------------------------------------------------------
 # A. components.lock is the shipped set

@@ -1,4 +1,4 @@
--- fast-components: email-index whatsapp-index
+-- fast-components: email-index
 -- A FEATURE THAT CANNOT WORK SAYS SO, IN WORDS (features-never-break-silently, item 5: "a test per
 -- feature that removes its dependency and asserts a visible message").
 --

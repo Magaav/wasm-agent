@@ -20,6 +20,8 @@ f=''; git -C "$REPO" cat-file -e "$1:c" 2>/dev/null && f='{"row":"y","section":"
 git -C "$REPO" cat-file -e "$1:broken" 2>/dev/null && f='{"row":"x","section":"lua"}'"${f:+,$f}"
 git -C "$REPO" cat-file -e "$1:broken2" 2>/dev/null && f='{"row":"z","section":"checks"}'"${f:+,$f}"
 printf '{"sha":"%s","failed":[%s]}\n' "$1" "$f" > "$2"
+# ... and the VERDICT, in the shared record factory-health names on argv 3 (one record, one writer).
+[ -n "${3:-}" ] && cp "$2" "$3"
 EOF
 cat > "$T/row" <<'EOF'
 #!/usr/bin/env bash
@@ -34,6 +36,11 @@ EOF
 printf '#!/usr/bin/env bash\necho "$1" >> "%s/landed"; echo "$2" >> "%s/rejudge"; exit "${WA_T_LAND_RC:-0}"\n' "$T" "$T" > "$T/land"
 chmod +x "$T/measure" "$T/row" "$T/land"
 export WA_BG_LANE=0   # the lane's own checks are below; SCHED_IDLE would starve a test run under load
+# ITS OWN MISSIONS ROOT (mission health-verdict-has-one-owner, 02/12): the verdict of a run started beside a landing
+# goes to the SHARED record (scripts/main-health.sh's default path), and a fixture health run must never write the
+# operator's. With this, the fixture's record is $T/missions/main-health.json.
+export WA_MISSIONS_ROOT="$T/missions"
+mkdir -p "$WA_MISSIONS_ROOT"
 export REPO T WA_HEALTH_MEASURE="$T/measure" WA_HEALTH_ROW="$T/row" WA_HEALTH_LAND="$T/land" WA_HEALTH_REPO="$REPO"
 H() { bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; }
 ITEMS="$REPO/.git/wa-factory"
@@ -41,6 +48,8 @@ ITEMS="$REPO/.git/wa-factory"
 H; ok '[ $? = 0 ] && grep -q "first measurement recorded" "$T/out"' 'the first run records main and compares nothing'
 base=$(g rev-parse HEAD)
 ok 'grep -qP "\trequested\t$base\thealth green" "$ITEMS/artifacts.tsv"' 'a tip green on the full suite is requested from the release lane'
+# ONE VERDICT FORMAT (Fable 01/12 22:35Z): a fully clean tip ends in the same judged line the release lane reads.
+ok 'grep -qE "factory-health: ${base:0:12} judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green$" "$T/out"' 'a fully clean tip ends in the judged line the release lane reads'
 H; ok 'grep -q "already measured" "$T/out"' 'a tip is measured once'
 land l1 a; land l2 broken; m2=$(g rev-parse HEAD); land l3 c; tip=$(g rev-parse HEAD)
 H; rc=$?
@@ -54,7 +63,7 @@ ok 'grep -q "scripts/factory-health-row.sh.* lua x$" "$T/rejudge"' 'the revert i
 ok 'grep -qP "\tflaky\ty\t" "$ITEMS/items.tsv" && ! grep -q "revert-.*y" "$T/landed"' 'y, mixed alone, is a flaky item and nothing is reverted for it'
 calls=$(grep -c " x " "$T/row-calls")
 ok '[ "$calls" -le 5 ]' "the bisect runs x at most 5 times for 3 landings ($calls)"
-ok '[ "$(jq -r .sha "$ITEMS/health.json")" = "$tip" ]' 'the measured tip is recorded'
+ok '[ "$(jq -r .sha "$WA_MISSIONS_ROOT/main-health.json")" = "$tip" ]' 'the measured tip is recorded'
 ok '! grep -q "$tip" "$ITEMS/artifacts.tsv"' 'a red tip is never requested, so never published'
 ok '[ -z "$(git -C "$REPO" worktree list --porcelain | grep -c health-tree | grep -v ^0)" ]' 'the bisect tree is removed'
 # The queue's side: the health identity lands factory/revert-<sha12> and nothing else.
@@ -71,7 +80,7 @@ ok 'grep -q "options.allowHealth = /^factory\\\\/revert-\[0-9a-f\]{12}\$/" "$ROO
 lane=$(WA_BG_LANE=1 WA_BG_LANE_DRY=1 WA_BG_SCOPE=0 bash "$ROOT/scripts/background-lane.sh" true)
 ok 'grep -q "chrt --idle 0 nice -n 19 ionice -c3 true" <<< "$lane" && { [ "$(nproc)" -lt 2 ] || grep -q "taskset -c $(( $(nproc) / 2 ))-" <<< "$lane"; }' "the background lane is the upper half of the cores, SCHED_IDLE, nice 19, idle IO: $lane"
 ok 'grep -q "WA_BUILD_HOST_LOCK_HELD=1 WA_COMPONENT_BUILD_ROOT=.*-background$" <<< "$lane"' "and takes no lock the train waits on (node build lock, component source lock): $lane"
-ok 'grep -q "background-lane.sh" "$ROOT/scripts/factory-health.sh" && grep -q "background-lane.sh" "$ROOT/scripts/factory-artifact.sh"' 'health and the artifact build both run in it'
+ok 'grep -q "background-lane.sh" "$ROOT/scripts/factory-health.sh"' 'health runs in it (nothing else builds: one release path, 04/12)'
 
 # A HEALTH RUN IS NEVER PREEMPTED (Fable 30/11 20:46Z): the tip moving twice during a run does not stop it; one run
 # waits, a third does not; the run after it measures the NEWEST tip.
@@ -92,7 +101,7 @@ WA_HEALTH_MEASURE="$T/measure" bash "$ROOT/scripts/factory-health.sh" --repo "$R
 ok 'kill -0 "$first" 2>/dev/null && [ ! -f "$T/slow-finished" ]' 'the tip moving twice does not stop the run measuring'
 ok '[ "$third_rc" = 0 ] && grep -q "another already waits" "$T/out-third"' 'one run waits for it; a third does not queue behind'
 rm -f "$T/hold"; wait "$first"; wait "$waiter"
-ok '[ "$(cat "$T/slow-finished")" = "$first_tip" ] && [ "$(jq -r .sha "$ITEMS/health.json")" = "$newest" ]' 'the run finishes its tip; the next run measures the newest, skipping the one between'
+ok '[ "$(cat "$T/slow-finished")" = "$first_tip" ] && [ "$(jq -r .sha "$WA_MISSIONS_ROOT/main-health.json")" = "$newest" ]' 'the run finishes its tip; the next run measures the newest, skipping the one between'
 ok '! grep -q "stopping" "$ITEMS/health.log"' 'and nothing was stopped'
 ok '! pgrep -f "$T/slow" >/dev/null' 'nothing of either run is left running'
 
@@ -134,6 +143,7 @@ cat > "$T/measure-z" <<'EOF'
 # the fixture measure, plus a check row z red in the full run wherever the tree has a file zz
 "$T/measure" "$@"
 git -C "$REPO" cat-file -e "$1:zz" 2>/dev/null && jq '.failed += [{"row":"z","section":"checks"}]' "$2" > "$2.t" && mv "$2.t" "$2"
+[ -n "${3:-}" ] && cp "$2" "$3"
 exit 0
 EOF
 cat > "$T/row-z" <<'EOF'
@@ -167,6 +177,7 @@ cat > "$T/measure-n" <<'EOF'
 #!/usr/bin/env bash
 "$T/measure-z" "$@"
 git -C "$REPO" cat-file -e "$1:nrow" 2>/dev/null && jq '.failed += [{"row":"n","section":"checks"}]' "$2" > "$2.t" && mv "$2.t" "$2"
+[ -n "${3:-}" ] && cp "$2" "$3"
 exit 0
 EOF
 cat > "$T/row-n" <<'EOF'

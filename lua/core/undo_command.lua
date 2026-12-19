@@ -118,8 +118,15 @@ local function all_hold(entry, given, which)
 end
 
 -- One row per file, verdict first (see `rows` below).
+--
+-- THE NODE COMES BEFORE THE PATH. `rows`' own note says the verdict, the version and the node come before
+-- the path so that a narrow frame cannot cut the fact the row exists for - and the node was still last,
+-- behind the longest part of the line. MEASURED 01/12 in a real pty from a mission worktree whose path is
+-- 57 characters (`/home/victor/Work/missions/every-block-follows-the-width/.wa-scratch/.../demo.txt`):
+-- `undo`'s "nothing to undo" row was cut at "(this", so the row said nothing about WHICH MACHINE the
+-- change it had already put back was on - and the same commit on a short path passed the same check.
 local function place(file)
-  return string.format("%s, %s", tostring(file.path), where(file))
+  return string.format("%s, %s", where(file), tostring(file.path))
 end
 
 -- THE ANSWER ROWS, WITH WHAT WAS RESTORED FIRST.

@@ -37,13 +37,26 @@ end
 local function text_of(value) return value == nil and '' or json.encode(value) end
 
 -- 1. A HEALTHY BLOCK: the answer it has always given, and nothing of this change in it.
-local healthy = run('const t = await tools.time({}); return t.now;')
+-- It RETURNS A VALUE: `t.now` (this row's script until 03/12) is not a field of time's answer (epoch, local_iso,
+-- utc_iso, ...), so that script returned nothing - an EMPTY answer, which since run-never-answers-undefined
+-- carries call_shapes for its "fields:" line. The block below pins that case on its own.
+local healthy = run('const t = await tools.time({}); return t.epoch;')
 check(healthy.ok == true, 'the healthy block runs: ' .. shown(healthy))
 local keys = {}
 for key in pairs(healthy) do keys[#keys + 1] = key end
 table.sort(keys)
 check(table.concat(keys, ',') == 'attempts,backend,calls,context_policy,items,ok,status,summary,unexecuted,value',
   'a healthy block answers with the same keys it did before this change: ' .. table.concat(keys, ','))
+-- AN EMPTY ANSWER (a field the script guessed): the same keys plus call_shapes, the data its one "fields:"
+-- line is read from (lua/core/run_answer.lua attach_shapes) - and still no done block.
+local guessed = run('const t = await tools.time({}); return t.now;')
+local guessed_keys = {}
+for key in pairs(guessed) do guessed_keys[#guessed_keys + 1] = key end
+table.sort(guessed_keys)
+check(table.concat(guessed_keys, ',') == 'attempts,backend,call_shapes,calls,context_policy,items,ok,status,summary,unexecuted,value',
+  'an empty answer adds only call_shapes: ' .. table.concat(guessed_keys, ','))
+check(guessed.done == nil and type(guessed.call_shapes) == 'table' and guessed.call_shapes[1].name == 'time',
+  'and names the time call it read: ' .. json.encode(guessed.call_shapes))
 check(healthy.done == nil and healthy.done_note == nil,
   'and gains no done block: ' .. json.encode({ done = healthy.done, note = healthy.done_note }))
 

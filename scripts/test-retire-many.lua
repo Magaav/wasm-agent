@@ -88,7 +88,27 @@ local read_body=[[
   return out.map(r => ({content: r.content, version: typeof r.version === 'string', error: r.error || null,
                         eof: r.eof === true, path: typeof r.path === 'string'}));
 ]]
+-- The gate requires the real wa:codemode session. Observe only this batch, forwarding
+-- every request and response unchanged. A native fallback can return the same data.
+local require_wit=env('WA_BATCH_REQUIRE_WIT')=='1'
+local delegate=host.codemode
+local phases={}
+if require_wit then
+  host.codemode=function(payload)
+    local answer=delegate(payload)
+    local reply=type(answer)=='string' and json.decode(answer) or answer
+    if reply and reply.ok then phases[#phases+1]=json.decode(payload).op end
+    return answer
+  end
+end
 local reads=array(ask(read_body,'read parity'))
+if require_wit then
+  host.codemode=delegate
+  local trace=table.concat(phases,' ')
+  check(phases[1]=='open' and phases[#phases]=='finish' and #phases>=3,
+    'read batch did not complete through wa:codemode: '..trace)
+  for i=2,#phases-1 do assert(phases[i]=='advance','unexpected wa:codemode step: '..trace) end
+end
 check(#reads==4,'one read per request, in request order: '..#reads)
 check(reads[1].content=='alpha\n' and reads[2].content=='beta\n' and reads[4].content=='gamma\n','read contents are the files')
 check(reads[1].version and reads[2].version,'every read keeps its version (the edit receipt input)')
@@ -325,3 +345,4 @@ check(mapping:find('retired: batch in code mode',1,true)~=nil,'the mapping doc q
 check(scanned>20,'the prose scan actually read the docs and skills: '..scanned..' files')
 
 print(('retire-many: %d checks, %d retired names, %d prose files scanned, refusal is one sentence'):format(checks,#names,scanned))
+if require_wit then print('retire-many: WIT batch ok') end

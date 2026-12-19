@@ -833,11 +833,15 @@ function M.covering(commit, options)
   if triple == "" then answer.reason = "no_target"; return answer end
   if cache == "" then answer.reason = "no_cache_root"; return answer end
   local repo = o.repo or M.repo(tree)
+  -- THE INSTALL, SO THE LOOKUP KNOWS THE NODE KIND (03/12): a staged-tree node is covered by the same compiled
+  -- inputs, a tree-less one only by the full key (wa_node_kind / wa_node_cover_key). The cache root is
+  -- `<install>/node-binaries`, so the install is its parent unless the caller names it.
+  local install = trim(o.install or (cache:gsub("[/\\]node%-binaries[/\\]?$", "")))
   local seconds = math.max(1, math.floor(tonumber(o.seconds) or M.REFRESH_SECONDS))
   local lib = slashes(tree) .. "/scripts/lib/node-binaries.sh"
   local inner = ". " .. quote(lib) .. " >/dev/null 2>&1 || exit 8; WA_NODE_RELEASE_DIGEST_SECONDS=" ..
     tostring(seconds) .. " wa_node_release_digest_search " .. quote(repo) .. " " .. quote(shorthand) ..
-    " " .. quote(triple) .. " " .. quote(cache)
+    " " .. quote(triple) .. " " .. quote(cache) .. " " .. quote(install)
   -- `timeout` keeps the BOUND even if the library's own clock is not reached (a hung transport); without
   -- it the library's bound still applies, and the reason says which guard was used.
   local guard = available("timeout") and ("timeout " .. tostring(seconds + 5) .. " ") or ""
@@ -1398,6 +1402,69 @@ end
 -- a node needs to.
 function M.reset()
   memo.at, memo.verdict = nil, nil
+end
+
+-- WHAT A LIVE PROCESS DOES WHEN THE INSTALL MOVES UNDER IT (factory-steps-1-3 item A, decided 08/12).
+--
+-- MEASURED 08/12: a session started before a deploy ran the OLD Lua against the NEW codemode component, so a guard
+-- the deploy had moved was simply absent from that session - and nothing said so. The decision, in three parts:
+--   * NEVER RELOAD MID-PROCESS. The host loads the installed tree ONCE and holds it (rust/wa-host installed_tree,
+--     a OnceLock), so a process is the tree it started with; swapping modules under a running turn would mix two
+--     commits inside one turn, which is the failure itself.
+--   * NAME ITSELF STALE. Every module this process loaded carries the sha256 of the text it ran
+--     (LOADED_SOURCES, written by the dofile bootstrap); the installed tree's manifest names the sha256 of every
+--     file it now holds. A loaded module whose two hashes differ means this process runs an older tree than the
+--     node has installed, and that is said by name with the way out (restart this session).
+--   * UNKNOWN IS NOT FRESH, AND NOT STALE EITHER: dev mode (WASM_AGENT_LUA_ROOT re-reads files on every load), a
+--     node with no installed tree, or a process that records no sources answers `stale = false` WITH its reason.
+--
+-- <options|nil> -> { stale, changed = {paths}, checked, installed = <manifest commit>, why }
+--   options.loaded / options.manifest_text / options.install are seams for a row; a node passes none.
+function M.running_stale(options)
+  options = options or {}
+  local root = (host.getenv and host.getenv("WASM_AGENT_LUA_ROOT")) or ""
+  if root ~= "" and options.manifest_text == nil then
+    return { stale = false, changed = {}, checked = 0, why = "dev mode: WASM_AGENT_LUA_ROOT re-reads the tree on every load" }
+  end
+  local loaded = options.loaded or LOADED_SOURCES
+  if type(loaded) ~= "table" then
+    return { stale = false, changed = {}, checked = 0, why = "this process records no loaded sources" }
+  end
+  local text = options.manifest_text
+  if text == nil then
+    local install = options.install or update.install_dir()
+    text = (host.read_file and install) and host.read_file(install .. "/lua-core/manifest.txt") or nil
+  end
+  if type(text) ~= "string" or text == "" then
+    return { stale = false, changed = {}, checked = 0, why = "no installed tree: this node runs the tree compiled into its binary" }
+  end
+  local want, commit = {}, nil
+  for line in text:gmatch("[^\r\n]+") do
+    local named = line:match("^commit%s+(%S+)")
+    if named then commit = named
+    else
+      local sha, path = line:match("^(%x+)  (.+)$")
+      if sha then want[path] = sha end
+    end
+  end
+  local changed, checked = {}, 0
+  for path, sha in pairs(loaded) do
+    local installed = want[path]
+    if installed then
+      checked = checked + 1
+      if installed ~= sha then changed[#changed + 1] = path end
+    end
+  end
+  table.sort(changed)
+  if #changed == 0 then
+    return { stale = false, changed = changed, checked = checked, installed = commit,
+      why = string.format("this process runs the installed tree%s (%d loaded module(s) match it)",
+        commit and (" " .. commit) or "", checked) }
+  end
+  return { stale = true, changed = changed, checked = checked, installed = commit,
+    why = string.format("this process runs an older tree than the one installed%s: %d of %d loaded module(s) differ (%s%s); restart this session to run it",
+      commit and (" (" .. commit .. ")") or "", #changed, checked, table.concat(changed, ", ", 1, math.min(#changed, 3)),
+      #changed > 3 and ", ..." or "") }
 end
 
 return M

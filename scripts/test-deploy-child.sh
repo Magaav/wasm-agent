@@ -251,7 +251,16 @@ write_request() {
     "$SHA" "$(date +%s)" > "$BOX/$REQUEST_ID.json"
 }
 clear_request() { rm -f "$BOX"/*.json "$SENT_DIR/claimed"/*.json 2>/dev/null; }
-ran() { [ -s "$INSTALLER_LOG" ]; }
+# THE INSTALL MAY RUN DETACHED (03/12): `sentinel once` answers "deploy started detached" and the installer
+# writes its log from that child a moment later, so this waits for the FACT (bounded) instead of for the
+# instant. Measured with the same row, same box: main bffc94ffb and change/core-loads-a bc573f480 BOTH answer
+# "deploy started detached", and the old zero-wait check failed both - it judged the scheduler, not the
+# product. The bound is 20 s: an installer that has not written by then has not run.
+ran() {
+  local waited=0
+  while [ ! -s "$INSTALLER_LOG" ] && [ "$waited" -lt 200 ]; do sleep 0.1; waited=$((waited + 1)); done
+  [ -s "$INSTALLER_LOG" ]
+}
 
 # ------------------------------------------------------------------------------- 1. a child, in flight
 step "1. a parent turn starts a REAL child; the request arrives while the child is inside its first call"

@@ -30,7 +30,7 @@ time (neither a complete provider request), see
 
 <!-- generated:bootstrap-tools (scripts/sync-prompt-docs.lua) -->
 New operator sessions declare 13 tools from the start (`lean`, the default): `bash`, `edit`, `read`, `recall`, `remember`, `session_worktree`, `skill`, `time`, `tool_call`, `tool_search`, `web_read`, `web_search`, `write`.
-`codemode` is also declared when code mode is admitted for the run. Orchestration mode adds `route_task`, `subagent`.
+`codemode` is also declared when code mode is admitted for the run. Orchestration mode adds `subagent`.
 `WASM_AGENT_BOOTSTRAP_MODE=classic` adds `capabilities`, `tool_result` (15 in all).
 Every other permitted tool is called on demand with `tool_call`; the system prompt lists it with its cue.
 <!-- /generated -->
@@ -65,15 +65,15 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `capabilities`: List the tools this account may use
 - `lessons`: Recall or add what this fleet learned the hard way (symptom, cause, fix, rule)
 - `fleetview`: One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents
+- `spawn`: Start a child session on a bounded task, with the locks you choose
 - `subagent`: Start and collect a child agent on a bounded task
 - `sessions`: List your past sessions
 - `session`: Read a session, paging earlier evidence
 - `search_messages`: Search your own past sessions for text
 - `resume_session`: Fold a past session into this one as context
 - `tool_result`: Read an exact byte range of a truncated tool result
-- `route_task`: Record whether this turn is done here or delegated (orchestration mode)
+- `route_task`: Optional telemetry note: how this turn was handled (orchestration mode)
 - `forget`: Delete a stored fact by id
-- `operation`: Run or collect a supervised long command
 - `ls`: List a directory
 - `grep`: Find lines matching literal text
 - `diagnose`: Run a fixed read/grep check sequence once
@@ -86,9 +86,10 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `spell_get`: Read one saved spell in full
 - `spell_forget`: Delete a saved spell
 - `spell_export`: Export a spell for the sentinel to run
-- `remote`: Run a capability on another node
 - `build`: What this node is running against the tree: binary path, sha256 and build commit, and the verdict between them (fresh, stale, edited, unknown)
 - `nodes`: List this node and its peers
+- `fetch`: Bring a file from another node here
+- `put`: Send a file to another node
 - `session_debug`: Set a session's recording mode (debug or default)
 - `session_fixture`: Export a session as a reproducible fixture
 - `wave_autoflush`: Control coordinator acceptance and durable wave-end installation obligation
@@ -110,6 +111,9 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `mcp`: List and manage MCP connectors; new or edited ones stay disabled until enabled
 - `services`: List and manage long-lived WASI service components: start, stop, logs
 - `capture_inspect`: Inspect retained model-request captures as bounded metadata before reading raw dumps
+- `session_park`: Park a session: stop its run and hold its wakes
+- `session_release`: Lift a session's park
+- `session_handover`: Take over another session's notes, wakes and ops
 - `node_update`: Ask another node to update itself, and read its outcome
 <!-- /generated -->
 
@@ -127,7 +131,7 @@ runs on the client too, while `bash` runs on this node.
 | `remember` | `content` `id?` `scope?` `tags?` | Store a fact the user asked you to keep |
 | `recall` | `limit?` `query?` `scope?` | Look up stored facts before answering about the user |
 | `memories` | `limit?` `scope?` | List stored facts, with their ids |
-| `wake` | `reason` `at?` `every_seconds?` `in_seconds?` `on?` `probe?` `prompt?` | Schedule your own next turn (time, event or repeating) |
+| `wake` | `reason` `at?` `done?` `every_seconds?` `in_seconds?` `key?` `on?` `probe?` `prompt?` | Schedule your own next turn (time, event or repeating) |
 | `wake_list` | `all?` | List your pending self-wakes |
 | `wake_cancel` | `id` | Cancel a pending self-wake by id |
 | `notes_read` | `version?` `versions?` | Read the plan/notes document you own for this session |
@@ -141,18 +145,18 @@ runs on the client too, while `bash` runs on this node.
 | `fleetview` | `lessons?` | One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents |
 | `tool_search` | `limit?` `names?` `query?` | Discover and load a permitted tool definition |
 | `tool_call` | `arguments?` `calls?` `checked?` `cursor?` `name?` | Call a permitted tool by name without expanding permanent declarations |
-| `subagent` | `action` `after_seq?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` | Start and collect a child agent on a bounded task |
+| `spawn` | `prompt` `context?` `idempotency_key?` `locks?` `model?` `profile?` `reasoning?` `title?` | Start a child session on a bounded task, with the locks you choose |
+| `subagent` | `action` `after_seq?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `continue_from?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `locks?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` `worktree?` | Start and collect a child agent on a bounded task |
 | `sessions` | `all_owners?` `limit?` `node?` `path?` | List your past sessions |
 | `session` | `session_id` `after?` `around_seq?` `before?` `before_seq?` `byte_limit?` `byte_offset?` `limit?` `message_id?` `message_ids?` `message_version?` `node?` `view?` | Read a session, paging earlier evidence |
 | `search_messages` | `query` `after?` `before?` `byte_limit?` `group_by?` `limit?` `match?` `node?` `offset?` `roles?` `scope?` `session_id?` `sort?` `tool_name?` `view?` | Search your own past sessions for text |
 | `resume_session` | `session_id` `limit?` | Fold a past session into this one as context |
 | `tool_result` | `sha256` `limit?` `offset?` | Read an exact byte range of a truncated tool result |
-| `route_task` | `route` `task` `reason?` | Record whether this turn is done here or delegated (orchestration mode) |
+| `route_task` | `route` `task` `reason?` | Optional telemetry note: how this turn was handled (orchestration mode) |
 | `forget` | `id` | Delete a stored fact by id |
 | `bash` | `command` `cwd?` `stdin?` `timeout_seconds?` | Run a shell command on this machine |
-| `operation` | `action` `command?` `cwd?` `id?` `limit?` `offset?` `scope?` `stdin?` `stream?` `timeout_seconds?` `wait_for?` `wait_ms?` | Run or collect a supervised long command |
 | `read` | `path` `column?` `limit?` `node?` `offset?` `version?` | Read a file (text or image), paged |
-| `write` | `content` `path` `node?` | Create or overwrite a file |
+| `write` | `content` `path` `node?` `truncate?` | Create or overwrite a file |
 | `edit` | `path` `edits?` `node?` `range_edits?` | Replace a versioned range returned by read |
 | `ls` | `node?` `path?` | List a directory |
 | `grep` | `pattern` `context?` `extensions?` `ignore_case?` `limit?` `max_depth?` `node?` `path?` | Find lines matching literal text |
@@ -166,9 +170,10 @@ runs on the client too, while `bash` runs on this node.
 | `spell_get` | `name` | Read one saved spell in full |
 | `spell_forget` | `name` | Delete a saved spell |
 | `spell_export` | `name` `binary?` `params?` `path?` | Export a spell for the sentinel to run |
-| `remote` | `capability` `node` `args?` `calls?` `command?` `path?` | Run a capability on another node |
 | `build` | - | What this node is running against the tree: binary path, sha256 and build commit, and the verdict between them (fresh, stale, edited, unknown) |
 | `nodes` | - | List this node and its peers |
+| `fetch` | `path` `overwrite?` `to?` | Bring a file from another node here |
+| `put` | `path` `to` `overwrite?` | Send a file to another node |
 | `session_debug` | `mode` `session_id?` | Set a session's recording mode (debug or default) |
 | `session_fixture` | `session_id?` | Export a session as a reproducible fixture |
 | `session_worktree` | `action` `path?` `session_id?` | Point this session's tools at their own checkout |
@@ -188,14 +193,17 @@ runs on the client too, while `bash` runs on this node.
 | `email_search` | `from?` `has_attachment?` `limit?` `mailbox?` `q?` `since?` `subject?` `until?` | Search every indexed email by text, sender, subject, mailbox or time window |
 | `email_read` | `before?` `limit?` `mailbox?` `uid?` | Read one mailbox newest first, or one message by uid, with its attachments listed |
 | `email_media` | `uid` `mailbox?` | The attachment metadata of one email, with the handle a download names |
-| `mcp` | `action?` `definition?` `expected_revision?` `id?` | List and manage MCP connectors; new or edited ones stay disabled until enabled |
+| `mcp` | `action?` `command?` `definition?` `expected_revision?` `id?` `name?` `token?` `tools?` `url?` | List and manage MCP connectors; new or edited ones stay disabled until enabled |
 | `services` | `action?` `bytes?` `definition?` `expected_revision?` `name?` `producer?` `ready_ms?` `set_role?` `source?` | List and manage long-lived WASI service components: start, stop, logs |
 | `capture_inspect` | `path` `item_index?` `limit?` `offset?` `request_index?` `snapshot?` `view?` | Inspect retained model-request captures as bounded metadata before reading raw dumps |
 | `web_search` | `query` `limit?` `refresh?` | Search public web sources with retained evidence |
 | `web_read` | `limit?` `offset?` `pending_ref?` `ref?` `refresh?` `url?` | Read a public source or page an immutable cache ref |
+| `session_park` | `id` `node?` `reason?` | Park a session: stop its run and hold its wakes |
+| `session_release` | `id` `node?` | Lift a session's park |
+| `session_handover` | `from` `force?` `node?` `reason?` `to?` | Take over another session's notes, wakes and ops |
 | `node_update` | `node` `action?` `commit?` `follow_up_seconds?` `id?` `reason?` `rendezvous?` | Ask another node to update itself, and read its outcome |
 
-A guest's catalogue is `time`, `remember`, `recall`, `memories`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.
+A guest's catalogue is `time`, `remember`, `recall`, `memories`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `spawn`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.
 <!-- /generated -->
 
 ## What the model does **not** get

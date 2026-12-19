@@ -1,11 +1,55 @@
 # The landing queue
 
+## First change from a new session
+
+Use a separate worktree and a unique branch per independent change. Fetch before
+starting work. A second node needs its own checkout and access to the branch commits.
+
+On one node, concurrent callers share the running proof by branch and commit.
+Polling an active proof reads local progress without fetching or scanning the queue.
+Even `--again` waits for the running proof to finish. A failed fetch or unreadable
+queue blocks a new proof. Use `--check` for an offline merge preview.
+
+A retry keeps the required plan against main. Each passing row can enter the
+ledger before the rest of the proof finishes. The next run verifies its recorded
+inputs again. Missing evidence or a changed input requires fresh execution.
+Failures leave a marker under the worktree Git directory in `wa-fast-reds`.
+The next run prioritizes selected failed Lua rows after the environment probe.
+Marked Lua rows and contract checks bypass older greens until a fresh pass is
+stored. A concurrent failure keeps its own marker. The result JSON identifies
+each reused row with `reused: true`. Counts cover only the current run.
+
+```sh
+git fetch origin
+git worktree add -b change/my-fix ../my-fix origin/main
+cd ../my-fix
+# Edit, run focused tests, review the diff and commit with your Agent trailer.
+wa factory land change/my-fix --check
+```
+
+The preview checks committed work against the local origin/main snapshot. It
+doesn't fetch, start a proof, approve a request or publish anything. A clean
+preview says only that Git can merge the commits. It prints the two commit IDs
+and merge tree so another session can compare its inputs.
+
+Run `wa factory land change/my-fix` to start the proof. Repeat the same command
+to read progress. Follow the printed next command after reviewing its effect.
+Reserve `--again` for an ended proof that needs another attempt. Only use
+`--approve` after reading the diff. The lane verifies the current main.
+
+Keep dependent changes on one branch until their shared base lands. Two agents
+editing the same generated catalog should combine the source changes first and
+regenerate once. The proof launch lock is local to a shared factory directory.
+It cannot coordinate separate nodes with independent storage.
+
 One lander at a time on the canonical checkout, FIFO, with a lease, a refusal for a tree nobody owns,
 and a retest decided by what the upstream move actually changed.
 
 `scripts/landing-queue.mjs` (CLI) over `scripts/lib/landing-queue.mjs`. Durable state, no watcher, no
-scheduler, no recurring wake. Wired into `scripts/fast.sh` and `scripts/test.sh` by
-`scripts/test-landing-queue.mjs` (43 checks, ~13 s, self-contained).
+scheduler, no recurring wake. Wired into `scripts/fast.sh` and `scripts/test.sh` by seven rows by subject
+(`scripts/test-landing-queue.mjs`, `-delta`, `-recovery`, `-deploy`, `-ship`, `-train`, `-lane`: 202 checks,
+self-contained, the slowest row 18 s and all seven ~25 s of wall clock because they run in the fast path's pool -
+it was one row of 535 s, measured 01/12 - over the fixture they share, `scripts/lib/landing-queue-fixture.mjs`).
 
 The queue lands ONE branch through canonical main. The pipeline around it - every READY branch, the
 gate, the incoming push, main, the release artifacts, the publish and the node ring - is `wa land`
@@ -58,7 +102,8 @@ by name, and a dry run is always available to check the branch without touching 
 ### 1. One lander at a time, in order, with a lease
 
 ```
-node scripts/landing-queue.mjs land --branch change/<name> --checks "bash scripts/fast.sh"
+node scripts/landing-queue.mjs prove --branch change/<name> --worktree <dir> --owner <session id>
+node scripts/lane-owner.mjs request --session <session id> --branch change/<name>   # the lane lands it; a session never runs `land`
 ```
 
 `land` enqueues, waits, is handed the lease, lands and releases. Anyone else who asks is told their
@@ -135,7 +180,7 @@ What counts as "can change a check result" is data, not a guess: `testRelevant()
 `skills/`, markdown and review/vault paths as documentation, **except** the documents the fast path's
 checks actually read (`CHECK_INPUTS`: the three prompt docs `scripts/sync-prompt-docs.lua` writes and
 compares, and the instruction documents `scripts/check-instructions.mjs` reads). That list is guarded:
-`scripts/test-landing-queue.mjs` parses both scripts and **fails** when either starts reading a
+`scripts/test-landing-queue-delta.mjs` parses both scripts and **fails** when either starts reading a
 document that is not listed, so adding a checked doc cannot silently weaken the skip.
 
 The compiled-inputs classifier is a second implementation of the shell one, pinned by a parity test
@@ -232,12 +277,26 @@ row whose holder is gone is reclaimed on the next look, with evidence.
 
 Lesson `les-cf782de101c6`: an agent passed `--session <hex>` taken from the name of a session-scratch
 directory that belonged to an old session, so a deploy's outcome went to an unrelated session and the
-asker never learned it. The queue therefore accepts two provenances and refuses everything else:
+asker never learned it. The queue therefore accepts three provenances and refuses everything else:
 
 - `harness-env`: `WASM_AGENT_SESSION_ID` (or `WA_SESSION_ID`) in the environment - the marker the
   harness sets for a code-mode/MCP child;
 - `ledger-live-session`: a uuid passed as `--owner`, checked against the node's own ledger
   (`WASM_AGENT_DB`): the session must exist, must not be ended, and must have been active within 900 s.
+- `seat-process`: `--owner orchestrator:<uuid>`, held by a running
+  `node scripts/landing-queue.mjs seat --owner orchestrator:<uuid> --hold <s> [--heartbeat <s>]`. That process
+  writes its pid, boot and host into the queue's own `seats` table (`queue.sqlite`, never wa's memory.db),
+  refreshes a heartbeat every 30 s, and deletes its row on SIGINT/SIGTERM/SIGHUP or when `--hold` runs out. `--hold`
+  is required and at most 7200 s (`seat_hold_too_long` past it): the process proves only that IT lives, not its
+  orchestrator, so a seat ends by itself and is renewed by starting another; the seat line names its end in UTC. The
+  owner is accepted while the pid is alive on this boot, still runs the seat, its hold has not ended, and its heartbeat is at most
+  max(60, 4 x beat) s old; the evidence is `{pid, boot, host, heartbeat_seconds_ago}`. Otherwise it refuses by
+  name: `owner_seat_none` (no seat process), `owner_seat_ended` (dead pid, another boot, a reused pid, or its hold
+  is over even with the process still there),
+  `owner_seat_stale` (alive, not beating), `owner_orchestrator_seat_malformed`. A second `seat` for a uuid a live
+  seat holds is refused `seat_held`; a row left by a killed seat is taken over, and the log says so. This is the
+  orchestrator's owner without a model turn: before it, it held the wa session 41854e66 with a `sleep 3600` model
+  turn, which spent a provider and failed when the provider was out of quota.
 
 `--owner wt-queue` (a worktree name), `--owner deadbeef`, and a uuid the ledger has never seen each
 refuse by name (`owner_not_a_session_id`, `owner_unknown_to_harness`). Get the id from the harness:
@@ -250,6 +309,9 @@ status    [--json]                          holder, queue with positions, canoni
 acquire   --branch <name> [--no-wait]       enqueue and hold the lease (blocks; for your own runner)
           [--wait-timeout <s>] [--lease-seconds <s>] [--no-hold]
 record    --tree <ref> [--command <what ran>] record a proof for a tree's retest digest
+prove     --branch <name> [--worktree <dir>] THE WORKER IS THE PROVER: merge origin/main into the branch,
+                                           run its ship check in that tree at low priority, record the
+                                           proof (green) or hand the failing rows back (red)
 classify  --from <rev> --to <rev> [--json]  what moved and whether it forces a retest
 baseline  [--command <cmd>] [--commit <rev>] what main already fails, by name (the landing baseline)
           [--record <log>] [--exit-code <n>] [--json]
@@ -262,8 +324,8 @@ history   [--limit <n>] [--json]
 ```
 
 `--owner <id>` wherever a lander acts. Exit codes: 0 success; 75 refused (named, terminal - a refusal
-is never retried by itself); 76 the queue or the repository could not answer. `preflight` adds one: 1,
-the checks ran and failed (the check's own result, not a refusal - nothing is recorded).
+is never retried by itself); 76 the queue or the repository could not answer. `preflight` and `prove` add
+one: 1, the checks ran and failed (the check's own result, not a refusal - nothing is recorded).
 
 ## The deploy gate: a landing must be installable
 
@@ -348,6 +410,76 @@ grant a slot is a refusal (`preflight_lane_blocked`) that names the holder; `--l
 - **A skip is reported.** The fast path's own `N skipped` count is printed with the proof, because a
   proof recorded over a skipped check is not a proof of that check.
 
+## The worker is the prover: lease seconds, not suite seconds
+
+MEASURED (landing-queue log, #280-#296): 12 landings in four hours; 10 of them held the lease 223-1522 s,
+median 325 s, because the merged tree's checks ran **on** the lease. Two refusals held it 1463 s and 906 s
+with nothing landed at all (`checks_failed`, `checks_overrun`), and 24 h had 26 refusals of 82, every one
+met by the lease. The lease is one resource for the whole node, so a suite on it is the queue.
+
+The proof therefore belongs to the tree that is being proved. `prove` is that step, and it is a command -
+never a model's sentence:
+
+```
+node scripts/landing-queue.mjs prove --branch change/x [--worktree <dir>] --owner <session id>
+landing-queue: prove change/x: merged origin/main 0a1b2c3d4e5f into the branch at 9f8e7d6c5b4a (job 1a)
+landing-queue: prove change/x@9f8e7d6c5b4a: plan narrow 1 row(s), running bash scripts/ship-check.sh in
+               /home/wa/wt-x at low priority
+landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d4e5f + the branch
+               (plan narrow 1 row(s)); the proof is for that tree, so a landing of this branch merges and
+               pushes only (round 1 of 3)
+```
+
+Proof records keep the original ship-check plan in `planned_scope` and the observed scope in
+`actual_scope`. If fast reports `NOT NARROWED`, the Lua scope is `full`, not the requested
+narrow scope. The record and `history --proves` show the fallback reason. This does not imply
+that every contract check ran: check requests and first-red behavior are unchanged.
+
+- **Every file the branch changes is PARSED first, in seconds** (`scripts/parse-check.mjs`, the one owner of
+  that list): the added and modified files of `origin/main...<branch>`, read from the branch's commit and never from
+  the worktree, each handed to the parser the tree trusts - `luac -p` of Lua 5.4 (the version the host vendors, not
+  whichever `luac` is first on PATH), `bash -n`, `node --check`, and `JSON.parse` for `.json`. It runs before a
+  prove slot is taken, before the merge and before any ship check, and a file that does not parse is answered
+  `refused(does_not_parse: <file>:<line>)` with nothing merged, proven, enqueued or pushed - so a branch whose own
+  code cannot load never reaches the 15-minute proof that would have graded it (02/12: a `\n` escape that became a
+  real newline in `lua/core/services_cli.lua:282`).
+- **a. The main it would land on is merged INTO THE BRANCH** - in the worker's own worktree - so the tree
+  that is proven is the tree the queue will push. A conflict is aborted and comes back to the same worker
+  with its paths (`prove_conflict`), a round counted.
+- **a merge is a commit on main, and carries its identity.** The merge commit is authored and committed as the
+  repository's configured `user.name`/`user.email` (the canonical checkout's, the lander's own); a repository
+  with either unset is refused by name (`prove_no_identity`) before anything is merged.
+- **b. The ship check runs in that tree**, for the branch's own plan, at low priority
+  (`scripts/lib/low-priority.sh`), and in a base tree of its own slot (`ship-base-work-<slot>`; the off-lease
+  line uses `ship-base-offlease-<slot>`, the door `ship-base-door-<slot>`), so one proof never waits on another
+  slot's red-row re-run on main.
+- **`WA_PROVE_SLOTS` at a time (default 2).** Five workers ending together are not five ship checks on one node:
+  a prove takes a slot as a lease in `<git dir>/wa-factory` (`scripts/factory-locks.tsv`, `prove-slot`), and a
+  prove that finds them all taken waits, saying whose work it is waiting for in one line - the holders' branch,
+  pid and age - then runs when one ends.
+- **c. Red** hands the failing rows back (each one named, `exit 1`), counts the round, and after three
+  rounds of it the branch is on the status line as **needs a human**. A green proof is round zero again.
+- **d. Green** records the proof for the merged tree - its sha and the retest digest its checks can read
+  - so the landing that follows finds it.
+
+What it never does: take the landing lease, write the canonical checkout, enqueue a row, merge into main
+or push. A worker that runs it is still a worker; `land` is still the lane's.
+
+### What a landing does with it
+
+- **A proof for the tree it pushes: merge and push only.** The landed row's phases show `checks` absent,
+  and the lease is held for seconds. `status` prints the median `lease seconds` (target 30) and the
+  worker-proof rounds / branches that need a human.
+- **A branch commit after the proof voids it** - the tree is another tree. The door then proves it again
+  off the lease, and only for what moved: `WA_SHIP_DIFF_BASE` is the tree it was last proven on.
+- **Main moving under a proof** is the same case from the other side: a proof covers a TREE, never a tip.
+  Only the rows main's own move reaches are run again, and they are run in a proof tree (`door-proof-tree`,
+  `offlease-tree-*`), never on the lease. A whole-suite ship never runs its checks under the lease at all.
+- **A proof for another tree never counts.** The queue compares the tree the landing would push (by its
+  retest digest, which is what a check can read) and, for a worker's own proof, its sha with the branch
+  tip. Both mismatches are said in the landing's own line.
+
+
 ## What it is not
 
 - It is not the merge lane (`scripts/merge-lane.mjs` builds and gates a candidate in a disposable
@@ -416,7 +548,7 @@ landing-queue: #7 release covered (aarch64-unknown-linux-gnu): covered: node-414
 - the publisher finds its own toolchain (`zig`, one `CARGO_TARGET_DIR` for both Cargo workspaces), so
   a landing needs no caller environment — see `scripts/publish-node-binaries.sh`'s header.
 
-`scripts/test-landing-queue.mjs` proves the call (its fixture's publisher records its arguments and
+`scripts/test-landing-queue-delta.mjs` proves the call (its fixture's publisher records its arguments and
 the row's line) and the failure path, and `scripts/test-node-binaries.sh` proves the toolchain is the
 script's own.
 
@@ -463,3 +595,46 @@ Two residues from the 2026-11-10 night wave, both recorded rather than remembere
   for `lua/core/canonical_guard.lua`, never the authority: a write/edit into the canonical checkout, or a
   bash/`operation start` command that would write there, is refused at the tool layer with the rule and the
   worktree to use — unless the caller's session id is the holder. Reads stay allowed.
+
+## The owned land lane: a wa session owns it, the lane's unit executes it (04/12)
+
+Landing needed a Claude seat or the operator's hand, because `land` refuses every session (the 26/11 rule above).
+The lane can now be OWNED by a wa session without moving the merge into it:
+
+```
+node scripts/lane-owner.mjs grant --session <id> [--hours 24]   # OPERATOR, in a plain terminal (refused in a session)
+node scripts/lane-owner.mjs install-unit                        # OPERATOR, once: wa-land-lane.service + ~/wasm-agent/q-clone
+node scripts/lane-owner.mjs request --session <id> --branch change/x   # the OWNER session: queue a PROVEN branch
+node scripts/lane-owner.mjs status | revoke | clear             # clear (operator) lifts STOPPED after a red landing
+```
+
+- **Ownership** is `~/.wasm-agent/lane/land.lease` (0600, one session, at most 72 h). Only the operator grants it; the
+  guard is the same function `land` refuses with (`scripts/lib/lane-guard.mjs`, one copy).
+- **Execution** is `scripts/q-runner.mjs --lander landing-queue` in `wa-land-lane.service`, outside every wa process
+  tree: it holds land.token and runs `landing-queue land` in the canonical checkout. No session merges or pushes.
+- **Before the lander runs**, the runner re-checks (`lib/lane-lease.mjs admit`): the lease names the request's owner,
+  the lane is not STOPPED, the branch tip is the sha that was requested, and a GREEN proof of exactly that sha exists.
+  No owner or STOPPED: the request waits. Any other failure: rejected.
+- **Gates**: `policies/landing-policy.json` review paths (now including the lane's own files - a lane cannot land a
+  change to its own rules) and any diff over 400 lines wait at `needs_review` for the review lane's token.
+- **The stop**: the first rejected landing writes `land.STOPPED`; nothing lands until the operator clears it.
+- **Audit**: every grant, request, admission, refusal, landing and stop is a line in `~/.wasm-agent/lane/land-lane.log`.
+- Known limit: a session id is not a secret, so "the owner" is a name the operator chose, not an authentication of the
+  caller; what keeps a landing safe is the proof, the gates and the stop. Session end does not yet end the lease
+  (expiry and revoke do).
+
+
+
+### Proving the next request during a landing
+
+While an admitted train runs, the owned queue runner can use a spare door proof slot
+to test the next admitted request on the tree that train would produce. Slot one stays
+available for foreground proofs. The static door still builds the actual merge. It
+can reuse or join the preview when the parent tree, branch tip, candidate tree and
+previously proved comparison commit all match. A conflict, a changed prediction or a
+failure forgiven against the predicted baseline leaves the ordinary proof path in
+charge. Set `WA_QUEUE_LOOKAHEAD=0` in the runner environment to stop starting previews.
+
+If the previous train still owns the preview process, the runner retries on its
+next five-second tick, checking the queue and approval again. A started preview
+is not retried just because its proof failed. Main still advances serially.

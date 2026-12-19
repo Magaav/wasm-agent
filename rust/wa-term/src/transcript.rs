@@ -7,7 +7,7 @@
 //! `FOLDED_ROWS` rows until it is expanded. Ctrl+Up (from the draft) focuses the latest topic; Up and
 //! Down move between topics, Right expands, Left folds, Esc goes back to typing.
 use crate::blocks::{self, Kind};
-use crate::scroll::bar::{fit, Bar};
+use crate::scroll::bar::{fit, Bar, TRACK, TRACK_COLOUR};
 use crate::scroll::settings::Scrollbar;
 use crate::terminal_editor::cell_width_of;
 use std::collections::HashMap;
@@ -185,7 +185,13 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     pin_shown: bool,
     /// The columns the jump-to-bottom pill covered in the last `view` (1-based, inclusive), or
     /// `None` while no pill was drawn.
-    pill_row: Option<(usize, usize)> }
+    pill_row: Option<(usize, usize)>,
+    /// FIFO: several Enters can arrive before Lua acknowledges the first.
+    /// The reader's line drawn AT ENTER by the input side, before the turn takes it (mission
+    /// console-stream phase 2): `(block index, the line as typed, layout width)`. The turn ADOPTS it
+    /// (`request_adopt`) - replaces the provisional rows in place with its own - so the line is on
+    /// screen in the first frame after Enter and is never drawn twice.
+    pending_requests: std::collections::VecDeque<(usize, String, usize)> }
 
 impl Default for Transcript {
     fn default() -> Self {
@@ -196,7 +202,8 @@ impl Default for Transcript {
             pending_expand: Vec::new(), expand_rows: HashMap::new(), expand_hover: None, copy_hover: None,
             pending_card: Vec::new(), card_rows: HashMap::new(), notice: Notice::default(),
             first_row: isize::MAX, reserved: 0, below_rows: 0,
-            notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None }
+            notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None,
+            pending_requests: Default::default() }
     }
 }
 
@@ -550,6 +557,11 @@ impl Transcript {
             self.blocks.remove(0);
             if !self.counts.is_empty() { self.counts.remove(0); }
             self.focus = self.focus.and_then(|f| f.checked_sub(1));
+            self.pending_requests.retain_mut(|(at, _, _)| {
+                if *at == 0 { return false; }
+                *at -= 1;
+                true
+            });
         }
     }
 
@@ -566,6 +578,43 @@ impl Transcript {
         if let Some(block) = self.blocks.last_mut() { block.request = true; }
         self.blocks.push(Block::default());
         self.counts.push(None);
+    }
+
+    /// The reader's line, drawn by the INPUT side at Enter (phase 2): a request block exactly where the
+    /// turn's own `accepted` would put it, in the provisional shape of `request_rows`. The turn adopts it.
+    pub fn request_pending(&mut self, said: &str, width: usize) {
+        self.block(false);
+        self.write_marked(&request_rows(said, width), true);
+        // write can evict the oldest block. Record the position AFTER that eviction,
+        // just before the empty answer block write_marked appends.
+        let at = self.blocks.len() - 2;
+        self.pending_requests.push_back((at, said.to_string(), width));
+    }
+
+    /// The turn's `accepted`: when the line drawn at Enter is THIS line, its rows are replaced in place
+    /// by the turn's own (`rows`, as it would have written them) and the answer is true - the turn
+    /// writes nothing more. Any other line (a masked `/vault`, a line from elsewhere) takes the
+    /// provisional rows away and answers false, so the turn writes its own: never two copies.
+    pub fn request_adopt(&mut self, said: &str, rows: &str) -> bool {
+        let Some((at, pending, _)) = self.pending_requests.pop_front() else { return false };
+        let Some(block) = self.blocks.get_mut(at) else { return false };
+        if !block.request { return false }
+        let same = pending == said;
+        if same {
+            let body = rows.strip_suffix('\n').unwrap_or(rows);
+            block.lines = body.split('\n').map(str::to_string).collect();
+            block.open = !rows.ends_with('\n');
+        } else {
+            block.lines.clear();
+            block.request = false;
+            block.open = false;
+        }
+        block.copies.clear();
+        block.expands.clear();
+        block.opened.clear();
+        if let Some(count) = self.counts.get_mut(at) { *count = None; }
+        self.dirty = true;
+        same
     }
 
     pub fn topics(&self) -> Vec<usize> { (0..self.blocks.len()).filter(|&i| self.blocks[i].topic && !self.blocks[i].lines.is_empty()).collect() }
@@ -673,10 +722,16 @@ impl Transcript {
         let Some(text) = self.notice_text(now) else { return Vec::new() };
         let width = width.max(1);
         let divider = format!("{BALLOON_BORDER}{}{RESET}", "\u{2500}".repeat(width));
-        let title = format!("{BALLOON_BORDER} {} {RESET}", BALLOON_TITLE);
+        // EVERY row of the balloon is the frame's whole width, the scrollbar's column included: it
+        // covers everything on its rows, so a row that stopped short left the bar showing beside it
+        // (Victor, 03/12: the box's first line covered the column and its other lines did not). The
+        // pad is made HERE, not left to the erase that follows a row, so "the balloon's row" is one
+        // width in every frame that draws it - this view's, the one a test reads, or a repaint.
+        let title = fit(&format!("{BALLOON_BORDER} {} {RESET}", BALLOON_TITLE), width);
         let text = clip_row(&text, width).trim_end().to_string();
         let pad = width.saturating_sub(visible(&text)) / 2;
-        vec![divider.clone(), title, format!("{}{NOTICE}{text}{RESET}", " ".repeat(pad)), divider]
+        let words = fit(&format!("{}{NOTICE}{text}{RESET}", " ".repeat(pad)), width);
+        vec![divider.clone(), title, words, divider]
     }
 
     fn notice_line(&self, width: usize, now: std::time::Instant) -> Option<String> {
@@ -762,7 +817,7 @@ impl Transcript {
     /// line is itself wider than the window - the two ways this row can show part of a message - so a
     /// cut is always visible. It stays inside the window: the room for the mark is reserved BEFORE
     /// the text is cut, never after.
-    fn pin_row(&self, index: usize, width: usize) -> String {
+    fn pin_row(&self, index: usize, content: usize) -> String {
         let lines: Vec<String> = self.blocks.get(index)
             .map(|block| block.lines.iter()
                 .map(|line| crate::selection::plain(line).trim().to_string())
@@ -771,12 +826,22 @@ impl Transcript {
             .unwrap_or_default();
         let more = lines.len() > 1;
         let text = lines.first().cloned().unwrap_or_default();
+        // THE PIN IS CHAT CONTENT: it is cut, marked and BANDED at the CONTENT width - the columns a
+        // chat row's text gets, `text_width`, which is one short of the frame while the scrollbar is
+        // drawn. It used to be cut at the frame's width and its band erased to the end of the row,
+        // which painted over the scrollbar's own column on that row (Victor, 03/12: "pinned last user
+        // input turn is topping scroll"). What it SAYS is unchanged: the first line, and three dots
+        // whenever the row is not the whole request.
+        let width = content;
         let room = width.saturating_sub(PIN_MARK.len());
         let too_wide = visible(&text) > room;
-        if !more && !too_wide { return format!("{PIN_BAND}{text}\x1b[K{RESET}") }
+        let words = if !more && !too_wide { text }
         // A window narrower than the mark itself: the mark is all there is room for, cut to it.
-        if width <= PIN_MARK.len() { return format!("{PIN_BAND}{}\x1b[K{RESET}", cut_cells(PIN_MARK, width)) }
-        format!("{PIN_BAND}{}{PIN_MARK}\x1b[K{RESET}", cut_cells(&text, room))
+        else if width <= PIN_MARK.len() { cut_cells(PIN_MARK, width) }
+        else { format!("{}{PIN_MARK}", cut_cells(&text, room)) };
+        // The band runs to the last content column and not one cell further: the padding is made
+        // under the band, and nothing is erased past it.
+        format!("{PIN_BAND}{}{RESET}", fit(&words, width))
     }
 
     /// Whether the pointer at `(row, col)` is on the pinned request: a press there scrolls to it.
@@ -788,6 +853,17 @@ impl Transcript {
     /// message away now. The chat under it does not move for it, so the row is the chat's own.
     pub fn on_notice(&self, row: usize) -> bool {
         self.notice_row.is_some_and(|at| row > at && row <= at + self.notice_rows.max(1))
+    }
+
+    /// Whether the message balloon covers screen row `row` (1-based, as the terminal reports it):
+    /// THE OVERLAY'S OWN ROWS. Nothing of the frame under the box may be written there - the
+    /// scrollbar's column included, on every line of it - so a covered row is not the bar's to
+    /// paint, and what the pointer could press on it is the balloon's (`on_notice`). The one owner
+    /// of that question, asked by every writer that draws into the region after the chat does
+    /// (`render`, `bar_frame`): Victor, 03/12, the box covers everything on its rows at every
+    /// scroll position - top, middle and bottom of the chat.
+    fn balloon_covers(&self, row: usize) -> bool {
+        self.notice_rows > 0 && row >= 1 && row <= self.notice_rows
     }
 
     /// Whether the pointer is on the jump-to-bottom pill (its own cells only: the rest of that row
@@ -1074,6 +1150,16 @@ impl Transcript {
     /// used to shift the whole conversation down a row for two seconds, twice per copy).
     pub fn view_at(&mut self, width: usize, height: usize, now: std::time::Instant) -> Vec<String> {
         let (width, height) = (width.max(1), height.max(1));
+        // The provisional bubble is already word-wrapped. On resize rebuild it from
+        // the draft, not from those old breaks, before measuring the pin and bar.
+        for (at, said, laid_out) in &mut self.pending_requests {
+            if *laid_out != width {
+                let rows = request_rows(said, width).replace('\r', "");
+                self.blocks[*at].lines = rows.split_terminator('\n').map(str::to_string).collect();
+                if let Some(count) = self.counts.get_mut(*at) { *count = None; }
+                *laid_out = width;
+            }
+        }
         // THE NOTICE IS AN OVERLAY (item 5, 28/11): a balloon - title, dividers, the words - drawn OVER
         // the region's top rows. It used to take rows of its own, which pushed the whole chat down for
         // its two seconds and pulled it back up after (the owner, copying text). Now the chat is laid
@@ -1099,10 +1185,11 @@ impl Transcript {
         let pin = if rows >= 2 {
             let first = self.pin_first(width, rows);
             self.pinned_block(width, first)
-                // One row, never wider than the window, ending in three dots when it is not the
-                // whole request (a very long or multi-line request is one row of the reader's own
-                // words, and the dots are what say so).
-                .map(|index| self.pin_row(index, width))
+                // One row, never wider than the CONTENT columns - the width a chat row's text gets,
+                // which is one short of the window while the scrollbar is drawn - ending in three
+                // dots when it is not the whole request (a very long or multi-line request is one
+                // row of the reader's own words, and the dots are what say so).
+                .map(|index| self.pin_row(index, self.text_width(width)))
         } else { None };
         // A frame that keeps the rows it had paints ONCE: the second pass is only for the frame in
         // which the pinned row appears or goes, and that is a change of state, not a per-frame cost.
@@ -1115,7 +1202,18 @@ impl Transcript {
             shown = self.paint(width, height.saturating_sub(reserved).max(1), reserved);
         }
         let mut top: Vec<String> = Vec::new();
-        if let Some(row) = pin { top.push(row); }
+        if let Some(row) = pin {
+            // THE SCROLLBAR'S COLUMN ON THE PIN'S ROW IS THE SCROLLBAR'S. The row's content ends at
+            // the last content column (`pin_row`) and the track runs on past it to the frame's top,
+            // so the column is one line from the first row to the last (`scroll::bar`: a track is a
+            // line, never segments). Above the first chat row it is the TRACK and not the thumb -
+            // the thumb is where the reader is, inside the chat - and a press on this row is the
+            // pin's (`on_pin`), so the cell is drawn, never grabbed.
+            top.push(match self.bar_last {
+                Some(_) => format!("{row}{TRACK_COLOUR}{TRACK}{RESET}"),
+                None => row,
+            });
+        }
         top.truncate(height.saturating_sub(1).min(top.len()));
         // The chat begins below the pin, so that is what a press is measured against (the balloon
         // reserves nothing: it covers).
@@ -1312,8 +1410,16 @@ impl Transcript {
     pub fn bar_frame(&self, width: usize) -> String {
         let Some(bar) = self.bar_last else { return String::new() };
         let mut frame = String::new();
+        // The pinned request's row carries the track in the bar's column (`view_at`) and a repaint
+        // that cleared it puts it back, exactly as the chat's rows get theirs below.
+        for row in (1..=self.reserved).filter(|row| !self.balloon_covers(*row)) {
+            frame.push_str(&format!("\x1b[{row};{width}H{TRACK_COLOUR}{TRACK}{RESET}"));
+        }
         for (offset, (glyph, colour)) in bar.cells().iter().enumerate() {
-            frame.push_str(&format!("\x1b[{};{width}H{colour}{glyph}{RESET}", offset + 1 + self.reserved));
+            let row = offset + 1 + self.reserved;
+            // A row the balloon covers is the balloon's: the track does not come back over it.
+            if self.balloon_covers(row) { continue }
+            frame.push_str(&format!("\x1b[{row};{width}H{colour}{glyph}{RESET}"));
         }
         frame
     }
@@ -1398,8 +1504,13 @@ impl Transcript {
         let mut frame = String::new();
         for (offset, row) in view.iter().enumerate() {
             frame.push_str(&format!("\x1b[{};1H\x1b[2K{row}{RESET}", offset + 1));
-            // The bar's grid is the chat's rows: the rows reserved above it (the notice, the
-            // pinned request) have no cell of it, and the band runs the whole window there.
+            // The bar's grid is the chat's rows - the chat row's glyph is already in the row it
+            // drew, and THIS write is the one that cannot wrap, so the column is one line however
+            // the text does. Two rows are not the chat's: the pinned request's, which carries the
+            // bare track in its last column (`view_at`), and any row the balloon covers - the
+            // box's rows are its own, the bar's column with them, so nothing is written back over
+            // them (`balloon_covers`).
+            if self.balloon_covers(offset + 1) { continue }
             if let Some((glyph, colour)) = offset.checked_sub(base)
                 .and_then(|at| bar.and_then(|bar| bar.cells().get(at).copied())) {
                 frame.push_str(&format!("\x1b[{};{width}H{colour}{glyph}{RESET}", offset + 1));
@@ -1453,6 +1564,60 @@ pub fn expand_rule(line: &str, width: usize) -> String {
 ///
 /// Nothing else in the protocol emits a bare \1, so this cannot touch text a tool printed.
 fn band_row(line: &str) -> Option<(&str, &str)> { blocks::band(line) }
+
+/// The reader's line as a request bubble, the shape `lua/core/cli_view.lua` `METHODS:accepted` writes:
+/// `❯ ` then the line, continuation rows indented two, every row a white-on-grey band to the end of
+/// the row, wrapped at `width - 3` by words (`codemode_block.wrap`). It is PROVISIONAL - drawn at
+/// Enter and replaced by the turn's own rows when it adopts them - so a rare difference in where a wide
+/// character wraps lasts one frame, never a second copy.
+pub fn request_rows(said: &str, width: usize) -> String {
+    let limit = width.saturating_sub(3).max(10);
+    let mut shown = Vec::new();
+    let mut first = true;
+    for line in said.split('\n') {
+        let mut pieces = word_wrap(line, limit);
+        if pieces.is_empty() { pieces.push(String::new()); }
+        for piece in pieces {
+            let lead = if first { "\u{276f} " } else { "  " };
+            shown.push(format!("\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m{lead}{piece}\x1b[K\x1b[0m"));
+            first = false;
+        }
+    }
+    shown.join("\n") + "\n\n"
+}
+
+/// `codemode_block.wrap`: break at the last space that fits (and swallow it), else at the width.
+fn word_wrap(value: &str, limit: usize) -> Vec<String> {
+    let limit = limit.max(8);
+    let chars: Vec<char> = value.chars().collect();
+    let cells = |c: char| crate::terminal_editor::cell_width_of(c);
+    if chars.iter().map(|&c| cells(c)).sum::<usize>() <= limit { return vec![value.to_string()] }
+    let mut rows = Vec::new();
+    let mut first = 0usize;
+    while first < chars.len() {
+        let (mut used, mut last_fit, mut last_space) = (0usize, first, None::<usize>);
+        let mut cursor = first;
+        while cursor < chars.len() {
+            let width = cells(chars[cursor]);
+            if used + width > limit && cursor > first { break }
+            used += width;
+            if chars[cursor] == ' ' { last_space = Some(cursor); }
+            last_fit = cursor;
+            cursor += 1;
+        }
+        let (mut stop, mut next) = (last_fit, last_fit + 1);
+        if cursor < chars.len() {
+            if let Some(space) = last_space.filter(|&space| space > first) {
+                stop = space - 1;
+                next = space + 1;
+                while next < chars.len() && chars[next] == ' ' { next += 1; }
+            }
+        }
+        rows.push(chars[first..=stop.max(first)].iter().collect());
+        first = next;
+    }
+    rows
+}
 
 pub fn wrap_rows(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
@@ -3313,7 +3478,9 @@ mod tests {
         let view = settled(&mut long, 40, 8);
         let text = crate::selection::plain(&view[0]);
         assert!(is_pin(&view[0]) && text.contains("a question that runs on"), "{view:?}");
-        assert!(text.ends_with(PIN_MARK),
+        // The row's own words end in the dots; the band goes on to the last content column under
+        // them (`pin_row`), so the row's text is read without that pad.
+        assert!(text.trim_end().ends_with(PIN_MARK),
             "a request that carries more than one line ends in three dots: {text:?}");
         assert!(!text.contains('\u{2026}'),
             "three literal dots, not the one-glyph ellipsis a clipped row uses: {text:?}");
@@ -3390,7 +3557,7 @@ mod tests {
         assert!(visible(&view[0]) <= 40, "the row never overflows its window: {view:?}");
         // The mark changed on 25/11: three literal dots, not the one glyph (Victor: "three dots at the
         // end of the line"). The row still says it was cut, and it is still one row inside the window.
-        assert!(crate::selection::plain(&view[0]).ends_with(PIN_MARK),
+        assert!(crate::selection::plain(&view[0]).trim_end().ends_with(PIN_MARK),
             "and says so with three dots: {view:?}");
         assert!(!view[0].contains("\u{2026}"), "not the one-glyph ellipsis: {view:?}");
         assert!(!is_pin(&view[1]), "one row, never two: {view:?}");
@@ -3462,6 +3629,149 @@ mod tests {
             "and the newest line is still the last row: {during:?}");
         let later = now + std::time::Duration::from_millis(NOTICE_MS + 50);
         assert_eq!(t.view_at(40, 8, later), before, "and it goes back to the same frame: {later:?}");
+    }
+
+    /// THE BOX COVERS EVERYTHING ON ITS ROWS (Victor, 03/12): the scrollbar's column included, on
+    /// every one of its lines, at every scroll position. It used to cover the column on its FIRST
+    /// line only - the line that lands on the pinned request's row, which the bar has no cell on -
+    /// and its other lines stopped one cell short, with the track showing beside them.
+    #[test]
+    fn the_message_box_covers_the_scrollbars_column_at_the_top_the_middle_and_the_bottom() {
+        let mut t = two_turns();
+        t.scrollbar = Scrollbar::Auto;
+        let now = std::time::Instant::now();
+        let bottom = settled(&mut t, 40, 10);
+        assert_eq!(bar_rows(&bottom), 10, "a bar on every row of the chat: {bottom:?}");
+        let covered = 4;
+        for position in ["the bottom", "the middle", "the top"] {
+            match position {
+                "the middle" => t.page(6),
+                "the top" => t.page(-10_000),
+                _ => {}
+            }
+            let before = settled(&mut t, 40, 10);
+            assert_eq!(bar_rows(&before), 10, "{position}: the bar is drawn: {before:?}");
+            assert!(t.notice("Copied 12 characters", now, false), "a copy says so");
+            let during = t.view_at(40, 10, now);
+            for at in 0..covered {
+                let text: Vec<char> = crate::selection::plain(&during[at]).chars().collect();
+                assert_eq!(text.len(), 40, "{position}: every line of the box is the frame's width: {during:?}");
+                assert!(!matches!(text[39], '\u{2502}' | '\u{2503}' | '\u{2588}'),
+                    "{position}: the scrollbar's column is the box's on row {at}: {during:?}");
+                assert!(t.balloon_covers(at + 1), "{position}: the row is the box's: {during:?}");
+            }
+            // The dividers run THROUGH the column, to the frame's last cell.
+            assert!(crate::selection::plain(&during[0]).ends_with('\u{2500}'),
+                "{position}: the top divider covers the column: {during:?}");
+            assert!(crate::selection::plain(&during[covered - 1]).ends_with('\u{2500}'),
+                "{position}: and so does the one under the words: {during:?}");
+            // Below the box nothing changed: the chat's rows still end in the bar's own glyph.
+            let below: Vec<char> = crate::selection::plain(&during[covered]).chars().collect();
+            assert_eq!(below.len(), 40, "{position}: a chat row is the frame's width: {during:?}");
+            assert!(matches!(below[39], '\u{2502}' | '\u{2503}' | '\u{2588}'),
+                "{position}: the track runs on under the box: {during:?}");
+            // What a frame is made of, not just a view: the bar's cell is not written back over a
+            // row the box covers (`render`), and it IS written on the rows below.
+            let frame = t.render(40, 10);
+            for row in 1..=covered {
+                assert!(!frame.contains(&format!("\x1b[{row};40H")),
+                    "{position}: no bar cell over the box's row {row}: {frame:?}");
+            }
+            for row in covered + 1..=10 {
+                assert!(frame.contains(&format!("\x1b[{row};40H")),
+                    "{position}: the track's cell on row {row} is still written: {frame:?}");
+            }
+            assert!(t.clear_notice(), "the box is taken away before the next position");
+        }
+    }
+
+    /// What the operator's third rule asks: while the box is up nothing of the frame under it
+    /// shows, and when it goes the frame is back EXACTLY - byte for byte, the bar's cells included.
+    #[test]
+    fn the_frame_under_the_message_box_is_back_byte_for_byte() {
+        let mut t = two_turns();
+        t.scrollbar = Scrollbar::Auto;
+        let now = std::time::Instant::now();
+        let _ = t.view(40, 10);
+        t.page(4); // scrolled up: the pin is up and the bar is drawn
+        let _ = t.view(40, 10);
+        let before = t.render(40, 10);
+        assert!(before.contains(&format!("\x1b[2;40H")), "the bar is drawn under the pin's row: {before:?}");
+        assert!(t.notice("Copied 12 characters", now, false));
+        let during = t.render(40, 10);
+        assert!(during.contains(BALLOON_TITLE), "the box is up: {during:?}");
+        let later = now + std::time::Duration::from_millis(NOTICE_MS + 50);
+        assert!(t.expire_notice(later), "two seconds on, the caller takes it away");
+        let after = t.render(40, 10);
+        assert_eq!(after, before, "the frame under it comes back byte for byte");
+    }
+
+    /// THE PIN STOPS AT THE SCROLLBAR (Victor, 03/12, with a screenshot of the top-right corner):
+    /// the pinned request is CHAT CONTENT. Its words, its dots and its band end at the last content
+    /// column - the one a chat row's text gets, `text_width`, which is one short of the frame while
+    /// the bar is drawn - and the cell after it is the scrollbar's own. The one function that
+    /// answers "how many columns does a row's content get, given the scrollbar" is `text_width`;
+    /// the pin, the chat and the bar's own arithmetic all ask it.
+    #[test]
+    fn the_pinned_row_stops_at_the_scrollbar_and_the_column_stays_the_bars() {
+        let mut t = two_turns();
+        t.scrollbar = Scrollbar::Auto;
+        let view = settled(&mut t, 40, 10);
+        assert!(is_pin(&view[0]) && view[0].contains("second question"),
+            "the request above the viewport is pinned: {view:?}");
+        assert_eq!(t.text_width(40), 39, "a drawn bar costs the content one column");
+        // The row is one row of the frame, like every chat row: 39 cells of content, one of bar.
+        assert_eq!(visible(&view[0]), 40, "the pin's row is the frame's width: {view:?}");
+        assert!(view[0].ends_with(&format!("{TRACK_COLOUR}{TRACK}{RESET}")),
+            "its last cell is the scrollbar's own, drawn as the track: {view:?}");
+        // Not one cell of the pin is in the bar's column: what comes before the bar's cell is the
+        // content width exactly.
+        let own = view[0].split(TRACK_COLOUR).next().expect("the pin's cells, before the bar's");
+        assert_eq!(visible(own), 39, "the pin's own content ends at the last content column: {view:?}");
+        assert!(visible(own) < 40, "never a cell further, over the scrollbar: {view:?}");
+        // The words and the dots are unchanged - what it says is not what moved.
+        assert_eq!(text_of(&view[0]), "\u{276f} second question", "the same words, the same mark: {view:?}");
+        // And the width it takes is the width a chat row takes: the same 40 cells, the bar's glyph
+        // in the same column on both.
+        assert_eq!(visible(&view[1]), 40, "a chat row is the frame's width too: {view:?}");
+        assert_eq!(crate::selection::plain(&view[1]).chars().count(), 40, "{view:?}");
+        // The owner of the number is asked, not repeated: with no bar there is no column to keep
+        // clear, and the pin takes the whole frame.
+        t.scrollbar = Scrollbar::Hidden;
+        let hidden = settled(&mut t, 40, 10);
+        assert_eq!(visible(&hidden[0]), 40, "no bar, no column, the whole frame: {hidden:?}");
+        assert!(!hidden[0].ends_with(&format!("{TRACK_COLOUR}{TRACK}{RESET}")),
+            "and nothing drawn in the bar's name: {hidden:?}");
+    }
+
+    /// A NARROW FRAME: the pin takes the content width and the bar its own column at every width
+    /// down to the last, so no row of the frame is wider than the frame - a row that overflows
+    /// wraps in the terminal and carries the track's glyph with it (the break the bar's absolute
+    /// write exists to prevent). The pin's own cut - the mark alone when there is no room for it and
+    /// a word - still happens first, and it is still inside the columns it was given.
+    #[test]
+    fn a_narrow_frame_keeps_the_pin_and_the_bar_inside_its_columns() {
+        for width in [2usize, 3, 5, 8, 12, 20] {
+            let mut t = two_turns();
+            t.scrollbar = Scrollbar::Auto;
+            let view = settled(&mut t, width, 10);
+            assert_eq!(view.len(), 10, "{width}: the region keeps its rows: {view:?}");
+            assert_eq!(t.text_width(width), width - 1, "{width}: the bar costs one column");
+            for (at, row) in view.iter().enumerate() {
+                assert_eq!(visible(row), width,
+                    "{width}: row {at} is exactly the frame's width, never a cell wider: {row:?}");
+            }
+            let pin = crate::selection::plain(&view[0]);
+            assert!(is_pin(&view[0]), "{width}: the request above the viewport is pinned: {view:?}");
+            let cells: Vec<char> = pin.chars().collect();
+            assert_eq!(cells.len(), width, "{width}: the pin's row too: {view:?}");
+            assert!(matches!(cells[width - 1], '\u{2502}' | '\u{2503}' | '\u{2588}'),
+                "{width}: the bar keeps the last column on the pin's row: {view:?}");
+            // What is left of the pin is inside the columns the bar left it: the band, cut words,
+            // or - when the frame is narrower than the mark - the mark alone.
+            let own = view[0].split(TRACK_COLOUR).next().expect("the pin's cells before the bar's");
+            assert_eq!(visible(own), width - 1, "{width}: not one cell of the pin past the content: {view:?}");
+        }
     }
 
     #[test]
@@ -3626,5 +3936,98 @@ mod tests {
         for _ in 0..100 { let _ = t.view(120, 40); }
         let frozen = start.elapsed() / 100;
         println!("frame (5000 rows, 120x40): following {following:?}, frozen {frozen:?}");
+    }
+}
+
+#[cfg(test)]
+mod request_at_enter {
+    // console-stream phase 2: the reader's line is on screen in the first frame after Enter, and the
+    // turn adopts it - one copy, never two.
+    use super::*;
+
+    fn plain(frame: &str) -> String {
+        let mut out = String::new();
+        let mut chars = frame.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') { chars.next(); while let Some(n) = chars.next() { if n.is_ascii_alphabetic() { break } } }
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    #[test]
+    fn two_enters_before_acceptance_adopt_both_echoes_once() {
+        let mut t = Transcript::default();
+        t.request_pending("/reasoning", 80);
+        t.request_pending("next message", 80);
+        let _ = t.render(60, 12);
+        assert!(t.request_adopt("/reasoning", "/reasoning\n"));
+        assert!(t.request_adopt("next message", "next message\n"));
+        let frame = plain(&t.render(60, 12));
+        assert_eq!(frame.matches("/reasoning").count(), 1);
+        assert_eq!(frame.matches("next message").count(), 1);
+        assert!(!t.request_adopt("next message", "again\n"));
+    }
+
+    #[test]
+    fn pending_survives_history_eviction_at_enter() {
+        let mut t = Transcript::default();
+        t.write(&"old\n".repeat(MAX_LINES));
+        t.request_pending("inspect", 80);
+        assert!(t.request_adopt("inspect", "accepted\n"));
+        let frame = plain(&t.render(80, 12));
+        assert!(frame.contains("accepted") && !frame.contains("inspect"));
+    }
+
+    #[test]
+    fn the_line_is_in_the_first_render_after_enter() {
+        let mut t = Transcript::default();
+        t.write("an earlier answer\n");
+        t.request_pending("hello\nsecond line", 80);
+        let shown = plain(&t.render(80, 12));
+        assert!(shown.contains("\u{276f} hello"), "{shown}");
+        assert!(shown.contains("  second line"), "{shown}");
+    }
+
+    #[test]
+    fn the_turn_adopts_the_line_in_place_and_it_is_drawn_once() {
+        let mut t = Transcript::default();
+        t.request_pending("hello\nsecond line", 80);
+        let turn_rows = "\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m\u{276f} hello\x1b[K\x1b[0m\n\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m  second line\x1b[K\x1b[0m\n\n";
+        assert!(t.request_adopt("hello\nsecond line", turn_rows));
+        let shown = plain(&t.render(80, 12));
+        assert_eq!(shown.matches("second line").count(), 1, "{shown}");
+        assert!(!t.request_adopt("hello\nsecond line", turn_rows), "adopted once: nothing is pending any more");
+        // The request block keeps its mark (the pin) and the answer streams into the block after it.
+        let requests: Vec<_> = t.blocks.iter().filter(|b| b.request).collect();
+        assert_eq!(requests.len(), 1);
+        t.write("the answer\n");
+        assert!(plain(&t.render(80, 12)).contains("the answer"));
+    }
+
+    #[test]
+    fn another_line_takes_the_provisional_rows_away() {
+        // A masked /vault line, or anything the turn writes differently: the caller writes its own
+        // rows, so the provisional ones must go - never two copies.
+        let mut t = Transcript::default();
+        t.request_pending("typed", 80);
+        assert!(!t.request_adopt("something else", "x\n\n"));
+        assert!(!plain(&t.render(80, 12)).contains("typed"));
+    }
+
+    #[test]
+    fn the_wrap_is_codemode_block_wrap() {
+        // lua/core/codemode_block.lua M.wrap: break at the last space that fits and swallow it.
+        assert_eq!(word_wrap("short", 10), vec!["short"]);
+        // The expected rows are what the Lua answered for the same input (run 13/12 with lua5.4): it
+        // breaks at the last space even when the row ends on a word, and keeps the spaces before it.
+        assert_eq!(word_wrap("aaaa bbbb cccc", 9), vec!["aaaa", "bbbb cccc"]);
+        assert_eq!(word_wrap("abcdefghijkl", 8), vec!["abcdefgh", "ijkl"]);
+        assert_eq!(word_wrap("aaa   bbbbbbbbb", 8), vec!["aaa  ", "bbbbbbbb", "b"]);
+        // Wide characters by CELLS, the columns cli_view.accepted hands the wrap.
+        assert_eq!(word_wrap("\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}", 8), vec!["\u{4f60}\u{597d}\u{4f60}\u{597d}", "\u{4f60}"]);
     }
 }

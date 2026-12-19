@@ -64,4 +64,16 @@ if HOME="$WORK/operator" wa_scratch_home_guard "$WORK/operator/.wasm-agent" 2>/d
 fi
 ok
 
+# NOT INSIDE A .git (04/12). The land lane's door tree is <checkout>/.git/wa-factory/door-proof-tree, so the two
+# repository-relative roots are inside a .git - where the graph watcher sees nothing. A run from such a tree gets
+# the next root, outside every .git: here the fixture's home-relative one.
+door="$WORK/checkout/.git/wa-factory/door-proof-tree"
+mkdir -p "$door" "$WORK/doorhome" || fail 'cannot make the door fixture'
+git -C "$door" init -q 2>/dev/null || fail 'cannot git init the door fixture'
+root="$(cd "$door" && HOME="$WORK/doorhome" TMPDIR="$WORK/doorhome/tmp" WA_TEST_ROOT= WA_SCRATCH_MIN_FREE_MB=0 wa_scratch_root x 2>/dev/null)" \
+  || fail 'wa_scratch_root found no root for a tree that lives inside a .git'
+case "${root#"$WORK"}/" in */.git/*) fail "wa_scratch_root returned a directory inside a .git, where the graph watcher sees nothing: $root" ;; esac
+case "$root" in */doorhome/.wa-scratch) ;; *) fail "a tree inside a .git should get the home-relative root, got: $root" ;; esac
+ok
+
 printf 'test-scratch-home: ok (%d checks: the operator home, its store, anything inside or above it and a relative path are refused; a scratch home is accepted, and a scratch root is never inside the store)\n' "$checks"

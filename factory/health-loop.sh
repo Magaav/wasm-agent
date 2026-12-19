@@ -18,6 +18,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # ONE VERDICT PER TIP (28/11, Victor): every tip ends in exactly one line - green, red, or NO VERDICT with a named reason
 # - and a killed suite names its killer. The shapes live in this lib so the loop has no path that prints nothing.
 . "$HERE/lib/health-verdict.sh"
+# MAY THE MACHINE UNDO ITS OWN RED (step 4a, 11/12): the decision and the queue call live in one lib so the row that
+# judges them does not need a loop, a suite or a node. WA_HEALTH_REVERT=land arms it; the default proposes.
+. "$HERE/lib/health-revert.sh"
 
 # WHICH COPY OF THE FACTORY IS RUNNING (28/11). MEASURED: every tip printed "NOT GRADED" for hours after the fix had
 # LANDED, because this loop runs from a copy under _orch that is swapped by hand between landings (factory/MAP.md) and
@@ -107,7 +110,19 @@ while true; do
   OPEN_NOTE=$(wa_health_open_note "$N")
   if [ -n "$OPEN_NOTE" ]; then echo "$(date -u +%H:%MZ) orch(health): $OPEN_NOTE" >> $H; fi
   TIP_SHA="$N"; TIP_STARTED=$(date +%s)
-  if [ "$N" = "$(cat $M/_orch/health-last 2>/dev/null)" ]; then sleep 300; continue; fi
+  if [ "$N" = "$(cat $M/_orch/health-last 2>/dev/null)" ]; then
+    # A TIP LEFT "NOT JUDGED: STOPPED" IS MEASURED AGAIN ONCE (amendment 02/12 12:46Z): a run stopped by a unit
+    # restart or a newer run judged nothing about main, and "the next landing happens to come" is not an answer.
+    # Once, named, and never in a loop - a tip that stops twice waits for a hand. "environment" is a hand's job
+    # and is never retried here (it already has its item and its line).
+    if jq -e '.verdict == "not judged" and .not_judged_because == "stopped"' "$M/main-health.json" >/dev/null 2>&1 \
+       && [ ! -f "$M/_orch/health-retried-${N:0:8}" ]; then
+      : > "$M/_orch/health-retried-${N:0:8}"
+      echo "$(date -u +%H:%MZ) orch(health): re-measuring ${N:0:8} once: the last run was stopped, so nothing judged it" >> $H
+    else
+      sleep 300; continue
+    fi
+  fi
   # A COLD STAGE NEEDS MORE THAN THE DEFAULT BOUND (28/11: every tip NOT GRADED while c1fcda27 WAS published).
   # MEASURED: the release resolver, asked for a tip whose bundle is on GitHub, stops its digest scan at
   # WA_NODE_RELEASE_DIGEST_SECONDS and answers "no release" - and the default is 20 s. The SAME call with 60 s
@@ -180,6 +195,16 @@ while true; do
     sleep 300; continue
   fi
   S=$(jq -r .sha $M/main-health.json); echo $S > $M/_orch/health-last
+  # A RECORD THAT IS NOT A JUDGEMENT IS NOT MAIN RED (mission health-verdict-has-one-owner, 02/12). An environment
+  # break, a stopped run or a lost binary writes `verdict: "not judged"` with its reason; rerunning ITS rows one at a
+  # time is exactly the two hours of 02/12 (511 rows, every one excused). One line, no loop, and the tip stays open.
+  V=$(jq -r '.verdict // ""' $M/main-health.json)
+  if [ "$V" = "not judged" ]; then
+    rm -f "$M/_orch/health-open"
+    echo "$(date -u +%H:%MZ) orch(health): ${S:0:8} NOT JUDGED: $(jq -r '.reason // "no reason recorded"' $M/main-health.json | cut -c1-200) (no row is rerun: this is not a verdict about main)" >> $H
+    TIP_STARTED=0
+    sleep 300; continue
+  fi
   R=$(jq -r '.failed[]?.row' $M/main-health.json | sort -u)
   STILL=""; for r in $R; do
     case "$KNOWN" in *" $r "*) continue;; esac
@@ -196,6 +221,23 @@ while true; do
     { echo "new red on ${S:0:8} (still red alone): $STILL"; echo "last green: ${GREEN:0:8}"; echo "landings since:"; $G log --first-parent --format='%h %s' ${GREEN:-$S~1}..$S; } > $P
     rm -f "$M/_orch/health-open"
     echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8} after ${TOOK}s: $STILL -> $P (attribute + propose revert)" >> $H
+    # 4a (11/12): WHEN THE MACHINE MAY UNDO IT. The row is still red alone, so the only question left is WHICH
+    # landing did it - and that is a rule only when there is exactly one candidate. With two, attributing is a
+    # judgement (docs/FACTORY.md names who makes it), and reverting the wrong landing costs more than a red that
+    # waits for that judgement. WA_HEALTH_REVERT=land arms this; the default proposes, so landing this file changes
+    # nothing on the node until the swap turns it on.
+    if [ "$(wa_health_revert_mode)" = land ]; then
+      if CAND=$(wa_health_revert_candidate "$C" "${GREEN:-}" "$S" 2>"$M/_orch/health-revert-why"); then
+        ROW=$(printf '%s' "$STILL" | awk '{print $1}')
+        if OUT=$(wa_health_revert_land "$C" "$CAND" "$ROW" "bash $M/_orch/rerun-row.sh $ROW" "$S"); then
+          echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8}: reverting ${CAND:0:12} through the queue ($(printf '%s' "$OUT" | tail -1 | cut -c1-160))" >> $H
+        else
+          echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8}: the revert of ${CAND:0:12} was NOT taken ($(printf '%s' "$OUT" | tail -1 | cut -c1-160)); the proposal stands" >> $H
+        fi
+      else
+        echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8}: not reverted - $(tail -1 "$M/_orch/health-revert-why" 2>/dev/null | cut -c1-200)" >> $H
+      fi
+    fi
   fi
   TIP_STARTED=0
   sleep 60

@@ -39,4 +39,29 @@ elseif phase=='read' then
   print(provider.with_selection(function()
     return json.encode({revision=revision(),provider=provider.settings().provider,model=provider.settings().model,reasoning=provider.reasoning().selected})
   end))
+elseif phase=='session' then
+  -- One session's view, in its own process: pin (a run), set (a /model) or read (a status).
+  local sid=assert(host.getenv('WA_SELECTION_SESSION'))
+  local op=assert(host.getenv('WA_SELECTION_OP'))
+  local before=revision()
+  if op=='pin' then
+    local values=nil
+    local child_model=host.getenv('WA_SELECTION_CHILD_MODEL')
+    if child_model and child_model~='' then values={provider='opencode-go',['model.opencode-go']=child_model} end
+    provider.pin({session_id=sid,parent_session_id=host.getenv('WA_SELECTION_PARENT'),selection=values})
+    local pinned=provider.settings()
+    provider.unpin()
+    assert(dofile('lua/core/state.lua').scope()==nil,'unpin left a session scoped')
+    -- A second instance of the module (the /model picker loads its own) must see the SAME scope.
+    local other=dofile('lua/core/state.lua'); local kept=other.set_scope(sid)
+    assert(dofile('lua/core/state.lua').scope()==sid,'the scope is not shared between module instances')
+    other.set_scope(kept)
+    print(json.encode({provider=pinned.provider,model=pinned.model,moved=revision()~=before,owned=provider.session_owns_selection(sid)}))
+  elseif op=='set' then
+    local ok,err=provider.with_session(sid,function() return provider.set_model(assert(host.getenv('WA_SELECTION_MODEL')),before) end)
+    print(json.encode({ok=ok,error=err or '',moved=revision()~=before}))
+  elseif op=='read' then
+    local seen=provider.with_session(sid,function() return provider.settings() end)
+    print(json.encode({provider=seen.provider,model=seen.model,owned=provider.session_owns_selection(sid)}))
+  else error('unknown session op') end
 else error('unknown phase') end

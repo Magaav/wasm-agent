@@ -5,7 +5,7 @@
 //
 // Usage:
 //   node scripts/queue.mjs submit <branch> <sha> <mission> [--priority] [--note <text>] [--json] [--wait <s>]
-//   node scripts/queue.mjs status [--json]
+//   node scripts/queue.mjs status [--json] [--sha <full-sha>]
 //   node scripts/queue.mjs show <id> [--json]
 //   node scripts/queue.mjs events [--since <id>] [--json] [--follow [--for <s>] [--until <id>]]
 //   node scripts/queue.mjs approve <branch> <sha> [--repo <dir>]   (the review lane's token decides)
@@ -25,6 +25,7 @@ import {openJournal, submit, position, openRequests, show, events, migrateV0, tr
         recordApproval, approvalFor, awaitingReview} from './lib/queue/journal.mjs';
 import {loadPolicy, policyHash, evaluate, policyPath} from './lib/queue/policy.mjs';
 import {reviewLane} from './lib/queue/lane.mjs';
+import {operatorVerdict} from './lib/lane-guard.mjs';
 
 function defaultDb() {
   const home = process.env.WASM_AGENT_HOME || path.join(os.homedir(), '.wasm-agent');
@@ -74,9 +75,16 @@ function policyFor(repoDir, files, branch, sha) {
   return {...verdict, present: true, hash, approved};
 }
 
+// A SUMMARY THAT OMITS THE STATE MANUFACTURES THEORIES (05/12): two requests sat in needs_review for half an
+// hour while this line showed them as queued at position 0 and 1, and the runner was blamed for not taking
+// them. The state IS the answer to "why is this not moving", so it is printed, with the one command that ends
+// the wait when there is one.
 function fmtRequest(db, row) {
   const ahead = position(db, row.id);
-  return `${String(row.id).padStart(4)}  prio=${row.prio}  ${row.branch}@${row.sha.slice(0, 12)}  ${row.mission || '-'}  position=${ahead}`;
+  const state = lastState(db, row.id) || 'queued';
+  const waits = state === 'needs_review' ? ' WAITING ON REVIEW: node scripts/queue.mjs approve <branch> <sha>'
+    : state === 'queued' ? ' (the lane takes it)' : '';
+  return `${String(row.id).padStart(4)}  prio=${row.prio}  ${row.branch}@${row.sha.slice(0, 12)}  ${row.mission || '-'}  ${state}${waits}  position=${ahead}`;
 }
 
 // A WAIT IS A CAP. `--wait <s>` polls the journal's transitions by id, and when the seconds run out it says
@@ -132,7 +140,11 @@ try {
   }
 
   if (cmd === 'status') {
-    const rows = openRequests(db);
+    const sha = argv.flags.sha;
+    if ('sha' in argv.flags && !/^[0-9a-f]{40}$/.test(sha)) die(2, 'status --sha requires a full commit id');
+    const requests = openRequests(db, sha);
+    // Keep proof polling within the host stdout limit even for large file lists.
+    const rows = sha && argv.flags.json ? requests.map(({id, sha, submitted_at}) => ({id, sha, submitted_at})) : requests;
     if (argv.flags.json) say(JSON.stringify(rows));
     else { if (!rows.length) say('no open requests'); for (const row of rows) say(fmtRequest(db, row)); }
     process.exit(0);
@@ -180,6 +192,13 @@ try {
     if (!branch || !want) die(2, 'usage: queue.mjs approve <branch> <sha> [--repo <dir>]');
     const lane = reviewLane();
     if (!lane.ok) die(6, `approve refused: ${lane.why}`);
+    // WHO APPROVES (Victor, 04/12; lib/lane-guard.mjs operatorVerdict). The operator, or a wa he typed at his own
+    // prompt. A spawned session - a subagent, a worker, a wa under a wa - cannot: it would be approving its own work or
+    // its orchestrator's, and until now nothing here asked. A mark a session makes says so: it is that session's own
+    // review of work it may have written, never an independent one.
+    const asker = operatorVerdict();
+    if (!asker.allowed) die(6, `approve refused: a spawned session cannot approve (${asker.why})`);
+    const by = asker.who === 'operator' ? lane.by : `a ${asker.who}, self-review (${asker.why}), with the ${lane.by}`;
     let sha = want;
     try { sha = execFileSync('git', ['-C', repo, 'rev-parse', `${want}^{commit}`], {encoding: 'utf8'}).trim(); } catch { /* full sha */ }
     const row = db.prepare('SELECT * FROM requests WHERE branch = ? AND sha = ?').get(branch, sha);
@@ -187,11 +206,16 @@ try {
     const facts = {files: row.files ? row.files.split(' ') : []};
     const policy = policyFor(repo, facts.files, branch, sha);
     if (!policy.present) die(3, `no ${policyPath(repo)} in this tree, so there is nothing to approve against`);
-    if (!policy.needsReview) die(3, `${branch}@${sha.slice(0, 12)} touches no reviewed path under this policy - nothing to approve`);
-    const approved = recordApproval(db, {branch, sha, policyHash: policy.hash, by: lane.by});
-    if (lastState(db, row.id) === 'needs_review') transition(db, row.id, 'queued', `approved by ${lane.by}`, policy.hash);
-    if (argv.flags.json) say(JSON.stringify({...approved, policyHash: policy.hash, by: lane.by}));
-    else say(`${approved.created ? 'approved' : 'already approved'} ${branch}@${sha.slice(0, 12)} policy=${policy.hash.slice(0, 12)} by ${lane.by}`);
+    // THE SIZE GATE HAS A WAY OUT (04/12). lane-owner.mjs parks a diff over REVIEW_LINES at needs_review whatever paths
+    // it touches, and this line refused it as "nothing to approve": a proven request (#8, 429 lines, no reviewed path)
+    // waited on a person who had no command to run. A request that IS waiting on review can be approved; one that is
+    // not, and touches no reviewed path, still cannot be approved "just in case".
+    const waiting = lastState(db, row.id) === 'needs_review';
+    if (!policy.needsReview && !waiting) die(3, `${branch}@${sha.slice(0, 12)} touches no reviewed path under this policy and is not waiting on review - nothing to approve`);
+    const approved = recordApproval(db, {branch, sha, policyHash: policy.hash, by});
+    if (lastState(db, row.id) === 'needs_review') transition(db, row.id, 'queued', `approved by ${by}`, policy.hash);
+    if (argv.flags.json) say(JSON.stringify({...approved, policyHash: policy.hash, by}));
+    else say(`${approved.created ? 'approved' : 'already approved'} ${branch}@${sha.slice(0, 12)} policy=${policy.hash.slice(0, 12)} by ${by}`);
     process.exit(0);
   }
 

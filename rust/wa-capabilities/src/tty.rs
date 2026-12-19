@@ -9,7 +9,7 @@
 //! The bytes are unchanged from the code it replaced (`wa_term::terminal_editor::{write, write_now,
 //! hold, release, try_raw}`), and so is the order they go out in: the hold is one flag on the one
 //! funnel, and the raw mode restores the terminal AND the stderr it diverted when it drops.
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Mutex;
 
 static OUTPUT: Mutex<()> = Mutex::new(());
@@ -44,10 +44,85 @@ pub fn write(text: &str) -> io::Result<()> {
 /// The same funnel with the hold ignored: the opening's own frames, and the writes that give the
 /// screen back at the very end of it.
 pub fn write_now(text: &str) -> io::Result<()> {
+    if text.is_empty() { return Ok(()); }
+    // ONLY A TERMINAL IS SYNCHRONIZED. A piped `wa chat` (a worker, a script, `printf hi | wa chat --once`)
+    // writes plain lines to whoever reads them, and an escape in front of its first line is a changed
+    // answer, not a smoother frame: wrapping a pipe turned scripts/test-piped-start.mjs red and the
+    // landing was reverted (2d209b2a5, 13/12). The bytes into a pipe are exactly what they were before.
+    let framed = frame_output(text, io::stdout().is_terminal(), cfg!(windows));
     let _guard = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout().lock();
-    out.write_all(text.as_bytes())?;
+    out.write_all(framed.as_bytes())?;
     out.flush()
+}
+
+fn frame_output(text: &str, terminal: bool, windows: bool) -> String {
+    if !terminal { return text.to_string(); }
+    // A Windows console can be a tty with VT processing off (cooked input).
+    // Don't inject DEC 2026 there or forward a pair from the Lua view.
+    if windows { return without_sync(text); }
+    synchronized(text)
+}
+
+fn without_sync(text: &str) -> String {
+    if text.contains("\x1b[?2026") { text.replace(SYNC_START, "").replace(SYNC_END, "") } else { text.to_string() }
+}
+
+/// DEC private mode 2026, synchronized output: between `SYNC_START` and `SYNC_END` the terminal holds
+/// what it is given and paints it as ONE update. Every write that reaches the screen goes out through
+/// `write_now`, so wrapping it here is what makes each frame complete when it is shown - a frame that
+/// rewrites the transcript, the box and the footer can no longer be painted half old, half new (the
+/// "quick broken frame" after Enter, mission console-stream phase 1). A terminal that does not know the
+/// mode ignores both sequences.
+///
+/// A write that already carries its own pair (the Lua plain layout, `cli_view.lua` SYNC_START) is
+/// unwrapped first: an inner `SYNC_END` would end the update early and let the rest paint unsynchronized.
+pub const SYNC_START: &str = "\x1b[?2026h";
+pub const SYNC_END: &str = "\x1b[?2026l";
+
+pub fn synchronized(text: &str) -> String {
+    let body = without_sync(text);
+    let mut out = String::with_capacity(body.len() + SYNC_START.len() + SYNC_END.len());
+    out.push_str(SYNC_START);
+    out.push_str(&body);
+    out.push_str(SYNC_END);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_console_omits_sync_controls_and_pipes_are_unchanged() {
+        assert_eq!(frame_output("welcome", true, true), "welcome");
+        let body = "\x1b[2Jwelcome";
+        let frame = format!("{SYNC_START}{body}{SYNC_END}");
+        assert_eq!(frame_output(&frame, true, true), body);
+        assert_eq!(frame_output(&frame, false, true), frame);
+        assert_eq!(frame_output(&frame, true, false), frame);
+    }
+
+    #[test]
+    fn every_write_is_one_synchronized_update() {
+        let frame = "\x1b[1;1H\x1b[2Ka row\x1b[2;1H\x1b[2Kthe box";
+        let out = synchronized(frame);
+        assert!(out.starts_with(SYNC_START) && out.ends_with(SYNC_END), "{out:?}");
+        assert_eq!(out.matches(SYNC_START).count(), 1);
+        assert_eq!(out.matches(SYNC_END).count(), 1);
+        assert_eq!(&out[SYNC_START.len()..out.len() - SYNC_END.len()], frame, "the frame itself is unchanged");
+    }
+
+    #[test]
+    fn a_write_that_brings_its_own_pair_is_wrapped_once() {
+        // write_at_editor puts \x1b[?25l before the Lua view's own pair and the cursor after it: the
+        // inner end must not close the update before the cursor row is in it.
+        let lua = format!("\x1b[?25l{SYNC_START}rows{SYNC_END}\x1b[5;3H\x1b[?25h");
+        let out = synchronized(&lua);
+        assert_eq!(out.matches(SYNC_START).count(), 1, "{out:?}");
+        assert_eq!(out.matches(SYNC_END).count(), 1, "{out:?}");
+        assert!(out.ends_with(&format!("\x1b[?25h{SYNC_END}")), "{out:?}");
+    }
 }
 
 #[cfg(unix)]
@@ -61,6 +136,16 @@ pub fn try_raw() -> Option<RawMode> {
     unsafe { libc::cfmakeraw(&mut raw) };
     if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 { return None; }
     Some(RawMode(old, divert_stderr()))
+}
+/// The terminal's own mode for a while and raw again after (`host.terminal_run`: a command the reader typed
+/// reads its password with the line discipline it expects). The stderr diversion stays as it is.
+#[cfg(unix)]
+impl RawMode {
+    pub fn cooked(&self) { unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0); } }
+    pub fn raw_again(&self) {
+        let mut raw = self.0;
+        unsafe { libc::cfmakeraw(&mut raw); libc::tcsetattr(0, libc::TCSANOW, &raw); }
+    }
 }
 #[cfg(unix)]
 impl Drop for RawMode {

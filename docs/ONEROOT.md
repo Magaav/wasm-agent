@@ -63,6 +63,13 @@ queue names it when it refuses a preflight for want of a tree, so the refusal le
 `git status` on a full disk is not what broke a deploy, and refusing it would leave the node unable to
 say what is wrong. A new session is gated too (`wa` before a chat starts).
 
+What the command IS is read from the command position, never from a name in its arguments
+(`operations.rs`, `command_words`): each segment's program, plus the script a runner is asked to run
+(`bash scripts/fast.sh`, `sudo bash deploy.sh`) or a subcommand's second word (`cargo build`).
+MEASURED 01/12: reading the whole command line made `chmod +x scripts/publish-node-binaries.sh ...` build
+work, so a node at 85.1 % refused the chmod of a script and eight land rows failed at their fixture step
+with "exec bits failed (1)" and no reason.
+
 There is a second cap, on build space rather than on the disk, in "The one build root" below.
 
 `wa status` shows the facts the rule asks a node to publish about itself:
@@ -206,7 +213,9 @@ second has an eviction order that touches nothing but build output. Before every
    real run takes. `wa clean --build-cap <GB>` writes the cap into `<config>/env`.
 
 Never a candidate: source, git objects, the `~/.cargo` registry, operator data (the `PROTECTED` list),
-and any tree's build dir while its build lock is held.
+and any tree's build dir while its build lock or a live run's hold is in place. The fast suite holds
+its target through use of the binaries, not just compilation. Write a hold in the owning shell:
+command substitution would register a process that exits before the checks start.
 
 **The one entry point this file does not yet move is the nightly gate.** `scripts/test.sh` names its own
 artifacts by path in four places (`rust/target/release/wa`, `rust/wa-sentinel/target/release/wa-sentinel`,

@@ -94,11 +94,21 @@ local function contains(haystack, needle, message)
     message .. " (looked for " .. tostring(needle) .. " in " .. tostring(haystack):sub(1, 400) .. ")")
 end
 
+-- A HOST REFUSAL IS NOT AN EMPTY FAILURE (measured 01/12, mission main-health-fixture-and-home). The host
+-- answers {"error": ...} when it refuses the launch itself, with no streams at all - the disk cap is the one
+-- this cost: run on a node whose root was 85.1% full, the fixture's own
+-- `chmod +x scripts/publish-node-binaries.sh ...` was read as build work and refused, and reading only
+-- code/stdout/stderr turned that into "fixture: exec bits failed (1)" with nothing after it, on eight rows,
+-- for a fact about the machine. lua/core/land.lua carries the same rule for a step's command (its 19/11
+-- measurement); this is the fixture's copy, so a refusal can never again be reported as an empty stream.
 local function shell(command, cwd)
   local raw = real_host.exec(command, cwd or "")
   local decoded_ok, decoded = pcall(json.decode, raw)
   if not decoded_ok or type(decoded) ~= "table" then return 1, tostring(raw), "" end
-  return tonumber(decoded.code) or 1, tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
+  local code = tonumber(decoded.code)
+  local out, err = tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
+  if code == nil and decoded.error ~= nil then return 1, out, "host_error: " .. tostring(decoded.error) end
+  return code or 1, out, err
 end
 
 local function must(command, why, cwd)
@@ -298,7 +308,7 @@ git -C "$STAGE" push -q -f "$URL" "HEAD:refs/heads/artifacts/$TAG" || exit 8
 printf 'PUBLISHREADY artifacts/%s %s source=%s\n' "$TAG" "$(git -C "$STAGE" rev-parse HEAD)" "$COMMIT"
 ]]
 
--- A stand-in for `scripts/publish-linux-channel.sh`, the publisher of the PUBLIC Linux channel (`wa release cut`'s
+-- A stand-in for `scripts/publish-linux-channel.sh`, the publisher of the PUBLIC Linux channel (`wa factory release`'s
 -- `linux` step). What it keeps is the contract the step depends on: the flags it is called with (`--tree`,
 -- `--commit`, `--tag`, `--targets`, `--out`, `--index`), one index entry per target with the fields the real
 -- publisher writes, and the two refusals the step has to name (`build_failed`, `index_stale`). What it does not
@@ -307,7 +317,7 @@ printf 'PUBLISHREADY artifacts/%s %s source=%s\n' "$TAG" "$(git -C "$STAGE" rev-
 local CHANNEL_SCRIPT = [[
 #!/usr/bin/env bash
 set -uo pipefail
-commit=; tree=.; tag=; targets=; out=; index=
+commit=; tree=.; tag=; targets=; out=; index=; verify_only=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --commit) commit=$2; shift 2 ;;
@@ -316,10 +326,17 @@ while [ $# -gt 0 ]; do
     --targets) targets=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
+    --latest-client) shift ;;
+    --verify-components-only) verify_only=1; shift ;;
     --reason) shift 2 ;;
     *) shift ;;
   esac
 done
+if [ "$verify_only" = 1 ]; then
+  [ "${WA_TEST_CHANNEL_FAIL:-}" != components ] || { echo 'linux-channel: component_release_incomplete: fixture refusal' >&2; exit 1; }
+  [ -n "$commit" ]
+  exit $?
+fi
 [ -n "$commit" ] && [ -n "$index" ] || { echo 'linux-channel: commit_value_required' >&2; exit 1; }
 case "${WA_TEST_CHANNEL_FAIL:-}" in
   build) echo 'linux-channel: build_failed: the fixture refused the build' >&2; exit 1 ;;
@@ -355,7 +372,28 @@ echo "linux-channel: index $index"
 exit 0
 ]]
 
--- A stand-in for `scripts/verify-fresh-install.sh`, the install proof of `wa release cut`'s `fresh` step (Fable
+-- Fixture only: check the factory arguments and return one receipt without building or contacting a channel.
+local WINDOWS_SCRIPT = [=[
+#!/usr/bin/env bash
+set -eu
+tree="" commit="" version=""
+usage() { echo "windows-channel: usage: expected --tree, --commit and --version" >&2; exit 1; }
+while [ "$#" -gt 0 ]; do
+  [ "$#" -ge 2 ] || usage
+  case "$1" in
+    --tree) tree=$2 ;;
+    --commit) commit=$2 ;;
+    --version) version=$2 ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ -n "$tree" && "$commit" =~ ^[0-9a-f]{40}$ && "$version" == *[-.]${commit:0:12} ]] || usage
+[ "$(git -C "$tree" rev-parse HEAD)" = "$commit" ] || usage
+printf 'windows-channel\tpublished\t%s\t%s\t%s\n' "$version" "$(printf '%064d' 0)" "https://fixture.invalid/wasm-agent-$version-windows-x64.zip"
+]=]
+
+-- A stand-in for `scripts/verify-fresh-install.sh`, the install proof of `wa factory release`'s `fresh` step (Fable
 -- 22/11). What it keeps is the CONTRACT the step depends on: the flags it is called with (`--commit`, `--ref`,
 -- `--base`, `--index`, `--no-aarch64`, `--no-upgrade`, `--with-node`), its five proof lines (tab separated)
 -- and the shape of a refusal (`fresh-install: <name>: <detail>` on stderr, exit 1). What it does not do is install
@@ -371,6 +409,7 @@ while [ $# -gt 0 ]; do
     --ref) ref=$2; shift 2 ;;
     --base) base=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
+    --verify-components-only) verify_only=1; shift ;;
     *) shift ;;
   esac
 done
@@ -497,6 +536,7 @@ local function setup_fixture()
   write_file(repo .. "/scripts/publish-artifacts-branch.sh", SHIPPER_SCRIPT)
   write_file(repo .. "/scripts/publish-linux-channel.sh", CHANNEL_SCRIPT)
   write_file(repo .. "/scripts/verify-fresh-install.sh", FRESH_SCRIPT)
+  write_file(repo .. "/scripts/publish-windows.sh", WINDOWS_SCRIPT)
   -- The channel's index and its freshness check are REAL (the check reads the fixture repository's own
   -- node-<sha12> tags), so the `linux` step is held to the same verdict a fresh machine would get.
   must("mkdir -p " .. repo .. "/releases", "create releases/")
@@ -538,7 +578,7 @@ local function setup_fixture()
   must("mkdir -p " .. repo .. "/generated", "create the generated directory")
   write_file(repo .. "/generated/files.txt", "a.txt\n")
   must("chmod +x scripts/publish-node-binaries.sh scripts/publish-artifacts-branch.sh scripts/sign-release.sh " ..
-    "scripts/publish-linux-channel.sh scripts/check-linux-channel-fresh.sh scripts/verify-fresh-install.sh",
+    "scripts/publish-linux-channel.sh scripts/check-linux-channel-fresh.sh scripts/verify-fresh-install.sh scripts/publish-windows.sh",
     "exec bits", repo)
   must("git add -A && git commit -q -m base", "the base commit", repo)
   must("git push -q origin main && git push -q oc-in main", "publish the base", repo)
@@ -560,7 +600,7 @@ local function setup_fixture()
 end
 
 local function marker(name)
-  local common = must("git -C " .. repo .. " rev-parse --git-common-dir")
+  local common = must("git -C " .. repo .. " rev-parse --path-format=absolute --git-common-dir")
   if common:sub(1, 1) ~= "/" then common = repo .. "/" .. common end
   return common .. "/" .. name
 end

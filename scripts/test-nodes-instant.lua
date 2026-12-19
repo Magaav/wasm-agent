@@ -93,9 +93,21 @@ for _, entry in ipairs(published) do if entry.name == "/nodes" then again = entr
 ok(again and again.spec.captured_at == 1100, "and it says when it was taken")
 
 -- ---- a round boundary never reaches for the network -------------------------------------------------
-host.http = function() error("a local view must never make the model wait on a network read") end
+-- Cached rounds leave the idle /login snapshot in place. Count attempts even
+-- when a builder catches the HTTP error internally.
+local before, attempts, http = #published, 0, host.http
+host.http = function() attempts = attempts + 1; error("network read during cached refresh") end
 local cached_ok, cached = pcall(local_views.refresh, { max_age = 0, cached = true })
-ok(cached_ok and cached == count, "a snapshot taken inside a run reads no network, got " .. tostring(cached))
+host.http = http
+ok(cached_ok and attempts == 0, "a cached refresh makes no HTTP requests, got " .. attempts)
+local refreshed = {}
+for i = before + 1, #published do refreshed[published[i].name] = true end
+ok(not refreshed["/login"], "cached refresh preserves the idle login snapshot")
+for i = 1, count do
+  local name = published[i].name
+  if name ~= "/login" then ok(refreshed[name], "cached refresh still publishes " .. name) end
+end
+ok(cached == #published - before, "refresh reports the views actually published")
 
 -- ---- a refused snapshot is reported, the old one keeps working --------------------------------------
 refuse = "spec_too_large"

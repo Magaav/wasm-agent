@@ -28,11 +28,28 @@ if [ -z "${CARGO_TARGET_DIR:-}" ] && [ "$codemode_target" != "$ROOT/rust/target"
   wa_build_prepare "$ROOT" --quiet >/dev/null || { echo "FAIL cargo-codemode: cannot prepare the build dir $codemode_target" >&2; exit 1; }
 fi
 echo "cargo-codemode: target $codemode_target" >&2
+# WHERE CODE MODE'S TESTS LIVE: since 2f31fc6f0 (28/11, "the kernel hosts codemode") the sandbox host and its 13
+# tests are wa-kernel-runtime's sandbox_host module; wa-capabilities kept only the seam's types.
+codemode_package=${WA_CODEMODE_TEST_PACKAGE:-wa-kernel-runtime}
+codemode_filter=${WA_CODEMODE_TEST_FILTER:-sandbox_host}
 # The COMPILE waits on the node's one build lock (one heavy build at a time); the tests then run outside
 # it, the way the fast path's Rust rows do. `--no-run` compiles exactly what the next line runs.
 build_started=$(date +%s)
 CARGO_TARGET_DIR="$codemode_target" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" wa_build_host_lock \
-  cargo test --no-run --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities >&2 || {
+  cargo test --no-run --release --offline --manifest-path rust/Cargo.toml -p "$codemode_package" >&2 || {
     echo "FAIL cargo-codemode: the test build failed (target $codemode_target)" >&2; exit 1; }
 echo "cargo-codemode: test build $(( $(date +%s) - build_started ))s" >&2
-CARGO_TARGET_DIR="$codemode_target" exec cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities codemode "$@"
+# A CHECK THAT RAN NOTHING PROVED NOTHING (Fable 01/12): the counts cargo prints are summed, and 0 tests is a FAIL
+# naming the package and the filter - the v0.1.3 cut's gate measured "running 0 tests ... 384 filtered out" here
+# for three days, exit 0, because 2f31fc6f0 (28/11) had moved the tests and nobody's gate ran in between.
+out=$(mktemp "${TMPDIR:-/tmp}/wa-cargo-codemode-XXXXXX") || { echo "FAIL cargo-codemode: mktemp failed" >&2; exit 1; }
+trap 'rm -f "$out"' EXIT
+CARGO_TARGET_DIR="$codemode_target" cargo test --release --offline --manifest-path rust/Cargo.toml -p "$codemode_package" "$codemode_filter" "$@" 2>&1 | tee "$out"
+code=${PIPESTATUS[0]}
+[ "$code" = 0 ] || exit "$code"
+passed=$(grep -oE '^test result: [a-zA-Z]+\. [0-9]+ passed' "$out" | grep -oE '[0-9]+ passed' | awk '{s+=$1} END {print s+0}')
+if [ "${passed:-0}" -lt 1 ]; then
+  echo "FAIL cargo-codemode: 0 tests ran (-p $codemode_package $codemode_filter): the filter matches nothing - the tests moved or were renamed; point this script at where code mode's tests live" >&2
+  exit 1
+fi
+echo "cargo-codemode: $passed test(s) passed (-p $codemode_package $codemode_filter)" >&2

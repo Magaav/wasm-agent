@@ -133,6 +133,34 @@ wa_ancestry_verdict "$CIN" "$BUILT" "$SCRIPTS_ONLY"
 same 'a scripts-only landing on the reused binary -> 0 (installs)' "$?" "0"
 same 'and it is restamped with the scripts-only commit' "$WA_ANCESTRY_REUSED" "$SCRIPTS_ONLY"
 
+# THE KEPT BINARY (07/12, measured twice on avell: ec9bbd05a in the morning, 3a3dc5a78 at 13:33Z). A Lua-only deploy
+# keeps the installed binary (scripts/deploy.sh, "Lua fast path ... keeping the installed binary"), so the candidate
+# IS the running program: target == running, and the tree being installed is a later commit with the same compiled
+# inputs. That is a reused build by this function's own definition - and the verdict answered "the target is the
+# running commit" BEFORE asking, left WA_ANCESTRY_REUSED empty, and scripts/upgrade.sh then refused the install as
+# refused(parts_other_commit: binary <old>, parts <new>). Every Lua-only deploy on that node was refused.
+wa_ancestry_verdict "$CIN" "$BUILT" "$BUILT"
+same 'a kept binary on a scripts-only tree -> 0' "$?" "0"
+same 'a kept binary is restamped with the commit being installed' "$WA_ANCESTRY_REUSED" "$SCRIPTS_ONLY"
+shows 'and the reason says it is a reused build' "$WA_ANCESTRY_WHY" 'reused build'
+# The same commit again (the tree being installed IS the binary's commit) restamps nothing: there is nothing to reuse.
+wa_ancestry_verdict "$CIN" "$SCRIPTS_ONLY" "$SCRIPTS_ONLY"
+same 'the same commit again -> 0' "$?" "0"
+same 'and the same commit again restamps nothing' "$WA_ANCESTRY_REUSED" ""
+# A kept binary under a tree whose COMPILED inputs moved is NOT that tree's build: nothing is restamped, so the
+# parts check downstream still refuses it - the guard this change must not open.
+KEPT="$WORK/kept"
+git clone -q "$CIN" "$KEPT" 2>/dev/null
+git -C "$KEPT" config user.email test@example.com; git -C "$KEPT" config user.name test
+printf 'fn a() { three(); }\n' > "$KEPT/rust/wa-host/src/a.rs"
+git -C "$KEPT" add -A; git -C "$KEPT" commit -qm 'a compiled change the kept binary does not carry'
+wa_ancestry_verdict "$KEPT" "$BUILT" "$BUILT"
+same 'a kept binary under a tree with other compiled inputs -> 0 (not a downgrade)' "$?" "0"
+same 'but it is NOT restamped: it is not that commit build' "$WA_ANCESTRY_REUSED" ""
+# The rows' switch still takes the reuse out of the question on this path too.
+WA_ANCESTRY_NO_REUSE=1 wa_ancestry_verdict "$CIN" "$BUILT" "$BUILT"
+same 'WA_ANCESTRY_NO_REUSE narrows the kept-binary path as well' "$WA_ANCESTRY_REUSED" ""
+
 # THE LIVE SHAPE (26/11 05:29Z), which the earlier rows MISSED: the RUNNING binary answers that it CONTAINS the
 # candidate stamp. That answer is correct, and it used to short-circuit the verdict to 1 BEFORE the reuse question
 # was asked - so the landed rule never ran, and a deploy of 76906a27 (which contains the running 702e4342, and

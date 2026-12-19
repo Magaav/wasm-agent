@@ -1041,14 +1041,27 @@ fn verify_target(port: u16, probe_identity: bool) -> Result<u32> {
 /// expected node id, and the live node announces exactly that id. The record is written **before**
 /// the stop, so the creation marker is saved while the process is still alive.
 fn adopt_legacy(port: u16, listener: u32, home: &Path, install: &Path) -> Result<u32> {
-    let serve_pid = install
-        .parent()
-        .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
-        .and_then(|text| text.trim().parse::<u32>().ok());
-    match serve_pid {
-        Some(pid) if pid == listener => {}
-        Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: serve.pid records {pid}"),
-        None => bail!("refusing to adopt pid {listener} on port {port}: no lifecycle record and no serve.pid, so it cannot be proven to be this node"),
+    // WHICH PID IS THE NODE (02/12): ONE ANSWER, in the same order scripts/lib/service-target.sh asks it.
+    // Under a unit it is systemd MainPID and `serve.pid` is NOT read: that file is a copy which goes stale
+    // whenever systemd restarts the node on its own (measured on avell 02/12: the file named 2335382, the
+    // unit MainPID was 1133), and a stale copy is exactly what made this adoption refuse the node the unit
+    // was really running. Without a unit the file stays the record, and it must name this listener.
+    if let Some(unit) = owning_unit(install) {
+        match unit_main_pid(&unit) {
+            Some(pid) if pid == listener => {}
+            Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: {unit} runs pid {pid}, not this listener"),
+            None => bail!("refusing to adopt pid {listener} on port {port}: {unit} owns this node and reports no MainPID"),
+        }
+    } else {
+        let serve_pid = install
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        match serve_pid {
+            Some(pid) if pid == listener => {}
+            Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: serve.pid records {pid}"),
+            None => bail!("refusing to adopt pid {listener} on port {port}: no lifecycle record and no serve.pid, so it cannot be proven to be this node"),
+        }
     }
     match instance::process_image(listener) {
         Some(image) if instance::same_path(&image, install) => {}
@@ -1336,6 +1349,28 @@ fn owning_unit(_binary: &Path) -> Option<String> {
     None
 }
 
+/// The pid the unit reports for the node it runs. systemd MainPID is the one authority under a unit, and the
+/// scope is read rather than assumed (`unit_is_user`): a bare `systemctl show` cannot see a `systemd --user`
+/// unit, and this laptop's node is one.
+#[cfg(target_os = "linux")]
+fn unit_main_pid(unit: &str) -> Option<u32> {
+    let user = unit_is_user(unit);
+    let mut show = std::process::Command::new("systemctl");
+    if user {
+        show.arg("--user");
+    }
+    show.args(["show", unit, "-p", "MainPID", "--value"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unit_main_pid(_unit: &str) -> Option<u32> {
+    None
+}
+
 /// Restart through the unit, and record *its* MainPID as the node's pid. That record is the fix for the
 /// stale-`serve.pid` class too: the pid written here is the one the supervisor itself reports, not one
 /// this process guessed.
@@ -1355,17 +1390,11 @@ fn start_via_unit(unit: &str) -> Result<u32> {
              this watcher will not spawn a second serve beside it - run `sudo systemctl restart {unit}`"
         );
     }
-    let mut show = std::process::Command::new("systemctl");
-    if user { show.arg("--user"); }
-    let pid = show
-        .args(["show", unit, "-p", "MainPID", "--value"])
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    if pid == 0 {
-        bail!("node_owned_by_unit: {unit} restarted but reports no MainPID; check `systemctl status {unit}`");
-    }
+    // ONE ANSWER for "which pid is the node" (02/12): the unit MainPID, asked in the scope the unit lives in.
+    let pid = match unit_main_pid(unit) {
+        Some(pid) => pid,
+        None => bail!("node_owned_by_unit: {unit} restarted but reports no MainPID; check `systemctl status {unit}`"),
+    };
     say(&format!("{unit} restarted; its MainPID is {pid}"));
     Ok(pid)
 }
@@ -1375,13 +1404,61 @@ fn start_via_unit(unit: &str) -> Result<u32> {
     bail!("node_owned_by_unit: {unit} owns this node's serve; this host cannot ask it")
 }
 
+/// WHICH PID IS THE NODE, as data: (pid, source) with source one of unit|file|port|none. The same order
+/// scripts/lib/service-target.sh and lua/core/services_cli.lua ask it in (02/12) - a unit that runs this
+/// install owns the pid and the file is not read while it does; without a unit the file counts only when it
+/// names the port holder; a bare port holder is said as such.
+fn node_answer() -> (Option<u32>, &'static str) {
+    let binary = installed_binary();
+    if let Some(unit) = owning_unit(&binary) {
+        if let Some(pid) = unit_main_pid(&unit) {
+            return (Some(pid), "unit");
+        }
+    }
+    let holder = pid_on_port(node_port());
+    let recorded = binary
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    match (recorded, holder) {
+        (Some(record), Some(held)) if record == held => (Some(record), "file"),
+        (_, Some(held)) => (Some(held), "port"),
+        (Some(record), None) => (Some(record), "file"),
+        (None, None) => (None, "none"),
+    }
+}
+
+/// `wa-sentinel which-pid`: the answer above as one machine-readable line, `pid<TAB>source`. Read-only, no
+/// effect, and the verb a parity row uses to compare the three implementations of one question.
+fn node_pid_verb() -> Result<()> {
+    match node_answer() {
+        (Some(pid), source) => println!("{pid}\t{source}"),
+        (None, source) => println!("none\t{source}"),
+    }
+    Ok(())
+}
+
 fn start_node(binary: &Path, reason: &str) -> Result<u32> {
     // One node, one supervisor (#101): a unit that runs this install owns serve, so ask it instead of
     // spawning a second node beside it - the second one is what opened the WhatsApp session a second
     // time and got the first kicked off the phone.
     if let Some(unit) = owning_unit(binary) {
         say(&format!("{unit} owns this node's serve (systemd); asking the unit instead of spawning a second node"));
-        return start_via_unit(&unit);
+        let pid = start_via_unit(&unit)?;
+        // UNDER A UNIT NOBODY WRITES serve.pid (02/12): systemd owns the pid, and a copy beside the install
+        // goes stale the moment systemd restarts the node without a script watching (measured on avell: the
+        // file named the pid a previous upgrade had restarted the unit onto, while the unit MainPID was the
+        // one started at the next boot). Remove the copy rather than keep a second answer alive.
+        if let Some(dir) = binary.parent() {
+            let file = dir.join("serve.pid");
+            if file.exists() {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => say(&format!("removed {}: {unit} owns this node's pid, so a copy there would be a second answer", file.display())),
+                    Err(error) => audit("serve-pid-remove-failed", &file.display().to_string(), &error.to_string()),
+                }
+            }
+        }
+        return Ok(pid);
     }
     let ui = ui_dir();
     let port = node_port();
@@ -2777,6 +2854,9 @@ pub(crate) fn hold_notice_secs() -> u64 {
 /// (`<epoch-nanos>-<pid>-<sequence>.json`, `stamp_seconds`). The older file shape has no field, and a wait that
 /// cannot be measured is a wait nothing can bound.
 pub(crate) fn request_queued_at(request: &Value, stem: &str) -> u64 {
+    if let Some(back) = requeued_at(request, stem).filter(|value| *value > 0) {
+        return back;
+    }
     request
         .get("queued_at")
         .and_then(Value::as_u64)
@@ -2855,7 +2935,7 @@ fn fail_held_request(request: &Value, id: &str, path: &Path, detail: &str) -> Re
     // A REQUEST THAT FAILS AT ITS BOUND IS NOT DROPPED (23/11): it goes back into the box the first tick the
     // node is quiet (replay_requeues), so a landing whose install lost a race against its own workers still
     // installs. The promise is in the reason because that is what the operator and the landing read.
-    let retry = if request.get("requeued").and_then(Value::as_bool) == Some(true) {
+    let retry = if requeued_at(request, id).is_some() {
         format!("{retry}; this request was already re-queued once, so it is not re-queued again")
     } else {
         format!("{retry}; it is re-queued automatically once, when this node is next quiet")
@@ -2875,7 +2955,7 @@ fn fail_held_request(request: &Value, id: &str, path: &Path, detail: &str) -> Re
         std::fs::remove_file(&claim)?;
         // ONCE (23/11): a request that already came back is not parked a second time - the second failure at its
         // bound is terminal, which is what stops a node that never goes idle from re-queueing for ever.
-        if request.get("requeued").and_then(Value::as_bool) != Some(true) {
+        if requeued_at(request, id).is_none() {
             schedule_requeue(request, &key, detail)?;
         }
     }
@@ -2945,18 +3025,61 @@ pub(crate) fn requeue_dir() -> PathBuf {
     sentinel_dir().join("requeue")
 }
 
+/// THE RE-QUEUE FACT HAS ONE OWNER, AND IT IS NOT THE REQUEST (07/12, law 17).
+///
+/// MEASURED on avell, 07/12 14:20Z: a protocol deploy (--expected-sha) failed at its bound, came back into the box
+/// the first quiet tick - and never ran. The requeue stamped "requeued"/"requeued_at" and a new "queued_at" INTO the
+/// request, while deploy_protocol::validate holds that same request to the intent it first recorded and to a closed
+/// list of fields: every tick answered intake-problem unknown_intent_field, status said "ready: the next watcher
+/// tick runs it", and the log grew a line per tick until a person withdrew it. Two rules owned one request.
+///
+/// So the request that comes back IS the request that was asked, byte for byte, and "did it come back, and when" is
+/// answered here, from a file beside the box: <sentinel>/requeued/<id>.json {"at": epoch}. The "once" rule and the
+/// start of the second wait both read it. A request an OLDER sentinel stamped still answers by its own fields.
+pub(crate) fn requeued_dir() -> PathBuf {
+    sentinel_dir().join("requeued")
+}
+
+/// When this request went back into the box, or None because it never did. stem is the request id, with or without
+/// its .json.
+pub(crate) fn requeued_at(request: &Value, stem: &str) -> Option<u64> {
+    let stem = stem.trim_end_matches(".json");
+    let recorded = std::fs::read(requeued_dir().join(format!("{stem}.json"))).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.get("at").and_then(Value::as_u64));
+    recorded.or_else(|| {
+        (request.get("requeued").and_then(Value::as_bool) == Some(true)).then(|| {
+            request.get("requeued_at").and_then(Value::as_u64)
+                .or_else(|| request.get("queued_at").and_then(Value::as_u64)).unwrap_or(0)
+        })
+    })
+}
+
+/// Put one parked request back in the box, unchanged, and record that it came back. name is its file name.
+pub(crate) fn requeue_put_back(name: &str, request: &Value) -> Result<()> {
+    std::fs::create_dir_all(requeued_dir())?;
+    wa_operation::atomic_json(&requeued_dir().join(name), &json!({"at": now_epoch()}))?;
+    wa_operation::atomic_json(&sentinel_dir().join("requests").join(name), request)?;
+    Ok(())
+}
+
 /// Park a request that failed at its bound, so the first tick that finds this node quiet puts it back in the box.
 ///
 /// MEASURED (23/11, the two landings this mission exists for): a deploy request failed at its bound because the
 /// node was busy with the very workers the deploy had paused, and the landing that asked for it got nothing but a
 /// `failed/` record - so the operator had to notice and ask again by hand. Once is the bound: the request that
-/// comes back carries `requeued`, and a second failure at its bound is terminal (it is not re-queued for ever).
+/// comes back is recorded by `requeued_at`, and a second failure at its bound is terminal (it is not re-queued for ever).
 pub(crate) fn schedule_requeue(request: &Value, key: &str, detail: &str) -> Result<()> {
     let dir = requeue_dir();
     std::fs::create_dir_all(&dir)?;
     let stored = json!({"request": request, "detail": detail, "at": now_epoch()});
     wa_operation::atomic_json(&dir.join(key), &stored)?;
     Ok(())
+}
+
+/// Was an installer spawned for this request (`done/<key>`)? Then it was answered, and nothing re-queues it.
+pub(crate) fn answered_request(key: &str) -> bool {
+    !key.is_empty() && sentinel_dir().join("done").join(key).is_file()
 }
 
 /// How many requests that failed at their bound are waiting for the next quiet moment.
@@ -2968,7 +3091,7 @@ pub(crate) fn requeue_pending() -> usize {
 ///
 /// "Quiet enough" is `hold_for`, the same predicate the dispatcher holds the request for - so a request that
 /// comes back here would have run had it been written a moment ago. Nothing is replayed: the request is the same
-/// request, with a new `queued_at` and `requeued: true`, and the landing that asked for it is named in the audit
+/// request, unchanged (its second wait is measured from `requeued_at`), and the landing that asked for it is named in the audit
 /// line. Returns how many went back.
 pub(crate) fn replay_requeues() -> u32 {
     let dir = requeue_dir();
@@ -2991,6 +3114,20 @@ pub(crate) fn replay_requeues() -> u32 {
         };
         let request = stored.get("request").cloned().unwrap_or(Value::Null);
         let verb = request.get("verb").and_then(Value::as_str).unwrap_or("").to_string();
+        // AN ANSWERED REQUEST IS NEVER RE-QUEUED, WHOEVER PARKED IT (Fable 03/12, R7 ruling 1). `done/<name>` is the
+        // record of an installer spawned for this request: it answered (refused, or installed). A parked copy of
+        // it can only come from an older sentinel (one that parked an unobserved installer's request, as every
+        // sentinel before this rule did) - and the sentinel that starts after an install is exactly the one that
+        // inherits it. MEASURED in the avell update rehearsal 3 (run C1): that replay was an unasked redeploy of the
+        // running commit, and it overwrote the kept rollback pair. So the parked copy is dropped, by name, before
+        // anything asks whether the node is quiet.
+        if answered_request(&name) {
+            let _ = std::fs::remove_file(&source);
+            let detail = "the request was answered (an installer was spawned for it, see done/), so the parked copy is dropped: an answered request is asked again only by the operator";
+            audit("requeue-dropped-answered", &format!("{verb} {name}"), detail);
+            say(&format!("{verb} {name} not re-queued: {detail}"));
+            continue;
+        }
         let up = node_is_up();
         if hold_for(&verb, node_activity(), || up).is_some() {
             continue; // still busy: the sidecar stays, and the next tick asks again
@@ -3002,15 +3139,11 @@ pub(crate) fn replay_requeues() -> u32 {
             let _ = std::fs::remove_file(&source);
             continue;
         }
-        let mut request = request;
         if !request.is_object() {
             audit("hold-bound-requeue-unreadable", &name, "the parked request holds no request object");
             continue;
         }
-        request["queued_at"] = json!(now_epoch());
-        request["requeued"] = json!(true);
-        request["requeued_at"] = json!(now_epoch());
-        if let Err(error) = wa_operation::atomic_json(&target, &request) {
+        if let Err(error) = requeue_put_back(&name, &request) {
             audit("hold-bound-requeue-failed", &name, &error.to_string());
             continue;
         }
@@ -3018,7 +3151,11 @@ pub(crate) fn replay_requeues() -> u32 {
         let id = name.trim_end_matches(".json");
         let reason = request.get("reason").and_then(Value::as_str).unwrap_or("(no reason given)");
         let detail = format!("the node is quiet again: a request that failed at its bound went back into the box (the request's reason: {reason})");
-        queue::observe(&request, id, "queued", "requeued", &detail);
+        // The queue's record is what a reader sees ("queued N s ago"): it shows when the request came back. The
+        // request itself, and the protocol's record of it, keep the intent's own queued_at.
+        let mut shown = request.clone();
+        shown["queued_at"] = json!(now_epoch());
+        queue::observe(&shown, id, "queued", "requeued", &detail);
         if let Err(error) = deploy_protocol::record(&request, id, "queued", &detail) {
             audit("protocol-record-failed", id, &error.to_string());
         }
@@ -3161,7 +3298,22 @@ fn process_requests(background: bool, held: &mut Held) -> Result<u32> {
         }
         // Maintenance stays queued; observing it never monopolizes the recovery/control loop. The hold is
         // announced with its reason instead of being silent, and the request is still retried next tick.
-        if let Some(why)=hold_for(verb,node_activity(),node_is_up) {
+        // THE IDLE CHECK OF THIS REQUEST (factory-boring item 19): the requesting session's own operations are not
+        // counted (holders::without_requester), and a busy node names who holds it in the hold line itself.
+        let requester = preview.get("session").and_then(Value::as_str).unwrap_or("").to_string();
+        let seen = health().map(|body| holders::without_requester(&body, &requester));
+        let activity = seen.as_ref().and_then(|(body, _)| activity_of(body));
+        // Said once it made the difference (the request is about to run), never on every held tick.
+        if let Some((_, discounted)) = &seen {
+            if !discounted.is_empty() && activity == Some(true) {
+                audit("hold-requester-operations-discounted", &format!("{verb} {key}"),
+                    &format!("not counted: operation(s) {} of the requesting session {requester}", discounted.join(", ")));
+            }
+        }
+        let holders_now = seen.as_ref().map(|(body, _)| holders::holders_from(body)).unwrap_or_default();
+        if let Some(why)=hold_for(verb,activity,node_is_up) {
+            let why_named = if activity == Some(false) { format!("{why}; held by: {}", holders::named(&holders_now)) } else { why.to_string() };
+            let why = why_named.as_str();
             // THE BOUND (22/11, sharpened 23/11). Held is not the same as stuck: the request may proceed once
             // it has waited its bound AND every holder of the node is one the install cannot hurt - a session
             // that recorded a pause for this request (lua/core/deploy_pause.lua writes that record at the moment
@@ -3175,7 +3327,7 @@ fn process_requests(background: bool, held: &mut Held) -> Result<u32> {
             // `WA_DEPLOY_HOLD_BOUND=0` is the documented operator choice of an unbounded wait; it is bounded by
             // nothing and now really is, rather than reading as "past the 0s bound" on every tick.
             if bound > 0 && waited >= bound {
-                let holders = health().map(|body| holders::holders_from(&body)).unwrap_or_default();
+                let holders = holders_now.clone();
                 match holders::bound_verdict(waited, bound, &holders, |session| paused_since(session, asked_at).is_some()) {
                     holders::Verdict::Proceed => {
                         // A CHILD COMPLETION IS PASSED OVER WITH THE PAUSED SESSIONS (23/11): it is the
@@ -3389,6 +3541,29 @@ fn request(args: &[String]) -> Result<()> {
         fields.insert(key, json!(value));
         index += 2;
     }
+    // THE OWNER IS CHECKED AT THE DOOR (06/12): the protocol proves it against /session/owner, and a request
+    // whose --owner disagrees is admitted, spawned and then refused - with the reason only inside state.json.
+    // A nested helper so it sits where it is used: the node's own listing needs no secret, and a writer that
+    // cannot see this node is never refused on a guess.
+    fn recorded_session_owner(session:&str) -> Option<String> {
+        let agent:ureq::Agent=ureq::Agent::config_builder().http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(3))).build().into();
+        let body:String=agent.get(&format!("http://127.0.0.1:{}/sessions",node_port())).call().ok()?
+            .into_body().read_to_string().ok()?;
+        let listing:Value=serde_json::from_str(&body).ok()?;
+        listing["sessions"].as_array()?.iter()
+            .find(|entry| entry["id"].as_str()==Some(session))?["user_id"].as_str()
+            .filter(|owner| !owner.is_empty()).map(str::to_owned)
+    }
+    if verb=="deploy" {
+        if let (Some(owner),Some(session))=(fields.get("owner").and_then(Value::as_str),fields.get("session").and_then(Value::as_str)) {
+            if let Some(recorded)=recorded_session_owner(session) {
+                if recorded!=owner {
+                    bail!("owner_mismatch: this node records session {session} as owned by {recorded:?}; write --owner {recorded} (the deploy protocol proves the owner against /session/owner, so this request would be queued and then refused); no request written");
+                }
+            }
+        }
+    }
     if verb=="run"{validate_run_continuation(&Value::Object(fields.clone()))?;}
     // THE FORCE NEEDS ITS REASON, at the door: a request file whose only possible outcome is "refused for want of
     // a reason" is durable state created by a question (round-3 item 5).
@@ -3520,12 +3695,15 @@ fn request(args: &[String]) -> Result<()> {
     // a deploy starves behind its own author. Measured: three deploys in one day, each reported as "queued"
     // and understood as "deployed".
     if waits_for_idle(&verb) {
-        say("it replaces the node, so it runs only when the node is idle");
-        say("if this was written from inside a turn: END THE TURN HERE - no further tool calls, or it waits on you");
+        // THE WORDS ARE FACTS FOR WHOEVER ASKED (Victor 07/12: "all doors should be nice to your reasoning"). They
+        // said "END THE TURN HERE" and "next turn" to every caller, so a session whose turn runs in its own CLI
+        // (which holds nothing) read an order that was not about it, and passed it on to the operator.
+        say("it replaces the node, so it runs when the node is idle; queued is not installed");
+        say(&format!("who holds it: only a turn the NODE is running (wa-sentinel status names each holder); the wait is bounded at {}s, then the request fails by name and comes back once when the node is quiet", hold_bound_secs()));
         if verb == "deploy" {
-            say("next turn, verify it - installed.txt must name this commit before you say 'deployed'");
+            say("next: wa factory deploy   (reads this request and the install record; it asks for nothing twice)");
         } else {
-            say("next turn, verify it happened - the log and the request record say - before you say it did");
+            say("next: wa-sentinel status   (the request, its holder and its outcome)");
         }
     } else {
         say("it does not wait for an idle node: the watcher performs it on its next tick");
@@ -3864,8 +4042,9 @@ fn refusal(unit: &str) -> String {
 }
 
 fn require_external_watcher_lifecycle() -> Result<()> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref() == Ok("1") {
-        bail!("watcher_lifecycle_requires_external_executor: use the installed supervisor/task outside the node turn");
+    // By role (Victor, 07/12): a top-level session controls the watcher; only a child (a subagent task) is refused.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref() == Ok("child") {
+        bail!("watcher_lifecycle_requires_external_executor: sentinel_coordinator_only, a subagent task cannot change the watcher");
     }
     Ok(())
 }
@@ -4733,6 +4912,9 @@ fn main() -> Result<()> {
         },
         "once" => {let _lock=jobs::lock()?;process_requests(false,&mut Held::default()).map(|n| say(&format!("{n} request(s) handled"))) },
         "status" => status(),
+        // WHICH PID IS THE NODE, for a script or a parity row: the same answer the shell library and the CLI
+        // give, as `pid<TAB>source`. Read-only; it asks and prints, it changes nothing.
+        "which-pid" => node_pid_verb(),
         // The `/health` document on its own verb: `status` is the operator's short read and must stay
         // short, while this is the machine-readable body a script or a person debugging parses. A flag on
         // `status` would have kept the four-kilobyte wall one keystroke away from the facts.
@@ -4830,11 +5012,12 @@ mod self_update_tests {
     #[test]
     fn watcher_lifecycle_refuses_node_turn_before_mutation() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old = std::env::var_os("WASM_AGENT_IN_TURN");
-        std::env::set_var("WASM_AGENT_IN_TURN", "1");
+        // The door is the ROLE (07/12): a child is refused before anything is touched; a top-level turn is not a child.
+        let old = std::env::var_os("WASM_AGENT_PROVENANCE");
+        std::env::set_var("WASM_AGENT_PROVENANCE", "child");
         assert!(start_self().unwrap_err().to_string().contains("requires_external_executor"));
         assert!(restart_self().unwrap_err().to_string().contains("requires_external_executor"));
-        match old {Some(value)=>std::env::set_var("WASM_AGENT_IN_TURN",value),None=>std::env::remove_var("WASM_AGENT_IN_TURN")}
+        match old {Some(value)=>std::env::set_var("WASM_AGENT_PROVENANCE",value),None=>std::env::remove_var("WASM_AGENT_PROVENANCE")}
     }
 
     #[test]

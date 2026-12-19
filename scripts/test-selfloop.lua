@@ -42,6 +42,36 @@ local function absent(text, needle, label)
     error(label .. ": did not expect " .. tostring(needle) .. " in " .. tostring(text), 2)
   end
 end
+-- Fresh standalone chat polls summary and claim_due even with no wakes. The
+-- default-missing fallback is quiet, but an explicit component request is not.
+do
+  local old_log, old_features = host.log, host.features
+  local lines, source = {}, "default"
+  host.log = function(line) lines[#lines + 1] = line end
+  host.features = function(request)
+    if json.decode(request).feature ~= "selfloop" then
+      if old_features then return old_features(request) end
+      return { enabled = false, active = "native" }
+    end
+    return { enabled = true, active = "native", reason = "component_missing", source = source }
+  end
+  local function poll()
+    eq(selfloop.summary("empty-startup-test").pending, 0, "native summary still works")
+    eq(selfloop.claim_due("empty-startup-test", "test"), nil, "native claim still works")
+  end
+  poll()
+  eq(#lines, 0, "default absent selfloop is quiet")
+  source = "env"
+  poll()
+  poll()
+  host.log, host.features = old_log, old_features
+  eq(#lines, 2, "explicit missing component logs once per operation")
+  contains(lines[1], "summary served natively: component_missing", "summary diagnostic")
+  contains(lines[2], "claim_due served natively: component_missing", "claim diagnostic")
+  -- Use a fresh fallback-log cache for the rest of the suite.
+  selfloop = dofile("lua/core/selfloop.lua")
+end
+
 local function decode(raw)
   if type(raw) == "string" then return json.decode(raw) end
   return raw

@@ -114,7 +114,11 @@ end
 do
   local cli_help = dofile("lua/core/cli_help.lua")
   if cli_help.asked(args) then
-    print(cli_help.text(args))
+    -- The answer and its exit status: a question about a sub-verb that does not exist is refused by name
+    -- (cli_help.text), never answered with the usage of the verbs that do.
+    local text, code = cli_help.answer(args)
+    if code and code ~= 0 then io.stderr:write(tostring(text) .. "\n"); os.exit(code) end
+    print(text)
     return
   end
 end
@@ -151,16 +155,21 @@ if command == "update" or command == "--update" then
   -- MEASURED on `work`, 24/11: `wa update` printed nothing for minutes while a build ran, and 361 s into
   -- a build that died it printed nothing at all. Nobody should have to know a file path, or a second
   -- command, to learn what the install they started is doing or how it ended.
-  local check, follow_only, detach, verbose = false, false, false, false
-  for i = 2, #args do
-    local flag = tostring(args[i])
-    if flag == "--check" then check = true
-    elseif flag == "--follow" then follow_only = true
-    elseif flag == "--detach" then detach = true
-    elseif flag == "--verbose" then verbose = true end
-  end
   local remote = dofile("lua/core/remote_update.lua").cli(args)
   if remote ~= nil then os.exit(remote) end
+  -- A FLAG THIS NODE'S OWN UPDATE DOES NOT KNOW IS A REFUSAL, NOT AN UPDATE (gap 11, Fable 03/12 13:28Z).
+  --
+  -- MEASURED 03/12 on avell: the loop that read the four flags this command has ended in a bare `end`, so
+  -- every other word was dropped and the update ran anyway - `wa update --rollback` queued a deploy and
+  -- followed it to the end. The parse lives in lua/core/update_args.lua (pure, and the row that tests it is
+  -- scripts/test-update-args.lua), and it is asked here: before the screen, before any module is loaded and
+  -- before anything is read, fetched, backed up or written. A refusal costs nothing and leaves nothing.
+  local parsed = dofile("lua/core/update_args.lua").parse(args)
+  if not parsed.ok then
+    for _, line in ipairs(parsed.lines) do io.stderr:write(line .. "\n") end
+    os.exit(2)
+  end
+  local check, follow_only, detach, verbose = parsed.check, parsed.follow, parsed.detach, parsed.verbose
   -- `wa update --accept <id>`: THE DETACHED SIDE of a request this node already accepted
   -- (lua/core/remote_update.lua, M.spawn_accepted). It is the child the accepting peer call starts, so
   -- the expensive tail of a remote request - the pre-update backup (101 s measured on `work` 24/11), then
@@ -179,19 +188,49 @@ if command == "update" or command == "--update" then
     print(tostring(answered and (answered.detail or answered.error) or "the accepted request produced no answer"))
     os.exit((answered and answered.ok == true) and 0 or 1)
   end
+  -- `wa update --rollback`: put back the pair the last install replaced (gap 11, Fable 03/12 13:28Z).
+  --
+  -- One line before, one line after, and the work is scripts/rollback-node.sh's: this branch decides nothing
+  -- about how to restore a pair, it hands that script to the Sentinel (lua/core/update.lua M.rollback) and
+  -- prints what was queued and where the record will land. No screen line here: a rollback is not a search for
+  -- updates, and "checking for updates" would be a false start for an undo.
+  if parsed.rollback then
+    local answer = dofile("lua/core/update.lua").rollback({ reason = parsed.values["--reason"] })
+    if answer.ok ~= true then
+      print("not rolled back: " .. tostring(answer.message or answer.error or "the rollback did not run"))
+      if answer.observed and tostring(answer.observed) ~= "" then print("  observed: " .. tostring(answer.observed)) end
+      if answer.manual then print("  by hand, now: " .. tostring(answer.manual)) end
+      if answer.next then print("  next: " .. tostring(answer.next)) end
+      os.exit(1)
+    end
+    print(tostring(answer.message))
+    if answer.next then print(tostring(answer.next)) end
+    return
+  end
+
   -- THE SCREEN FIRST, THE MODULES AFTER (bug 4, Victor 27/11: "wa update took a really long time to output the
   -- first line. We need instantaneous"). MEASURED before this reorder on this node: `wa update --follow` put its
   -- first byte on a pipe at 585 ms, while `wa --version` answered in 6 ms - so the cost was this branch loading
   -- update.lua, redact.lua and update_follow.lua (three dofiles) BEFORE the screen existed. The line is drawn
   -- now, then the modules are read, because nothing on the first line depends on them.
   -- the ONE line and the ONE last line (mission update-is-one-line); it decides nothing, it draws
+  --
+  -- AND THE FIRST LINE NAMES WHAT THIS NODE RUNS, WITHOUT WAITING FOR THE NETWORK (C2, Fable 03/12): "from v0.1.3
+  -- (81611d2a) -> checking for updates". update.lua is loaded first for that (its from half reads installed.txt and
+  -- objects on disk only: MEASURED 03/12, 6 ms to load, 68 ms for the first git show, first line ~160 ms after the
+  -- process starts with origin unreachable - scripts/test-update-first-line.sh). redact and update_follow still
+  -- load after the line is drawn.
+  -- THE MOMENT THE PERSON ASKED (C3): taken before anything is read, backed up or requested, and written beside the
+  -- request it leads to (lua/core/update_result.lua), so the one result line counts from here.
+  local command_started = math.floor(tonumber(host.now and host.now() or os.time()) or 0)
   local screen = dofile("lua/core/update_screen.lua")
-  local early_ui = nil
+  local updater = dofile("lua/core/update.lua")
+  local early_ui, from = nil, nil
   if not check then
     early_ui = screen.new({ verbose = verbose })
-    early_ui:phase(screen.START)
+    from = updater.from_facts({})
+    early_ui:phase(screen.from_to({ from_version = from.from_version, from_commit = from.from_commit, to_note = screen.START }))
   end
-  local updater = dofile("lua/core/update.lua")
   local redact = dofile("lua/core/redact.lua")
   local follow = dofile("lua/core/update_follow.lua")
   if check then
@@ -260,7 +299,18 @@ if command == "update" or command == "--update" then
       ui:finish(screen.current(quick.commit))
       return
     end
-    report = updater.run({ reason = "requested with `wa update`" })
+    -- FROM -> TO, BEFORE ANYTHING IS DONE (C2 a, 03/12; the bar is `mise upgrade`, which names both versions
+    -- before it works). STEP 0 measured the old screen: `checking for updates`, then nothing about a version
+    -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
+    -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
+    ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
+    -- ONE LINE PER PHASE, AS IT STARTS (factory-boring item 18): the backup store by store, the ask, the request id.
+    report = updater.run({ reason = "requested with `wa update`", quick = quick,
+      progress = function(line) ui:line(redact.text(line)) end })
+    if report.request then
+      pcall(dofile("lua/core/update_result.lua").record, { request = report.request, started_at = command_started,
+        session_id = "", from_commit = from and from.from_commit, from_version = from and from.from_version, surface = "wa update" })
+    end
     -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
     -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.
     if report.ok == true then
@@ -298,6 +348,11 @@ if command == "update" or command == "--update" then
     return
   end
   if detach and not follow_only then
+    -- NOTHING QUEUED IS NOT A SUCCESS (item 18): --detach exits 0 only when a request was written.
+    if not report.request or tostring(report.request) == "" then
+      ui:finish(screen.not_updated("nothing was queued: the sentinel named no request"))
+      os.exit(1)
+    end
     ui:finish(redact.text(follow.DETACHED), follow.request_log({ request = report.request }) or p.deploy_out)
     return
   end
@@ -312,6 +367,26 @@ if command == "update" or command == "--update" then
   local log = follow.request_log({ request = report.request }) or p.deploy_out
   local taken = math.max(0, now_s() - asking_since)
   local commit = result.commit or report.commit or ""
+  -- THE ONE RESULT LINE, SAID ONCE (C3, Fable 03/12): from the person's command to the node answering on the new
+  -- build, with the share spent waiting for a running turn; a failure says what was put back. Said here OR in the
+  -- restarted chat of the session that asked - and nothing the second time. When the deploy wrote no result this
+  -- command can read, the follower's own verdict below answers, as it did before.
+  local said_line, said_why, said = nil, nil, nil
+  if not (result.unperformed or result.timed_out or result.unknown) then
+    local result_ok, module = pcall(dofile, "lua/core/update_result.lua")
+    if result_ok then said_line, said = module.once({ request = report.request, surface = "wa update" }) end
+    if result_ok and not said_line then said_why = said end
+  end
+  if said_why == "said" then
+    ui:finish("")
+    if result.state ~= "installed" then os.exit(1) end
+    return
+  end
+  if said_line then
+    ui:finish(redact.text(said_line), log)
+    if type(said) == "table" and said.verdict ~= "installed" then os.exit(1) end
+    return
+  end
   if result.state == "installed" then
     ui:finish(screen.updated(updater.version_at(report.tree, commit), commit, taken), log)
     return
@@ -363,8 +438,9 @@ end
 -- it declines (exits nothing) only for the --node form, which is why this door exists. The gate is the word
 -- itself: nothing else in the CLI may pay for reading this module.
 if command == "release" then
-  -- `wa release cut`: the RELEASE loop (FACTORY.md rule 1) - a signed release from main's tip, rolled to the
-  -- fleet. It is lua/core/land.lua's state machine with nothing to land, so that module answers it.
+  -- THE RELEASE LOOP (FACTORY.md rule 1) is `wa factory release` (EVOLUTION-PLAN.md section 5) - a signed release
+  -- from main's tip, rolled to the fleet: lua/core/land.lua's state machine with nothing to land. What is left on
+  -- this verb is the lane's own questions: `rehearse` and the trust set.
   -- `wa release rehearse` (lua/core/release_rehearse.lua): the gates a cut depends on, run against the real fleet,
   -- changing nothing. Not `wa update` and not a release: no build, tag, publish or deploy - it reads each ring
   -- node own record and asks every node for its canaries. The release verb is the binary own (rust/wa-host/src/ release.rs)
@@ -374,10 +450,14 @@ if command == "release" then
     if code and code ~= 0 then os.exit(code) end
     return
   end
-  if args[2] == "cut" then
-    local code = dofile("lua/core/land.lua").release_cli(args)
-    if code and code ~= 0 then os.exit(code) end
-    return
+  -- THE CUT HAD A SECOND SPELLING AND IT IS RETIRED (EVOLUTION-PLAN.md section 5, 12/12): wa factory release is
+  -- the ONE spelling of the cut, and it hands the same arguments to the same machine (lua/core/land.lua). The old
+  -- spelling is refused BY NAME, from the list in lua/core/retired.lua, so a script written against it fails loudly
+  -- with the command that works instead of silently doing nothing - or, worse, something.
+  local retired_verb = dofile("lua/core/retired.lua").verb_text(args)
+  if retired_verb then
+    io.stderr:write(retired_verb .. "\n")
+    os.exit(2)
   end
   local trust = dofile("lua/core/release_trust.lua")
   local code = trust.cli(args)
@@ -541,7 +621,9 @@ elseif command == "nodes" then
     print(json.encode(nodes.probe(args[3])))
   else
     local nodes = dofile("lua/core/nodes.lua")
-    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = nodes.list() }))
+    local list = nodes.list()
+    -- relay: only when a peer is missing, the relay's last detach and why (nodes.relay_note).
+    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = list, relay = nodes.relay_note(list) }))
   end
 elseif command == "stt" then
   -- The speech queue's node role, changed while the node runs (docs/WHATSAPP-TRANSCRIPTION.md,
@@ -623,13 +705,16 @@ elseif command == "call" then
     local ok, decoded = pcall(json.decode, args[4])
     if ok and type(decoded) == "table" then payload = decoded end
   end
-  print(json.encode(nodes.remote_call(args[2], args[3], payload)))
+  local result = nodes.remote_call(args[2], args[3], payload)
+  print(json.encode(result))
+  if type(result) == "table" and result.error == "mesh_refused" then os.exit(1) end
 elseif command == "watch" then
   -- Follow a session on another node, read-only (docs/SESSION-WATCH.md). The body is the module's: this
   -- is the dispatch only, and it is next to `call` because it is the same signed peer path.
   local code = dofile("lua/core/session_watch.lua").cli(args)
   if code then os.exit(code) end
-elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status") then
+elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status" or args[2] == "end"
+    or args[2] == "note" or args[2] == "handover") then
   -- Park a session's schedule, release it, or read which sessions are parked (22/11: a session whose
   -- mission was stopped kept working, because nothing in this program knew the session was parked).
   -- The body is the module's; this is the dispatch only, beside `session start` because it is the same
@@ -907,6 +992,10 @@ elseif command == "counters" then
   -- operator deciding whether durable scripts are worth building had no one command to run. Read-only,
   -- and it prints a per-day window because "high" is a rate (lua/core/counters.lua).
   os.exit(dofile("lua/core/counters.lua").cli(args) or 0)
+elseif command == "spend" then
+  -- `wa spend [--day YYYY-MM-DD] [--json]`: what the paid routes' replies cost, by provider and model, against the
+  -- daily ceiling (lua/core/spend.lua). READ-ONLY; the one reader of the day book on the command line.
+  os.exit(dofile("lua/core/spend.lua").cli(args) or 0)
 
 elseif command == "turns" then
   -- The turn feed (lua/core/turnfeed_cli.lua, docs/TURNS.md): the model's own `<turn>` notes, read out
@@ -1003,7 +1092,7 @@ elseif command == "help" or command == "--help" or command == "-h" then
   print("    paths  where this node keeps its files, and the config file it would read")
   print("    clean [--dry-run] [--days N] [--pin <path>] [--cap <percent>] [--status]  reclaim the node's one root")
   print("    approve [on|off|status|list|only|except|send|edit|reject|cancel]  approve outgoing WhatsApp drafts")
-  print('    bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>')
+  print('    bind [service|status|check <peer>|renew|run] | unbind | nodes pending | accept <pairing-code>')
   print('    promote <node> | demote <node> | revoke <node>  confirmed network controls')
   print("    network role <node-id> master|guest  administrator-controlled network role")
   print("    network forget <node-id>  administrator: remove a stale registration from the rendezvous")

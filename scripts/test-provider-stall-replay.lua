@@ -86,7 +86,8 @@ check(not provider.is_response_timeout('provider_error: timeout: connect (provid
   'a connect timeout stays in the connection bucket even when the marker is on it')
 check(not provider.is_response_timeout('provider_http_503: unavailable'),'an HTTP answer is not a stall')
 check(not provider.is_response_timeout('provider_error: timeout: receive body'),
-  'a body timeout is not safe to replay')
+  'a body timeout is its own class, not a lost response (scripts/test-provider-body-stall-retry.lua owns it - '
+  ..'mission body-timeout-never-ends-a-run, item 3)')
 check(provider.response_timeout_retries()==1,'the documented default is one replay')
 
 -- ------------------------------------------------------------------ the wait before the replay

@@ -112,7 +112,12 @@ function M.row(entry, state)
   return {
     key = entry.key, name = name,
     label = (healthy and M.MARK_OK or M.MARK_WARN) .. ' ' .. name,
-    hint = healthy and M.tools_phrase(entry.tool_count) or M.state_word(state, entry),
+    -- A row that is not connected says WHY in its two words when the registry knows (`mcp.reason`, carried on
+    -- the entry): `needs token`, `exited 1`, `no program`, `not MCP` - and `not reachable` only for a connection
+    -- that really failed. A row with no reason keeps the state word it always had.
+    hint = healthy and M.tools_phrase(entry.tool_count)
+      or (type(entry.reason) == 'table' and entry.reason.word and balloon.fit(tostring(entry.reason.word), 16))
+      or M.state_word(state, entry),
     healthy = healthy, state = state, entry = entry,
   }
 end

@@ -143,6 +143,19 @@ pub(crate) fn lua_tree_report() -> (String, String) {
     }
 }
 
+/// The product version the Lua tree in force names (build_info::product_version): the dev root when
+/// WASM_AGENT_LUA_ROOT is set, else the installed tree the loader verified; None when neither can be read.
+pub(crate) fn tree_product_version() -> Option<String> {
+    const NAME: &str = "lua/core/build_identity.lua";
+    let text = match lua_root() {
+        Some(root) => std::fs::read_to_string(format!("{root}/{NAME}")).ok()?,
+        // load_lua_tree, not installed_tree: the same verification without the "installed tree ignored" notice on
+        // stderr - `wa --version` is read by scripts (rollback-node.sh) whose first line must stay theirs.
+        None => load_lua_tree().ok()?.files.get(NAME)?.clone(),
+    };
+    build_info::parse_product_version(&text)
+}
+
 fn installed_tree() -> Option<&'static LuaTree> {
     static TREE: std::sync::OnceLock<Option<LuaTree>> = std::sync::OnceLock::new();
     TREE.get_or_init(|| match load_lua_tree() {
@@ -334,13 +347,17 @@ fn main() {
         std::process::exit(build_info::contains_command(&asked));
     }
 
-    // `wa:terminal` is granted by the kernel runtime (the home every other world lives in), but the document it
-    // paints through is THIS binary's client - the kernel runtime cannot reach it. Install it before anything can
-    // import the world; a node that skipped this would answer `terminal_document_absent` instead of painting.
-    wa_kernel_runtime::terminal_host::install(Box::new(wa_capabilities::screen::document(None)));
+    // A virgin home must still be absent at init and contain only the pending identity
+    // at install. Ordinary startup creates memory.db and would invalidate both checks.
+    if matches!(args.as_slice(), [fleet, verb, ..] if fleet == "fleet" && verb == "first-enroll") {
+        std::process::exit(wa_mesh::fleetkey::run(&args).unwrap_or(2));
+    }
 
+    // ONE DOCUMENT (console-stream-2, phase B): `wa:terminal` was removed - it had no consumer but its own fixture,
+    // and it started a SECOND `wa-term` (`screen::document`) painting an invisible transcript. The console's own
+    // wire (`screen.rs`, one `wa-term` per console) is the only terminal program this binary starts.
     // `wa:process` is granted by the kernel runtime; the supervisor seam it runs on is THIS binary's, installed
-    // beside the terminal document for the same reason: the kernel runtime cannot reach the node's own client.
+    // here because the kernel runtime cannot reach the node's own client.
     wa_kernel_runtime::process_world::install(Box::new(wa_capabilities::operations::SupervisorRunner));
     // `wa dev` before anything that touches the node. It builds and runs a component crate from its
     // own `.wa-dev/` directory, so it needs no database, no graph, no Lua tree, and - since it is a
@@ -389,6 +406,15 @@ fn main() {
     // engine (found live, 08/11).
     if args.first().is_some_and(|arg| arg == "vault") {
         if let Some(code) = wa_capabilities::vault_cli::run_node(&args) {
+            host::restore_input();
+            std::process::exit(code);
+        }
+    }
+    // `wa ssh <node> [-- <cmd>]` (docs/VAULT.md "Fleet SSH recovery"): the deterministic way into a node
+    // whose wa is down. Dispatched here for the same reason as `wa vault`: it must not need this node's
+    // database, interpreter or mesh - only the vault, the roster (`wa nodes --json`) and ssh.
+    if args.first().is_some_and(|arg| arg == "ssh") {
+        if let Some(code) = wa_capabilities::vault_cli::run_ssh(&args) {
             host::restore_input();
             std::process::exit(code);
         }
@@ -553,6 +579,7 @@ fn main() {
     let db = db_path(&args);
     std::env::set_var("WASM_AGENT_DB", &db);
     // Hand the Lua core the same view the host resolved, in one place.
+    host::set_env_file_keys(from_file.iter().map(|(key, _)| key.clone()).collect());
     let mut resolved: std::collections::HashMap<String, String> = from_file.into_iter().collect();
     resolved.insert("HOME".to_string(), home.clone());
     resolved.insert("WASM_AGENT_DB".to_string(), db.clone());
@@ -627,6 +654,13 @@ fn main() {
         }
     }
     lua.set_global("EMBEDDED");
+    // The vault's files, from this binary only: no installed tree overlays them (lua/core/vault_install.lua).
+    lua.push_table();
+    for (name, source) in VAULT_FILES {
+        lua.push_string(source);
+        lua.set_field(-2, name);
+    }
+    lua.set_global("VAULT_FILES");
     // `dofile` reads the embedded copy by default, so `wa` is one self-contained
     // binary. With WASM_AGENT_LUA_ROOT set it prefers the files on disk instead,
     // which is what lets an agent iterate on the Lua core without a rebuild (and
@@ -638,7 +672,7 @@ fn main() {
       // stays for the shipping case, where no root is set at all.
     let bootstrap = format!(
         "{}\n         pcall(function() dofile('lua/core/path_guard.lua').install(host) end)",
-        "LOADED_SOURCES = {}; DOFILE_CHUNKS = {}; DOFILE_COMPILES = 0; DOFILE_HASHES = 0; function dofile(path) local root = host.getenv('WASM_AGENT_LUA_ROOT'); local key, text, name; if root and root ~= '' then key = root .. '/' .. path; text = host.read_file(key); if not text then error('lua_root_unreadable: ' .. key) end; name = '@' .. key else key = path; text = EMBEDDED[path]; if not text then error('embedded module missing: ' .. tostring(path)) end; name = '@' .. path end; local cached = DOFILE_CHUNKS[key]; if cached and cached.text == text then return cached.chunk() end; LOADED_SOURCES[path] = host.sha256(text); DOFILE_HASHES = DOFILE_HASHES + 1; DOFILE_COMPILES = DOFILE_COMPILES + 1; local chunk = assert(load(text, name)); DOFILE_CHUNKS[key] = { text = text, chunk = chunk }; return chunk() end"
+        "LOADED_SOURCES = {}; DOFILE_CHUNKS = {}; DOFILE_COMPILES = 0; DOFILE_HASHES = 0; LOADED_SOURCES_OUT = host.getenv('WA_LOADED_SOURCES_OUT'); if LOADED_SOURCES_OUT == '' then LOADED_SOURCES_OUT = nil end; function dofile(path) local root = host.getenv('WASM_AGENT_LUA_ROOT'); local key, text, name; if root and root ~= '' then key = root .. '/' .. path; text = host.read_file(key); if not text then error('lua_root_unreadable: ' .. key) end; name = '@' .. key else key = path; text = EMBEDDED[path]; if not text then error('embedded module missing: ' .. tostring(path)) end; name = '@' .. path end; local cached = DOFILE_CHUNKS[key]; if cached and cached.text == text then return cached.chunk() end; LOADED_SOURCES[path] = host.sha256(text); if LOADED_SOURCES_OUT and host.append_file then pcall(host.append_file, LOADED_SOURCES_OUT, path .. '\\n') end; DOFILE_HASHES = DOFILE_HASHES + 1; DOFILE_COMPILES = DOFILE_COMPILES + 1; local chunk = assert(load(text, name)); DOFILE_CHUNKS[key] = { text = text, chunk = chunk }; return chunk() end"
     );
     // Every interpreter gets the path guard before anything runs in it, and this is the one place that
     // reaches all of them: `boot_state` builds the main interpreter, every pool node-thread, every
@@ -677,7 +711,7 @@ fn main() {
         if let Err(error) = state.do_string(&core_source("lua/core/server.lua"), "lua/core/server.lua") {
             eprintln!("lua error: {error}");
         }
-        if let Err(error) = state.do_string(&core_source("lua/core/subagents.lua"), "lua/core/subagents.lua") {
+        if let Err(error) = state.do_string(&core_source("lua/core/subagent.lua"), "lua/core/subagent.lua") {
             eprintln!("lua error: {error}");
         }
         state
@@ -826,7 +860,7 @@ fn main() {
             eprintln!("lua error: {error}");
             std::process::exit(1);
         }
-        if let Err(error) = lua.do_string(&core_source("lua/core/subagents.lua"), "lua/core/subagents.lua") {
+        if let Err(error) = lua.do_string(&core_source("lua/core/subagent.lua"), "lua/core/subagent.lua") {
             eprintln!("lua error: {error}");
             std::process::exit(1);
         }
@@ -986,7 +1020,7 @@ fn main() {
         return;
     }
 
-    if let Err(error) = lua.do_string(&core_source("lua/core/subagents.lua"), "lua/core/subagents.lua") {
+    if let Err(error) = lua.do_string(&core_source("lua/core/subagent.lua"), "lua/core/subagent.lua") {
         eprintln!("lua error: {error}");
         std::process::exit(1);
     }

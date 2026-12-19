@@ -213,6 +213,18 @@ MARKER="mission demo in $MISSIONS/demo/wt"
 has "$(cat "$MISSIONS/demo/prompt.md")" '## Where you are' 'the prompt still says where the session is'
 has "$(cat "$MISSIONS/demo/prompt.md")" "$MISSIONS/demo/wt" 'the prompt still names the worktree'
 has "$(cat "$MISSIONS/demo/prompt.md")" 'do not use session_worktree' 'the prompt forbids a session worktree'
+# THE REPORT LIVES IN THE MISSION DIR, AND THE BASE IS RUN IN A DETACHED WORKTREE (mission
+# brief-says-where-the-report-lives, found 02/12 21:27Z): the prompt said "run it on the base (git stash)" and
+# "Write REPORT.md in the worktree root", so every worker measured its base on the stash stack every worktree of
+# the checkout shares, and every worker wrote the handover into the tree a landing merges. Both lines were false.
+prompt=$(cat "$MISSIONS/demo/prompt.md")
+lacks "$prompt" 'git stash' 'the prompt never tells a worker to stash: the stash stack is shared by every worktree'
+has "$prompt" 'DETACHED WORKTREE' 'the base is run in a detached worktree'
+has "$prompt" 'git worktree add --detach' 'with the command that makes one'
+has "$prompt" 'git worktree remove' 'and the one that removes it after'
+has "$prompt" "$MISSIONS/demo/REPORT.md" 'the report is named by its absolute path in the MISSION DIR'
+lacks "$prompt" 'Write REPORT.md in the worktree root' 'and not in the worktree root any more'
+has "$prompt" 'never committed' 'the report is never committed'
 has "$(cat "$MISSIONS/demo/run.sh")" 'run.lock' 'the runner takes the lock before the node is asked for a session'
 has "$(cat "$MISSIONS/demo/run.sh")" 'lease.log' 'the runner records the take/bind/cli-exit in lease.log'
 has "$(cat "$MISSIONS/demo/run.sh")" 'chat --once' 'the runner is one fresh session'
@@ -407,6 +419,18 @@ out=$(run report demo)
 has "$out" '-- lease' 'report has a lease section'
 has "$out" 'cli-exit' 'report quotes the CLI exit from lease.log'
 has "$out" 'no REPORT.md' 'report says the handover file is missing'
+# THE HANDOVER IS READ FROM THE MISSION DIR FIRST, and the worktree copy is only the old location.
+printf '# demo, the handover
+' > "$MISSIONS/demo/REPORT.md"
+has "$(status_of demo)" "$MISSIONS/demo/REPORT.md" 'status reads the report in the mission dir'
+printf 'a stale copy in the tree
+' > "$MISSIONS/demo/wt/REPORT.md"
+has "$(status_of demo)" "$MISSIONS/demo/REPORT.md" 'and the mission-dir report wins over a copy in the worktree'
+has "$(run report demo)" "$MISSIONS/demo/REPORT.md" 'report shows the mission-dir handover'
+rm -f "$MISSIONS/demo/REPORT.md"
+has "$(status_of demo)" "$MISSIONS/demo/wt/REPORT.md" 'the worktree copy is still the fallback for a mission staged before the rule'
+has "$(status_of demo)" 'the old location' 'and the line says that is what it is'
+rm -f "$MISSIONS/demo/wt/REPORT.md"
 mkdir -p "$MISSIONS/demo/wt/docs/missions/reports"
 printf '# demo, round 4
 ' > "$MISSIONS/demo/wt/docs/missions/reports/demo.md"
@@ -746,6 +770,20 @@ else
   out=$(run start noread); has "$out" 'started noread' 'with the unplaceable process gone, the launch happens'
   wait_done noread || fail 'the launch after the unreadable-cwd row wrote no done marker'
 fi
+# 13/12: a row older than the process that now holds its pid is a pid the kernel reused (after a reboot), not a
+# writer: pid 1 started at boot, so a row written before it (started_at 1) cannot name it.
+if ! readlink /proc/1/cwd >/dev/null 2>&1; then
+  out=$(run stage reused main "$WORK/brief.md"); [ $? = 0 ] || fail "stage reused: $out"
+  sqlite3 "$NODEHOME/memory.db" \
+    "insert into session_presence(session_id,pid,boot,role,started_at,heartbeat_at) values('cdcdcdcd-1313-2424-3535-464646464646',1,'boot-old','master',1,1)" \
+    || fail 'cannot insert the reused-pid row'
+  s=$(status_of reused)
+  case "$(field "$s" run)" in unknown*) fail "a row older than the process holding its pid must not read unknown, got: '$(field "$s" run)'" ;; *) ok ;; esac
+  out=$(run start reused); has "$out" 'started reused' 'a reused pid does not block the launch'
+  wait_done reused || fail 'the launch past a reused pid wrote no done marker'
+  sqlite3 "$NODEHOME/memory.db" "delete from session_presence where session_id='cdcdcdcd-1313-2424-3535-464646464646'" \
+    || fail 'cannot drop the reused-pid row'
+fi
 
 # ================================================================ round 5, item 3: the start window closes on
 # run.pid, never on a clock. A runner that ENDS before writing one (95 wrong node, 96 cannot cd, 98 no env)
@@ -1039,5 +1077,37 @@ printf '%s\n' "$OURS" > "$SWEEP/missions/old/launch.pid"
 kill -0 "$OURS" 2>/dev/null && fail "the EXIT sweep left the runner it started (pid $OURS) alive" || ok
 kill -0 "$FOREIGN" 2>/dev/null && ok || fail "the EXIT sweep killed pid $FOREIGN, which no pid file can prove is its own (a number the kernel re-used)"
 kill "$FOREIGN" 2>/dev/null
+
+# ================================================================ law 22 (15/12): prove from a wa session. Two traps,
+# each caught twice. (1) The proof inherited WASM_AGENT_IN_TURN / WASM_AGENT_PROVENANCE from the session that ran
+# `mission.sh prove`, so install-guards and update-two-truths refused 'inside a turn' and a 28-minute proof was red for
+# where it ran. (2) A mission whose worker had ended (no run.lock session, no presence row) was refused with 'no session
+# id' while the calling session was right there. A stub landing-queue.mjs records what the proof was started with.
+PREPO=$WORK/prove-repo PTRACE=$WORK/prove-trace PHOME=$WORK/prove-home
+mkdir -p "$PREPO/scripts" "$PHOME" "$MISSIONS/proveend" "$WORK/proveend-wt"
+cat > "$PREPO/scripts/landing-queue.mjs" <<'STUB'
+import fs from 'node:fs';
+fs.writeFileSync(process.env.PTRACE, JSON.stringify({argv: process.argv.slice(2),
+  in_turn: process.env.WASM_AGENT_IN_TURN ?? null, provenance: process.env.WASM_AGENT_PROVENANCE ?? null}));
+STUB
+printf "BRANCH='mission/proveend'\nWT='%s'\n" "$WORK/proveend-wt" > "$MISSIONS/proveend/env"
+CALLER=99999999-8888-7777-6666-555555555555
+run_prove() { # <provenance> - the session that asks: a turn of the orchestrator, or spawned work
+  rm -f "$PTRACE"
+  env -u WASM_AGENT_SESSION_ID -u WA_SESSION_ID HOME="$PHOME" PTRACE="$PTRACE" WA_OPERATION_SESSION=$CALLER \
+    WASM_AGENT_IN_TURN=1 WASM_AGENT_PROVENANCE="$1" MISSION_REPO=$PREPO MISSIONS_DIR=$MISSIONS \
+    MISSIONS_TARGET_ROOT=$TARGET MISSIONS_TOOLCHAIN=$WORK/toolchain WA_BIN=$WORK/bin/wa MISSION_NODE_HOME=$NODEHOME \
+    bash "$MISSION" prove proveend 2>&1
+}
+out=$(run_prove orchestrator); rc=$?
+[ "$rc" = 0 ] && [ -f "$PTRACE" ] || fail "prove of a mission whose worker ended refused instead of using the calling session (rc=$rc): $out"
+ok
+has "$(cat "$PTRACE")" "\"--owner\",\"$CALLER\"" 'the proof is owned by the calling top-level session'
+has "$(cat "$PTRACE")" '"in_turn":null' 'the proof starts without WASM_AGENT_IN_TURN'
+has "$(cat "$PTRACE")" '"provenance":null' 'the proof starts without WASM_AGENT_PROVENANCE'
+# ...and spawned work is still not believed about its session: the caller is read BEFORE the environment is cleaned.
+out=$(run_prove child) && fail "a subagent's exported session was believed as the proof's owner: $out" || ok
+has "$out" 'no session id for proveend' 'a child with no session of its own is refused by name'
+[ -f "$PTRACE" ] && fail 'the refused prove still started a proof' || ok
 
 printf 'mission fixture: %s checks ok\n' "$checks"

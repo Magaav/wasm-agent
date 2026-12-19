@@ -57,6 +57,16 @@ local function hook_messages(self, verdict)
   end
 end
 
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
+-- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
+-- end. A module that can hold a child's id or read its row is a CALLER of the capability, not a second copy
+-- of it.
+local subagent_module
+local function subagent()
+  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
+end
+
 -- Tool-argument text that does not parse. Measured on a DeepSeek session: 6 of 114 calls lost
 -- only their last `}`. The one repair is json_contract.close_truncated (append the closers still
 -- open, nothing else), and it is used only when the completed object validates against the
@@ -244,12 +254,14 @@ local function generic_sections(role, declared, available)
   -- spent 248 steps and 40 minutes because nothing said how long work is run here, what to verify first,
   -- or when to stop and ask. They are stated once in the frozen prefix, so they cost their bytes on the
   -- first request of a session and nothing after that (docs/AGENT-LOOP.md, docs/PROMPT-CACHE.md).
-  local operation, bash = ref("operation"), ref("bash")
-  if operation then
-    local log = bash and (" and whose log the next " .. bash .. " call cannot see") or ""
+  local bash = ref("bash")
+  local log = bash and (" and whose log the next " .. bash .. " call cannot see") or ""
+  if bash and (declared.run or declared.codemode) then
+    -- ONE COMMAND TOOL (bash contract step 5; the `operation` tool is retired, mission peer-is-local P2): the rule
+    -- names the one handle there is - started by bash, resumed by the sandbox's own wait/read/cancel.
     s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
-      .. " whose process dies with the call that started it" .. log .. ": start it with " .. operation
-      .. ", then read, await or cancel it."
+      .. " whose process dies with the call that started it" .. log .. ": start it with `tools.bash({command, wait_s:0})`,"
+      .. " then wait(op), read(op) or cancel(op) it."
   end
   s.work = s.work .. "\n- Verify with the cheapest check that can fail first, before a whole suite or a rebuild, "
     .. "and say what you ran and what you could not."
@@ -926,10 +938,6 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
       lines[#lines+1]='Connector tools (MCP servers, peers) are found with tool_search.'
       if #deferred>0 then lines[#lines+1]='On demand:\n'..table.concat(deferred,'\n') end
     end
-    if available.remote then
-      lines[#lines+1]='A peer call is one flat object: tool_call(name="remote", arguments={"node":"<name>","capability":"bash","command":"..."})'
-        ..(session_options.codemode and ', or tools.remote(...) inside a script.' or '.')
-    end
     tools_text=table.concat(lines,'\n')
   elseif tool_list and #tool_list>0 then
     tools_text=tool_index(tool_list,'Available tools:')..'\n\nIn addition to the tools above, you may have access to other tools depending on the project.'
@@ -1048,7 +1056,20 @@ function M.subagent_tool_list(subagent, role,ctx)
     end)
     if ctx_ok and policy_ok then
       local ok_env,envelope=pcall(dofile,'lua/core/envelope.lua')
-      if ok_env then list=envelope.native_surface(list,envelope.core_names(),false) end
+      if ok_env then
+        -- `native_surface` reads a SET (name -> true): `core_names()` is an array, and handing it over
+        -- unconverted kept `run` alone - an orchestration-worker could not reach session_worktree or
+        -- integrate at all (bug E: both are direct-only in a script, lua/core/codemode.lua DIRECT_ONLY,
+        -- and were not declared beside it). The set is the core plus every direct-only tool this
+        -- profile allows, so the child keeps the one door and the control-plane calls a script cannot make.
+        local keep={}
+        for _,name in ipairs(envelope.core_names()) do keep[name]=true end
+        local ok_cm,direct=pcall(function() return dofile('lua/core/codemode.lua').DIRECT_ONLY end)
+        if ok_cm and type(direct)=='table' then
+          for name in pairs(direct) do if allowed[name] then keep[name]=true end end
+        end
+        list=envelope.native_surface(list,keep,false)
+      end
     end
   end
   return list
@@ -1064,9 +1085,6 @@ function M.subagent_system_prompt(self, tool_list)
   local parts = { render_generic(self.role, own, own), SUBAGENT_BOUNDARY }
   local execution = role_block("subagents", self.role)
   if execution then parts[#parts + 1] = execution end
-  if profile.id=='orchestration-worker' then
-    parts[#parts+1]='You own this task end to end: implement, self-review and run focused checks in your branch, then land it with integrate (merge, push, read back). Remote protection still applies. Never deploy, publish the installed UI or use Sentinel; report readiness to the coordinator.'
-  end
   local instructions = tostring(profile.instructions or "")
   if instructions ~= "" then
     parts[#parts + 1] = "Profile instructions:\n" .. instructions
@@ -1160,7 +1178,7 @@ local function install_stream_forwarder(agent)
     elseif kind == "commentary_delta" then
       agent.emit({ type = "commentary_delta", text = text })
     elseif kind == "reasoning" then
-      agent.emit({ type = "reasoning_delta", text = text })
+      agent.emit({ type = "reasoning_delta", text = text, subscription_summary = event.subscription_summary })
     end
   end)
   -- The call announced itself as a `tool` event: its arguments are complete, so a name that was
@@ -1251,6 +1269,14 @@ function M.new(session_id, on_event, role, user, node, opts)
   -- restart, a wake or another `wa chat` closed is not evidence that nobody is here. A child is not
   -- the session's owner, so it does not claim presence.
   if not opts.subagent then pcall(memory.presence_begin, session_id, { role = role, lease = lease }) end
+  -- The ONE place a session is opened (R3): a process serving it again makes it live again, so the wake bound in
+  -- lua/core/selfloop.lua counts from its last close. A wake's own turn (opts.self_wake, selfloop.run_wake) does not:
+  -- a session kept alive only by its own wakes is exactly the one the bound exists for.
+  -- A WAKE REOPENS A SESSION ITS HOST DIED UNDER, AND NEVER ONE AN OPERATOR ENDED (U2, measured 05/12): a
+  -- restart ended this session at 14:21 while its wakes kept serving turns, so the ledger kept an ended_at and
+  -- the landing lane refused every proved branch as owner_ended. The operator's own end leaves a
+  -- self_wake_pauses row (kind='end') and is the only end a wake must respect; a death leaves none.
+  if not opts.subagent then pcall(memory.reopen_after_wake, session_id, opts.self_wake == true) end
   local agent = setmetatable({
     session_id = session_id,
     -- Why this run is in the thread it is in, when it is not the newest open one: the newest was being
@@ -1394,7 +1420,7 @@ local function take_tool_images(name,output)
     for _, reference in ipairs(value._images or {}) do images[#images + 1] = reference end
     value._images = nil
   end
-  if name == "read" or name == "run" or name == "codemode" or name == "remote" then
+  if name == "read" or name == "run" or name == "codemode" then
     take(output)
   end
   return images
@@ -2275,7 +2301,9 @@ function M:run(text, images)
   end
   self:preflight_mark("steering_begin")
   span=telemetry.start({session_id=self.session_id,run_id=self.run_id},'run',{})
-  provider.pin({role=self.role,profile=self.subagent and (self.subagent.id or 'unknown')})
+  provider.pin({role=self.role,profile=self.subagent and (self.subagent.id or 'unknown'),session_id=self.session_id,
+    parent_session_id=self.subagent and self.subagent.parent_session_id or nil,
+    selection=self.subagent and self.subagent.selection or nil})
   self:preflight_mark("provider_pin")
   -- A child's approved model/reasoning override applies to this interpreter only.
   -- `provider.pin()` has already snapshotted the caller's settings, so mutating
@@ -2605,9 +2633,16 @@ function M:run_body(text, images)
     id=self.run_id,role = "user", content = text, images = images or {}, debug = self.debug,
     trace = self.self_wake or nil,
   })
+  -- DOOR (a) OF THE INBOX (R1): a turn that starts for any reason carries every unread result of this session,
+  -- as its own row after the message, written in the same transaction that marks them carried
+  -- (lua/core/session_inbox.lua). Never mid-turn: this is the boundary. A ledger fault is not in the turn's way.
+  pcall(function() dofile('lua/core/session_inbox.lua').carry(self.session_id, self.run_id) end)
   -- A real user message is what an `on:["message"]` wake waits for. A self-wake turn never publishes
   -- one, or the loop would wake itself for waking itself.
-  if not self.self_wake then pcall(selfloop.on_user_message, self.session_id) end
+  -- It also lifts a park (session-control A2): a user came back. `self.lift_park = false` is an automated turn that
+  -- carries no wake marker (a child's completion notice, lua/core/completions.lua) and must not unstop one.
+  if not self.self_wake then pcall(selfloop.on_user_message, self.session_id,
+    { lift_park = self.lift_park == nil and ("user:" .. tostring(self.user or "master")) or self.lift_park }) end
 
   -- A model-less node (docs/MODEL-LESS.md) refuses the turn *before* anything is sent, with a named
   -- reason. It must not fall through to `local_run`: an answer assembled from memory is shaped exactly
@@ -2772,13 +2807,41 @@ function M:run_body(text, images)
   end
   local function child_status()
     if not child_limits then return nil end
-    local ok, raw = pcall(host.subagent, "self", "{}")
-    if not ok then return nil end
-    local state = json.decode(raw)
+    -- THE CHILD'S OWN VIEW, asked of the capability's one door (lua/core/subagent.lua, M.self_state): this
+    -- loop drives a child, it does not own what a child is, and it never reads the runtime seam directly.
+    local state = subagent().self_state()
     return type(state) == "table" and state or nil
   end
 
-  local function foreground_cancelled()
+  -- A PARK STOPS THE RUN LIKE ESC (session-control A2, Victor 16/12). `wa session park` / session_park asks the
+  -- node's own cancel (POST /runs, lua/core/turn_tail.lua) - but a run another process holds (a `wa chat`
+  -- terminal) cannot be reached that way, so the run also reads the park itself, here, where it reads the
+  -- user's cancel: the same unwind, the same `run_cancelled`, the same hold. A park that was already there
+  -- when this run began is not this run's stop (the run was admitted past it). Read before EVERY model call (the
+  -- round boundary passes `at_boundary`), and at most once a second inside the waits that poll the cancel.
+  local park_at_start = true
+  if not self.subagent then
+    local read_ok, hold = pcall(selfloop.hold, self.session_id)
+    park_at_start = read_ok and type(hold) == "table" and hold.kind == "park"
+  end
+  local park_read_at, park_stop = -math.huge, nil
+  local function parked_during_run(at_boundary)
+    if park_at_start then return false end
+    if park_stop then return true end
+    local now = tonumber(host.now()) or 0
+    if not at_boundary and now - park_read_at < 1 then return false end
+    park_read_at = now
+    local read_ok, hold = pcall(selfloop.hold, self.session_id)
+    if read_ok and type(hold) == "table" and hold.kind == "park" then
+      park_stop = hold
+      self.emit({ type = "status", text = "parked" .. (hold.by ~= "" and (" by " .. hold.by) or "")
+        .. ": this run stops here" })
+      return true
+    end
+    return false
+  end
+  local function foreground_cancelled(at_boundary)
+    if parked_during_run(at_boundary) then note_interrupt(); return true end
     if not host.run_cancelled then return false end
     local checked, raw = pcall(host.run_cancelled)
     if not checked then return false end
@@ -2995,6 +3058,13 @@ function M:run_body(text, images)
     -- to be replaced; the turn ends cleanly here - a paused turn with a checkpoint and one resume
     -- wake - instead of dying inside the swap or making the installer wait for a whole turn to end.
     if round > 1 then
+      -- THE CHILD'S LEASE (subagent redesign phase 1): a running child renews `lease_until` on its session row at
+      -- each step boundary - not on every tool call - so any process can tell a live child from one whose host
+      -- died. The renewal is the capability's own write, asked of its one door (lua/core/subagent.lua,
+      -- M.renew_lease); a failed renewal never stops the run, the lease only ages.
+      if self.subagent then
+        pcall(function() return subagent().renew_lease(self.session_id) end)
+      end
       local pause = deploy_pause.at_boundary(self, text)
       if pause then
         telemetry.event(self.session_id, self.run_id, "", "deploy_pending", "pause",
@@ -3022,7 +3092,7 @@ function M:run_body(text, images)
     -- The sentence a stop produced travels WITH the code word, never instead of it: every matcher in this
     -- tree looks for `run_cancelled` (run_failure.lua, provider.lua, selfloop.lua), and the reader's line
     -- adds what came after it (lua/core/cli_view.lua).
-    if foreground_cancelled() then
+    if foreground_cancelled(true) then
       error(stop_notice and ("run_cancelled: " .. tostring(stop_notice)) or "run_cancelled")
     end
     local child_state = child_status()
@@ -3110,6 +3180,7 @@ function M:run_body(text, images)
     end
     local budget_opts, budget_reserved = child_call_budget(context_tokens, context_source, round)
     local call_opts = {session_id=self.session_id,run_id=self.run_id,round=round,context_tokens=context_tokens,
+       on_provider_event=self.emit,
        on_call_start=self.on_call_start,on_call_end=self.on_call_end,context={estimate_source=context_source,summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}}
     for key, value in pairs(budget_opts or {}) do call_opts[key] = value end
     if round == 1 and self.preflight then
@@ -3188,6 +3259,9 @@ function M:run_body(text, images)
           -- A stall is retried too, but inside the SAME run and on its own budget (item 1): the
           -- class is separate from `is_transient`, which refuses a response timeout on purpose.
           or provider.is_stalled(tostring(value))
+          -- A body that went quiet mid-answer is the third timeout class (mission
+          -- body-timeout-never-ends-a-run, item 3): its own unbounded budget, its own line.
+          or provider.is_body_timeout(tostring(value))
       end
       if type(value) ~= "table" then return false end
       -- An interrupted stream (`stream_complete=false`) is the lost-stream case below, which has
@@ -3224,6 +3298,13 @@ function M:run_body(text, images)
     -- replay inside `provider` already ran, and the pause below is the same run asking again.
     local stalled = (not ok) and not provider.is_cancellation(tostring(result))
       and provider.is_stalled(tostring(result))
+    -- A BODY THAT WENT QUIET IS A PAUSE, NOT AN ENDING (mission body-timeout-never-ends-a-run, item 3). The
+    -- provider accepted the request and stopped talking; no tool call can have come back from a stream that
+    -- never finished, so this step is asked again. Victor's rule (01/12): "if provider hangs, it should keep
+    -- on retrying until it gets back and we keep on moving seamlessly" - unbounded while it stays a stall,
+    -- 1..30 s backoff, Esc ends it, and WASM_AGENT_PROVIDER_BODY_RETRIES bounds it by name.
+    local body_stall = (not ok) and not provider.is_cancellation(tostring(result))
+      and provider.is_body_timeout(tostring(result))
     -- A lost link is waited for until it returns (provider.link_wait_is_unbounded), because a cap
     -- only converts a real outage into a dead run: measured 19/11, a 2-minute drop ended the run and
     -- nothing resumed it. An operator who wants a bound sets CONNECT_RETRIES/_WAIT_SECONDS by name.
@@ -3234,6 +3315,7 @@ function M:run_body(text, images)
       or unknown_failure and provider.unknown_retries()
       or empty_reply and provider.empty_reply_retries()
       or stalled and provider.stalled_attempts()
+      or body_stall and provider.body_timeout_retries()
       or provider.transient_retries()
     -- A transient class that waits without a total cap (brief item 1) still must not spin on a wall: a
     -- failure whose TEXT repeats unchanged is bounded by its own ceiling and then named. Only the
@@ -3245,6 +3327,9 @@ function M:run_body(text, images)
     local identical_limit = (transient_limit == math.huge and repeats_are_a_wall)
       and provider.identical_repeat_ceiling() or nil
     local identical_text, identical_count = nil, 0
+    -- The wall that is not an outage (D4): consecutive lost links answered in milliseconds. See the count
+    -- beside the re-call below; `provider.instant_refusal_wall` owns the number and the words.
+    local instant_refusals = 0
     local transient_attempt, waited_ms = 0, 0
     local wait_budget_ms = (connection_lost and not link_unbounded)
       and (provider.connection_wait_seconds() * 1000) or nil
@@ -3264,6 +3349,7 @@ function M:run_body(text, images)
         or unknown_failure and provider.unknown_backoff_ms(transient_attempt)
         or empty_reply and provider.empty_reply_backoff_ms(transient_attempt)
         or stalled and provider.stalled_backoff_ms(transient_attempt)
+        or body_stall and provider.body_timeout_backoff_ms(transient_attempt)
         or math.floor((2 ^ transient_attempt) * 1000 * (0.75 + math.random() * 0.5))
       if wait_budget_ms and waited_ms + wait_ms > wait_budget_ms then break end
       waited_ms = waited_ms + wait_ms
@@ -3332,6 +3418,9 @@ function M:run_body(text, images)
         or stalled and string.format(
           "the provider has not answered (%s) - pausing %ds and asking again (%s",
           reason, math.floor(wait_ms / 1000), counted)
+        or body_stall and string.format(
+          "the provider went quiet mid-answer (%s) - asking the same question again in %ds (%s",
+          reason, math.max(1, math.floor(wait_ms / 1000 + 0.5)), counted)
         or string.format("provider unavailable (%s) - retrying in %ds (%s",
           reason, math.floor(wait_ms / 1000), counted) })
       telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{
@@ -3351,8 +3440,42 @@ function M:run_body(text, images)
         waited = waited + 250
       end
       if stop then ok, result = false, stop break end
+      -- A SECOND COPY OF THE SAME ANSWER IS NOT A SECOND ANSWER: the view closes the partial it already
+      -- streamed and marks it, so the reader is not handed the same text twice as if it were new
+      -- (cli_view, event "replay"). The blocks of the calls that ran stay where they are.
+      if not ok and provider.is_body_timeout(tostring(result)) then
+        self.emit({ type = "replay", reason = "the provider went quiet mid-answer" })
+      end
       call_opts.attempt = (call_opts.attempt or 1) + 1
-      ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
+      -- Timed here, on the clock the harness already owns: how long the provider took to REFUSE is the fact
+      -- that separates a wall from an outage, and the run's own `ms` is written after this decision.
+      local attempt_ms = 0
+      do
+        local now_ms = host.monotonic_ms()
+        ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
+        local after_ms = host.monotonic_ms()
+        if tonumber(now_ms) and tonumber(after_ms) then attempt_ms = math.max(0, after_ms - now_ms) end
+      end
+      -- A LINK THAT REFUSES AT ONCE IS NOT AN OUTAGE (D4, 05/12). MEASURED on session 23e10898: six
+      -- `io: Broken pipe (os error 32)` failures in 32 s, each answered in 7-16 ms, every one of them a lost
+      -- link - so the ladder waited "for the network" and the session answered nothing for minutes, and the
+      -- reader's only way out was Esc, three times. A link that closes in milliseconds is not an outage that
+      -- heals: it is the provider refusing THIS request (usually its size), and waiting cannot turn a refusal
+      -- into service. Counted per attempt; `provider` owns the verdict and the words.
+      if not ok and provider.is_connection_lost(tostring(result)) then
+        -- ...and only a CLOSED connection counts: an outage (unreachable, DNS, a 502 from the vault) keeps the
+        -- patient policy, which is what scripts/test-network-outage-recovery.lua measures. See
+        -- `provider.is_instant_refusal`.
+        if attempt_ms <= (tonumber(provider.INSTANT_REFUSAL_MS) or 0) and provider.is_instant_refusal(tostring(result)) then
+          instant_refusals = instant_refusals + 1
+          local wall = provider.instant_refusal_wall(instant_refusals, context_tokens)
+          if wall then ok, result = false, wall break end
+        else
+          instant_refusals = 0
+        end
+      else
+        instant_refusals = 0
+      end
       -- A later attempt that also reports a dead link keeps the patient policy (and the budget):
       -- bounded when the operator asked for a bound, unbounded otherwise - the same rule as the
       -- first failure, so a link that drops a second time does not silently acquire a cap.
@@ -3385,6 +3508,12 @@ function M:run_body(text, images)
         empty_reply = true
         transient_limit = provider.empty_reply_retries()
       end
+    end
+    -- A body stall that survived its budget says so in the failure, the way the first-response replay does:
+    -- the row must not read like the first quiet second of the run.
+    if not ok and transient_attempt > 0 and provider.is_body_timeout(tostring(result)) then
+      result = tostring(result) .. string.format(
+        " [the body stalled again after %d replay(s) of the same request]", transient_attempt)
     end
     -- The link came back: ONE line saying how long it was out, and the run continues from the same
     -- step (the request was retried, never re-executed - it produced no answer, so no tool call it
@@ -3535,7 +3664,7 @@ function M:run_body(text, images)
     if (result.reasoning or "") ~= "" then
       -- Stream consumers may already have painted partial reasoning. `complete` makes this
       -- authoritative copy replace that buffer instead of appending the whole text a second time.
-      self.emit({ type = "reasoning", text = result.reasoning, round = round, complete = true })
+      self.emit({ type = "reasoning", text = result.reasoning, subscription_summary = result.subscription_summary, round = round, complete = true })
     end
 
     -- Commentary is a separate assistant message in OpenAI Responses. Keep it
@@ -4064,6 +4193,10 @@ function M:run_body(text, images)
     end
 
     local dispatch_ctx = { session_id = self.session_id, user_id = self.user, node_id = self.node,
+      -- THE WAKE WHOSE OWN TURN THIS IS (mission 02/12): the request's trace, the same list the transcript
+      -- marks. `selfloop.cancel` accepts a cancel for THIS row while its turn runs and refuses every other
+      -- dispatching wake; nothing else reads it.
+      self_wake = self.self_wake or nil,
       run_id = self.run_id, subagent = self.subagent, run_origin=self.run_origin, changes = self.changes, codemode_policy=self.codemode_policy,
       change_queue = self.change_queue,
       -- Item 1 (change/done-gate-trial): the gate state this run's tool calls may mark, so a

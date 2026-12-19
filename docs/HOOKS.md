@@ -110,6 +110,8 @@ transcript, a credential or a whole tool result.
 
 **Nested dispatch is a hook boundary.** A tool call made inside another call - code mode's `await tools.<name>()`, `tool_call`, a batched item - fires `PreToolUse`/`PostToolUse` with its own inner name and arguments, and its refusal is that call's failed result; only the continuation of one call (a `bash` starting its own supervised `operation`, a history read forwarded to the peer that holds it) is the same event and does not fire twice, and a hook that itself runs a tool does not re-enter the engine.
 
+A node-addressed dispatch also checks a `PreToolUse` route event named `remote`, before peer discovery. Its input is `{node, capability, args}`. This is a veto only: it does not rewrite the route or replace the normal tool hook. A wildcard pre-hook can see both events if it allows the route.
+
 | event | fires | extra fields | may |
 |---|---|---|---|
 | `SessionStart` | a run's context is built, before the first request | `source`, `resume` | context, systemMessage |
@@ -124,7 +126,7 @@ transcript, a credential or a whole tool result.
 | `SubagentStop` | a child settled (completed/failed/cancelled/unknown) | `subagent_id`, `profile`, `state`, `settled` | context, systemMessage |
 | `Notification` | a fact for the reader that is not the answer | `kind`, `text_len`, `notice_id`/`state` | context, systemMessage |
 | `SelfWake` | a due self-wake is claimed, before its turn | `wake_id`, `reason`, `due_at`, `attempts`, `event` | block (+`reschedule_seconds`), systemMessage |
-| `PreDeploy` | a deploy request is about to be written for the sentinel | `commit`, `installed_commit`, `reason`, `sentinel` | block, systemMessage |
+| `PreDeploy` | a source deploy passes local checks, before backup and sentinel admission | `commit`, `installed_commit`, `reason`, `sentinel` | block, systemMessage |
 | `PostDeploy` | the sentinel named a durable request | `request`, `commit`, `queued=true`, `installed=false`, `stopped` | context, systemMessage |
 | `ComponentInstall` | a component is about to be installed, enabled or upgraded | `component`, `action`, `artifact` | block, systemMessage |
 | `ComponentSwap` | an upgrade switched to the new instance | `component`, `state` | context, systemMessage |

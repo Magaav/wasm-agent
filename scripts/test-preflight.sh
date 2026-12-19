@@ -250,6 +250,32 @@ assert report["main_health"]["same_commit"] is False, report
 print("stale record ok")
 PY
 ok
+# (c2) A RECORD THAT IS NOT A JUDGEMENT EXCUSES NOTHING (mission health-verdict-has-one-owner, 02/12). A run that
+# was stopped, lost its own binary or saw more reds than a landing can make writes `verdict: "not judged"` with its
+# reason, and the rows it lists are the MACHINE's. Read as "main is red on these" they would excuse exactly the rows
+# nobody has measured, so the guard names the record and leaves every row the mission's own.
+python3 - "$health" <<'PY'
+import json, sys
+json.dump({"schema": 1, "sha": "1" * 40, "ok": False, "verdict": "not judged",
+           "not_judged_because": "environment",
+           "reason": "environment: 30 of 30 rows failed, more than 25 - too many for one landing to have caused",
+           "seconds": 12, "failed": [{"row": "scripts/test-a.lua", "first_lines": ["env: no such file"]},
+                                      {"row": "scripts/test-c.lua", "first_lines": ["env: no such file"]}]},
+          open(sys.argv[1], "w"))
+PY
+out=$("$SCRIPT" demo 2>&1); code=$?
+[ "$code" = 1 ] || fail "a preflight with no real health verdict exits 1, not 0 (got $code): $out"
+ok
+python3 - "$WORK/missions/demo/preflight.json" <<'PY' || fail 'a not-judged record excused a row on main'
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report["main_red"] == [], report
+assert [row["row"] for row in report["failed"]] == ["scripts/test-a.lua", "scripts/test-c.lua"], report
+assert report["main_health"]["verdict"] == "not judged", report
+assert "no real verdict" in report["main_health"]["why"], report
+print("not-judged record ok")
+PY
+ok
 # (d) main is GREEN: the same rows are the mission's own fault, exactly as before this change.
 python3 - "$health" <<'PY'
 import json, sys

@@ -1,0 +1,103 @@
+{
+  "_what": "THE PRICES WA SPENDS BY. One file, one date, one source per number: lua/core/spend.lua reads it and nothing in the code carries a price of its own. All prices are USD per million tokens (MTok).",
+  "fetched_at": "2026-12-02",
+  "unit": "usd_per_mtok",
+  "sources": [
+    {
+      "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "date": "2026-12-02",
+      "what": "Base input, output, 5-minute cache write, 1-hour cache write and cache-read (hit) price for every current model; the cache multipliers (1.25x write for 5 minutes, 2x write for 1 hour, per-model read)."
+    },
+    {
+      "url": "https://platform.claude.com/docs/en/models/haiku-5-5/overview",
+      "date": "2026-12-02",
+      "what": "Claude Haiku 5.5's TWO prompt-length tiers (up to and over 100,000 tokens) with their own input, output, 5-minute write, 1-hour write and cache-read prices."
+    },
+    {
+      "url": "https://platform.claude.com/docs/en/models/overview",
+      "date": "2026-12-02",
+      "what": "The model ids, the 1M-token context window and the 128K-token max output of every current model."
+    }
+  ],
+  "providers": {
+    "anthropic-api": {
+      "label": "Anthropic (API key)",
+      "price_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "tier_note": "A tier applies to a REQUEST: its prompt length is every input token it carries - uncached input, cache reads and cache writes (Claude Haiku 5.5 overview, Pricing: \"Prompt length counts all of its input tokens, including cache reads and cache writes\"). Each request is priced on its own, so a request under the threshold keeps the lower prices even when a later one in the same turn does not.",
+      "models": {
+        "claude-haiku-5-5": {
+          "context": 1000000,
+          "max_output": 128000,
+          "default_effort": "medium",
+          "source": "https://platform.claude.com/docs/en/models/haiku-5-5/overview",
+          "tiers": [
+            {
+              "up_to_prompt_tokens": 100000,
+              "input": 0.1,
+              "output": 0.5,
+              "cache_write_5m": 0.125,
+              "cache_write_1h": 0.2,
+              "cache_read": 0.01
+            },
+            {
+              "up_to_prompt_tokens": null,
+              "input": 0.5,
+              "output": 2.5,
+              "cache_write_5m": 0.625,
+              "cache_write_1h": 1.0,
+              "cache_read": 0.05
+            }
+          ]
+        },
+        "claude-sonnet-5-5": {
+          "context": 1000000,
+          "max_output": 128000,
+          "default_effort": "high",
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "tiers": [
+            {
+              "up_to_prompt_tokens": null,
+              "input": 2,
+              "output": 10,
+              "cache_write_5m": 2.5,
+              "cache_write_1h": 4,
+              "cache_read": 0.1
+            }
+          ]
+        },
+        "claude-opus-5-5": {
+          "context": 1000000,
+          "max_output": 128000,
+          "default_effort": "medium",
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "tiers": [
+            {
+              "up_to_prompt_tokens": null,
+              "input": 4,
+              "output": 20,
+              "cache_write_5m": 5,
+              "cache_write_1h": 8,
+              "cache_read": 0.2
+            }
+          ]
+        },
+        "claude-fable-5-2": {
+          "context": 1000000,
+          "max_output": 128000,
+          "default_effort": "high",
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "tiers": [
+            {
+              "up_to_prompt_tokens": null,
+              "input": 8,
+              "output": 40,
+              "cache_write_5m": 10,
+              "cache_write_1h": 16,
+              "cache_read": 0.2
+            }
+          ]
+        }
+      }
+    }
+  }
+}

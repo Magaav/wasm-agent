@@ -98,10 +98,13 @@ end
 check(#handle_keys==3,'and the handle names its own three fields beside the result: '
  ..table.concat(handle_keys,','))
 
--- A failing command keeps its own code on BOTH paths, so the flattening does not hide a failure.
+-- A failing command keeps its own code on BOTH paths, so the flattening does not hide a failure. Both calls
+-- say nothrow: since one-command-tool (bash contract step 5) wait(op) follows the direct call's failure rule
+-- (lua/core/bash_fails.lua) - it throws unless the start or the wait says nothrow - and this row's subject is
+-- the SHAPE of a returned failure, so both ask for it back (scripts/test-one-command-tool.lua holds the throw).
 local failing,failing_value=run([==[
-const done = await tools.bash({command: 'exit 3'});
-const started = await tools.bash({command: 'sleep 1; exit 4', wait_s: 0});
+const done = await tools.bash({command: 'exit 3', nothrow: true});
+const started = await tools.bash({command: 'sleep 1; exit 4', wait_s: 0, nothrow: true});
 const waited = await wait(started.op, {wait_s: 20});
 return {inline_code: done.code, inline_state: done.state, waited_code: waited.code,
   waited_state: waited.state, waited_ok: waited.ok, nested: waited.result === undefined ? 'absent' : 'present'};

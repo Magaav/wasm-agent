@@ -413,6 +413,100 @@ do
   eq(#readable_notes, 0, "and a diff that worked has nothing to report")
 end
 
+-- 18e. REPORT.md IS NOT PART OF THE TREE (mission brief-says-where-the-report-lives, found 02/12 21:27Z).
+-- The worker brief told every session to write REPORT.md in the worktree root, which is the tree the merge puts on
+-- main: the orchestrator moved a committed REPORT.md out of a branch three times by hand (35f0bb087, e7c04f92c,
+-- 6cca75e16) and one worker lost an edit to it. The handover belongs to the mission dir, and a branch that puts one
+-- in the tree is refused at the door BY NAME, so it cannot reach main.
+do
+  -- The rule itself, as a pure function: the tree root is the whole of it.
+  local added = land.report_in_tree_paths("A\tREPORT.md\nM\tlua/core/land.lua\nA\tdocs/missions/reports/x.md\n")
+  eq(#added, 1, "a diff that adds REPORT.md at the tree root is one hit")
+  eq(added[1] and added[1].path, "REPORT.md", "and the hit is that path")
+  eq(added[1] and added[1].how, "adds", "and the refusal says the branch ADDS it")
+  eq(#land.report_in_tree_paths("A\tdocs/missions/reports/x.md\nM\tscripts/mission.sh\n"), 0,
+    "a round report under docs/missions/reports, and every other path, is not a hit")
+  eq(#land.report_in_tree_paths("A\tdocs/REPORT.md\nA\treports/REPORT.md\n"), 0,
+    "a REPORT.md that is not at the tree root is not a hit either")
+  eq((land.report_in_tree_paths("M\tREPORT.md\n")[1] or {}).how, "changes", "a change to it is named a change")
+  -- AMENDMENT 02/12 21:38Z, item 1: a REMOVAL is not an offence. A branch that deletes a root REPORT.md does
+  -- what this rule wants (origin/main's own root REPORT.md count is 0 because of exactly that), so D passes.
+  eq(#land.report_in_tree_paths("D\tREPORT.md\n"), 0, "a branch that DELETES a root REPORT.md is not an offence")
+  eq(land.report_is_removal("D"), true, "and a removal is the status the rule names")
+  -- A rename or a copy is judged by its DESTINATION: that is the path the merge would create.
+  local renamed_onto = land.report_in_tree_paths("R100\tlua/core/old.lua\tREPORT.md\n")
+  eq(#renamed_onto, 1, "a rename ONTO a root REPORT.md is an offence")
+  eq(renamed_onto[1] and renamed_onto[1].how, "renames onto", "named as a rename onto it")
+  local copied_onto = land.report_in_tree_paths("C075\tdocs/round.md\tREPORT.md\n")
+  eq(#copied_onto, 1, "a copy ONTO a root REPORT.md is an offence too")
+  eq(copied_onto[1] and copied_onto[1].how, "copies onto", "named as a copy onto it")
+  eq(#land.report_in_tree_paths("R100\tREPORT.md\tdocs/missions/reports/x.md\n"), 0,
+    "a rename AWAY from the root REPORT.md is not an offence")
+  eq(#land.report_in_tree_paths(""), 0, "an empty listing is no hit, never an error")
+  -- A real branch, cut from the fixture's base: the door reads its own delta through git.
+  local function report_branch(name, path, body)
+    must("git -C " .. repo .. " checkout -q -B change/" .. name .. " " .. rows_base, "branch change/" .. name)
+    write_file(repo .. "/" .. path, body)
+    must("git -C " .. repo .. " add -A && git -C " .. repo .. " commit -q -m " .. name, "commit " .. name)
+    local sha = must("git -C " .. repo .. " rev-parse HEAD")
+    must("git -C " .. repo .. " checkout -q --detach " .. rows_base, "leave the base checked out")
+    return sha
+  end
+  local tree_sha = report_branch("report-in-tree", "REPORT.md", "# the handover, written into the tree\n")
+  local door_journal = { repo = repo, base = rows_base,
+    branches = { { name = "change/report-in-tree", sha = tree_sha } } }
+  local offences, door_notes = land.report_in_tree({ journal = door_journal })
+  eq(#offences, 1, "a branch that adds REPORT.md at the tree root is one offence")
+  eq(offences[1] and offences[1].branch, "change/report-in-tree", "naming the branch")
+  eq(#door_notes, 0, "a diff that could be read has nothing to note")
+  -- A branch that keeps its round report where the repo keeps them is NOT refused: the rule is the tree root.
+  local docs_sha = report_branch("report-in-docs", "docs/missions/reports/report-in-docs.md", "# round\n")
+  eq(#land.report_in_tree({ journal = { repo = repo, base = rows_base,
+    branches = { { name = "change/report-in-docs", sha = docs_sha } } } }), 0,
+    "a round report under docs/missions/reports is not in the tree root and is not refused")
+  -- THE DOOR, AT THE MERGE: refused by name, before a worktree is made or a commit is merged.
+  must("mkdir -p " .. land.run_dir("report-door"), "run dir report-door")
+  local door_run = { id = "report-door", journal = { repo = repo, base = rows_base,
+    branches = { { name = "change/report-in-tree", sha = tree_sha } } } }
+  local landed, problem = land.impl.merge(door_run, {})
+  eq(landed, false, "the merge step refuses a branch that adds REPORT.md at the tree root")
+  eq(problem and problem.error, "report_in_tree", "by name")
+  contains(problem and problem.observed or "", "change/report-in-tree", "naming the branch")
+  contains(problem and problem.observed or "", "REPORT.md", "naming the path")
+  contains(problem and problem.next or "", "MISSION DIR", "and saying where it belongs")
+  eq(door_run.tree, nil, "and no merge worktree was made for it")
+  -- AMENDMENT 02/12 21:38Z, item 2: AN UNREADABLE DIFF IS A NOTE AT THE PLAN AND A REFUSAL AT THE MERGE. There, "this
+  -- branch adds no REPORT.md" being UNPROVEN has to stop the landing, or the door fails open.
+  local broken_base = string.rep("0", 40)
+  local unreadable_journal = { repo = repo, base = broken_base,
+    branches = { { name = "change/unreadable-report", sha = rows_base } } }
+  local _, unreadable_notes = land.report_in_tree({ journal = unreadable_journal })
+  eq(#unreadable_notes, 1, "a branch whose diff cannot be read is one note")
+  contains(unreadable_notes[1] or "", "change/unreadable-report", "naming the branch")
+  must("mkdir -p " .. land.run_dir("report-unreadable-plan"), "run dir report-unreadable-plan")
+  local unread_planned, unread_plan_problem = land.impl.plan({ id = "report-unreadable-plan",
+    journal = { repo = repo, base = broken_base, branches = { { name = "change/unreadable-report", sha = rows_base } } } }, {})
+  eq(unread_planned, true, "the plan still plans on an unreadable diff: the note is enough there")
+  -- The plan's SECOND value on success is the step's own detail table (impl.plan returns true, { detail = ... }),
+  -- so the question is whether it carries an error, not whether it is nil.
+  ok(type(unread_plan_problem) ~= "table" or unread_plan_problem.error == nil,
+    "and the plan answers no refusal (its second value is the step detail, not an error)")
+  must("mkdir -p " .. land.run_dir("report-unreadable-merge"), "run dir report-unreadable-merge")
+  local unread_merged, unread_merge_problem = land.impl.merge({ id = "report-unreadable-merge",
+    journal = { repo = repo, base = broken_base, branches = { { name = "change/unreadable-report", sha = rows_base } } } }, {})
+  eq(unread_merged, false, "the merge REFUSES a branch whose diff cannot be read")
+  eq(unread_merge_problem and unread_merge_problem.error, "report_in_tree_unreadable", "by its own name")
+  contains(unread_merge_problem and unread_merge_problem.observed or "", "change/unreadable-report", "naming the branch")
+  contains(unread_merge_problem and unread_merge_problem.next or "", "fails open", "and saying why it does not pass")
+
+  -- AND AT THE PLAN, the first step that reads a branch's own diff, so the round does not spend a review first.
+  must("mkdir -p " .. land.run_dir("report-plan"), "run dir report-plan")
+  local planned, plan_problem = land.impl.plan({ id = "report-plan", journal = { repo = repo, base = rows_base,
+    branches = { { name = "change/report-in-tree", sha = tree_sha } } } }, {})
+  eq(planned, false, "the plan refuses the same branch")
+  eq(plan_problem and plan_problem.error, "report_in_tree", "by the same name, from the same owner")
+end
+
 -- 18d. The deploy's waves: canary alone, the middle together, the account node last.
 local function wave_names(plan)
   local parts = {}

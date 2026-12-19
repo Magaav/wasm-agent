@@ -86,7 +86,9 @@ else
   cp -a "$LUA_STAGE" "$STAGE/lua-core" || die "version_folders_member_failed: lua-core"
 fi
 [ -d "$ROOT/scripts" ] || die "version_folders_member_missing: scripts ($ROOT/scripts is not there)"
-mkdir -p "$STAGE/scripts" && cp -a "$ROOT/scripts/." "$STAGE/scripts/" || die "version_folders_member_failed: scripts"
+# The scripts member is the commit's declared parts, the same set deploy.sh copies (scripts/lib/shipped-manifest.sh).
+. scripts/lib/shipped-manifest.sh
+wa_shipped_copy_scripts "$ROOT" "$STAGE" "${NODE_BIN:-node}" || die "version_folders_member_failed: scripts"
 [ -d "$ROOT/ui" ] || die "version_folders_member_missing: ui ($ROOT/ui is not there)"
 cp -a "$ROOT/ui" "$STAGE/ui" || die "version_folders_member_failed: ui"
 

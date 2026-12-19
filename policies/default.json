@@ -42,7 +42,8 @@
           "allow": ["WA_WHATSAPP_TOKEN"],
           "rate": { "per_minute": 4 }
         },
-        "stt.start": {}
+        "stt.start": {},
+        "wasi.filesystem": {"allow": ["/downloads"]}
       }
     },
     "mcp-whatsapp": {

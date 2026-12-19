@@ -36,7 +36,18 @@ export function sourceIdentity(root,expected) {
  const head=git('rev-parse','HEAD');
  if(expected && head!==expected)throw Error('source_head_mismatch');
  if(git('status','--porcelain'))throw Error('source_dirty');
- if(git('symbolic-ref','--short','HEAD')!=='main'||git('rev-parse','origin/main')!==head||git('ls-remote','origin','refs/heads/main').split(/\s/)[0]!==head)throw Error('source_main_mismatch');
+ // A DETACHED CHECKOUT IS NORMAL (06/12): the landing lane checks out the landed commit, so `main` is often
+ // not a symbolic ref and `fatal: ref HEAD is not a symbolic ref` refused a proof of a perfectly good source.
+ // The identity that matters is the COMMIT: equal to HEAD, to origin/main and to the remote's main. When there
+ // IS a symbolic head it must still be main - a checkout parked on a side branch is not the source.
+ const branch=spawnSync('git',['-C',root,'symbolic-ref','--short','HEAD'],{encoding:'utf8',windowsHide:true,timeout:60000});
+ if(branch.status===0&&branch.stdout.trim()!=='main')throw Error('source_main_mismatch');
+ // A DEPLOY INSTALLS A COMMIT THAT IS ON MAIN, NOT NECESSARILY THE TIP (07/12, measured): this proof runs AFTER the
+ // swap, and a landing can advance origin/main while the install is running. Requiring origin/main to EQUAL head
+ // then failed a deploy that had already installed and recorded its commit (source_main_mismatch), and the sentinel
+ // kept the effect unsettled over it. What matters is that the source is ON main: equal to it, or an ancestor of it.
+ const onMain=(base)=>base===head||spawnSync('git',['-C',root,'merge-base','--is-ancestor',head,base],{encoding:'utf8',windowsHide:true,timeout:60000}).status===0;
+ if(!onMain(git('rev-parse','origin/main'))||!onMain(git('ls-remote','origin','refs/heads/main').split(/\s/)[0]))throw Error('source_not_on_main');
  return {resolved_commit:head,tree:git('rev-parse','HEAD^{tree}')};
 }
 export function processIdentities(pids) {

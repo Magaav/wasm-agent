@@ -138,7 +138,18 @@ function M.git(repository, arguments, cwd)
   if not ok or type(raw) ~= "string" then return nil, "git_unavailable" end
   local decoded_ok, decoded = pcall(json.decode, raw)
   if not decoded_ok or type(decoded) ~= "table" then return nil, "git_answer_unreadable" end
-  if tonumber(decoded.code) ~= 0 then return nil, tostring(decoded.stderr or ""):sub(1, 400) end
+  -- host.exec answers {error=...} with no code when the command never ran (the supervisor refused or was not
+  -- reached), and a git that failed may say why on stdout or not at all. An empty detail named nothing (13/12:
+  -- `worktree_add_failed` with detail "" four times at the land door), so the reason always carries what is known.
+  if decoded.error ~= nil and decoded.code == nil then return nil, "exec_failed: " .. tostring(decoded.error):sub(1, 400) end
+  if tonumber(decoded.code) ~= 0 then
+    local said = tostring(decoded.stderr or ""):gsub("%s+$", "")
+    if said == "" then said = tostring(decoded.stdout or ""):gsub("%s+$", "") end
+    local why = "git exited " .. tostring(decoded.code)
+    if decoded.error ~= nil then why = why .. " (" .. tostring(decoded.error) .. ")" end
+    if said ~= "" then why = why .. ": " .. said end
+    return nil, why:sub(1, 400)
+  end
   return tostring(decoded.stdout or "")
 end
 
@@ -531,12 +542,21 @@ function M.one_status(name, dir)
   status.last_failure = last
   status.lock = M.exists(dir .. "/run.lock")
     and ("held (session " .. tostring(M.lock_field(dir, "SESSION") or "-") .. ")") or "none"
-  local report = M.read_file(status.worktree .. "/REPORT.md")
+  -- THE HANDOVER LIVES IN THE MISSION DIR (dir/REPORT.md), never in the worktree and never committed: the brief
+  -- says so, and `wa land` refuses a branch that adds REPORT.md at the tree root by name (report_in_tree). It is
+  -- read HERE FIRST. The worktree's copy stays a FALLBACK for a mission staged before that rule, and the line
+  -- names the file it read, so an old report is never printed as the new one.
+  local report = M.read_file(dir .. "/REPORT.md")
   if report then
-    status.report = status.worktree .. "/REPORT.md (" .. #report .. " bytes)"
+    status.report = dir .. "/REPORT.md (" .. #report .. " bytes)"
   else
-    local round = M.read_file(status.worktree .. "/docs/missions/reports/" .. name .. ".md")
-    if round then status.report = status.worktree .. "/docs/missions/reports/" .. name .. ".md (" .. #round .. " bytes)" end
+    local old = M.read_file(status.worktree .. "/REPORT.md")
+    if old then
+      status.report = status.worktree .. "/REPORT.md (" .. #old .. " bytes; the old location, from a mission staged before the report moved to the mission dir)"
+    else
+      local round = M.read_file(status.worktree .. "/docs/missions/reports/" .. name .. ".md")
+      if round then status.report = status.worktree .. "/docs/missions/reports/" .. name .. ".md (" .. #round .. " bytes)" end
+    end
   end
   return status
 end

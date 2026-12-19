@@ -30,6 +30,13 @@ do
 end
 
 local json = dofile("lua/vendor/json.lua")
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 -- One module instance for this script, tools.lua and server.lua, so the stand-in below is the one they call
 -- (scripts/test-remote-edit.lua's pattern).
 local original_dofile = dofile
@@ -186,10 +193,10 @@ local here = root .. "/here.txt"
 assert(host.write_file(here, "alpha\nbeta\ngamma\n"))
 local remote_sid = memory.start_session("", "undo remote", { user_id = "master" })
 local remote_ctx = { session_id = remote_sid, user_id = "master", changes = changeset.new() }
-local read_page = tools.dispatch(memory, "remote", { node = PEER, capability = "read", path = here, offset = 1, limit = 10 },
+local read_page = at_dispatch(tools, memory, { node = PEER, capability = "read", path = here, offset = 1, limit = 10 },
   "master", remote_ctx)
 check(type(read_page.version) == "string", "the peer answers a page: " .. json.encode({ error = read_page.error }))
-local edited = tools.dispatch(memory, "remote", { node = PEER, capability = "edit", path = here,
+local edited = at_dispatch(tools, memory, { node = PEER, capability = "edit", path = here,
   edits = { { old_text = "beta", new_text = "BETA" } } }, "master", remote_ctx)
 check(edited.applied == true, "an edit on the peer is applied: " .. json.encode({ error = edited.error }))
 local entry = changeset.normalize(remote_ctx.changes)
@@ -233,10 +240,10 @@ check(host.read_file(here) == "alpha\nbeta\ngamma\n", "with the peer's file back
 --    yes, and the local file of the same path must not become the thing that gets overwritten.
 local twice = memory.start_session("", "undo unreachable", { user_id = "master" })
 local twice_ctx = { session_id = twice, user_id = "master", changes = changeset.new() }
-local again_read = tools.dispatch(memory, "remote", { node = PEER, capability = "read", path = here, offset = 1, limit = 10 },
+local again_read = at_dispatch(tools, memory, { node = PEER, capability = "read", path = here, offset = 1, limit = 10 },
   "master", twice_ctx)
 check(type(again_read.version) == "string", "the peer answers before it goes quiet")
-local again_edit = tools.dispatch(memory, "remote", { node = PEER, capability = "edit", path = here,
+local again_edit = at_dispatch(tools, memory, { node = PEER, capability = "edit", path = here,
   edits = { { old_text = "gamma", new_text = "GAMMA" } } }, "master", twice_ctx)
 check(again_edit.applied == true, "a second edit is applied: " .. json.encode({ error = again_edit.error }))
 memory.append_turn(twice, { id = host.uuid(), role = "assistant", content = "edited again",

@@ -299,7 +299,7 @@ test_release_sign_dir "$releases" || fail "could not sign the fixture release"
 rm -f "$WORK/gh-called"
 out="$(WA_NODE_BINARIES_URL="$releases" bash "$PUBLISH" --repo "$fixture" --out "$WORK/ensure" --ensure --target "$TRIPLE" --allow-empty-codemode 2>&1)"
 expect_status 0 "$?" "--ensure where a release covers the commit"
-contains "$out" "covered: node-$FIXTURE_SHORT covers the compiled inputs of $FIXTURE_SHA" "the covering release is named"
+contains "$out" "covered: node-$FIXTURE_SHORT covers the binary inputs of $FIXTURE_SHA" "the covering release is named"
 contains "$out" "nothing to build or publish" "a covered commit builds nothing"
 [ ! -f "$WORK/ensure/node-$FIXTURE_SHORT.manifest" ] || fail "--ensure built when it was already covered"
 ok

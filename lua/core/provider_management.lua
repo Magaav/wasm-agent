@@ -1,8 +1,15 @@
 -- Deterministic operator contract shared by CLI and UI. Never accepts a credential.
 local vault=dofile('lua/core/vault.lua')
+local openai=dofile('lua/core/openai_sub.lua')
 local M={}
 M.quota='OpenCode Go monthly GoUsageLimitError is account/workspace quota, not proof of an invalid key. Replacing a key from the same exhausted workspace may still fail. No automatic retry, compaction or provider switch.'
-M.routes={{id='opencode-go',label='OpenCode Go'},{id='anthropic',label='Anthropic (Claude subscription)',subscription=true}}
+M.routes={{id='opencode-go',label='OpenCode Go'},
+  {id='anthropic',label='Anthropic (Claude subscription)',subscription=true},
+  -- A KEY, NOT A SIGN-IN (mission anthropic-api-is-a-provider): it appears beside the subscription because
+  -- the two are the same company and the easiest thing in the world to confuse. This one asks for a key,
+  -- spends a balance, and never sees a subscription header (lua/core/provider.lua, M.request_headers).
+  {id='anthropic-api',label='Anthropic (API key)'},
+  {id=openai.id,label=openai.label,subscription=true}}
 local function operator_url(id)
   local url=host.getenv('WASM_AGENT_OPENCODE_GO_OPERATOR_URL') or host.getenv('WASM_AGENT_VAULT_OPERATOR_URL')
   if type(url)~='string' or url:find('[%s@?#]') then return nil end
@@ -66,7 +73,10 @@ function M.state(owner)
   end
   for _,item in ipairs(M.routes) do
     local row={id=item.id,label=item.label,subscription=item.subscription,source=vault.base(item.id) and 'vault' or 'native',entitlement='unknown',operator_url=operator_url(item.id)}
-    if row.source=='vault' then
+    if item.id==openai.id then
+      row.source='native'; row.operator_url=nil; row.enabled=true
+      row.configured=openai.signed_in()
+    elseif row.source=='vault' then
       local status,problem=vault_status(item.id)
       local entry=status and status.providers[item.id]
       row.vault_url=vault.url(item.id);row.vault_id=status and status.vault_id
@@ -83,11 +93,18 @@ function M.state(owner)
       row.source='no vault';row.configured=false;row.enabled=false;row.accounts={}
     else
       row.source='legacy environment'
-      local key=host.getenv('WASM_AGENT_LLM_API_KEY') or host.getenv('OPENCODE_GO_API_KEY') or host.getenv('OPENAI_API_KEY')
+      -- A node with no vault keeps the key in its own environment, and WHICH variable is the route's, not a
+      -- chain every route shares: an Anthropic key read out of OPENAI_API_KEY would be a request the API
+      -- refuses, and a route that reports "configured" for another provider's key is worse than one that
+      -- reports nothing.
+      local key
+      if item.id=='anthropic-api' then key=host.getenv('ANTHROPIC_API_KEY')
+      else key=host.getenv('WASM_AGENT_LLM_API_KEY') or host.getenv('OPENCODE_GO_API_KEY') or host.getenv('OPENAI_API_KEY') end
       row.configured=type(key)=='string' and key~=''
       row.enabled=true
     end
     row.management=row.source=='vault' and (row.operator_url and 'operator vault page' or 'operator setup required') or 'operator vault setup required'
+    if item.id==openai.id then row.management='ChatGPT device login in WA' end
     result.providers[#result.providers+1]=row
   end
   return result
@@ -117,6 +134,7 @@ local function account_label(row, name)
 end
 
 local function describe(row)
+  if row.id == openai.id then return row.configured and 'Signed in with ChatGPT' or 'Sign in with a device code' end
   if row.subscription then
     if row.source == 'no vault' then return 'needs wa-vault (set WASM_AGENT_VAULT_URL)' end
     if row.refused then return CROSS .. ' sign-in refused (' .. tostring(row.refused) .. ') - sign in again' end
@@ -288,6 +306,33 @@ end
 
 -- One provider, as a page: how it stands, where the vault is, and what can be done from here.
 local function provider_page(row, io)
+  if row.id == openai.id then
+    local function activate()
+      row.configured=openai.signed_in()
+      if not row.configured then return outcome('Finish ChatGPT sign-in, then choose OpenAI in /provider.') end
+      return use(row,io,'ChatGPT signed in')
+    end
+    local function login()
+      local owner=tostring(io.session_id or 'local-operator')
+      local device,problem=openai.login(owner)
+      if not device then return outcome(problem) end
+      return balloon.page({title='Sign in with ChatGPT',lines={
+        'Open this page in your browser',device.url,'Enter this private code only there',device.code,
+        'Keep this code private. Finish in the browser first.'},
+        options={{label='Check sign-in and use for this chat',act=function()
+          local state,why=openai.finish('poll',device.operation,owner)
+          if state~='done' then return outcome(why or 'Still pending. Return to sign-in and check again.') end
+          return activate()
+        end},{label='Cancel device login',act=function()
+          local state,why=openai.finish('cancel',device.operation,owner)
+          return outcome(why or state)
+        end},{label='Back',back=true}}})
+    end
+    local options={{label='Sign in with ChatGPT',hint='Native device code',act=login},
+      {label='Use for this chat',hint='Check sign-in and switch',act=activate},{label='Back',back=true}}
+    return balloon.page({title=row.label,lines={describe(row),'WA manages this node’s native ChatGPT sign-in.'},
+      options=options,selected=row.configured and 2 or 1})
+  end
   if row.subscription then return subscription_page(row, io) end
   local options = {}
   if row.configured == true then
@@ -325,7 +370,7 @@ function M.login_views(state, io)
   local pages = { balloon.page({
     title = 'Sign in to a provider',
     lines = {
-      'Credentials go to wa-vault; this terminal never keeps them.',
+      'WA stores ChatGPT sign-in locally. Other keys stay in wa-vault.',
       'Enter opens a provider \194\183 Esc or \226\134\144 closes',
     },
     options = {},

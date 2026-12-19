@@ -5,8 +5,14 @@
 #   scripts/mission.sh start  <name>                 # ONE fresh session, detached; never a resume
 #   scripts/mission.sh status [name]                 # every mission, or one: the node's run, counts
 #   scripts/mission.sh report <name>                 # status + the evidence a handover needs
+#   scripts/mission.sh queue  [QUEUE.md]             # every "done" row's commits/branch must be on origin/main
 #   scripts/mission.sh verify <name> <cmd...>        # run <cmd> in the worktree, record its rc
-#   scripts/mission.sh clean  <name> [--force]       # drop the worktree, keep the evidence
+#   scripts/mission.sh prove  <name>                 # THE WORKER IS THE PROVER: merge origin/main into the mission's
+#                                                    # branch, run its ship check in its own tree at low priority,
+#                                                    # and record the proof (green) or hand back the rows (red)
+#   scripts/mission.sh clean  <name> [--force]       # drop the worktree, keep the evidence, end its sessions
+#   scripts/mission.sh landed <branch>               # the landing queue's door: end the sessions of the mission
+#                                                    # whose branch landed, once the node says they are settled
 #   scripts/mission.sh amend  <name> <file|->        # append a change to brief.md AND deliver it to the worker
 #                                                    # running now, at its next context boundary
 #
@@ -57,6 +63,11 @@ MISSIONS=${MISSIONS_DIR:-$HOME/Work/missions}
 TOOLCHAIN=${MISSIONS_TOOLCHAIN:-$HOME/wasm-agent/toolchain}
 TARGET_ROOT=${MISSIONS_TARGET_ROOT:-$HOME/wasm-agent/target}
 WA_BIN=${WA_BIN:-}
+WA_BIN0=$WA_BIN     # as given: use_host_wa sets WA_BIN to one mission's hosting wa, and starts from this each time
+# The node home every presence and claim read opens. mission_host owns it and sets it per mission (the hosting
+# wa's own home); this is only the answer for a read that names no mission.
+HOST_HOME=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+HOST_HOME_WHY=''
 NODE_NAME=$(hostname -s 2>/dev/null || uname -n)
 
 say() { printf '%s\n' "$*"; }
@@ -69,7 +80,7 @@ refuse() { # <state> <reason> <command that clears it by hand>
   printf 'mission: clear it by hand: %s\n' "$3" >&2
   exit 1
 }
-usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 m_dir() { printf '%s/%s' "$MISSIONS" "$1"; }
 
@@ -217,7 +228,8 @@ steer_row() { # <session id>
 node_boot_lease() { # <session id>
   local home store boot file
   session_id_ok "${1-}" || { printf 'unknown not a session id, so no claim can be looked up for it: [%s]' "${1-}"; return 0; }
-  home=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  home=$HOST_HOME     # the hosting node's home (mission_host), never this node's by default
+  [ -n "$home" ] || { printf 'unknown %s' "$HOST_HOME_WHY"; return 0; }
   store=$home/resources/claims.sqlite
   command -v sqlite3 >/dev/null 2>&1 || { printf 'unknown no sqlite3 on PATH'; return 0; }
   [ -r "$store" ] || { printf 'unknown no readable %s' "$store"; return 0; }
@@ -269,7 +281,8 @@ cannot_tell() { printf '! cannot-tell %s\n' "$1"; }
 # reaches it (round 5).
 presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and rc 2
   local home db tries attempt out err=''
-  home=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  home=$HOST_HOME     # the hosting node's home (mission_host), never this node's by default
+  [ -n "$home" ] || { cannot_tell "$HOST_HOME_WHY, so its session_presence rows cannot be read"; return 2; }
   db=$home/memory.db
   command -v sqlite3 >/dev/null 2>&1 || {
     cannot_tell "no sqlite3 on PATH, so $db and its session_presence rows cannot be read"; return 2; }
@@ -281,7 +294,7 @@ presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and r
     if [ ! -r "$db" ]; then
       err="$db is missing or unreadable"
     elif out=$(sqlite3 -readonly -cmd '.timeout 2000' "$db" \
-      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int) from session_presence" 2>&1); then
+      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int), cast(started_at as int) from session_presence" 2>&1); then
       printf '%s\n' "$out"
       return 0
     else
@@ -293,8 +306,21 @@ presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and r
   cannot_tell "$err, after $attempt attempt(s) - so which process serves which session cannot be told"
   return 2
 }
+# When a process started, in epoch seconds, from /proc/<pid>/stat - which, unlike /proc/<pid>/cwd, every user can
+# read (field 22, clock ticks since boot, plus btime). Empty when it cannot be read.
+proc_started_at() { # <pid>
+  local stat rest ticks btime hz
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  rest=${stat##*) }
+  ticks=$(printf '%s' "$rest" | awk '{print $20}')
+  btime=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null)
+  hz=$(getconf CLK_TCK 2>/dev/null)
+  case "$ticks$btime$hz" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$hz" -gt 0 ] || return 1
+  printf '%s\n' $((btime + ticks / hz))
+}
 node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><age><TAB><cwd>"
-  local rows sid pid age cwd mdir wtdir why='' prc
+  local rows sid pid age cwd mdir wtdir why='' prc started pstart
   # THE READ ITSELF IS presence_rows (23/11): retried, with a busy timeout, and its reason passed through.
   rows=$(presence_rows); prc=$?
   if [ "$prc" -ne 0 ]; then printf '%s\n' "$rows"; return 2; fi
@@ -306,7 +332,7 @@ node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><
   # kernel answered.
   mdir=$(cd "$1" 2>/dev/null && pwd -P) || mdir=$1
   wtdir=$(cd "$2" 2>/dev/null && pwd -P) || wtdir=$2
-  while IFS='|' read -r sid pid age; do
+  while IFS='|' read -r sid pid age started; do
     [ -n "$sid" ] || continue
     case $pid in
       '')
@@ -328,6 +354,15 @@ node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><
       # kernel without /proc/<pid>/cwd) leaves it working somewhere this read cannot see - which is 'unknown',
       # not 'no writer' (round 5: '|| continue' let such a live process through as if it had exited).
       if [ -d "/proc/$pid" ]; then
+        # A PID THE KERNEL HANDED TO SOMEONE ELSE (13/12, avell): after a reboot nine presence rows named pids
+        # 1133/1134, which were by then threads of a root daemon (intel_lpmd) - a process that started AFTER the
+        # row was written cannot be the process the row names. /proc/<pid>/stat says when it started, for any
+        # user; only a process at least as old as its row stays 'cannot be told'.
+        pstart=$(proc_started_at "$pid")
+        case "$started" in
+          ''|*[!0-9]*) ;;
+          *) if [ -n "$pstart" ] && [ "$pstart" -gt $((started + 2)) ]; then continue; fi ;;
+        esac
         why="$why pid $pid (session $sid) is running and /proc/$pid/cwd cannot be read - another user's process, or hidepid - so the directory it works in cannot be told;"
       fi
       continue                        # the process is gone: no writer
@@ -429,12 +464,109 @@ dir_workers() { # <mission dir> <worktree> -> lines "<pid><TAB><command>"
 #   unknown   the node could not be asked, a session has no run row yet (it is starting: no claim row,
 #             no lease file), or a lease cannot be probed: "cannot tell" is never free
 # MR_SESSION, MR_RUN, MR_AGE, MR_BOOT, MR_WHY, MR_CLEAR
+# The sessions the loaded node lists under a mission's marker (the first line of prompt.md, which the node shows as
+# the title - lua/core/memory.lua title_from; it truncates at 60 chars), less the one already recorded. Reads
+# NODE_ROWS as load_node left it.
+title_ids() { # <marker> <recorded session id or ''>
+  local id rowstate rowtitle rowage
+  while IFS=$'\t' read -r id rowstate rowtitle rowage; do
+    [ -n "$id" ] || continue
+    [ "$id" = "$2" ] && continue
+    [ "${#rowtitle}" -ge 20 ] || continue
+    case $1 in "${rowtitle%…}"*) printf '%s\n' "$id" ;; esac
+  done <<<"$NODE_ROWS"
+}
+
+# Every session a mission owns, for the one verb that ends them: the one it recorded (run.lock, else the
+# "wa: session" line), and - when its hosting node is reachable (mission_host) - every session that node lists
+# under its title. An unreachable node gives the recorded id only: nothing here can list another node.
+mission_ids() { # <mission dir>
+  local M=$1 sid ids=() id
+  sid=$(lock_field "$M" SESSION); [ -n "$sid" ] || sid=$(recorded_session "$M")
+  session_id_ok "$sid" && ids+=("$sid") || sid=''
+  if [ -z "${HOST_REACH-}" ] && load_node; then
+    for id in $(title_ids "$(marker_of "$(basename "$M")" "$(wt_of "$M")")" "$sid"); do ids+=("$id"); done
+  fi
+  printf '%s' "${ids[*]}"
+}
+
+# THE NODE THAT HOSTED A MISSION'S SESSIONS (Fable 03/12). Measured: remote-waiting-costs-no-turns ran on
+# WA=/var/tmp/wa-haiku/wa-h.sh (a Haiku node wrapper with its own home), and 'landed' asked this node's default wa
+# about its session - which answered nothing, so its sessions were never ended. The host is run.lock's NODE (else
+# the env's NODE) and the env's WA= (the wa the mission ran with; else WA_BIN, else wa on PATH). Sets HOST_NODE,
+# HOST_WA, and HOST_REACH: '' when that wa can be run from here, else why it cannot. Nothing here reaches another
+# node: a host that is not this node is named, with the command, and left as it is.
+# HOST_HOME is that node's home - the memory.db and resources/ every live and claim read opens - so the run is
+# judged from the records of the node that ran it. This node's default wa has this node's home
+# (MISSION_NODE_HOME, else ~/.wasm-agent); any other wa is asked for its own ('wa paths': its 'data' line, the
+# state root WASM_AGENT_HOME resolves to), and a wa that does not answer leaves HOST_HOME empty, with
+# HOST_HOME_WHY - a read that cannot be made is 'cannot tell', never this node's records in its place.
+# THE ONE OWNER of which node, wa and home host a mission: mission_run (the live check) and end_mission_sessions
+# (the end) both read what this sets, through use_host_wa.
+mission_host() { # <mission dir>
+  local M=$1 envwa='' default_wa
+  HOST_NODE=$(lock_field "$M" NODE)
+  [ -n "$HOST_NODE" ] || HOST_NODE=$(sed -n "s/^NODE='\(.*\)'$/\1/p" "$M/env" 2>/dev/null | tail -1)
+  [ -n "$HOST_NODE" ] || HOST_NODE=$NODE_NAME
+  envwa=$(sed -n "s/^WA='\(.*\)'$/\1/p" "$M/env" 2>/dev/null | tail -1)
+  HOST_WA=${envwa:-$(wa_bin)}
+  # A bare name (a stage with WA='wa') is the one PATH finds here.
+  case $HOST_WA in ''|*/*) ;; *) HOST_WA=$(command -v "$HOST_WA" 2>/dev/null || printf '%s' "$HOST_WA") ;; esac
+  case $envwa in ''|*/*) ;; *) envwa=$HOST_WA ;; esac
+  HOST_REACH=''
+  if [ "$HOST_NODE" != "$NODE_NAME" ]; then
+    HOST_REACH="that node is not this one ($NODE_NAME), and this script reaches no other node"
+  elif [ -z "$HOST_WA" ]; then
+    HOST_REACH="no wa is named (no WA= in $M/env, no WA_BIN, no wa on PATH)"
+  elif [ ! -x "$HOST_WA" ]; then
+    HOST_REACH="$HOST_WA is not an executable on this node"
+  fi
+  HOST_HOME_WHY=''
+  default_wa=${WA_BIN0:-$(command -v wa 2>/dev/null || true)}
+  if [ -n "$HOST_REACH" ]; then
+    HOST_HOME=''
+    HOST_HOME_WHY="the home of node $HOST_NODE's wa ($HOST_WA) cannot be read from here: $HOST_REACH"
+  elif [ -z "$envwa" ] || [ "$envwa" = "$default_wa" ]; then
+    HOST_HOME=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  else
+    HOST_HOME=$("$HOST_WA" paths 2>/dev/null </dev/null | sed -n 's/^data  *//p' | head -1)
+    [ -n "$HOST_HOME" ] || HOST_HOME_WHY="the wa this mission ran with ($HOST_WA) named no home ('$HOST_WA paths' printed no 'data' line)"
+  fi
+  return 0
+}
+
+# A FINISHED MISSION IS SETTLED (Fable 03/12): its CLI wrote $M/done and no launcher of it is alive - not run.pid's
+# CLI, not launch.pid's runner, not run.lock's LAUNCHER (the run.sh shell). Its sessions are then ended whatever
+# the run lease answers: measured 03/12, a finished mission's lease answered '' on the node that was asked and
+# 'landed' left its sessions (and their wakes) standing. FIN_WHY says why a mission is not finished.
+mission_finished() { # <mission dir>
+  local M=$1 pid lrc
+  FIN_WHY=''
+  [ -f "$M/done" ] || { FIN_WHY="it has no $M/done (its CLI has not exited)"; return 1; }
+  if alive_launcher "$M"; then
+    FIN_WHY="its launcher is alive (pid $(cat "$M/run.pid" 2>/dev/null), $M/run.pid)"; return 1
+  fi
+  launch_alive "$M"; lrc=$?
+  if [ "$lrc" -ne 1 ]; then
+    FIN_WHY="its launch is alive or cannot be told (pid $(cat "$M/launch.pid" 2>/dev/null), $M/launch.pid)"; return 1
+  fi
+  pid=$(lock_field "$M" LAUNCHER)
+  if [ -n "$pid" ]; then
+    runner_alive "$M" "$pid"; lrc=$?
+    if [ "$lrc" -ne 1 ]; then
+      FIN_WHY="its launcher is alive or cannot be told (pid $pid, LAUNCHER in $M/run.lock)"; return 1
+    fi
+  fi
+  return 0
+}
+
 mission_run() { # <mission dir>
-  MR_VERDICT=unknown; MR_SESSION='-'; MR_RUN='-'; MR_AGE='-'; MR_BOOT='-'
+  MR_VERDICT=unknown; MR_SESSION='-'; MR_RUN='-'; MR_AGE='-'; MR_BOOT='-'; MR_IDS=''
   MR_WHY='the node could not be asked: "wa sessions" printed nothing (no wa on PATH, or no answer)'
   MR_CLEAR="make the node answer ('wa sessions 100' on $NODE_NAME), then 'scripts/mission.sh status $name' once; a launch is allowed when it answers and every session of this mission is settled"
   local M=$1 name wt marker sid id rowstate rowtitle rowage lease state upd run boot ids=() i nodehome
-  nodehome=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  use_host_wa "$M"             # the node, wa and home that hosted this mission: every read below is theirs
+  nodehome=${HOST_HOME:-<the home of $HOST_WA>}
   name=$(basename "$M"); wt=$(wt_of "$M"); marker=$(marker_of "$name" "$wt")
   sid=$(lock_field "$M" SESSION)
   [ -n "$sid" ] || sid=$(recorded_session "$M")
@@ -498,12 +630,7 @@ mission_run() { # <mission dir>
     return 0
   fi
   [ -n "$sid" ] && ids+=("$sid")
-  while IFS=$'\t' read -r id rowstate rowtitle rowage; do
-    [ -n "$id" ] || continue
-    [ "$id" = "$sid" ] && continue
-    [ "${#rowtitle}" -ge 20 ] || continue
-    case $marker in "${rowtitle%…}"*) ids+=("$id") ;; esac    # the node truncates at 60 chars
-  done <<<"$NODE_ROWS"
+  for id in $(title_ids "$marker" "$sid"); do ids+=("$id"); done
   if [ ${#ids[@]} -eq 0 ]; then
     MR_VERDICT=released
     MR_WHY="the node answered and lists no session for this mission (no run.lock, no 'wa: session' line, no title match)"
@@ -539,6 +666,7 @@ mission_run() { # <mission dir>
     return 0
   done
   MR_VERDICT=released
+  MR_IDS="${ids[*]}"   # every session of this mission, for the one verb that ends them (cmd_clean)
   MR_WHY="the node says every session of this mission is settled (${ids[*]}) and no process the node records is working in $M"
   return 0
 }
@@ -585,9 +713,14 @@ alive_launcher() { # <mission dir>
 #         file is stale, and a stale number must not refuse a launch forever)
 #   rc 2  a live pid whose cmdline AND cwd cannot be read: whether it is this mission's runner cannot be told
 launch_alive() { # <mission dir>
-  local pid cmd cwd mdir
+  local pid
   [ -s "$1/launch.pid" ] || return 1
   pid=$(cat "$1/launch.pid" 2>/dev/null) || return 1
+  runner_alive "$1" "$pid"
+}
+# The same three answers for any pid said to be this mission's runner (launch.pid's, run.lock's LAUNCHER).
+runner_alive() { # <mission dir> <pid>
+  local pid=$2 cmd cwd mdir
   case $pid in ''|*[!0-9]*) return 1 ;; esac
   kill -0 "$pid" 2>/dev/null || return 1
   # Both witnesses are compared with the resolved directory as well as the given one (round 7): the runner's
@@ -673,8 +806,13 @@ cmd_stage() {
     printf 'PATH from %s/cargo/bin, CARGO_TARGET_DIR=%s is this mission'"'"'s only build dir. Never build,\n' "$TOOLCHAIN" "$TARGET_ROOT/m-$name"
     printf 'test or sync code on another node. Run long commands once in the foreground with a long timeout;\n'
     printf 'never poll an operation in a loop (the progress guard ends a turn that repeats one). Before calling\n'
-    printf 'a test failure yours, run it on the base (git stash) and name pre-existing failures in REPORT.md.\n'
-    printf 'Write REPORT.md in the worktree root. Commit locally; never push.\n'
+    printf 'a test failure yours, run it on the BASE IN A DETACHED WORKTREE, never by stashing your own tree - the\n'
+    printf 'stash stack is shared by every worktree of the checkout, so a stash taken here can be popped by another:\n'
+    printf '  git worktree add --detach <scratch-dir> %s   ...run the check there...   git worktree remove <scratch-dir>\n' "$base_sha"
+    printf 'Name the pre-existing failures in the report, and name the scratch dir you used.\n'
+    printf 'Write the report to %s/REPORT.md - the MISSION DIR, the absolute path this brief is in - and never into\n' "$M"
+    printf 'the worktree: the report is not part of the tree and is never committed. Commit your code locally;\n'
+    printf 'never push.\n'
     printf '\n## Amendments\n'
     printf 'The brief above is what you were started with. A change can arrive WHILE you work: it reaches you as a\n'
     printf 'message that begins "[amendment <UTC> from the planner]", and the same text is appended to brief.md\n'
@@ -947,6 +1085,32 @@ amend_record() { # <mission dir> <sha> <stamp> <state> <session> <receipt> <deta
   printf '%s %s %s %s %s %s\n' "$2" "$3" "$4" "${5:--}" "${6:--}" "${7:--}" >>"$1/amend.log"
 }
 
+# A STAMP NAMES ONE AMENDMENT, SO TWO IN THE SAME SECOND CANNOT SHARE IT (measured 02/12, mission
+# three-flakies-at-the-source). The stamp was `date -u +%FT%TZ`, so two amendments delivered inside one second
+# carried the SAME stamp: brief.md then held two headings a reader - and the row that asserts one heading per
+# stamp (scripts/test-mission-amend.mjs, "and it is in the brief once, under one heading") - cannot tell apart.
+# It was red in proof after proof on a fact about the clock, never about the code under test. The FORMAT is
+# unchanged (UTC, whole seconds, the form the mission protocol and every other row reads) and a second the
+# mission already carries is skipped, so a stamp still names exactly one amendment and still moves forward -
+# which is the property "an amendment is newer than the brief" rests on.
+amend_stamp_free() { # <mission dir> -> a UTC stamp this mission records no amendment under
+  local dir=${1-} stamp n=0
+  while [ "$n" -lt 3 ]; do
+    stamp=$(date -u +%FT%TZ)
+    if { [ -s "$dir/brief.md" ] && grep -qF -- "## Amendment $stamp (from the planner)" "$dir/brief.md" 2>/dev/null; } \
+      || { [ -s "$dir/amend.log" ] && grep -qF -- " $stamp " "$dir/amend.log" 2>/dev/null; }; then
+      n=$((n + 1))
+      sleep 1
+      continue
+    fi
+    printf '%s\n' "$stamp"
+    return 0
+  done
+  # Three seconds of collisions: a stamp is still printed (an amend that says nothing is worse), and it is the
+  # one the clock gave - the brief's headings may then repeat, which the caller's own words would say.
+  printf '%s\n' "$stamp"
+}
+
 # The note as the worker sees it: the stamp first, so the transcript, brief.md and the report carry the same
 # words and the same time, and the prompt template's instruction (name the amendment by its stamp) can be met.
 amend_label() { printf '[amendment %s from the planner] %s' "$1" "$2"; }
@@ -998,6 +1162,22 @@ amend_turn_started() { # <mission dir> <session id> <epoch the resume started> <
   return 1
 }
 
+# THE TURN'S OWN LAST WORD (measured 02/12, mission three-flakies-at-the-source). The marker above says a turn was
+# STARTED, and for a mission whose provider cannot be reached the CLI starts one and fails it in the same breath
+# ("run_failed: provider_unreachable", done says rc=1) - so amend answered RESUMED for a resume that ran nothing and
+# scripts/test-mission-amend-resume.mjs case 3 was red in two proofs of three. The resume runner writes the turn's rc
+# into <mission>/done, so that rc is read here. It is only THIS resume's when the stamp in it is the one the resume
+# started at or later: an older turn's done says nothing about this one.
+amend_done_rc() { # <mission dir> <the UTC stamp this resume started at> -> its rc, or nothing
+  local line stamp
+  line=$(cat "$1/done" 2>/dev/null) || return 0
+  [ -n "$line" ] || return 0
+  stamp=$(printf '%s' "$line" | sed -n 's/.*\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z\)$/\1/p')
+  [ -n "$stamp" ] || return 0
+  [ "$stamp" \< "$2" ] && return 0
+  printf '%s' "$line" | sed -n 's/^rc=\([0-9][0-9]*\).*/\1/p'
+}
+
 # WHICH SESSION IS THE WORKER. Three answers, in this order, because the worker's own line is late: the CLI
 # writes "wa: session <id> ok" to stderr when its TURN ENDS (lua/core/chat.lua), so during a live turn neither
 # run.lock nor the logs name anything (measured in this script's own fixture: run.lock's SESSION stayed empty
@@ -1012,6 +1192,7 @@ amend_turn_started() { # <mission dir> <session id> <epoch the resume started> <
 AMEND_WHY=''
 amend_session() { # <mission dir> -> one session id, then any '! cannot-tell <why>' line, or nothing
   local M=$1 marker id state title _ row rc found='' first='' lock recorded pout prc pid age cwd why=''
+  use_host_wa "$M"             # the node, wa and home that hosted this mission
   lock=$(lock_field "$M" SESSION)
   session_id_ok "${lock:-}" || lock=''
   recorded=$(recorded_session "$M")
@@ -1141,7 +1322,7 @@ cmd_amend() {
         return 0 ;;
     esac
   fi
-  if [ -n "$stamp" ]; then append=no; else stamp=$(date -u +%FT%TZ); fi
+  if [ -n "$stamp" ]; then append=no; else stamp=$(amend_stamp_free "$M"); fi
 
   if [ "$append" = yes ]; then
     size_before=$(wc -c <"$brief")
@@ -1365,9 +1546,26 @@ AMEND_RUNNER
   # for the turn itself - the node's run lease for this session active after the spawn, or the CLI's own first
   # line of a turn in out.log - and calls it what it is when the runner is gone before that.
   wait_limit=${AMEND_RESUME_WAIT_SECONDS:-60}; case $wait_limit in ''|*[!0-9]*|0) wait_limit=60 ;; esac
-  waited=0; verdict=''
+  # A TURN THAT DIED IN ITS FIRST SECOND IS NOT A TURN (measured 02/12, mission three-flakies-at-the-source: case 3
+  # of scripts/test-mission-amend-resume.mjs - the mission whose provider is not there - was red in two proofs of
+  # three). The marker amend_turn_started looks for is there for an unreachable provider too: the node holds a run
+  # lease for the instant the CLI starts the turn and fails it, so the first poll said "running" and amend answered
+  # RESUMED for a resume that ran nothing. A marker is not the verdict: once the turn has started, the runner's own
+  # rc is read (amend_done_rc) inside a short confirmation window - ended rc=0 inside it is RESUMED, ended badly is
+  # resume_failed with the runner's own words, and still running when the window closes is RESUMED because it is.
+  confirm_limit=${AMEND_RESUME_CONFIRM_SECONDS:-3}; case $confirm_limit in ''|*[!0-9]*|0) confirm_limit=3 ;; esac
+  started_stamp=$(date -u +%FT%TZ)
+  waited=0; verdict=''; confirmed=0; confirm_until=0; turn_rc=''
   while [ "$waited" -lt "$wait_limit" ]; do
-    if amend_turn_started "$M" "$sid" "$started" "$out_from"; then verdict=running; break; fi
+    if [ "$confirmed" = 0 ] && amend_turn_started "$M" "$sid" "$started" "$out_from"; then
+      confirmed=1; confirm_until=$((waited + confirm_limit))
+    fi
+    turn_rc=$(amend_done_rc "$M" "$started_stamp")
+    case $turn_rc in
+      '') [ "$confirmed" = 1 ] && [ "$waited" -ge "$confirm_until" ] && { verdict=running; break; } ;;
+      0) verdict=finished; break ;;
+      *) verdict=died; break ;;
+    esac
     kill -0 "$epid" 2>/dev/null || { verdict=died; break; }
     sleep 1
     waited=$((waited + 1))
@@ -1377,10 +1575,14 @@ AMEND_RUNNER
       amend_record "$M" "$sha" "$stamp" resumed "$sid" - "pid=$epid"
       say "mission: amendment $stamp appended to $brief; the run for session $sid was $state ($finished), so it is RESUMED with the amendment as the message of its next turn (pid $epid), and that turn is running now"
       return 0 ;;
+    finished)
+      amend_record "$M" "$sha" "$stamp" resumed "$sid" - "pid=$epid"
+      say "mission: amendment $stamp appended to $brief; the run for session $sid was $state ($finished), so it is RESUMED with the amendment as the message of its next turn (pid $epid), and that turn ran to its own rc=0"
+      return 0 ;;
     died)
       why=$( { tail -c +"$((out_from + 1))" "$M/out.log" 2>/dev/null | tail -3; tail -c +"$((err_from + 1))" "$M/err.log" 2>/dev/null | tail -3; } | grep -v '^[[:space:]]*$' | tail -4 | tr '\n' ' ')
       amend_record "$M" "$sha" "$stamp" resume_failed "$sid" - "pid=$epid"
-      say "mission: resume_failed: $stamp is appended to $brief, but the runner (pid $epid) exited before the turn started ($(cat "$M/done" 2>/dev/null || echo 'no done file')), so session $sid never ran the amendment"
+      say "mission: resume_failed: $stamp is appended to $brief, but the runner (pid $epid) ended without a turn the worker could read ($(cat "$M/done" 2>/dev/null || echo 'no done file')), so session $sid never ran the amendment"
       [ -n "$why" ] && say "mission: it said: $why"
       say "mission: nothing is appended twice - fix what that line names and run this command again, and it resumes the same session with the same text"
       return 1 ;;
@@ -1469,11 +1671,15 @@ one_status() { # <name>
   printf '%-10s %s\n' done "$done"
   printf '%-10s %s\n' failures "$failures"
   [ -n "$last" ] && printf '%-10s %s\n' last "$last"
-  # The handover file, where a session is told to write it (REPORT.md in the worktree root)
-  # and where the repo keeps a round report for a branch that has already landed
-  # (docs/missions/reports/<name>.md). Either one is the handover.
-  if [ -n "$wt" ] && [ -f "$wt/REPORT.md" ]; then
-    printf '%-10s %s\n' report "$wt/REPORT.md ($(wc -c <"$wt/REPORT.md") bytes)"
+  # THE HANDOVER LIVES IN THE MISSION DIR: the brief tells the session to write $M/REPORT.md and never the
+  # worktree (a report in the tree is a report that would be merged into main; the land door refuses such a
+  # branch by name, report_in_tree). It is read HERE FIRST. $wt/REPORT.md stays a FALLBACK for a mission staged
+  # before that rule - the line says which file it read, so an old report is never mistaken for the new one.
+  # docs/missions/reports/<name>.md is the round report the repo keeps for a branch that has already landed.
+  if [ -f "$M/REPORT.md" ]; then
+    printf '%-10s %s\n' report "$M/REPORT.md ($(wc -c <"$M/REPORT.md") bytes)"
+  elif [ -n "$wt" ] && [ -f "$wt/REPORT.md" ]; then
+    printf '%-10s %s\n' report "$wt/REPORT.md ($(wc -c <"$wt/REPORT.md") bytes; the old location, from a mission staged before the report moved to the mission dir)"
   elif [ -n "$wt" ] && [ -f "$wt/docs/missions/reports/$name.md" ]; then
     printf '%-10s %s\n' report "$wt/docs/missions/reports/$name.md ($(wc -c <"$wt/docs/missions/reports/$name.md") bytes)"
   fi
@@ -1489,7 +1695,96 @@ cmd_status() {
     one_status "$(basename "$d")"
   done
   [ "$n" -eq 0 ] && say "no missions under $MISSIONS"
+  # A queue row that reads "done" is judged here too, so the overview never says done for what is not on main.
+  if [ -r "$REPO/docs/missions/QUEUE.md" ]; then
+    say ''
+    queue_check "$REPO/docs/missions/QUEUE.md" | grep -v '^queue ok '
+  fi
   return 0
+}
+
+# ---------------------------------------------------------------- queue
+# "DONE" MEANS ON MAIN (ARCHITECTURE.md law 21; docs/missions/factory-boring.md item 1). Measured 13/12:
+# docs/missions/QUEUE.md said change/vault-one (5cd9a710) was "done" for 25 days and none of its commits was on
+# main - every reader planned on a vault that did not exist. So a queue row whose state STARTS with "done" or
+# "landed" (markdown emphasis ignored; "CLOSED ... read 'done'" is not a done row) is read against the ref:
+#   * the commits it names (7-40 hex with a digit, in the mission or state cell) must all be ancestors of it;
+#   * a row naming no commit is judged by its branch (change/<x> in the mission cell): an ancestor of the ref,
+#     or a merge subject on it ("merge(<branch>)" - the land door's - or git's "Merge branch '<branch>'");
+#   * a row naming neither cannot be proven and is refused too.
+# The ref is origin/main unless MISSION_QUEUE_REF names another. Output: one line per done row,
+# "queue ok ..." or "queue REFUSED ..."; rc 1 when any row is refused, 2 when the file or ref cannot be read.
+queue_row_landed() { # <git dir> <ref> <shas> <branch> -> rc 0 and the evidence, or rc 1 and the reason
+  local g=$1 ref=$2 shas=$3 branch=$4 s full bad=''
+  if [ -n "$shas" ]; then
+    for s in $shas; do
+      full=$(git -C "$g" rev-parse --verify -q "$s^{commit}" 2>/dev/null) || { bad="$bad $s(unknown here)"; continue; }
+      git -C "$g" merge-base --is-ancestor "$full" "$ref" 2>/dev/null || bad="$bad $s(not on $ref)"
+    done
+    [ -z "$bad" ] && { printf 'commit(s)%s on %s' "$(printf ' %s' $shas)" "$ref"; return 0; }
+    printf 'commit(s)%s' "$bad"; return 1
+  fi
+  if [ -n "$branch" ]; then
+    local b
+    for b in "refs/remotes/origin/$branch" "refs/heads/$branch"; do
+      if git -C "$g" rev-parse --verify -q "$b" >/dev/null 2>&1 && git -C "$g" merge-base --is-ancestor "$b" "$ref" 2>/dev/null; then
+        printf 'branch %s is an ancestor of %s' "$branch" "$ref"; return 0
+      fi
+    done
+    s=$( { git -C "$g" log --format='%h %s' -F --grep="merge($branch)" "$ref" 2>/dev/null
+           git -C "$g" log --format='%h %s' -F --grep="Merge branch '$branch'" "$ref" 2>/dev/null; } | head -1)
+    [ -n "$s" ] && { printf 'branch %s merged on %s: %s' "$branch" "$ref" "${s%% *}"; return 0; }
+    printf 'branch %s is not on %s (no ancestor, no merge subject)' "$branch" "$ref"; return 1
+  fi
+  printf 'it names no commit and no change/<branch>, so nothing can show it on %s' "$ref"; return 1
+}
+
+queue_check() { # <queue file> -> the verdict lines; rc 0 all done rows landed, 1 a row refused, 2 unreadable
+  local file=$1 ref=${MISSION_QUEUE_REF:-origin/main} g
+  [ -r "$file" ] || { say "queue: cannot read $file"; return 2; }
+  g=$(cd "$(dirname "$file")" && pwd -P)
+  git -C "$g" rev-parse --verify -q "$ref^{commit}" >/dev/null 2>&1 \
+    || { say "queue: cannot read $ref in $g (set MISSION_QUEUE_REF, or git fetch)"; return 2; }
+  local rows rc=0 n=0 refused=0 num mission state shas branch why
+  # awk splits the tables: the header names the mission and state columns, a row's cells are read by them.
+  rows=$(awk -F'|' '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    /^[ \t]*\|/ {
+      if ($0 ~ /^[ \t]*\|[ \t:|-]+$/) next
+      found = 0
+      for (i = 2; i < NF; i++) { c = tolower(trim($i)); if (c == "mission") { mc = i; found = 1 } if (c == "state") sc = i }
+      if (found) { have = (sc > 0); next }
+      if (!have) next
+      st = trim($sc); gsub(/\*/, "", st); st = tolower(trim(st))
+      if (st !~ /^(done|landed)([^a-z]|$)/) next
+      m = trim($mc); num = trim($2)
+      shas = ""; t = m " " trim($sc)
+      while (match(t, /(^|[^0-9a-zA-Z])[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+/)) {
+        w = substr(t, RSTART, RLENGTH); sub(/^[^0-9a-f]/, "", w); rest = substr(t, RSTART + RLENGTH, 1)
+        if (rest !~ /[g-zG-Z0-9a-f_]/ && w ~ /[0-9]/ && w ~ /[a-f]/ && length(w) <= 40) shas = shas " " w
+        t = substr(t, RSTART + RLENGTH)
+      }
+      br = ""; if (match(m, /change\/[A-Za-z0-9._-]+/)) br = substr(m, RSTART, RLENGTH)
+      print num "\037" m "\037" trim(shas) "\037" br
+    }' "$file")
+  while IFS=$'\037' read -r num mission shas branch; do
+    [ -n "$mission" ] || continue
+    n=$((n + 1))
+    if why=$(queue_row_landed "$g" "$ref" "$shas" "$branch"); then
+      say "queue ok      #$num $mission: $why"
+    else
+      refused=$((refused + 1)); rc=1
+      say "queue REFUSED #$num $mission: reads done, but $why - land it, or re-mark the row (waiting/closed) in $file"
+    fi
+  done <<EOF
+$rows
+EOF
+  say "queue: $n done row(s), $refused refused (against $ref)"
+  return $rc
+}
+
+cmd_queue() { # [queue file]
+  queue_check "${1:-$REPO/docs/missions/QUEUE.md}"
 }
 
 # ---------------------------------------------------------------- report
@@ -1513,14 +1808,17 @@ cmd_report() {
   if [ -s "$M/verify.log" ]; then tail -8 "$M/verify.log"; else say 'no verify run yet (mission.sh verify <name> <cmd...>)'; fi
   say ''
   say '-- handover'
-  local wt base_sha sid
+  local wt base_sha sid report
   wt=$(sed -n "s/^WT='\(.*\)'$/\1/p" "$M/env" 2>/dev/null)
   base_sha=$(sed -n "s/^BASE_SHA='\(.*\)'$/\1/p" "$M/env" 2>/dev/null)
-  if [ -n "$wt" ] && [ -f "$wt/REPORT.md" ]; then
-    say "REPORT.md $(wc -c <"$wt/REPORT.md") bytes; commits since base: $(git -C "$wt" log --oneline "$base_sha"..HEAD 2>/dev/null | wc -l)"
-    sed -n '1,12p' "$wt/REPORT.md"
+  # The mission dir first (where the brief says to write it), the worktree only as the old location.
+  report="$M/REPORT.md"
+  [ -f "$report" ] || report="$wt/REPORT.md"
+  if [ -n "$wt" ] && [ -f "$report" ]; then
+    say "$report $(wc -c <"$report") bytes; commits since base: $(git -C "$wt" log --oneline "$base_sha"..HEAD 2>/dev/null | wc -l)"
+    sed -n '1,12p' "$report"
   else
-    say 'no REPORT.md in the worktree yet'
+    say "no REPORT.md in the mission dir yet ($M/REPORT.md)"
   fi
   say ''
   say '-- errors (err.log, last 5)'
@@ -1561,7 +1859,183 @@ cmd_verify() {
   return "$rc"
 }
 
+# ---------------------------------------------------------------- prove
+# THE WORKER IS THE PROVER (lease-is-seconds, Fable 01/12). Measured on this node (landing-queue log #280-#296): 10 of
+# 12 landings held the landing lease 223-1522 s, median 325 s, because the merged tree's checks ran ON the lease, and
+# two refusals held it 1463 s and 906 s with nothing landed. The proof belongs to the tree that is being proved, so the
+# last deterministic step of a mission's worker is this one, and it is a command - never the model's sentence:
+#
+#   a. merge origin/main into the branch, in the mission's own worktree; a conflict comes back here, with its paths;
+#   b. run scripts/ship-check.sh for the branch's plan in that tree, at low priority;
+#   c. red: the failing rows are printed, and rounds are counted (three, then the status line says needs a human);
+#   d. green: the proof is recorded for the merged tree, and the landing that follows is a merge and a push.
+#
+# It lands nothing: no lease, no canonical checkout, no push. The landing verb is still the lane's. This runs in the
+# mission's worktree whether or not the mission's run is released - it writes that worktree (the merge commit, job 1a)
+# and the queue's proof record, and that is exactly what a worker's last step is for.
+cmd_prove() {
+  local name=${1-}; [ -n "$name" ] || die "usage: mission.sh prove <name>"
+  check_name "$name"
+  shift || true
+  local M; M=$(m_dir "$name"); [ -f "$M/env" ] || die "no such mission: $M (stage it first)"
+  local branch wt owner repo
+  branch=$(sed -n "s/^BRANCH='\(.*\)'$/\1/p" "$M/env")
+  wt=$(wt_of "$M")
+  [ -n "$branch" ] && [ -d "$wt" ] || die "mission $name has no BRANCH or no worktree in $M/env"
+  # AN EXPLICIT --owner WINS (measured while proving this mission: the runner had bound no session and the node had no
+  # presence row for the worktree, and the refusal below fired before the caller's own --owner was read).
+  local args_extra=("$@") owner='' owner_given=0 i=0
+  while [ "$i" -lt "${#args_extra[@]}" ]; do
+    case ${args_extra[$i]} in
+      --owner) owner=${args_extra[$((i + 1))]:-}; owner_given=1 ;;
+      --owner=*) owner=${args_extra[$i]#--owner=}; owner_given=1 ;;
+    esac
+    i=$((i + 1))
+  done
+  [ -n "$owner" ] || owner=$(lock_field "$M" SESSION)
+  [ -n "$owner" ] || owner=${WASM_AGENT_SESSION_ID:-${WA_SESSION_ID:-}}
+  # The lock is bound to the session by the runner, and the runner may not have bound it yet; the node's own presence
+  # row for this worktree is the next best answer, and it is the node's word rather than a guess.
+  if [ -z "$owner" ]; then
+    use_host_wa "$M"           # the presence rows of the node that hosted this mission
+    owner=$(node_presence "$M" "$wt" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1; exit}')
+  fi
+  # THE WORKER HAS ENDED, THE CALLER HAS NOT (law 22, 15/12): a mission whose worker session ended has no lock session
+  # and no presence row, and the proof was refused with 'no session id' while the session asking for it was right here.
+  # The calling top-level session is read the way the lane reads it (scripts/lib/lane-guard.mjs callerSession: the
+  # process lineage first, an exported WA_OPERATION_SESSION only when the lineage cannot answer and the caller is not
+  # spawned work) - read BEFORE the proof's environment is cleaned below, so a subagent is still not believed.
+  [ -n "$owner" ] || owner=$(caller_session)
+  repo=${MISSION_REPO:-$REPO}
+  local args=(prove --branch "$branch" --worktree "$wt" --repo "$repo")
+  # The proof is evidence: who ran what, on which tree. A proof with no owner is refused by the queue by name (never
+  # recorded anonymously); here it is named with the command that supplies one.
+  [ -n "$owner" ] || die "mission.sh prove: no session id for $name (its run.lock names none, the node has no presence row for $wt and no calling session could be read); pass one: mission.sh prove $name --owner <session id>"
+  [ "$owner_given" = 1 ] || args+=(--owner "$owner")
+  args+=("${args_extra[@]}")
+  # A PROOF IS JUDGED WHERE HEALTH IS JUDGED (law 22, 15/12): run from a wa session, this inherited WASM_AGENT_IN_TURN
+  # and WASM_AGENT_PROVENANCE, so install-guards and update-two-truths answered 'upgrade: refused inside a turn' and the
+  # proof was red for 28 minutes for where it ran, not for the branch. The prover already runs its ship check outside
+  # any wa process tree (landing-queue.mjs outsideWa, c50a4673e); the proof starts here without those two markers too.
+  env -u WASM_AGENT_IN_TURN -u WASM_AGENT_PROVENANCE node "$repo/scripts/landing-queue.mjs" "${args[@]}"
+}
+
+# The calling top-level session, or nothing (scripts/lib/lane-guard.mjs callerSession; its refusal reason on stderr).
+caller_session() {
+  local guard
+  guard=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/lane-guard.mjs
+  [ -f "$guard" ] || return 0
+  node --input-type=module -e 'const m = await import(process.argv[1]); const r = m.callerSession(); if (r.session) process.stdout.write(String(r.session)); else process.stderr.write("mission.sh prove: no calling session either (" + (r.why || "unknown") + ")\n");' "file://$guard"
+}
+
+
 # ---------------------------------------------------------------- clean
+# A MISSION THAT ENDS LEAVES NOTHING BEHIND (R3, Fable 03/12). Measured on avell 03/12: the session of a mission that
+# had LANDED (7a5d6ea2) kept a repeating wake the node fired 56 times in 22 hours - landing does not reach clean, so
+# nothing ended it. One function ends EVERY session the node lists for a mission (MR_IDS from mission_run: run.lock's
+# and the title matches) by name, `wa session end <id> --reason "mission <name> <why>"`: their pending wakes are
+# cancelled in that act and none written later fires (lua/core/selfloop.lua end_session). Callers: clean (after its
+# own released check) and `landed` (the landing queue, beside the train). A session the node will not end is said,
+# not hidden. Reads MR_IDS as mission_run left it (or the caller set it), and HOST_* as mission_host left them: the
+# sessions are ended ON THE NODE THAT HOSTED THEM, with the wa the mission ran with. A host this script cannot reach,
+# or a wa with no 'session end' verb (an older build answers 'unknown command: session'), changes nothing: the line
+# names the node, the wa and the exact command to run there.
+end_mission_sessions() { # <name> [<why>]
+  local wa=$HOST_WA sid why=${2:-cleaned} ids=$MR_IDS probe
+  # An unreachable host lists nothing here, so the id the mission recorded is the one to name.
+  [ -z "$HOST_REACH" ] || ids=$(mission_ids "$(m_dir "$1")")
+  [ -n "$ids" ] || return 0
+  if [ -n "$HOST_REACH" ]; then
+    for sid in $ids; do
+      session_id_ok "$sid" || continue
+      say "session $sid of mission $1 is hosted on node $HOST_NODE by ${wa:-wa}, which cannot be reached from here ($HOST_REACH): nothing was changed. On $HOST_NODE run: ${wa:-wa} session end $sid --reason 'mission $1 $why'"
+    done
+    return 0
+  fi
+  # The verb is asked for before it is used: with no id, a wa that has it prints its usage ('wa session end <id>')
+  # and ends nothing; an older one answers 'unknown command'. Either way nothing is changed by the question.
+  probe=$("$wa" session end 2>&1 </dev/null)
+  case $probe in
+    *"session end"*) ;;
+    *)
+      for sid in $ids; do
+        session_id_ok "$sid" || continue
+        say "node $HOST_NODE's wa ($wa) has no 'session end' verb (it answered: $(printf '%s' "$probe" | head -1)): session $sid of mission $1 was not ended and nothing was changed. On $HOST_NODE, with a wa that has the verb, run: $wa session end $sid --reason 'mission $1 $why'"
+      done
+      return 0 ;;
+  esac
+  # ENDING DOES NOT STOP A RUN IN FLIGHT (Fable 03/12): the end cancels the pending wakes and holds every later one;
+  # a run the hosting node shows in flight finishes on its own, and nothing fires after it. Counted before the end.
+  local inflight=0
+  for sid in $ids; do
+    session_id_ok "$sid" || continue
+    [ "$(steer_row "$sid" 2>/dev/null | cut -d' ' -f1)" = active ] && inflight=$((inflight + 1))
+  done
+  for sid in $ids; do
+    session_id_ok "$sid" || continue
+    if "$wa" session end "$sid" --reason "mission $1 $why" >/dev/null; then
+      say "ended session $sid on node $HOST_NODE (mission $1 $why): its wakes are cancelled"
+    else
+      say "the node did not end session $sid: end it by hand on $HOST_NODE ($wa session end $sid --reason 'mission $1 $why') or its wakes keep firing until the node's one-day bound"
+    fi
+  done
+  if [ "$inflight" -eq 1 ]; then
+    say "1 run in flight finishes; no wake fires after it"
+  elif [ "$inflight" -gt 1 ]; then
+    say "$inflight runs in flight finish; no wake fires after them"
+  fi
+  return 0
+}
+
+# The hosting node's wa is the one every read of this mission asks (mission_run, load_node), so its verdict is
+# that node's word. The node list is cached per process, so it is dropped for each mission.
+use_host_wa() { # <mission dir>
+  WA_BIN=$WA_BIN0; NODE_LOADED=''; NODE_ROWS=''; NODE_ANSWER=''
+  mission_host "$1"
+  [ -n "$HOST_REACH" ] || WA_BIN=$HOST_WA
+  return 0
+}
+
+# `landed <branch>`: the landing queue's door (scripts/landing-queue.mjs, after the push and its readback). A landing
+# does not clean a mission, so the mission whose env names this branch has its sessions ended here - when the node
+# that hosted them says every one of them is settled (the same released verdict clean asks for), or when the mission
+# is FINISHED (mission_finished: its done file, no live launcher - Fable 03/12). A live launcher is left alone, and
+# said; its clean ends the sessions later.
+cmd_landed() {
+  local branch=${1-} M name found=0
+  [ -n "$branch" ] || die "usage: mission.sh landed <branch>"
+  for M in "$MISSIONS"/*/; do
+    M=${M%/}
+    [ -f "$M/env" ] || continue
+    [ "$(sed -n "s/^BRANCH='\(.*\)'$/\1/p" "$M/env")" = "$branch" ] || continue
+    found=1; name=$(basename "$M")
+    use_host_wa "$M"
+    if [ -z "$HOST_REACH" ]; then
+      mission_run "$M"
+    else   # the run cannot be read on a node this script does not reach
+      MR_VERDICT=unknown; MR_IDS=''
+      MR_WHY="its sessions were hosted on node $HOST_NODE by $HOST_WA: $HOST_REACH"
+    fi
+    if mission_finished "$M"; then
+      MR_IDS=$(mission_ids "$M")
+      if [ -z "$MR_IDS" ]; then
+        say "mission $name landed and is finished, and records no session: nothing to end"
+      else
+        [ "$MR_VERDICT" = released ] || say "mission $name landed and is finished ($M/done, no live launcher), so it is settled although its run read $MR_VERDICT ($MR_WHY)"
+        end_mission_sessions "$name" "landed"
+      fi
+    elif [ -f "$M/done" ]; then   # a live launcher is left alone, whatever the node says
+      say "mission $name landed but $FIN_WHY: its sessions are left alone now; 'mission.sh clean $name' ends them once it is gone"
+    elif [ "$MR_VERDICT" = released ]; then
+      end_mission_sessions "$name" "landed"
+    else
+      say "mission $name landed but its run is $MR_VERDICT ($MR_WHY): its sessions are not ended now; 'mission.sh clean $name' ends them"
+    fi
+  done
+  [ "$found" -eq 1 ] || say "no mission records branch $branch: no session to end"
+  return 0
+}
+
 cmd_clean() {
   local name=${1-} force=no
   [ -n "$name" ] || die "usage: mission.sh clean <name> [--force]"
@@ -1577,7 +2051,7 @@ cmd_clean() {
   local LOCK=$M/start.flock
   exec 9>>"$LOCK" || die "cannot open $LOCK"
   flock -n 9 || die "refusing: another 'start' or 'clean' of $name is inside its check-and-launch right now (flock -n on $LOCK). Wait for it: 'scripts/mission.sh status $name' shows what that run did, and the kernel releases that lock when that start exits. There is nothing to clear."
-  mission_run "$M"
+  mission_run "$M"              # reads through use_host_wa: the hosting node's wa and home, as the end below
   # ONE answer permits a clean - released - and every other one refuses by name (round 5). 'active' was the
   # only refusal, so a 'stale' row (a leftover record) and 'unknown' (a read that could not be made) went
   # straight to 'git worktree remove': a clean retired a mission that might still have had a writer, which is
@@ -1602,6 +2076,8 @@ cmd_clean() {
     say "no worktree at ${wt:-$M/wt} (already clean)"
   fi
   release_lock "$M" clean "$MR_WHY"
+  # A MISSION THAT ENDS LEAVES NOTHING BEHIND (R3, Fable 03/12): clean ends every session of the mission by name.
+  end_mission_sessions "$name"
   rm -f "$M/run.sh" "$M/run.pid" "$M/launch.pid" "$M/amend-run.sh"
   # start.flock is NOT removed: this clean HOLDS that lock (fd 9 above), and deleting the file it holds leaves
   # the next start locking a different inode - no exclusion at all. The file may stay; the lock is the kernel's,
@@ -1616,8 +2092,11 @@ case ${1-} in
   status) shift; cmd_status "$@" ;;
   report) shift; cmd_report "$@" ;;
   verify) shift; cmd_verify "$@" ;;
+  prove) shift; cmd_prove "$@" ;;
   clean) shift; cmd_clean "$@" ;;
+  landed) shift; cmd_landed "$@" ;;
   amend) shift; cmd_amend "$@" ;;
+  queue) shift; cmd_queue "$@" ;;
   ''|-h|--help|help) usage ;;
   *) usage >&2; die "unknown command: $1" ;;
 esac

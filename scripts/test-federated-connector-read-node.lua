@@ -95,17 +95,19 @@ elseif action == 'through_federation' then
   -- tool name: it resolves the name through the catalogue this node holds, which is the whole point of the
   -- spelling. The row knows the peer's node_id, so it looks the local name up the same way the catalogue
   -- builds it (federation.local_name) - never by guessing the hash.
+  -- P3 (mission peer-is-local): the tool keeps its own name on its node; the call is tools.at(<peer>).<tool>, which
+  -- for an exported connector is federation.call_at (the node arm of lua/core/tools.lua routes there).
   local cache = federation.catalog and federation.catalog() or {}
   local local_name
   for _, peer in pairs(cache.peers or {}) do
     if tostring(peer.node_id) == tostring(host.getenv('WA_FED_PEER')) then
       for _, entry in ipairs(peer.tools or {}) do
-        if entry.name == tool then local_name = federation.local_name(peer.name, entry.name) end
+        if entry.name == tool then local_name = federation.spelling(peer.name, entry.name) end
       end
     end
   end
   if not local_name then print(json.encode({ call = { error = 'local_name_unresolved', tool = tool } })); return end
-  local answer = federation.call(local_name, { value = { through = 'federation' } })
+  local answer = federation.call_at(tostring(host.getenv('WA_FED_PEER')), tool, { value = { through = 'federation' } })
   print(json.encode({ call = answer, local_name = local_name }))
 elseif action == 'foreign' then
   -- (a) THE NEGATIVE HALF: an owner that did not start this operation asks for it, and must be refused by

@@ -145,19 +145,47 @@ function withReuse(label,raw,args,reuse,name){
   return await raw(args);
  })();
 }
+/* tools.mcp's member verbs (mission mcp-in-run, C3.2): sugar over its action forms, the same in both loops because this harness is prepended to the script text either loop runs. Each verb answers what its action form answers; the ones that change a connector read the registry revision first and fill expected_revision, and retry once when the registry moved under them. remove turns the connector off first, but only one a model created: any other is left as it is, and remove answers why. */
+var REVISION_MOVED=/mcp_store_revision_changed|mcp_store_changed/;
+function idOf(value){ return (value!==null&&typeof value==='object')?(value.id!==undefined?value.id:value.name):value; }
+function mcpVerbs(fn,raw){
+ var revised=async function(args){ var listed=await raw({ action:'list' }); args.expected_revision=listed&&listed.revision; try{ return await raw(args); }catch(error){ if(!REVISION_MOVED.test(String(error&&error.message||error))){ throw error; } listed=await raw({ action:'list' }); args.expected_revision=listed&&listed.revision; return await raw(args); } };
+ var verb=function(word,run){ return function(value){ return track('tools.mcp.'+word+'('+preview(value)+')',run(value)); }; };
+ fn.add=verb('add',function(spec){ return raw({ action:'add', definition:spec }); });
+ fn.list=verb('list',function(value){ var id=idOf(value); return raw(id===undefined||id===null?{ action:'list' }:{ action:'list', id:id }); });
+ fn.describe=verb('describe',function(value){ return raw({ action:'describe', id:idOf(value) }); });
+ fn.probe=verb('probe',function(value){ return revised({ action:'probe', id:idOf(value) }); });
+ fn.remove=verb('remove',function(value){ var id=idOf(value); return (async function(){ var listed=await raw({ action:'list', id:id }); if(listed&&listed.server&&listed.server.enabled&&listed.server.created_by==='model'){ await revised({ action:'disable', id:id }); } return await revised({ action:'remove', id:id }); })(); });
+ return fn;
+}
+/* A command that RAN and failed is rejected with its answer as the message text (lua/core/bash_fails.lua, error bash_exit); the caught error also carries code, stdout, stderr and command as fields. */
+function commandFields(promise){ if(!promise||typeof promise.then!=='function'){ return promise; } return thenFn.call(promise,undefined,function(error){ var text=error&&typeof error.message==='string'?error.message:''; if(text.charAt(0)==='{'&&text.indexOf('"bash_exit"')>0){ try{ var said=JSON.parse(text); if(said&&said.error==='bash_exit'){ ['code','stdout','stderr','command','node'].forEach(function(key){ if(said[key]!==undefined){ error[key]=said[key]; } }); } }catch(_){ } } throw error; }); }
 function makeTool(name,raw){
- return function(args,options){
+ var fn=function(args,options){
   var label=callLabel('tools',name,args);
   var reuse=options&&options.reuse;
   if(reuse!==undefined&&reuse!==null&&reuse!==false){ return track(label,withReuse(label,raw,args,reuse,name)); }
-  return track(label,raw(args));
+  return track(label,commandFields(raw(args)));
  };
+ return name==='mcp'?mcpVerbs(fn,raw):fn;
 }
 function makeGlobal(name,raw){ return function(){ var args=[].slice.call(arguments); return track(name+'('+preview(args[0])+')',raw.apply(null,args)); }; }
 /* A name that is not a tool answers with the names closest to it instead of "not a function" (14/11). Only string names are checked; symbols and the names a runtime probes (then, toJSON...) stay undefined. */
 var probes={then:1,toJSON:1,constructor:1,valueOf:1,toString:1,inspect:1,prototype:1,length:1,name:1};
 function nearest(name,keys){ var low=name.toLowerCase(); var parts=low.split(/[_\W]+/).filter(function(p){ return p.length>2; }); var scored=[]; for(var index=0;index<keys.length;index++){ var key=keys[index]; var k=key.toLowerCase(); var score=0; if(k.indexOf(low)>=0||low.indexOf(k)>=0){ score+=3; } for(var position=0;position<parts.length;position++){ if(k.indexOf(parts[position])>=0){ score+=1; } } if(score>0){ scored.push([score,key]); } } scored.sort(function(a,b){ return b[0]-a[0]||a[1].length-b[1].length; }); return scored.slice(0,4).map(function(entry){ return entry[1]; }); }
-function wrapTools(raw,extras){ var out=Object.create(null); var keys=Reflect.ownKeys(raw); for(var index=0;index<keys.length;index++){ var key=keys[index]; if(typeof key==='string'){ out[key]=makeTool(key,raw[key]); } } Object.freeze(out); var names=objectKeys(out); return new Proxy(out,{ get:function(object,property){ if(typeof property!=='string'||property in object||probes[property]){ return object[property]; } if(extras&&Object.prototype.hasOwnProperty.call(extras,property)){ return extras[property]; } var stemmed=names.filter(function(n){ return n.indexOf(property+'_')===0&&/^[0-9a-f]+$/.test(n.slice(property.length+1)); }); if(stemmed.length===1){ return object[stemmed[0]]; } var hashed=/^(.+)_[0-9a-f]{8}$/.exec(property); if(hashed){ var base=hashed[1]; var same=names.filter(function(n){ return n===base||(n.indexOf(base+'_')===0&&/^[0-9a-f]{8}$/.test(n.slice(base.length+1))); }); if(same.length===1){ return object[same[0]]; } } var close=nearest(property,names); throw new TypeError('tools.'+property+' is not a tool here.'+(close.length?' Closest: '+close.join(', ')+'.':'')+' searchTools("'+property.replace(/"/g,'')+'") finds tools by words.'); } }); }
+/* ONE SPELLING (mission peer-is-local, P3): tools.at(node).<tool>(args) is the tool's own call with one argument more - the same tool table, names, arguments and answers, on both loops. The node rides at the END of the argument text as "$node" and the host takes it out before anything reads the arguments (lua/core/codemode.lua at_strip). */
+var AT_KEY='$node';
+function retiredText(name){ if(typeof RETIRED_TOOLS==='object'&&RETIRED_TOOLS!==null&&Object.prototype.hasOwnProperty.call(RETIRED_TOOLS,name)){ return RETIRED_TOOLS[name]; } var peer=/^peer_(.+?)__(.+)$/.exec(name); if(peer&&typeof RETIRED_PEER==='string'){ return RETIRED_PEER.split('{name}').join(name).split('{node}').join(peer[1]).split('{tool}').join(peer[2]); } return null; }
+/* The name a connector is printed by (its hash dropped, lua/core/codemode_policy.lua listed_names) is the one it is called by, on a node as here: the stem of exactly one catalogue name. */
+function stemOf(names,property){ var stemmed=names.filter(function(n){ return n.indexOf(property+'_')===0&&/^[0-9a-f]+$/.test(n.slice(property.length+1)); }); return stemmed.length===1?stemmed[0]:null; }
+/* Reject malformed containers before adding the selector; only omitted args default to an object. */
+function atArguments(args,label){
+ if(args===undefined){ return {}; }
+ if(args===null||typeof args!=='object'||arrayIsArray(args)){ throw new TypeError('schema_type:arguments - '+label+' takes an argument object.'); }
+ return args;
+}
+function makeAt(raw){ var names=objectKeys(raw); return function(node){ if(typeof node!=='string'||node===''){ throw new TypeError('tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}) - tools.nodes() lists them.'); } var kind='tools.at('+JSON.stringify(node)+')'; return new Proxy(Object.create(null),{ get:function(object,property){ if(typeof property!=='string'||probes[property]){ return undefined; } var key=Object.prototype.hasOwnProperty.call(raw,property)?property:stemOf(names,property); if(key===null){ var retired=retiredText(property); if(retired){ throw new TypeError(retired); } var close=nearest(property,names); throw new TypeError(kind+'.'+property+' is not a tool here.'+(close.length?' Closest: '+close.join(', ')+'.':'')+' searchTools("'+property.replace(/"/g,'')+'") finds tools by words.'); } return function(args){ var given=atArguments(args,kind+'.'+property); var sent=Object.create(null); var keys=objectKeys(given); for(var index=0;index<keys.length;index++){ if(keys[index]!==AT_KEY){ sent[keys[index]]=given[keys[index]]; } } sent[AT_KEY]=node; return track(callLabel(kind,property,args),commandFields(raw[key](sent))); }; } }); }; }
+function wrapTools(raw,extras){ var out=Object.create(null); var keys=Reflect.ownKeys(raw); for(var index=0;index<keys.length;index++){ var key=keys[index]; if(typeof key==='string'){ out[key]=makeTool(key,raw[key]); } } Object.freeze(out); var names=objectKeys(out); return new Proxy(out,{ get:function(object,property){ if(typeof property!=='string'||property in object||probes[property]){ return object[property]; } if(extras&&Object.prototype.hasOwnProperty.call(extras,property)){ return extras[property]; } var stemmed=names.filter(function(n){ return n.indexOf(property+'_')===0&&/^[0-9a-f]+$/.test(n.slice(property.length+1)); }); if(stemmed.length===1){ return object[stemmed[0]]; } var hashed=/^(.+)_[0-9a-f]{8}$/.exec(property); if(hashed){ var base=hashed[1]; var same=names.filter(function(n){ return n===base||(n.indexOf(base+'_')===0&&/^[0-9a-f]{8}$/.test(n.slice(base.length+1))); }); if(same.length===1){ return object[same[0]]; } } var retired=retiredText(property); if(retired){ throw new TypeError(retired); } var close=nearest(property,names); throw new TypeError('tools.'+property+' is not a tool here.'+(close.length?' Closest: '+close.join(', ')+'.':'')+' searchTools("'+property.replace(/"/g,'')+'") finds tools by words.'); } }); }
 function text(value){ if(busy===0&&!hasPending(value)){ G.text(value); return; } enqueue(async function(){ G.text(await settle(value,new Map(),0)); }); }
 function image(value){ if(busy===0&&!hasPending(value)){ G.image(value); return; } enqueue(async function(){ G.image(await settle(value,new Map(),0)); }); }
 function store(key,value){ if(busy===0&&!hasPending(value)){ G.store(key,value); return; } enqueue(async function(){ G.store(key,await settle(value,new Map(),0)); }); }
@@ -314,10 +342,29 @@ return {
   var vars=makeVars(index);
   /* The script helpers are reachable as tools.<name> too (14/11: tools.searchTools(...) read as "not a tool"): one name, wherever the model reaches for it. */
   var helpers={ searchTools:makeGlobal('searchTools',G.searchTools), describeTool:makeGlobal('describeTool',G.describeTool), showCall:makeGlobal('showCall',G.showCall), describe:makeGlobal('describe',G.describe), results:results, parallel:parallel, vars:vars.proxy };
+  /* factory-boring item 26 (measured 13-14/12): hints say wait(op) and a script wrote tools.wait(op), which answered "tools.wait is not a tool here". The globals that resume, stop, list and pause are the same functions under tools.*, resolved when called, so the measured spelling runs instead of failing. */
+  /* read(op) is the one global whose name a tool already has (tools.read reads a FILE), so its tools.* spelling is read_op: the file tool keeps its name, the stream page keeps its own. */
+  [['wait','wait'],['cancel','cancel'],['pending','pending'],['read_op','read']].forEach(function(pair){ var alias=pair[0], name=pair[1]; helpers[alias]=function(){ var own=globalThis[name]; if(typeof own!=='function'){ throw new TypeError(name+'() is not available in this script'); } return own.apply(null,arguments); }; });
+  /* ONE FAILURE RULE (bash contract step 5): wait(op) on a command that exited non-zero rejects as the direct call does, and the caught error carries the same fields (commandFields), so the script's own wait is this wrapper, under both spellings. */
+  var rawWait=helpers.wait; helpers.wait=function(){ return commandFields(rawWait.apply(null,arguments)); };
+  helpers.sleep=timerSleep;
+  /* Reference constructor only: no lookup, no secret in the JS heap, no authority. */
+  function vaultRequest(action){
+    return function(name){
+      if(arguments.length!==1) throw new TypeError('vault operations accept a key name only');
+      var ref=helpers.vault.key(name);
+      return Object.freeze({ref:ref.ref,state:'operator_required',command:'/vault --'+action+' '+ref.name});
+    };
+  }
+  helpers.vault=Object.freeze({add:vaultRequest('add'),update:vaultRequest('update'),remove:vaultRequest('remove'),key:function(name){
+    if(typeof name!=='string'||!/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new TypeError('invalid vault key name');
+    return Object.freeze({name:name,ref:'vault:'+name,value:'xxxx[...value_masked]'});
+  }});
+  helpers.at=makeAt(G.tools);
   var boundTools=wrapTools(G.tools,helpers), boundConsole=makeConsole(G.console);
   vars.bind({ tools:boundTools, console:boundConsole, results:results, parallel:parallel, searchTools:helpers.searchTools });
   var drain=timerDrain();
-  var value=await body(boundTools,boundConsole,helpers.searchTools,helpers.describeTool,helpers.showCall,makeGlobal('capabilities',G.capabilities),helpers.describe,results,parallel,text,store,load,image,G.exit,G.ALL_TOOLS,vars.proxy,btoa,atob,setTimeoutFn,clearTimerFn,setIntervalFn,clearTimerFn,setImmediateFn,timerSleep);
+  var value=await body(boundTools,boundConsole,helpers.searchTools,helpers.describeTool,helpers.showCall,makeGlobal('capabilities',G.capabilities),helpers.describe,results,parallel,text,store,load,image,G.exit,G.ALL_TOOLS,vars.proxy,btoa,atob,setTimeoutFn,clearTimerFn,setIntervalFn,clearTimerFn,setImmediateFn,timerSleep,helpers.wait);
   var out=await settleAll(value);
   timers.stopped=true;
   timerSignal();
@@ -360,7 +407,7 @@ local ONE = join(SOURCE)
 -- The session's variables arrive as `{name: bytes}` on line 1 (names are identifiers and sizes integers,
 -- so the text holds no newline and the script's line numbers do not move).
 local OPEN = ONE .. ";return await __h.enter("
-local BODY = ",async function(tools, console, searchTools, describeTool, showCall, capabilities, describe, results, parallel, text, store, load, image, exit, ALL_TOOLS, vars, btoa, atob, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, sleep){{"
+local BODY = ",async function(tools, console, searchTools, describeTool, showCall, capabilities, describe, results, parallel, text, store, load, image, exit, ALL_TOOLS, vars, btoa, atob, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, sleep, wait){{"
 M.prologue = OPEN .. "{}" .. BODY
 M.epilogue = "\n}});"
 
@@ -379,10 +426,16 @@ end
 -- The pause budget the timers obey, handed in by the caller (lua/core/codemode.lua reads it from
 -- lua/core/codemode_pending.lua, which owns it): one number for sleep, timers and wait, so a change
 -- there reaches all three with no edit here.
+local retired_lib = dofile("lua/core/retired.lua")
+local json_lib = dofile("lua/vendor/json.lua")
+-- The retired tool names' sentences, said by `tools.<name>` in a script as they are by the dispatcher (one copy:
+-- lua/core/retired.lua).
+local RETIRED = "var RETIRED_TOOLS=" .. json_lib.encode(retired_lib.TOOLS) .. ";var RETIRED_PEER="
+  .. json_lib.encode(retired_lib.PEER_TEMPLATE) .. ";"
 function M.decorate(code, vars, pause_ms, budget_ms)
   if type(code) ~= "string" then return code end
   local limits = string.format("var TIMER_PAUSE_MS=%d;var TIMER_BUDGET_MS=%d;",
-    math.max(1, math.floor(tonumber(pause_ms) or 5000)), math.max(0, math.floor(tonumber(budget_ms) or 300000)))
+    math.max(1, math.floor(tonumber(pause_ms) or 5000)), math.max(0, math.floor(tonumber(budget_ms) or 300000))) .. RETIRED
   return limits .. OPEN .. index_json(vars) .. BODY .. "\n" .. code .. M.epilogue
 end
 

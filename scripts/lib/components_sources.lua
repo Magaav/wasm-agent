@@ -35,7 +35,17 @@ local function list_dir(path)
       end
     end
   end
-  if #entries == 0 then
+  -- The WA host has list_dir, not list. Match ls -1's dotfile policy so
+  -- existing pins retain their exact meaning. A failed walk is not an empty tree.
+  if #entries == 0 and type(host.list_dir) == 'function' then
+    local out = host.list_dir(path)
+    local answer = type(out) == 'string' and json.decode(out) or out
+    assert(type(answer) == 'table' and type(answer.entries) == 'table' and not answer.error,
+      'cannot enumerate component sources in ' .. path)
+    for _, entry in ipairs(answer.entries) do
+      if entry.name:sub(1, 1) ~= '.' then entries[#entries + 1] = entry.name end
+    end
+  elseif #entries == 0 then
     local out = host.exec("ls -1 " .. string.format('%q', path) .. ' 2>/dev/null', '', 60)
     local decoded = type(out) == 'string' and json.decode(out) or out
     local stdout = type(decoded) == 'table' and tostring(decoded.stdout or '') or ''
@@ -46,6 +56,8 @@ local function list_dir(path)
 end
 
 local function is_dir(path)
+  -- Like [ -d ], path_kind follows symlinks. DirectoryEntry.kind does not.
+  if type(host.path_kind) == 'function' then return host.path_kind(path) == 'dir' end
   local out = host.exec('[ -d ' .. string.format('%q', path) .. ' ] && echo yes || echo no', '', 30)
   local decoded = type(out) == 'string' and json.decode(out) or out
   local stdout = type(decoded) == 'table' and tostring(decoded.stdout or '') or ''

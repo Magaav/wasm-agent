@@ -1,4 +1,4 @@
--- `wa release cut` -- THE CHANNEL STEP, END TO END, over the scripts and the build it really runs.
+-- `wa factory release` -- THE CHANNEL STEP, END TO END, over the scripts and the build it really runs.
 --
 -- WHY (Fable, 23/11). Every earlier row replaced one half of this step with a stand-in:
 -- scripts/test-land-linux.lua ran the REAL step (`impl.linux`) against a fixture publisher, and
@@ -12,7 +12,8 @@
 --
 -- WHAT RUNS HERE, and what does not:
 --   real: the step (lua/core/land.lua impl.linux), scripts/publish-linux-channel.sh,
---         scripts/release-linux.sh, scripts/lib/build-receipt.mjs, scripts/lib/cargo-executable.mjs,
+--         scripts/release-linux.sh, scripts/publish-windows.sh (build-only cache hit),
+--         scripts/stage-windows-client.py, scripts/lib/build-receipt.mjs, scripts/lib/cargo-executable.mjs,
 --         scripts/check-linux-channel-fresh.sh, the signature (a SCRATCH wa-vault, scripts/lib/
 --         test-release-vault.sh, never the operator's) and its verification against the tree's trusted keys,
 --         the git history and its remotes, the JSON index, and the commit the step pushes (index entry +
@@ -23,6 +24,7 @@
 --         the sentinel build with the `compiler-artifact` message naming its executable); `gh`
 --         (scripts/lib/fake-gh.sh); and the TOOLCHAIN precondition (scripts/lib/build-requirements.sh), which
 --         stats a rustup toolchain this fixture home does not have and is not the subject of this row.
+--         The Windows candidate is seeded in the scratch build cache; Docker and remote SSH are forbidden.
 --   The scratch HOME and the stand-ins' PATH are scripts/test-release-channel-e2e.sh's, which refuses to run
 --   on the operator's home.
 --
@@ -117,14 +119,20 @@ case "${1:-}" in
   --version) echo 'cargo 1.89.0 (fixture)'; exit 0 ;;
   fetch) exit 0 ;;
   build|zigbuild)
+    # ONE ARTIFACT PER PACKAGE ASKED FOR (01/12): release-linux.sh builds every bundle member but the sentinel in
+    # one `-p <member> ...` call (the list is WA_BUNDLE_MEMBERS, scripts/lib/node-binaries.sh) and the sentinel
+    # alone by --manifest-path. The stand-in answers exactly the packages it was asked for - no second list here.
     dir="$WA_FAKE_CARGO_DIR/release"; mkdir -p "$dir" || exit 1
-    body="#!/bin/sh
-echo \"wa-sentinel 0.1.0 (fixture)\""
-    printf '%s\n' "$body" > "$dir/wa-sentinel" || exit 1
-    chmod +x "$dir/wa-sentinel"
-    if [ "${WA_FAKE_CARGO_SILENT:-0}" != 1 ]; then
-      printf '%s\n' "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"wa-sentinel\",\"crate_types\":[\"bin\"]},\"executable\":\"$dir/wa-sentinel\"}"
-    fi
+    names=""; prev=""
+    for a in "$@"; do [ "$prev" = -p ] && names="$names $a"; prev="$a"; done
+    [ -n "$names" ] || names="wa-sentinel"
+    for name in $names; do
+      printf '#!/bin/sh\necho "%s 0.1.0 (fixture)"\n' "$name" > "$dir/$name" || exit 1
+      chmod +x "$dir/$name"
+      if [ "${WA_FAKE_CARGO_SILENT:-0}" != 1 ]; then
+        printf '%s\n' "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"$name\",\"crate_types\":[\"bin\"]},\"executable\":\"$dir/$name\"}"
+      fi
+    done
     printf '%s\n' '{"reason":"build-finished","success":true}'
     printf '    Finished release profile (fixture)\n' >&2
     exit 0 ;;
@@ -134,6 +142,10 @@ printf 'stand-in cargo: unsupported %s\n' "$*" >&2; exit 1
 write_file(stub_bin .. "/rustc", "#!/bin/sh\nprintf 'rustc 1.89.0 (fixture %s)\\n' \"$*\"\n")
 must("chmod +x '" .. stub_bin .. "/node' '" .. stub_bin .. "/cargo' '" .. stub_bin .. "/rustc'" ..
   " && ln -sf '" .. stub_bin .. "/cargo' '" .. stub_bin .. "/cargo-zigbuild'", "exec bits for the stand-ins")
+for _, tool in ipairs({ "docker", "ssh", "scp" }) do
+  write_file(stub_bin .. "/" .. tool, "#!/bin/sh\necho 'unexpected " .. tool .. " in release-channel-e2e' >&2\nexit 1\n")
+  must("chmod +x '" .. stub_bin .. "/" .. tool .. "'")
+end
 local step_env = table.concat({ "export PATH=" .. stub_bin .. ":$PATH", "FAKE_GH_STATE=" .. gh_state,
   "WA_REAL_NODE=" .. real_node, "WA_FAKE_BUILD_ROOT=" .. build_root, "WA_FAKE_CARGO_DIR=" .. cargo_dir }, " ") .. "; "
 local routed_exec = land.exec
@@ -158,6 +170,7 @@ local function origin_main() return (must("git -C " .. repo .. " ls-remote origi
 -- copy that can drift.
 local function install_real_chain()
   local files = { "scripts/release-linux.sh", "scripts/publish-linux-channel.sh", "scripts/codemode-build.mjs",
+    "scripts/publish-windows.sh", "scripts/stage-windows-client.py", "scripts/install-windows.ps1",
     "scripts/install.sh", "scripts/linux/bootstrap.sh", "lua/core/mcp.lua", "rust/Cargo.toml",
     "rust/wa-sentinel/Cargo.toml" }
   -- THE LIBRARY IS COPIED BY RULE, NOT BY A LIST (Fable, 24/11). This row used to copy two .mjs files by name
@@ -186,15 +199,68 @@ local function install_real_chain()
   write_file(repo .. "/scripts/lib/build-requirements.sh", REQUIREMENTS)
   must("chmod +x scripts/release-linux.sh scripts/publish-linux-channel.sh scripts/lib/build-requirements.sh",
     "exec bits", repo)
+  must(". '" .. tree_root .. "/scripts/lib/fake-gh.sh' && wa_fake_gh_seed_components '" .. repo .. "' '" .. gh_state .. "'",
+    "seed the component release and the lock this cut pins")
   must("git add -A && git commit -q -m 'the release channel chain, as a release runs it'", "commit the chain", repo)
   must("git push -q origin main", "publish the chain", repo)
 end
 
-local function channel_run(id)
+-- THE NODE RELEASE THE CHANNEL PACKAGES (04/12, one build per architecture): the cut's artifacts step builds the
+-- static musl binaries once, and the channel step packages THOSE files (scripts/release-linux.sh --binaries), held
+-- to the node release's manifest. This is that release as the real publisher writes it: node-<sha12>.manifest
+-- pinning the four members for both triples the channel publishes. `says` makes the manifest name another commit.
+local MEMBERS = { "wa", "wa-sentinel", "wa-term", "wa-operations-supervisor" }
+local TRIPLES = { "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl" }
+local function node_release(dir, commit, says)
+  local short = commit:sub(1, 12)
+  must("mkdir -p '" .. dir .. "'", "the node release directory")
+  local lines = { "schema=wasm-agent-node-binaries/1", "source_commit=" .. (says or commit), "codemode=embedded",
+    "# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes " ..
+    "wa-operations-supervisor_sha256 wa-operations-supervisor_bytes" }
+  for _, triple in ipairs(TRIPLES) do
+    local row = { triple }
+    for _, member in ipairs(MEMBERS) do
+      local file = dir .. "/" .. member .. "-" .. triple .. "-" .. short
+      write_file(file, "#!/bin/sh\necho '" .. member .. " " .. triple .. " " .. short .. " (node release fixture)'\n")
+      row[#row + 1] = must("sha256sum '" .. file .. "' | cut -d' ' -f1")
+      row[#row + 1] = must("wc -c < '" .. file .. "' | tr -d ' '")
+    end
+    lines[#lines + 1] = table.concat(row, " ")
+  end
+  write_file(dir .. "/node-" .. short .. ".manifest", table.concat(lines, "\n") .. "\n")
+end
+
+local function channel_run(id, says)
   local dir = land.run_dir(id)
   must("mkdir -p " .. dir .. "/evidence", "the run's evidence directory")
+  node_release(dir .. "/release", head(), says)
   return { id = id, tree = repo, journal = { run = id, release = true, tree = repo, tree_commit = head(),
     release_dir = dir .. "/release", artifacts = { signed = true, dir = dir .. "/release" } } }
+end
+
+-- Seed the actual Windows publisher cache *after* committing the fixture tree. The real
+-- --build-only path verifies the cached ZIP and returns its receipt; the real stager then
+-- checks the full commit and every member before the combined release can become Latest.
+local function windows_candidate(commit)
+  local version = "0.1.0-" .. commit:sub(1, 12)
+  local dir = home .. "/.wasm-agent/build/windows-publish/" .. commit .. "/" .. version
+  local zip = dir .. "/wasm-agent-" .. version .. "-windows-x64.zip"
+  must("mkdir -p '" .. dir .. "' && python3 - '" .. zip .. "' '" .. commit .. "' <<'PY'\n" .. [[
+import hashlib, json, pathlib, sys, zipfile
+path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
+records = []
+with zipfile.ZipFile(path, 'w') as package:
+    for name in ('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
+                 'WebView2Loader.dll', 'ui/index.html', 'LICENSE'):
+        data = (name + ' from ' + commit).encode()
+        package.writestr(name, data)
+        records.append(dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    package.writestr('manifest.json', json.dumps(dict(schema=1, source_commit=commit,
+                     target='x86_64-pc-windows-gnu', files=records)))
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+path.with_suffix('.zip.sha256').write_text(f'{digest}  {path.name}\n')
+PY
+]], "seed the same-commit Windows candidate")
 end
 
 -- ------------------------------------------------------------------ the cut: published, and FROM the receipt
@@ -207,6 +273,7 @@ local short = sha:sub(1, 12)
 -- The node release this cut makes, named as a tag: the freshness check compares the channel's newest entry with
 -- the newest node release, and a fixture with no tag would pass that check for the wrong reason.
 must("git -C " .. repo .. " tag node-" .. short, "the node release tag the cut makes")
+windows_candidate(sha)
 local run = channel_run("e2eA")
 local passed, result = land.impl.linux(run, { signer = "local" })
 eq(passed, true, "the release channel step publishes over the real scripts and the real signature (" ..
@@ -217,18 +284,15 @@ eq((run.journal.linux or {}).state, "published", "the journal records the publis
 eq(#((run.journal.linux or {}).targets or {}), 2, "for both targets the channel publishes")
 
 local out = land.run_dir("e2eA") .. "/release/linux-channel/out"
-local receipt_text = read_file(out .. "/wa-host.receipt.json") or ""
-local receipt_ok, receipt = pcall(json.decode, receipt_text)
-ok(receipt_ok and type(receipt) == "table" and receipt.ok == true,
-  "the build wrote its own receipt (the file the bundle step now reads)")
--- THE DEFECT, IN ONE ASSERTION: the receipt's binary is OUTSIDE the checkout - the node's one build root - so a
--- bundle staged from `rust/target/<triple>/release/wa` cannot have come from these bytes at all.
-ok(type(receipt) == "table" and tostring(receipt.binary or ""):sub(1, #repo) ~= repo,
-  "the binary the receipt names is not inside the checkout (it is in the node's one build root): " .. tostring(receipt.binary))
+-- ONE BUILD PER ARCHITECTURE (04/12): the channel compiled nothing - no build receipt, no cargo artifacts - and the
+-- bytes it bundled are the node release's own.
+ok(not read_file(out .. "/wa-host.receipt.json"), "the channel step compiled no wa (no build receipt): it packages the node release")
+ok(not read_file(out .. "/members.artifacts.json") and not read_file(out .. "/wa-sentinel.artifacts.json"),
+  "and it compiled no other member either")
 local name = "wa-linux-x64-musl-" .. short
 local bundled = must("tar -xzOf '" .. out .. "/" .. name .. ".tar.gz' " .. name .. "/wa | sha256sum | cut -d' ' -f1")
-eq(bundled, tostring(receipt.binary_sha256),
-  "the bundle's wa IS the bytes the build's receipt named (23/11: it was not staged from them at all)")
+local released = must("sha256sum '" .. land.run_dir("e2eA") .. "/release/wa-x86_64-unknown-linux-musl-" .. short .. "' | cut -d' ' -f1")
+eq(bundled, released, "the bundle's wa IS the node release's bytes for that triple (one build per architecture)")
 local manifest = read_file(out .. "/" .. name .. "/bundle.manifest") or ""
 contains(manifest, "source_commit=" .. sha, "and the manifest names the commit being released")
 contains(manifest, "target_triple=x86_64-unknown-linux-musl", "and the triple it was built for")
@@ -237,6 +301,14 @@ contains(manifest, "local_only=0", "and says it is not a test bundle")
 local tag = tostring((run.journal.linux or {}).tag or "")
 contains(must("ls '" .. gh_state .. "/" .. tag .. "' 2>/dev/null"), name .. ".tar.gz",
   "the signed set was uploaded to the release " .. tag)
+local assets = gh_state .. "/" .. tag
+eq(must("cat '" .. gh_state .. "/latest'"), tag, "the combined release is Latest")
+eq(must("cat '" .. assets .. ".commit'"), sha, "Latest targets the commit used by both packages")
+eq(read_file(assets .. "/install-windows.ps1"), read_file(repo .. "/scripts/install-windows.ps1"),
+  "Latest carries the tree's Windows installer")
+must("sha256sum -c wa-windows-x64.zip.sha256", "the uploaded Windows ZIP matches its stable checksum", assets)
+eq(must("python3 -m zipfile -l '" .. assets .. "/wa-windows-x64.zip' | grep -c '^wa.exe '"), "1",
+  "the staged Windows client ZIP is on the same release")
 local index_commit = tostring((run.journal.linux or {}).index_commit or "")
 eq(must("git -C " .. repo .. " diff --name-only " .. sha .. " " .. index_commit),
   "lua/core/build_identity.lua\nreleases/index-linux.json",
@@ -252,18 +324,12 @@ setup_fixture()
 install_real_chain()
 local other = must("git -C " .. repo .. " rev-parse change/one")
 local before = origin_main()
-local saved_exec = land.exec
-land.exec = function(command, cwd, timeout)
-  if command:find("publish%-linux%-channel%.sh") then command = "WA_FAKE_BUILD_COMMIT=" .. other .. " " .. command end
-  return saved_exec(command, cwd, timeout)
-end
-local refused, why = land.impl.linux(channel_run("e2eB"), { signer = "local" })
-land.exec = saved_exec
-eq(refused, false, "a receipt that describes another commit stops the step")
+local refused, why = land.impl.linux(channel_run("e2eB", other), { signer = "local" })
+eq(refused, false, "a node release whose manifest names another commit stops the step")
 eq((why or {}).error, "linux_channel_build_failed", "named by the publisher's own word")
 contains(tostring((why or {}).observed), "build_failed", "and the observation is the publisher's refusal line")
-contains(read_file(land.evidence_path("e2eB", "linux")) or "", "receipt_commit_mismatch",
-  "the evidence names the receipt field that did not match (nothing was staged from those bytes)")
+contains(read_file(land.evidence_path("e2eB", "linux")) or "", "binaries_wrong_commit",
+  "the evidence names the manifest that did not match (nothing was staged from those bytes)")
 eq(origin_main(), before, "and main is untouched")
 
 R.stop_vault()

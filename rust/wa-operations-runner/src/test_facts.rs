@@ -20,7 +20,7 @@ thread_local! {
     static CANCELLED: std::cell::Cell<bool> = std::cell::Cell::new(false);
     static RELAY: RefCell<Option<Arc<AtomicBool>>> = RefCell::new(None);
     static PROBE: RefCell<Option<fn() -> bool>> = RefCell::new(None);
-    static TASK: RefCell<Option<(String, &'static str)>> = RefCell::new(None);
+    static TASK: RefCell<Option<(String, &'static str, bool)>> = RefCell::new(None);
 }
 
 pub fn install() {
@@ -69,10 +69,11 @@ impl NodeFacts for TestFacts {
         if let Some(path) = wa_tool_progress::progress_path(owner) { let _ = std::fs::remove_file(path); }
     }
     fn now_epoch(&self) -> f64 { now_ms() as f64 / 1000.0 }
-    fn current_owner(&self) -> Option<String> { TASK.with(|held| held.borrow().as_ref().map(|(owner, _)| owner.clone())) }
-    fn current_provenance(&self) -> Option<&'static str> { TASK.with(|held| held.borrow().as_ref().map(|(_, prov)| *prov)) }
+    fn current_owner(&self) -> Option<String> { TASK.with(|held| held.borrow().as_ref().map(|(owner, _, _)| owner.clone())) }
+    fn current_provenance(&self) -> Option<&'static str> { TASK.with(|held| held.borrow().as_ref().map(|(_, prov, _)| *prov)) }
+    fn current_build_lock(&self) -> bool { TASK.with(|held| held.borrow().as_ref().map(|(_, _, build)| *build).unwrap_or(false)) }
     fn enter_task(&self, context: TaskContext) {
-        TASK.with(|held| *held.borrow_mut() = Some((context.owner, context.provenance.as_str())));
+        TASK.with(|held| *held.borrow_mut() = Some((context.owner, context.provenance.as_str(), context.build_lock)));
     }
     fn leave_task(&self) { TASK.with(|held| *held.borrow_mut() = None); }
     fn disk_guard_cached(&self, root: &Path, trigger: &str) -> Result<Value, String> { wa_disk::guard_cached(root, trigger) }

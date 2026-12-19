@@ -10,14 +10,14 @@
 -- `federation` capability - so the rules that decide are the ones that already decide.
 --
 -- Names are verbatim. A local tool is `mcp_<id>_<name>_<hash8>` (`mcp.namespace`), a peer's is
--- `peer_<peer>__<that name>` (`federation.local_name`): the exact strings the model is offered, because a
+-- `tools.at("<peer>").<that name>` (`federation.spelling`): the exact strings the model writes, because a
 -- view that abbreviates them costs the reader a hunt for the real name (session 10/11).
 local json = dofile('lua/vendor/json.lua')
 local M = {}
 
 local function mcp_module() return dofile('lua/core/mcp.lua') end
 -- The federation module, loaded ONCE for the life of this file's copy. It used to be a `dofile` per
--- call, and it is called once per peer tool (`local_name`) while a catalogue is composed: MEASURED on avell
+-- call, and it is called once per peer tool (`spelling`) while a catalogue is composed: MEASURED on avell
 -- 25/11, 34 peer tools cost ~45 ms of file loading for a table that never changed. Live reload swaps this
 -- file (`lua/core/reload.lua`), so the memo is per version of the module, which is the same rule the page
 -- builder above follows.
@@ -180,6 +180,11 @@ local function local_connector(mcp, server, revision)
     -- The vault keys this connector's definition names, by NAME only (`secret_env`): the detail page is
     -- where a reader learns which key to store, and a value never crosses this boundary.
     secret_env = definition.secret_env,
+    -- The wa-vault entry its header token is kept under (`vault_headers`, C2), by NAME only.
+    vault_entry = (function() for _, entry in pairs(type(definition.vault_headers) == 'table' and definition.vault_headers or {}) do return entry end end)(),
+    -- Why it is not connected and the next step (`mcp.reason`, the one owner of that sentence), and when the
+    -- last probe ran: every non-connected row says this, in the list and on its page.
+    reason = (not superseded) and server.reason or nil, since = server.probe_at,
     note = retired or (superseded and 'superseded_by_mcp_whatsapp' or nil),
     tools = tools, session = session_row(server.id),
     policy = { tier = 'mcp', managed_by = 'lua/core/mcp.lua',
@@ -204,12 +209,12 @@ function M.local_connectors(ctx)
   return list, { ok = true, revision = inventory.revision }
 end
 
--- One peer connector, in this node's naming: every tool it exports is `peer_<peer>__<name>`, and a tool is
+-- One peer connector, in the one spelling: every tool it exports is `tools.at("<peer>").<name>`, and a tool is
 -- published only when the peer actually exported it in the same answer (the two lists cannot drift).
 local function peer_connector(peer, connector, exported)
   local tools, published = {}, 0
   for _, tool in ipairs(connector.tools or {}) do
-    local name = federation().local_name(peer.name, tool.name)
+    local name = federation().spelling(peer.name, tool.name)
     local is_published = exported[name] == true
     if is_published then published = published + 1 end
     tools[#tools + 1] = {
@@ -262,7 +267,7 @@ function M.peer_connectors(opts)
   table.sort(peers, function(a, b) return tostring(a.name) < tostring(b.name) end)
   for _, peer in ipairs(peers) do
     local exported = {}
-    for _, tool in ipairs(peer.tools or {}) do exported[federation().local_name(peer.name, tool.name)] = true end
+    for _, tool in ipairs(peer.tools or {}) do exported[federation().spelling(peer.name, tool.name)] = true end
     if type(peer.connectors) == 'table' and #peer.connectors > 0 then
       for _, connector in ipairs(peer.connectors) do
         list[#list + 1] = peer_connector(peer, connector, exported)
@@ -300,7 +305,7 @@ function M.peer_connectors(opts)
             id, label, transport = '*', tostring(peer.name) .. ' (other exported tools)', 'unknown'
           end
           local group = bucket(id, label, transport)
-          group.tools[#group.tools + 1] = { name = federation().local_name(peer.name, tool.name), tool = tool.name,
+          group.tools[#group.tools + 1] = { name = federation().spelling(peer.name, tool.name), tool = tool.name,
             description = description, parameters = tool.parameters, approval = tool.effect or 'unknown',
             published = true }
         end
@@ -750,6 +755,11 @@ function M.detail_page(entry, links, opts)
   if entry.count_phrase then push(lines, 'carries: ' .. tostring(entry.count_phrase)) end
   if entry.note then push(lines, 'note: ' .. tostring(entry.note)) end
   if entry.observed then push(lines, 'last observation: ' .. tostring(entry.observed)) end
+  if type(entry.reason) == 'table' then
+    push(lines, 'why: ' .. tostring(entry.reason.detail or entry.reason.why)
+      .. (tonumber(entry.since) and (' (probed ' .. M.age_phrase(entry.since) .. ' ago)') or ''))
+    push(lines, 'next: ' .. tostring(entry.reason.next))
+  end
   local error_text = entry.error and tostring(entry.error) or ''
   if entry.last_call and type(entry.last_call) == 'table' and entry.last_call.ok == false and entry.last_call.error then
     error_text = error_text ~= '' and error_text or tostring(entry.last_call.error)
@@ -779,7 +789,9 @@ function M.detail_page(entry, links, opts)
       and { label = 'Turn off', hint = 'the model stops seeing its tools', run = '/mcp ' .. entry.key .. ' off' }
       or { label = 'Turn on', hint = 'needs a passed probe and every approved tool', run = '/mcp ' .. entry.key .. ' on' }
     local keys = vault_keys(entry)
-    if M.state_label(entry) == 'needs login' or #keys > 0 then
+    if entry.vault_entry then
+      options[#options + 1] = { label = 'Enter token', hint = 'kept by wa-vault as ' .. tostring(entry.vault_entry), run = '/mcp ' .. entry.key .. ' login' }
+    elseif M.state_label(entry) == 'needs login' or #keys > 0 then
       options[#options + 1] = { label = 'Sign in', hint = #keys > 0 and ('vault key ' .. table.concat(keys, ', '))
         or 'no vault key is named by this connector', run = '/mcp ' .. entry.key .. ' login' }
     end
@@ -912,6 +924,21 @@ function M.views(view, opts)
       }
     end
   end
+  -- THE REASON FOR EVERY ROW THAT IS NOT CONNECTED (mission mcp-creation-is-boring, item 3): the row's two
+  -- words are not enough to act on ("not reachable" was all avell's Colmeio Cloud said, for a missing header
+  -- variable), and the detail used to be on the selected row's page only. One line per such row, under the
+  -- count: its name, the reason and the next step - the same sentence the probe answered in the chat.
+  for _, section in ipairs(plan.sections) do
+    for _, row in ipairs(section.rows) do
+      local reason = (not row.healthy) and type(row.entry) == 'table' and row.entry.reason or nil
+      if type(reason) == 'table' then
+        local since = tonumber(row.entry.since) and (' (probed ' .. M.age_phrase(row.entry.since) .. ' ago)') or ''
+        -- Wrapped, never cut: the reason is the part of the row a reader acts on.
+        for _, line in ipairs(balloon.wrap(string.format('%s: %s%s. next: %s', tostring(row.name), tostring(reason.why),
+          since, tostring(reason.next)), balloon.WIDTH, '  ')) do lines[#lines + 1] = line end
+      end
+    end
+  end
   for position, fold in ipairs(plan.folded) do
     -- The row is the words the brief asks for and nothing else: the count of what it hides is IN the label
     -- ("On other nodes - 2 hidden"), so a hint here would only be a second sentence on a list row.
@@ -937,6 +964,19 @@ function M.detail_text(entry, width)
   return balloon.text(set.views, width or balloon.WIDTH)
 end
 
+-- ---------------------------------------------------------------- add
+--
+-- `/mcp add` and `wa mcp add`: a person's add, through the one owner (`mcp.add`). The ctx is the person's (no
+-- `model` flag), so it may grant 'read'; everything else - the default approval, the refusals, the sentence - is
+-- the owner's and the same as the model's door.
+function M.add(ctx, args)
+  local answer = mcp_module().add(args, ctx)
+  audit(ctx, 'add', { connector = type(args) == 'table' and (args.name or args.id) or nil, where = 'this node',
+    ok = answer.ok == true, error = answer.error, state = answer.state,
+    tools = type(answer.tools) == 'table' and #answer.tools or nil, by = type(ctx) == 'table' and ctx.user_id or nil })
+  return answer
+end
+
 -- ---------------------------------------------------------------- reconnect
 --
 -- "Reconnect" is the registry's own `probe`: read the tool list again and cache it. A stale connector
@@ -957,12 +997,20 @@ function M.probe(ctx, key, opts)
     return { ok = false, error = 'connector_probe_remote', connector = entry.key, where = entry.where,
       effect = 'none', note = 'a connector is probed on the node that runs it: run /mcp there, from that node' }
   end
-  local answer = mcp_module().control({ action = 'probe', id = entry.id }, ctx)
+  -- The revision this view read, as `toggle` sends it: without one the registry's CAS refused EVERY probe from
+  -- here (`mcp_store_revision_changed ... revision nil`), so the one next step every refusal names - `/mcp <key>
+  -- probe`, the Reconnect option - could not run (measured on main 051601e2c, 03/12).
+  local answer = mcp_module().control({ action = 'probe', id = entry.id,
+    expected_revision = tonumber(opts.expected_revision) or view.revision }, ctx)
   audit(ctx, 'probe', { connector = entry.key, where = 'this node', ok = answer.ok == true,
     error = answer.error, tools = type(answer.tools) == 'table' and #answer.tools or nil })
   local after = M.inspect(ctx, entry.key, opts)
   return { ok = answer.ok == true, action = 'probe', connector = entry.key, where = 'this node',
     error = answer.error, tools = type(answer.tools) == 'table' and #answer.tools or nil,
+    -- The reason and the next step (`mcp.reason`), so `/mcp <key> probe` in the chat says the same sentence
+    -- the list shows: the refusal printer appends `note`.
+    reason = answer.reason, next = answer.next,
+    note = answer.ok ~= true and answer.reason and (tostring(answer.reason) .. '. next: ' .. tostring(answer.next)) or nil,
     connector_state = after.ok and after.connector or nil }
 end
 

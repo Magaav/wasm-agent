@@ -24,6 +24,8 @@
 #   --reason TEXT  recorded in the release notes
 #   --local        a test bundle from any clean commit (not required on main); refuses --publish
 #   --check        print what would be built and published; build nothing
+#   --binaries DIR   package the node release's binaries from DIR (node-<sha12>.manifest + <bin>-<triple>-<sha12>)
+#                    instead of building them: each file is checked against the manifest, nothing is compiled
 #   --target TRIPLE  cross-build for TRIPLE with cargo-zigbuild (aarch64|x86_64-unknown-linux-musl: a static
 #                  bundle that runs on any Linux libc); the candidate is still executed - natively, or through
 #                  the host's binfmt emulation - before it is bundled. Default: this host's gnu triple, natively.
@@ -33,7 +35,7 @@ set -euo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 INDEX="$ROOT/releases/index-linux.json"
 REPO="Magaav/wasm-agent"
-commit=; out="$ROOT/build/linux-release"; tag=; reason=; local_only=0; check=0; cross=; prebuilt=
+commit=; out="$ROOT/build/linux-release"; tag=; reason=; local_only=0; check=0; cross=; prebuilt=; binaries=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --commit)  [ "$#" -ge 2 ] || { echo 'release-linux: commit_value_required' >&2; exit 1; }; commit=$2; shift 2 ;;
@@ -44,13 +46,19 @@ while [ "$#" -gt 0 ]; do
     --check)   check=1; shift ;;
     --target)  [ "$#" -ge 2 ] || { echo 'release-linux: target_value_required' >&2; exit 1; }; cross=$2; shift 2 ;;
     --publish-bundle) [ "$#" -ge 2 ] || { echo 'release-linux: bundle_value_required' >&2; exit 1; }; prebuilt=$2; shift 2 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --binaries) [ "$#" -ge 2 ] || { echo 'release-linux: binaries_value_required' >&2; exit 1; }; binaries=$2; shift 2 ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "release-linux: unknown_option: $1" >&2; exit 1 ;;
   esac
 done
 
 say()  { printf 'release-linux: %s\n' "$*"; }
 fail() { printf 'release-linux: %s\n' "$*" >&2; exit 1; }
+# THE MEMBERS ARE THE ONE LIST (law 17; Fable 01/12): the public bundle carries every sibling the node bundle carries
+# (scripts/lib/node-binaries.sh WA_BUNDLE_MEMBERS). Measured 01/12 in the v0.1.3 rehearsal: this bundle shipped wa +
+# wa-sentinel only, and an upgraded node printed term_program_missing on every command and could run no operation.
+. "$ROOT/scripts/lib/node-binaries.sh" || fail 'node_binaries_lib_unloadable: scripts/lib/node-binaries.sh'
+[ -n "${WA_BUNDLE_MEMBERS:-}" ] || fail 'bundle_members_unknown: WA_BUNDLE_MEMBERS is empty in scripts/lib/node-binaries.sh'
 
 if [ -n "$prebuilt" ]; then
   [ -n "$tag" ] || fail 'publish_tag_required: --publish-bundle publishes; give --publish TAG'
@@ -113,11 +121,44 @@ asset="$name.tar.gz"
 
 if [ "$check" = 1 ]; then
   say "would build   $commit ($triple) ${cross:+cross (cargo-zigbuild)}${cross:-natively}"
-  say "would write   $out/$asset (bundle $name/: wa, wa-sentinel, ui/, scripts/ MCP runtime, bundle.manifest, files.sha256)"
+  say "would write   $out/$asset (bundle $name/: wa $WA_BUNDLE_MEMBERS, ui/, scripts/ MCP runtime, bundle.manifest, files.sha256)"
   [ -n "$tag" ] && say "would publish asset to $REPO release $tag (pre-release when created) and add an entry to releases/index-linux.json (not committed)"
   exit 0
 fi
 
+# ---- ONE BUILD PER ARCHITECTURE (04/12): --binaries <dir> packages the NODE RELEASE's own bytes ------------------
+# A release used to compile every binary twice per architecture - once for the node release
+# (publish-node-binaries.sh) and again here for the public channel - in cold trees: measured on v0.1.4, 327 s + ~600 s
+# of a 27 min cut. Both are now the same static musl build (measured 04/12: no speed difference against glibc on the
+# same rows), so the channel takes the node release's files instead of building them again. They are held to THIS
+# release before a byte is staged: the manifest's source_commit is this commit, it has a row for this triple, and
+# every file's sha256 is the one that row pins. Any mismatch is a refusal by name, never a fallback to a build.
+if [ -n "$binaries" ]; then
+  [ -n "$cross" ] || fail 'binaries_need_target: --binaries packages one triple; give --target TRIPLE'
+  bmanifest="$binaries/node-$short.manifest"
+  [ -f "$bmanifest" ] || fail "binaries_manifest_missing: $bmanifest (the node release of $short builds these files)"
+  [ "$(sed -n 's/^source_commit=//p' "$bmanifest" | head -1)" = "$commit" ] \
+    || fail "binaries_wrong_commit: $bmanifest names $(sed -n 's/^source_commit=//p' "$bmanifest" | head -1), not $commit"
+  bheader=$(grep '^# target ' "$bmanifest" | head -1)
+  brow=$(awk -v t="$triple" '$1 == t' "$bmanifest" | head -1)
+  [ -n "$bheader" ] && [ -n "$brow" ] || fail "binaries_no_row: $bmanifest pins nothing for $triple"
+  member_bins=""
+  for bin in wa $WA_BUNDLE_MEMBERS; do
+    file="$binaries/$bin-$triple-$short"
+    [ -f "$file" ] || fail "binaries_missing: $file"
+    want=$(awk -v h="$bheader" -v r="$brow" -v k="${bin}_sha256" 'BEGIN { n = split(h, H, " "); split(r, R, " "); for (i = 3; i <= n; i++) if (H[i] == k) { print R[i - 1]; exit } }')
+    [ -n "$want" ] || fail "binaries_unpinned: $bmanifest has no ${bin}_sha256 column for $triple"
+    [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$want" ] || fail "binaries_hash_mismatch: $file is not the bytes $bmanifest pins for $triple"
+    chmod +x "$file" 2>/dev/null || true
+    case "$bin" in
+      wa) wa_bin=$file ;;
+      wa-sentinel) sentinel_bin=$file ;;
+      *) member_bins="$member_bins $bin=$file" ;;
+    esac
+    say "$(printf '%-9s' "${bin#wa-}") $file (the node release's, sha256 ${want:0:12})"
+  done
+  mkdir -p "$out"
+else
 # ---- build: the deploy's own shipping build, on this tree --------------------------------------
 . "$ROOT/scripts/lib/build-requirements.sh"
 wa_build_env
@@ -179,12 +220,40 @@ sentinel_bin=$(node "$ROOT/scripts/lib/cargo-executable.mjs" "$out/wa-sentinel.a
 [ -x "$sentinel_bin" ] || fail "build_artifact_absent: cargo named $sentinel_bin, which is not an executable file"
 say "sentinel  $sentinel_bin"
 
+# ---- THE OTHER MEMBERS (wa-term, wa-operations-supervisor, ...): one workspace build, cargo names each executable ----
+workspace_members=""
+for member in $WA_BUNDLE_MEMBERS; do [ "$member" = wa-sentinel ] || workspace_members="$workspace_members $member"; done
+member_bins=""
+if [ -n "$workspace_members" ]; then
+  say "building$workspace_members"
+  pkgs=""; for member in $workspace_members; do pkgs="$pkgs -p $member"; done
+  if [ -n "$cross" ]; then
+    # shellcheck disable=SC2086
+    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked $pkgs --target "$cross" --message-format=json ) > "$out/members.artifacts.json" 2> "$out/members.log" \
+      || { tail -25 "$out/members.log" >&2; fail "build_failed:$workspace_members"; }
+  else
+    # shellcheck disable=SC2086
+    ( cd "$ROOT/rust" && cargo build --release --offline --locked $pkgs --message-format=json ) > "$out/members.artifacts.json" 2> "$out/members.log" \
+      || { tail -25 "$out/members.log" >&2; fail "build_failed:$workspace_members"; }
+  fi
+  for member in $workspace_members; do
+    bin=$(node "$ROOT/scripts/lib/cargo-executable.mjs" "$out/members.artifacts.json" "$member") \
+      || fail "no built $member: $(tail -1 "$out/members.log")"
+    [ -n "$bin" ] && [ -x "$bin" ] || fail "build_artifact_absent: cargo named '$bin' for $member, which is not an executable file"
+    say "$(printf '%-9s' "${member#wa-}") $bin"
+    member_bins="$member_bins $member=$bin"
+  done
+fi
+
+fi
+
 # ---- stage: exactly the shipped closure ---------------------------------------------------------
 stage="$out/$name"
 rm -rf -- "$stage" "$out/$asset"
 mkdir -p "$stage/ui" "$stage/scripts"
 install -m755 "$wa_bin" "$stage/wa"
 install -m755 "$sentinel_bin" "$stage/wa-sentinel"
+for pair in $member_bins; do install -m755 "${pair#*=}" "$stage/${pair%%=*}"; done
 cp -r "$ROOT/ui/." "$stage/ui/"
 # The MCP runtime the node spawns with Node: the list the node itself checks (lua/core/mcp.lua M.RUNTIME).
 runtime=$(sed -n "/^M.RUNTIME={/,/}/p" "$ROOT/lua/core/mcp.lua" | grep -o "'[^']*\.mjs'" | tr -d "'")
@@ -264,6 +333,9 @@ node "$ROOT/scripts/lib/install-script-doors.mjs" --root "$ROOT" --check "$stage
 built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 {
   echo 'schema=wa-linux-bundle/1'
+  # The installer installs exactly these (scripts/linux/bootstrap.sh); a manifest without the line is an older
+  # bundle and means "wa wa-sentinel".
+  echo "members=wa $WA_BUNDLE_MEMBERS"
   echo "source_commit=$commit"
   echo "source_tree=$(git -C "$ROOT" rev-parse "$commit^{tree}")"
   echo "target_triple=$triple"
@@ -299,6 +371,12 @@ fi
 
 # ---- publish ------------------------------------------------------------------------------------
 command -v gh >/dev/null || fail 'gh_missing: install the GitHub CLI to publish'
+# Do not upload, promote or write an index entry for a commit whose separately
+# distributed component set cannot be installed from a cold cache.
+. "$ROOT/scripts/lib/release-completeness.sh"
+wa_release_verify_components "$ROOT" "$commit" "$REPO" \
+  || fail 'component_release_incomplete: refusing Linux publication and index update'
+
 
 # SHA256SUMS: one file a human (and any script that is not this one) can check the release with -
 # `sha256sum -c SHA256SUMS`. It is built here, from the bytes about to be uploaded, and it ACCUMULATES
@@ -369,6 +447,14 @@ else
   say "latest: could not ask GitHub which release is Latest ($(head -1 "$latest_err" 2>/dev/null))"
 fi
 decision=$(wa_release_latest_decision "$tag" "$current_latest" "$EXPECTED_TARGETS" "$assets")
+case "$decision" in
+  take*|skip:latest_unknown*)
+    missing_windows=$(wa_release_missing_windows_client "$assets")
+    if [ -n "$missing_windows" ]; then
+      decision="skip:missing_windows_client attach these assets to $tag before promotion: $(echo "$missing_windows" | paste -sd ' ' -) (docs/INSTALL.md)"
+    fi
+    ;;
+esac
 case "$decision" in
   take*)
     say "latest: $decision"

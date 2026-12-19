@@ -619,6 +619,11 @@ pub fn install_relay_context(cancel: Option<Arc<AtomicBool>>, deadline_ms: Optio
                 sockets: Arc::new(Mutex::new(Vec::new())),
                 owner,
                 provenance: crate::subagents::Provenance::Child,
+                // A RELAYED CALL CARRIES NO CHILD SPEC, so there is no grant to read: the relay protocol
+                // (install_relay_context's arguments) names a cancel flag, a deadline and an owner, and
+                // nothing about locks. A relayed shell is therefore refused the node build lock by name
+                // rather than queueing on a grant nobody wrote down - the default, not a special case.
+                build_lock: false,
             });
         }
         None => {
@@ -647,6 +652,9 @@ fn set_current_run_io(
             // This thread is serving a run of a session - the class of process that owns the
             // integration decision, and the one `.githooks/pre-commit` lets move `main`.
             provenance: crate::subagents::Provenance::Orchestrator,
+            // A run of a session is not a child: the `build` lock restricts a child, and this thread
+            // builds exactly as a session always did.
+            build_lock: false,
         }),
         None => crate::subagents::leave_task(),
     }
@@ -2762,6 +2770,12 @@ pub fn run(first: Core, factory: Box<dyn Fn() -> Lua + Send + Sync>, port: u16, 
             std::process::exit(3);
         }
     };
+    // THE LOCAL TOKEN (crate::local_token): written once the port is ours and before any service or child
+    // starts, so nothing started after this point is handed it in an environment. The log names the path only.
+    match crate::local_token::install(port) {
+        Ok(path) => eprintln!("[serve] local token written to {}", path.display()),
+        Err(error) => eprintln!("[serve] local token NOT written ({error}); a client that reads it will find none"),
+    }
     // ONE execution path (operator 21/11, review r1 item 4): say it ONCE, at start, in the log - `/health`
     // repeats it on every poll - because a node that still carries the removed switch refuses every turn,
     // child, self-wake and compaction by name. The first version of this check was raised per turn only,
@@ -3920,6 +3934,25 @@ fn mesh_clear_in_lua(lua: &Core) {
     }
 }
 
+// Keep the ticket check aligned with wa_node_call's admission for a signed handle.
+// The inner body remains untouched and Lua still verifies its signature and target.
+fn mesh_ticket_capability(request: &serde_json::Value) -> Option<&str> {
+    match request.get("capability") {
+        Some(capability) => capability.as_str(),
+        None if request.get("route").and_then(|route| route.as_str()) == Some("handle") => Some("bash"),
+        None => None,
+    }
+}
+
+#[test]
+fn signed_handle_requires_bash_ticket() {
+    use serde_json::json;
+    assert_eq!(mesh_ticket_capability(&json!({"route":"handle"})), Some("bash"));
+    assert_eq!(mesh_ticket_capability(&json!({"route":"handle", "capability":"read"})), Some("read"));
+    assert_eq!(mesh_ticket_capability(&json!({"route":"handle", "capability":false})), None);
+    assert_eq!(mesh_ticket_capability(&json!({"route":"other"})), None);
+}
+
 /// The mesh listener's local hop: run a call the roster already admitted. The ticket is the proof, and
 /// it is single-use; a request without one is not answered at all.
 fn mesh_admitted(lua: &Core, node_headers: &[(String, String)], body: &str) -> Reply {
@@ -3929,10 +3962,8 @@ fn mesh_admitted(lua: &Core, node_headers: &[(String, String)], body: &str) -> R
         None => return (403, "application/json", b"{\"error\":\"not_mesh_ticket\"}".to_vec()),
     };
     // The body must be the request the ticket was minted for.
-    let named = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.get("capability").and_then(|capability| capability.as_str()).map(str::to_string));
-    if named.as_deref() != Some(ticket.capability.as_str()) {
+    let request = serde_json::from_str::<serde_json::Value>(body).ok();
+    if request.as_ref().and_then(mesh_ticket_capability) != Some(ticket.capability.as_str()) {
         return (403, "application/json", b"{\"error\":\"not_mesh_ticket\"}".to_vec());
     }
     let admission = serde_json::json!({
@@ -4414,7 +4445,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
                 } else if lower.starts_with("accept:") && lower.contains("text/event-stream") {
                     accept_sse = true;
                 } else if let Some((key, value)) = lower.split_once(':') {
-                    if key.trim().starts_with("x-wa-") || matches!(key.trim(), "host" | "origin" | "sec-fetch-site") {
+                    if key.trim().starts_with("x-wa-") || matches!(key.trim(), "host" | "origin" | "sec-fetch-site" | "content-type") {
                         node_headers.push((key.trim().to_string(), value.trim().to_string()));
                     }
                 }
@@ -4425,7 +4456,8 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
                 return Ok(Some(Request {
                     method,
                     path,
-                    session,
+                    // This boot's local token is the master: Lua sees it as "" (crate::local_token).
+                    session: crate::local_token::credential_for_lua(session),
                     // Filled in by admission, from the Lua resolver: the conversation is the body's
                     // `thread` (or the session an unnamed run resumes), never the credential.
                     routing_session: String::new(),
@@ -4614,6 +4646,33 @@ fn handle(lua: &Core, ui: &std::path::Path, stream: &mut TcpStream, request: &Re
     }
 }
 
+/// `POST /mcp` takes JSON and nothing else (security read of C3, 03/12): a form or a text/plain POST is what a page
+/// on another origin can send without a preflight, and the registry's writes are not for it. `None` admits.
+fn mcp_post_refusal(content_type: &str) -> Option<Reply> {
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if kind == "application/json" {
+        return None;
+    }
+    Some((415, "application/json",
+        b"{\"ok\":false,\"error\":\"mcp_requires_json\",\"note\":\"POST /mcp takes Content-Type: application/json\"}".to_vec()))
+}
+
+#[cfg(test)]
+mod mcp_post_tests {
+    use super::mcp_post_refusal;
+
+    #[test]
+    fn json_is_admitted_and_anything_else_is_refused() {
+        assert!(mcp_post_refusal("application/json").is_none());
+        assert!(mcp_post_refusal("application/json; charset=utf-8").is_none());
+        for refused in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"] {
+            let (status, _, body) = mcp_post_refusal(refused).expect("refused");
+            assert_eq!(status, 415, "{refused}");
+            assert!(String::from_utf8_lossy(&body).contains("mcp_requires_json"));
+        }
+    }
+}
+
 /// Every request/response endpoint. Streaming routes return `None` and are
 /// handled by the caller (socket or relay capture).
 fn dispatch(
@@ -4687,7 +4746,6 @@ fn dispatch(
             &header_of(node_headers, "x-wa-ts"),
             &header_of(node_headers, "x-wa-sig"),
         ]).into_bytes()),
-        "/sync/tick" if method == "POST" => (200, "application/json", call("wa_sync_tick", &[]).into_bytes()),
         "/sync" => (200, "application/json", call("wa_sync_status", &[]).into_bytes()),
         "/node/call" if method == "POST" => {
             // `WA_MESH=1`, or this node's own `mesh.enabled`: a call that carries a mesh envelope is
@@ -4713,7 +4771,10 @@ fn dispatch(
         "/envelope" => (200, "application/json", call("wa_envelope", &[session]).into_bytes()), // legacy alias
         "/tools" => (200, "application/json", call("wa_tools", &[session]).into_bytes()),
         "/mcp" if method == "GET" => (200,"application/json",call("wa_mcp", &["{}",session]).into_bytes()),
-        "/mcp" if method == "POST" => (200,"application/json",call("wa_mcp", &[body,session]).into_bytes()),
+        "/mcp" if method == "POST" => match mcp_post_refusal(header_of(node_headers, "content-type").as_str()) {
+            Some(refused) => refused,
+            None => (200,"application/json",call("wa_mcp", &[body,session]).into_bytes()),
+        },
         // A narrow operator control: read the connector's posting policy or toggle it through the
         // separate approval credential. It never sends text; the Lua handler holds both token files.
         "/whatsapp/posting" if method == "POST" => (200,"application/json",call("wa_whatsapp_posting", &[body,session]).into_bytes()),
@@ -4782,9 +4843,9 @@ fn dispatch(
         "/spell" if method == "POST" => (200, "application/json", call("wa_spell_run", &[body.trim(), session]).into_bytes()),
         "/provider-management" if method == "GET" => (200,"application/json",call("wa_provider_management", &["{}", node.as_str(), session]).into_bytes()),
         "/provider-management" if method == "POST" => (200,"application/json",call("wa_provider_management", &[body, node.as_str(), session]).into_bytes()),
-        "/provider" if method == "POST" => (200, "application/json", call("wa_set_provider", &[body.trim(), node.as_str(), session]).into_bytes()),
-        "/model" if method == "POST" => (200, "application/json", call("wa_set_model", &[body.trim(), node.as_str(), session]).into_bytes()),
-        "/reasoning" if method == "POST" => (200,"application/json",call("wa_set_reasoning",&[body.trim(),node.as_str(),session]).into_bytes()),
+        "/provider" if method == "POST" => (200, "application/json", call("wa_set_provider", &[body.trim(), node.as_str(), session, &query_value(&query,"session_id")]).into_bytes()),
+        "/model" if method == "POST" => (200, "application/json", call("wa_set_model", &[body.trim(), node.as_str(), session, &query_value(&query,"session_id")]).into_bytes()),
+        "/reasoning" if method == "POST" => (200,"application/json",call("wa_set_reasoning",&[body.trim(),node.as_str(),session,&query_value(&query,"session_id")]).into_bytes()),
         "/chat" if method == "POST" => (200, "application/json", call("wa_reply", &[body, session, node.as_str()]).into_bytes()),
         // The module system: `/modules/` is its own page and `/modules/index.json` the listing beside
         // it, and a module's own files are under `/modules/<id>/<path>`. The id and the relative path

@@ -38,6 +38,21 @@ struct Target {
     token: String,
     /// The process that started this supervisor (`--owner-pid`), when one did; None is an operator's service.
     owner_pid: Option<u32>,
+    /// WHICH EXEC of that process started it (`--owner-exec`, 13/12). None on a supervisor older than the field.
+    owner_exec: Option<String>,
+}
+
+/// THIS PROCESS IMAGE's identity (mission connector-token-via-vault, 3b). An exec keeps the pid - `/restart` is one -
+/// so `owner_pid == own pid` was also true of the supervisor the PREVIOUS image started, and the restarted process
+/// adopted it with the old image's environment: measured on avell 13/12, two supervisors per chat, the open chats
+/// reading a token the node had long replaced. The identity is made once per image (a static does not survive exec),
+/// so a supervisor started before this image's exec is never this image's.
+fn exec_identity() -> &'static str {
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{nanos:x}", std::process::id())
+    })
 }
 
 fn environ(name: &str) -> String { std::env::var(name).unwrap_or_default() }
@@ -70,6 +85,7 @@ fn read_rendezvous(path: &std::path::Path) -> Result<Target, String> {
         port: value["port"].as_u64().and_then(|port| u16::try_from(port).ok()).unwrap_or(0),
         token: value["token"].as_str().unwrap_or_default().to_string(),
         owner_pid: value["owner_pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()),
+        owner_exec: value["owner_exec"].as_str().map(str::to_string),
     })
 }
 
@@ -101,7 +117,11 @@ fn target() -> Result<Target, String> {
         // tied this node's operations to that process's lifetime (test-federated-connector-read: a short
         // script's exit took the long-lived node's supervisor, and its read session, with it). A supervisor
         // with no owner is an operator's service, started for sharing, and is still adopted.
-        let adoptable = existing.owner_pid.is_none_or(|owner| owner == std::process::id());
+        // AND OUR OWN EXEC (13/12): an owned supervisor is adopted only by the image that started it, never across an exec.
+        let adoptable = match existing.owner_pid {
+            None => true,
+            Some(owner) => owner == std::process::id() && existing.owner_exec.as_deref() == Some(exec_identity()),
+        };
         if adoptable && post(&existing, "beat_age", &json!({})).is_ok() {
             return Ok(existing);
         }
@@ -124,9 +144,14 @@ fn target() -> Result<Target, String> {
     // up (kill -9, a crashed worker) does not leave its supervisor behind to adopt orphans of its own.
     command.arg("--owner-pid").arg(std::process::id().to_string());
     command.arg("--rendezvous").arg(&path);
+    // Which image of this process it belongs to, and its lifeline: the supervisor's stdin is a pipe whose only writer
+    // is this image (Rust opens it close-on-exec), so it reads EOF when this process execs or ends, and then exits once
+    // the operations it holds have settled - a superseded supervisor never outlives its work or keeps an old
+    // environment alive for the next image to find.
+    command.arg("--owner-exec").arg(exec_identity());
     // Nothing to scrub any more: there is no environment variable, so the child cannot think it is a client
     // of itself. Its rendezvous is the `--rendezvous` argument above, which is the same file both sides read.
-    command.stdin(std::process::Stdio::null());
+    command.stdin(std::process::Stdio::piped());
     let log = std::fs::OpenOptions::new().create(true).append(true).open(home().join(".wasm-agent/operations-supervisor.log"));
     match log {
         Ok(file) => {
@@ -136,7 +161,8 @@ fn target() -> Result<Target, String> {
         }
         Err(_) => { command.stdout(std::process::Stdio::null()); command.stderr(std::process::Stdio::null()); }
     }
-    command.spawn().map_err(|error| format!("operations_supervisor_spawn: {}: {error}", program.display()))?;
+    let child = command.spawn().map_err(|error| format!("operations_supervisor_spawn: {}: {error}", program.display()))?;
+    own(child);
     let deadline = std::time::Instant::now() + SPAWN_WAIT;
     loop {
         if let Ok(started) = read_rendezvous(&path) {
@@ -169,13 +195,59 @@ fn forget_target(dead: &Target) {
     if held.as_ref().is_some_and(|target| target.port == dead.port && target.token == dead.token) { *held = None; }
 }
 
+/// THE SUPERVISOR THIS PROCESS STARTED IS RELEASED WHEN THIS PROCESS EXITS (06/12).
+///
+/// MEASURED on avell 06/12: `wa factory` starts a supervisor to run its git commands, prints, and exits; the
+/// supervisor's watchdog notices the dead owner on its next 500 ms tick. For that half second it is a process in
+/// the caller's group, and the agent's shell tool - which fails a command that leaves one behind - reported
+/// `wa factory` and `wa session park` as failures every time. On an ordinary exit the owner now tells its
+/// supervisor it is leaving and waits for it (bounded), so nothing of ours outlives the command. A death that
+/// runs no exit handler (kill -9, an exec) is still the watchdog's.
+static OWNED: Mutex<Option<std::process::Child>> = Mutex::new(None);
+static RELEASE_ONCE: std::sync::Once = std::sync::Once::new();
+const RELEASE_WAIT: Duration = Duration::from_millis(1500);
+
+fn own(child: std::process::Child) {
+    if let Ok(mut held) = OWNED.lock() { *held = Some(child); }
+    RELEASE_ONCE.call_once(|| {
+        // SAFETY: `release_owned` is an `extern "C"` function that takes nothing and unwinds nothing.
+        // Windows has no libc dependency here; there the supervisor's watchdog releases it (see above).
+        #[cfg(unix)]
+        unsafe { libc::atexit(release_owned); }
+    });
+}
+
+extern "C" fn release_owned() {
+    // try_lock: an exit handler must never wait on a lock a dying thread may hold.
+    let Ok(mut held) = OWNED.try_lock() else { return };
+    let Some(mut child) = held.take() else { return };
+    let target = TARGET.try_lock().ok().and_then(|cached| cached.clone());
+    match target {
+        Some(target) => { let _ = post_within(&target, "owner_exit", &json!({}), Duration::from_millis(500)); }
+        // It never announced itself: there is nothing to ask, so it is stopped.
+        None => { let _ = child.kill(); }
+    }
+    let deadline = std::time::Instant::now() + RELEASE_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() > deadline => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
 fn post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
+    post_within(target, verb, args, READ_TIMEOUT)
+}
+
+fn post_within(target: &Target, verb: &str, args: &Value, read_timeout: Duration) -> Result<Value, String> {
     let address: std::net::SocketAddr = format!("{}:{}", target.address, target.port)
         .parse()
         .map_err(|error| format!("address {}: {error}", target.address))?;
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| format!("{UNREACHABLE}{error}"))?;
-    stream.set_read_timeout(Some(READ_TIMEOUT)).map_err(|error| error.to_string())?;
-    stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(|error| error.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT.min(read_timeout)).map_err(|error| format!("{UNREACHABLE}{error}"))?;
+    stream.set_read_timeout(Some(read_timeout)).map_err(|error| error.to_string())?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT.min(read_timeout))).map_err(|error| error.to_string())?;
     let body = json!({"schema": 1, "verb": verb, "args": args}).to_string();
     let request = format!(
         "POST /call HTTP/1.1\r\nhost: {}\r\nx-wa-operations-token: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -254,6 +326,10 @@ fn stamped_post(target: &Target, verb: &str, args: &Value) -> Result<Value, Stri
             if let Some(provenance) = crate::subagents::current_provenance() {
                 stamped.insert("task_provenance".into(), Value::String(provenance.into()));
             }
+            // THE CHILD'S `build` GRANT (docs/EVOLUTION-PLAN.md section 1) travels beside the provenance, for
+            // the same reason: the shell's environment is built in the runner's process, so the one fact the
+            // runner cannot read for itself is the grant its own thread was given. Absent means not granted.
+            stamped.insert("task_build_lock".into(), Value::Bool(crate::subagents::current_build_lock()));
             stamped.insert("task_in_turn".into(), Value::Bool(crate::serve::in_turn()));
             post(target, verb, &Value::Object(stamped))
         }

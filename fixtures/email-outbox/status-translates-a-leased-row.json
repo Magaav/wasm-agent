@@ -1,0 +1,16 @@
+{
+  "name": "status speaks the outbox's own word for a leased row",
+  "tool": "status",
+  "arguments": {
+    "id": 42,
+    "state": "leased",
+    "attempts": 2
+  },
+  "expect": {
+    "ok": true,
+    "id": 42,
+    "state": "sending",
+    "attempts": 2
+  },
+  "why": "the queue says 'leased' and a caller reading a send's state must not have to know the queue's vocabulary: this pins the translation, so the word a caller sees cannot drift away from the word the queue uses without a red proof."
+}

@@ -4,11 +4,9 @@
 -- the wakes, the event subscriptions, the summary, and the tick's counters.
 --
 -- Self-contained: the runner's own `--db` and a scratch WASM_AGENT_HOME, no node, no network, no
--- model. The component half needs a built `selfloop.wasm` *reachable by this process*, which means
--- `WA_SELFLOOP_COMPONENT_WASM` (the development override the memory seam uses too);
--- `scripts/test-selfloop-component.sh` builds it and sets it. When it is not reachable the parity
--- comparisons are SKIPPED - printed as such, and reported in REPORT.md - and a skip is never counted
--- as a pass.
+-- model. The host loads the pinned install in the row's components directory, or the development
+-- override WA_SELFLOOP_COMPONENT_WASM (scripts/test-selfloop-component.sh). An unreachable component
+-- is a reported SKIP, never counted as a pass.
 local json = dofile('lua/vendor/json.lua')
 
 local checks, comparisons, skipped = 0, 0, 0
@@ -26,21 +24,22 @@ local function decode(value)
   return ok and decoded or value
 end
 
--- The two interpreters: one native, one routed through the component. The switch is read once, when
--- the module loads, exactly as a node reads it - so the test flips the *host's* answer while each
--- instance loads rather than reaching into the module.
 local memory = dofile('lua/core/memory.lua')
 memory.setup()
-local real_getenv, real_selfloop, real_log = host.getenv, host.selfloop, host.log
-local logged = {}
+local real_selfloop, real_log = host.selfloop, host.log
+-- Routing happens at call time, including on reloaded instances. The router logs under
+-- pcall, so remember the first fallback and fail outside that pcall, not in the logger.
+local fallback
+host.log = function(line, ...)
+  if tostring(line):match('^selfloop: .* served natively:') then fallback = fallback or line end
+  return real_log(line, ...)
+end
 
 -- The switch is `docs/FEATURES.md`'s `selfloop` feature, resolved at every route; two instances of the
 -- module share one `host.features` table, so the seam instance carries the module's own test seam.
 local function instance(seam)
-  host.log = function(line) logged[#logged + 1] = tostring(line) end
   local module = dofile('lua/core/selfloop.lua')
   module.setup()
-  host.log = real_log
   -- BOTH sides are pinned, not just the seam one. A `nil` override means "ask the resolver", and the
   -- resolver answers `active_component` as soon as this tree's component is installed - so the instance
   -- this file calls `native` was, on any machine with the component, the component too, and the parity
@@ -56,7 +55,7 @@ local native = instance(false)
 -- Is the component reachable from *this process*? A stub cannot influence that, and a "parity"
 -- comparison between the native path and a fallback would pass while proving nothing. So the probe
 -- decides, and an unreachable component is a reported SKIP.
-local seam, seam_log
+local seam
 local reachable = nil
 if type(real_selfloop) ~= 'function' then
   skip('parity', 'this binary has no host.selfloop capability')
@@ -71,10 +70,7 @@ else
 end
 
 if reachable then
-  logged = {}
   seam = instance(true)
-  seam_log = logged
-  check(#seam_log == 0, 'no fallback was logged while the component answered: ' .. tostring(seam_log[1]))
 end
 
 ------------------------------------------------------------------ parity
@@ -82,7 +78,7 @@ end
 -- component's RandomState+clock mix), so a comparison that kept them would only prove that two calls
 -- happen to agree on a random value. Everything else - statuses, refusals, counts, times, the stored
 -- text - is compared as it is.
-local ID_KEYS = { id = true, cancelled = true, version = true, archived = true }
+local ID_KEYS = { id = true, cancelled = true, version = true, archived = true, replaced = true, superseded_by = true }
 local function normalize(value)
   if type(value) ~= 'table' then return value end
   local out = {}
@@ -120,12 +116,38 @@ local T0 = 1700000000
 native.set_test_clock(function() return T0 end)
 if seam then seam.set_test_clock(function() return T0 end) end
 
-local s_native = memory.start_session('local', 'chat',
-  { id = 'parity-native', user_id = 'master', node_id = 'test-node', title = 'native' })
-local s_seam = memory.start_session('local', 'chat',
-  { id = 'parity-seam', user_id = 'master', node_id = 'test-node', title = 'seam' })
-local native_ctx = { user_id = 'master', role = 'master', session_id = s_native }
-local seam_ctx = { user_id = 'master', role = 'master', session_id = s_seam }
+local function context(name, owner)
+  local session = memory.start_session('local', 'chat',
+    { id = 'parity-' .. name, user_id = owner or 'master', node_id = 'test-node', title = name })
+  return { user_id = 'master', role = 'master', session_id = session }
+end
+local native_ctx, seam_ctx = context('native'), context('seam')
+local s_native, s_seam = native_ctx.session_id, seam_ctx.session_id
+
+-- Ask the real WIT export via the host, never the fallback-capable Lua router. A typed
+-- refusal is an answer; a trap, wrong operation or missing answer is not. In particular
+-- Lua short-circuits some invalid notes and publish requests before reaching WIT.
+local direct = 0
+local function wit(op, args, ctx, field)
+  if not seam then return end
+  local request = { op = op, now = T0 }
+  if ctx then request.owner, request.session_id = ctx.user_id, ctx.session_id end
+  for key, value in pairs(args) do request[key] = value end
+  local answer = decode(real_selfloop(json.encode(request)))
+  check(type(answer) == 'table' and answer.ok == true and answer.op == op and type(answer[field]) == 'table',
+    'WIT ' .. op .. ' expected ' .. field .. ': ' .. json.encode(answer))
+  direct = direct + 1
+  return answer[field]
+end
+
+-- For calls with the same inputs on both paths, vary only the session. Calls that
+-- depend on generated IDs keep their per-side inputs explicit below.
+local function compare(label, op, args, field, left, right)
+  local a = native[op](args, left or native_ctx)
+  local b = wit(op, args, right or seam_ctx, field or 'result')
+  same(label, a, b)
+  return a, b
+end
 
 -- Refusals: the names, and the extra fields each one carries. Stateless, so both paths run them in
 -- the same order on the same (empty) session state.
@@ -145,53 +167,37 @@ for _, case in ipairs({
   { 'an oversized probe', { reason = 'x', in_seconds = 10, every_seconds = 10, probe = string.rep('q', 20001) } },
 }) do
   local label, args = case[1], case[2]
-  local a = native.schedule({ reason = args.reason, prompt = args.prompt, probe = args.probe,
-    in_seconds = args.in_seconds, at = args.at, every_seconds = args.every_seconds, on = args.on, now = T0 }, native_ctx)
-  local b
-  if seam then
-    b = seam.schedule({ reason = args.reason, prompt = args.prompt, probe = args.probe,
-      in_seconds = args.in_seconds, at = args.at, every_seconds = args.every_seconds, on = args.on, now = T0 }, seam_ctx)
-    same('schedule refuses ' .. label, a, b)
-  end
+  local a = compare('schedule refuses ' .. label, 'schedule', args, 'refused')
   check(a.error ~= nil, 'the native path refuses ' .. label)
-  check(b == nil or b.error ~= nil, 'the component path refuses ' .. label)
 end
 
--- A session that does not exist, and another owner's session: both paths refuse by name.
-same('a missing session is refused',
-  native.schedule({ reason = 'x', in_seconds = 10, now = T0 }, { user_id = 'master', role = 'master', session_id = 'nope' }),
-  seam and seam.schedule({ reason = 'x', in_seconds = 10, now = T0 }, { user_id = 'master', role = 'master', session_id = 'nope' }))
+local missing = { user_id = 'master', role = 'master', session_id = 'nope' }
+local timed = { reason = 'x', in_seconds = 10 }
+compare('a missing session is refused', 'schedule', timed, 'refused', missing, missing)
+local guest = context('guest', 'guest')
+compare("another owner's session is refused", 'list', { now = T0 }, 'refused', guest, guest)
 
-local guest = memory.start_session('local', 'chat',
-  { id = 'parity-guest', user_id = 'guest', node_id = 'test-node', title = 'guest' })
-same("another owner's session is refused",
-  native.list({ now = T0 }, { user_id = 'master', role = 'master', session_id = guest }),
-  seam and seam.list({ now = T0 }, { user_id = 'master', role = 'master', session_id = guest }))
-
--- Notes: the document, the append, the compaction, the archive and the version list.
-same('notes_read on a new session', native.notes_read({}, native_ctx), seam and seam.notes_read({}, seam_ctx))
-same('notes_write', native.notes_write({ text = 'goal\nstep 1\nstep 2', now = T0 }, native_ctx),
-  seam and seam.notes_write({ text = 'goal\nstep 1\nstep 2', now = T0 }, seam_ctx))
-same('notes_append', native.notes_append({ text = 'step 3', now = T0 + 1 }, native_ctx),
-  seam and seam.notes_append({ text = 'step 3', now = T0 + 1 }, seam_ctx))
-same('notes_read after append', native.notes_read({}, native_ctx), seam and seam.notes_read({}, seam_ctx))
-same('notes_append past the bound is refused', native.notes_append({ text = string.rep('x', 65536), now = T0 }, native_ctx),
-  seam and seam.notes_append({ text = string.rep('x', 65536), now = T0 }, seam_ctx))
-same('notes_append of nothing is refused', native.notes_append({ text = '', now = T0 }, native_ctx),
-  seam and seam.notes_append({ text = '', now = T0 }, seam_ctx))
-local native_compact = native.notes_compact({ keep_lines = 2, now = T0 + 2 }, native_ctx)
-local seam_compact = seam and seam.notes_compact({ keep_lines = 2, now = T0 + 2 }, seam_ctx)
-same('notes_compact', native_compact, seam_compact)
-same('notes_read after compact', native.notes_read({}, native_ctx), seam and seam.notes_read({}, seam_ctx))
-same('notes_compact again, unchanged', native.notes_compact({ keep_lines = 2, now = T0 + 3 }, native_ctx),
-  seam and seam.notes_compact({ keep_lines = 2, now = T0 + 3 }, seam_ctx))
-same('notes_compact with a bad bound', native.notes_compact({ keep_lines = 0, now = T0 }, native_ctx),
-  seam and seam.notes_compact({ keep_lines = 0, now = T0 }, seam_ctx))
-same('notes_read versions', native.notes_read({ versions = true }, native_ctx), seam and seam.notes_read({ versions = true }, seam_ctx))
-same('notes_read an archived version', native.notes_read({ version = native_compact.archived }, native_ctx),
-  seam and seam.notes_read({ version = seam_compact and seam_compact.archived }, seam_ctx))
-same('notes_read an unknown version', native.notes_read({ version = 'never-written' }, native_ctx),
-  seam and seam.notes_read({ version = 'never-written' }, seam_ctx))
+-- Keep the node's write/reopen and append/report adapters. Read and compact those
+-- actual documents through WIT, not a second implementation of the adapters.
+compare('notes_read on a new session', 'notes_read', {})
+local document = { text = 'goal\nstep 1\nstep 2', now = T0 }
+same('notes_write', native.notes_write(document, native_ctx), seam and seam.notes_write(document, seam_ctx))
+local append = { text = 'step 3', now = T0 + 1 }
+same('notes_append', native.notes_append(append, native_ctx), seam and seam.notes_append(append, seam_ctx))
+compare('notes_read after append', 'notes_read', {})
+compare('notes_append past the bound is refused', 'notes_append', { text = string.rep('x', 65536) }, 'refused')
+compare('notes_append of nothing is refused', 'notes_append', { text = '' }, 'refused')
+local native_compact, seam_compact = compare('notes_compact', 'notes_compact', { keep_lines = 2, now = T0 + 2 })
+compare('notes_read after compact', 'notes_read', {})
+compare('notes_compact again, unchanged', 'notes_compact', { keep_lines = 2, now = T0 + 3 })
+compare('notes_compact with a bad bound', 'notes_compact', { keep_lines = 0 }, 'refused')
+compare('notes_read versions', 'notes_read', { versions = true })
+local archive = native.notes_read({ version = native_compact.archived }, native_ctx)
+check(archive.version and archive.version == native_compact.archived and archive.text == document.text .. '\n' .. append.text,
+  'compaction archived the complete document')
+same('notes_read an archived version', archive,
+  wit('notes_read', { version = seam_compact and seam_compact.archived }, seam_ctx, 'result'))
+compare('notes_read an unknown version', 'notes_read', { version = 'never-written' }, 'refused')
 
 -- Wakes: a time wake, an event wake, the list, the summary and the footer.
 local native_wake = native.schedule({ in_seconds = 60, reason = 'check the deploy', prompt = 'look again', now = T0 }, native_ctx)
@@ -207,6 +213,17 @@ local native_event = native.schedule({ on = { 'deploy.done', 'message' }, reason
 local seam_event = seam and seam.schedule({ on = { 'deploy.done', 'message' }, reason = 'deploy finished', now = T0 }, seam_ctx)
 same('schedule an event wake', native_event, seam_event)
 same('list with both wakes', native.list({ now = T0 + 30 }, native_ctx), seam and seam.list({ now = T0 + 30 }, seam_ctx))
+
+-- Cancel before publish_round clears pending wakes. Otherwise even the first cancel
+-- compares two refusals. Verify the actual IDs before normalization hides them.
+local cancelled = native.cancel({ id = native_wake.wake.id, now = T0 + 10 }, native_ctx)
+local seam_id = seam_wake and seam_wake.wake.id
+local seam_cancelled = wit('cancel', { id = seam_id, now = T0 + 10 }, seam_ctx, 'result')
+same('cancel a pending wake', cancelled, seam_cancelled)
+check(cancelled.cancelled == native_wake.wake.id, 'native cancelled the time wake')
+if seam then check(seam_cancelled.cancelled == seam_id, 'component cancelled the time wake') end
+same('cancel it again', native.cancel({ id = native_wake.wake.id, now = T0 + 11 }, native_ctx),
+  wit('cancel', { id = seam_id, now = T0 + 11 }, seam_ctx, 'refused'))
 
 -- Publish is a *global* match: every pending event wake in the store hears a topic. So the two paths
 -- are compared in two rounds that start from the same state - one subscription in each session and
@@ -249,7 +266,7 @@ if seam then
 end
 same('publishing an unmatched topic', native.publish('nobody.listens', { id = 'evt-2' }, { now = T0 + 6 }),
   seam and seam.publish('nobody.listens', { id = 'evt-2' }, { now = T0 + 6 }))
-same('publishing no topic is refused', native.publish('', {}, { now = T0 + 6 }), seam and seam.publish('', {}, { now = T0 + 6 }))
+same('publishing no topic is refused', native.publish('', {}, { now = T0 + 6 }), wit('publish', { topic = '', now = T0 + 6 }, nil, 'refused'))
 same('list after the event', native.list({ now = T0 + 6 }, native_ctx), seam and seam.list({ now = T0 + 6 }, seam_ctx))
 
 -- A message subscription names its session.
@@ -261,14 +278,9 @@ same('a message in another session does not match', native.on_user_message('some
 same('a message in this session matches', native.on_user_message(s_native, { now = T0 + 9, message_id = 'm-1' }),
   seam and seam.on_user_message(s_seam, { now = T0 + 9, message_id = 'm-1' }))
 
--- Cancel: a pending wake cancels, a second cancel of it is refused, an unknown id is refused.
-same('cancel a pending wake', native.cancel({ id = native_wake.wake.id, now = T0 + 10 }, native_ctx),
-  seam and seam.cancel({ id = seam_wake and seam_wake.wake.id, now = T0 + 10 }, seam_ctx))
-same('cancel it again', native.cancel({ id = native_wake.wake.id, now = T0 + 11 }, native_ctx),
-  seam and seam.cancel({ id = seam_wake and seam_wake.wake.id, now = T0 + 11 }, seam_ctx))
 same('cancel an unknown id', native.cancel({ id = 'nope', now = T0 + 11 }, native_ctx),
   seam and seam.cancel({ id = 'nope', now = T0 + 11 }, seam_ctx))
-same('cancel without an id', native.cancel({}, native_ctx), seam and seam.cancel({}, seam_ctx))
+compare('cancel without an id', 'cancel', {}, 'refused')
 same('list after the cancels', native.list({ all = true, now = T0 + 12 }, native_ctx),
   seam and seam.list({ all = true, now = T0 + 12 }, seam_ctx))
 
@@ -389,6 +401,63 @@ if seam then
   settle_both()
 end
 
+------------------------------------------------------------------ wake-core: the key, the current row, the cut view
+-- (mission wake-core 16/12, W1 and W4): every new shape the seam answers, through both paths, in two fresh sessions.
+do
+  local cn, cs = context('key-native'), context('key-seam')
+  -- Both schedule clocks are pinned at T0. Feed the real component's rows back through
+  -- the production list, turn and finish paths below.
+  local function schedule(label, args, field)
+    return compare(label, 'schedule', args, field, cn, cs)
+  end
+  local function own(c, id)
+    return { user_id = 'master', role = 'master', session_id = c.session_id, self_wake = { { kind = 'self_wake', id = id } } }
+  end
+  local function row(id) return decode(host.sql_query('SELECT * FROM self_wakes WHERE id=?', json.encode({ id })))[1] end
+  local function exec_sql(sql, params) host.sql_exec(sql, json.encode(params)) end
+
+  local a1, b1 = schedule('the first wake of a key', { in_seconds = 60, reason = 'poll' })
+  local a2, b2 = schedule('a second wake with the same key replaces the pending one',
+    { in_seconds = 90, reason = 'poll', prompt = 'again' })
+  check(a2.replaced == a1.wake.id and a2.same_id == true, 'native: the same key replaces the pending row: ' .. json.encode(a2))
+  check(not seam or (b2.replaced == b1.wake.id and b2.same_id == true), 'component: the same key replaces it: ' .. json.encode(b2))
+  schedule('an explicit key replaces across reasons',
+    { in_seconds = 30, every_seconds = 60, reason = 'other words', key = 'poll' })
+  schedule('a key over 200 bytes is refused', { in_seconds = 30, reason = 'x', key = string.rep('k', 201) }, 'refused')
+
+  local whole = string.rep('p', 999) .. 'END'
+  local al, bl = schedule('a long prompt is cut in the view only', { in_seconds = 120, reason = 'long', prompt = whole })
+  check(al.wake.prompt_cut == true and al.wake.prompt_bytes == 1002 and #al.wake.prompt == 400,
+    'a long prompt is cut in the view and says so: ' .. json.encode(al.wake))
+  local native_text = native.turn_content(row(al.wake.id), { now = T0 })
+  check(native_text:find(whole, 1, true) ~= nil, 'native: the wake turn carries the whole prompt')
+  if seam then
+    local seam_text = seam.turn_content(row(bl.wake.id), { now = T0 })
+    check(seam_text:find(whole, 1, true) ~= nil, 'component: the wake turn carries the whole prompt')
+    same('the wake turn of a long prompt', native_text, seam_text)
+  end
+
+  exec_sql("UPDATE self_wakes SET status='dispatching', attempts=1 WHERE id=?", { a1.wake.id })
+  if seam then exec_sql("UPDATE self_wakes SET status='dispatching', attempts=1 WHERE id=?", { b1.wake.id }) end
+  local la = native.list({ now = T0 + 2 }, own(cn, a1.wake.id))
+  local lb = seam and seam.list({ now = T0 + 2 }, own(cs, b1.wake.id))
+  local marked
+  for _, wake in ipairs(la.wakes) do if wake.current then marked = wake end end
+  check(marked ~= nil and marked.id == a1.wake.id and marked.note == 'ends with this turn',
+    'native: the wake whose own turn lists is current: ' .. json.encode(la))
+  check(la.pending == 1, 'native: pending does not count the current wake: ' .. json.encode(la))
+  same('wake_list from a wake own turn', la, lb)
+
+  local ad, bd = schedule('a same-key wake beside a dispatching row', { in_seconds = 30, reason = 'poll' })
+  check(ad.replaced == nil and ad.wake.id ~= a1.wake.id, 'native: a dispatching row is not replaced: ' .. json.encode(ad))
+  local fa = native.finish(row(a1.wake.id), true, nil, { now = T0 + 4 })
+  local fb = seam and seam.finish(row(b1.wake.id), true, nil, { now = T0 + 4 })
+  check(fa.status == 'delivered' and fa.superseded_by == ad.wake.id, 'native: the running row does not re-arm: ' .. json.encode(fa))
+  check(not seam or (fb.status == 'delivered' and fb.superseded_by == bd.wake.id), 'component: the running row does not re-arm: ' .. json.encode(fb))
+  same('the running row settles beside its successor', fa, fb)
+  same('list after the supersede', native.list({ all = true, now = T0 + 5 }, cn), seam and seam.list({ all = true, now = T0 + 5 }, cs))
+end
+
 ------------------------------------------------------------------ a restart, on the component path
 if seam then
   settle_all(seam, seam_ctx)
@@ -421,7 +490,6 @@ end
 
 ------------------------------------------------------------------ no silent fallback, and a cost
 if seam then
-  check(#seam_log == 0, 'no fallback line was logged while the component answered: ' .. tostring(seam_log[1]))
   local function median(values)
     table.sort(values)
     return values[math.floor(#values / 2) + 1]
@@ -445,5 +513,10 @@ if seam then
   end
 end
 
+host.log = real_log
+if seam then
+  check(not fallback, 'unexpected fallback: ' .. tostring(fallback))
+  print(string.format('selfloop seam: %d direct WIT answers', direct))
+end
 local parity = (reachable and seam) and 'ran' or 'SKIPPED'
 print(string.format('selfloop seam: %d checks, %d parity comparisons (%s), %d skipped', checks, comparisons, parity, skipped))

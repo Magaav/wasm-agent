@@ -162,8 +162,26 @@ pub enum Action { None, Submit(String), SubmitNow(String), Eof, Interrupt, Nav, 
 #[derive(Clone, Default)]
 pub struct Command { pub name: String, pub args: bool, pub hint: String }
 
+/// One agent THIS session spawned, as the strip draws it: the id it is known by, the state its own
+/// session row records (`lua/core/child_state.lua`), and the last thing it SAID - already one line and
+/// already cut by the node (`memory.children_of`, 300 characters), because a strip row is ONE screen row
+/// and could not hold a paragraph. `commentary` = "" means the child has not spoken yet: the row then
+/// carries its facts alone, which is a different picture from a commentary that is empty.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Child { pub id: String, pub state: String, pub commentary: String }
+
+/// The facts a strip row carries before the commentary: `<child id> | <state>`.
+fn child_head(child: &Child) -> String { format!("{} | {}", child.id.trim(), child.state.trim()) }
+
 /// The most commands the slash menu shows at once; the window follows the selection.
 const MENU_MAX: usize = 8;
+
+/// The most agents the spawned-agents strip shows at once. With more, the third slot is the `...`
+/// affordance row and Up/Down walk the window - the strip's own keys, and only while it holds the focus.
+const CHILD_SLOTS: usize = 3;
+
+/// The cells ` | ` takes between a strip row's facts: the separator its text is read in.
+const SEPARATOR_CELLS: usize = 3;
 
 #[derive(Default)]
 pub struct Editor {
@@ -193,6 +211,20 @@ pub struct Editor {
     /// directly above the session status bar. It used to be appended to the footer's numbers row, where
     /// it squeezed them; "" (no wake scheduled) means the row does not exist and the chat keeps it.
     pub wakes: String,
+    /// THE SPAWNED-AGENTS STRIP: one row per agent THIS session spawned, handed over by the node from the
+    /// session read's `children` block (`lua/core/memory.lua`'s `children_of`). It is drawn between the
+    /// wake row and the session-status-content row, and every row is a `Status` row in the sense
+    /// `crate::blocks` gives that name: clipped by cells at draw time, so its HEIGHT never changes however
+    /// long the commentary is - the commentary slides instead (`carousel`).
+    pub children: Vec<Child>,
+    /// A children read that FAILED (the session read's `children_error`). It keeps a row of its own, so
+    /// "this session spawned nothing" (no row at all) and "the node could not tell" (this row) are never the
+    /// same picture.
+    pub children_error: String,
+    /// The strip's window (the index of its first visible agent), the phase of its right-to-left carousel,
+    /// and whether it holds the focus: only then do Up/Down move the window instead of reaching the draft,
+    /// its history and the transcript.
+    children_at: usize, children_phase: usize, children_focus: bool,
     /// A one-keystroke note (`Interrupting…`, `Draft kept`): composed here, where the key that
     /// causes it is handled, and DRAWN on the transcript's notice row at the top of the window - not
     /// on the session status bar (`host::flush_editor_notice` hands it over; Victor, 23/11 11:20Z:
@@ -222,6 +254,21 @@ struct Snapshot { chars: Vec<char>, cursor: usize }
 enum Group { Typing, Paste }
 /// The most undo steps kept; older ones are dropped first.
 const UNDO_MAX: usize = 200;
+
+// Normalize printable VT keys before the draft and panel interpret shortcuts.
+fn slash_key(seq: &[u8]) -> bool {
+    matches!(seq, b"\x1bOo" | b"\x1b[47u" | b"\x1b[47;1u" | b"\x1b[27;1;47~")
+}
+
+// Keep an unknown CSI pending through its final byte without accumulating its
+// parameters. A fresh ESC resynchronizes even after an incomplete report.
+fn discard_long_control(seq: &mut Vec<u8>, byte: u8) -> bool {
+    if seq.len() <= 16 { return false; }
+    if byte == 0x1b { seq.truncate(1); }
+    else if (0x20..=0x3f).contains(&byte) { seq.truncate(16); }
+    else { seq.clear(); }
+    true
+}
 
 impl Editor {
     fn text(&self) -> String { self.chars.iter().collect() }
@@ -452,6 +499,9 @@ impl Editor {
     /// What Esc does inside the draft once the key itself is established (the terminal sent nothing
     /// after it): close the slash menu, else leave bash mode. True when it closed something.
     fn escape_closes(&mut self) -> bool {
+        // The strip's focus first: it is the innermost thing Esc can give back, and giving it back must not
+        // also close the slash menu or leave bash mode.
+        if self.children_focus { self.children_focus = false; return true; }
         if self.menu_rows() > 0 { self.menu_hidden = true; return true; }
         if self.bash { self.bash = false; return true; }
         false
@@ -459,7 +509,7 @@ impl Editor {
     /// The box's bottom border: the row above the footer, one higher while the session-status-content
     /// line has something to say - the line sits between the box and the footer (Victor, 08/11).
     pub fn bottom(&self) -> usize {
-        self.row.saturating_sub(self.session_rows() + self.wakes_rows())
+        self.row.saturating_sub(self.session_rows() + self.wakes_rows() + self.children_rows())
     }
     /// The footer row: the last row of the screen, which is the CLI's session status bar.
     pub fn footer_row(&self) -> usize { self.row + 1 }
@@ -486,7 +536,7 @@ impl Editor {
     /// A tool call's progress is **not** one of its claimants (Victor, 2026-11-10): it belongs in that
     /// call's own block in the transcript (`crate::transcript::Transcript::live`), where the host's
     /// ticker rewrites it while Lua is blocked. The row is the update notice's.
-    pub fn session_row(&self) -> usize { self.row.saturating_sub(self.wakes_rows()) }
+    pub fn session_row(&self) -> usize { self.row.saturating_sub(self.wakes_rows() + self.children_rows()) }
     /// The self-wake row: ONE row directly above the session status bar (`footer_row`), so the fact cannot
     /// squeeze the numbers and cannot wrap them. It exists only while a wake is scheduled - nothing is
     /// reserved that is not drawn, so the chat keeps the row when there is none.
@@ -498,6 +548,103 @@ impl Editor {
         if text.is_empty() { return String::new(); }
         let text = clip_cells(text, self.width);
         if std::env::var_os("NO_COLOR").is_some() { text } else { format!("{HINT}{text}{RESET}") }
+    }
+    /// THE SPAWNED-AGENTS STRIP, between the wake row and the session-status-content row: one row per
+    /// agent THIS session spawned, at most `CHILD_SLOTS` of them - the third slot being the `...` affordance
+    /// row once there are more - and NOTHING when the session spawned none, so the chat keeps those rows.
+    /// A read that failed keeps ONE row of its own: "none" and "unknown" must not draw the same picture.
+    pub fn children_rows(&self) -> usize {
+        if !self.children.is_empty() { return self.children.len().min(CHILD_SLOTS); }
+        usize::from(!self.children_error.trim().is_empty())
+    }
+    /// The strip's first (topmost) screen row: directly above the wake row and directly below the
+    /// session-status-content row, so the three facts under the box keep the order they are read in.
+    pub fn children_row(&self) -> usize {
+        self.row.saturating_sub(self.wakes_rows() + self.children_rows()) + 1
+    }
+    /// The window: the index of its first visible agent - clamped to what exists NOW, because a child that
+    /// settles out of the list must not leave the window past its end - and how many agent rows it holds.
+    fn children_window(&self) -> (usize, usize) {
+        let agents = if self.children.len() > CHILD_SLOTS { CHILD_SLOTS - 1 } else { self.children.len() };
+        let last = self.children.len().saturating_sub(agents);
+        (self.children_at.min(last), agents)
+    }
+    /// Whether there is more than one window of agents to walk: the arrows are the strip's own only while
+    /// it can move.
+    pub fn children_scrollable(&self) -> bool { self.children.len() > CHILD_SLOTS }
+    /// The first visible agent's index, as the window has it now, and how many agents there are.
+    pub fn children_at(&self) -> usize { self.children_window().0 }
+    pub fn children_total(&self) -> usize { self.children.len() }
+    pub fn children_focused(&self) -> bool { self.children_focus }
+    /// Hand the strip the keys, or take them back. A session with no strip has nothing to hand them to.
+    pub fn focus_children(&mut self, on: bool) { self.children_focus = on && self.children_rows() > 0; }
+    /// Move the window by `by` agents, clamped: the last window is the one whose last agent is the list's
+    /// last. False when the picture did not change (nothing to walk, or already at the end asked for), so a
+    /// caller redraws only when the strip moved.
+    pub fn children_move(&mut self, by: isize) -> bool {
+        if !self.children_scrollable() { return false; }
+        let (at, agents) = self.children_window();
+        let last = self.children.len().saturating_sub(agents) as isize;
+        let want = (at as isize + by).clamp(0, last) as usize;
+        if want == at { return false; }
+        self.children_at = want;
+        true
+    }
+    /// ONE tick of the carousel: a commentary wider than its row slides one cell leftwards, and the answer
+    /// says whether anything on the strip has to be drawn again. The host calls this on the tick it already
+    /// draws the status row on, so the two facts move to one clock; a strip whose commentary fits its row
+    /// costs no frame at all.
+    /// Whether a `tick` would move the strip - asked without moving it (the stream wire's clock asks this and lets the
+    /// node make the one `editor_tick` call, so nothing changes between two calls of one of the node's frames).
+    pub fn strip_moves(&self) -> bool { self.children.iter().any(|child| self.commentary_moves(child)) }
+
+    pub fn tick(&mut self) -> bool {
+        if !self.strip_moves() { return false; }
+        self.children_phase = self.children_phase.wrapping_add(1);
+        true
+    }
+    /// The cells a child's commentary gets: the width minus the facts the row carries before it.
+    fn commentary_room(&self, child: &Child) -> usize {
+        let head: usize = child_head(child).chars().map(cell_width).sum();
+        self.width.saturating_sub(head + SEPARATOR_CELLS)
+    }
+    /// Whether this child's commentary is wider than the cells its row has for it: only then does it slide.
+    fn commentary_moves(&self, child: &Child) -> bool {
+        let room = self.commentary_room(child);
+        let width: usize = child.commentary.trim().chars().map(cell_width).sum();
+        room > 0 && width > room
+    }
+    /// The strip's rows, top first, painted: `<child id> | <state> | <last commentary>`, ONE screen row
+    /// each. The commentary never wraps and never grows the row - it slides right to left inside the cells
+    /// that are left over (`carousel`), advanced by `tick` - and a child that has not spoken draws its facts
+    /// alone. The failed read's own row is yellow and says "unknown, not none", which is what it is.
+    pub fn children_content(&self) -> Vec<String> {
+        let rows = self.children_rows();
+        if rows == 0 { return Vec::new(); }
+        let plain = std::env::var_os("NO_COLOR").is_some();
+        let paint = |text: String, role: &str| if plain { text } else { format!("{role}{text}{RESET}") };
+        if self.children.is_empty() {
+            let said = format!("agents: {} \u{b7} unknown, not none", self.children_error.trim());
+            return vec![paint(clip_cells(&said, self.width), NOTICE_ROW)];
+        }
+        let (at, agents) = self.children_window();
+        let role = if self.children_focus { SELECTED } else { HINT };
+        let mut out = Vec::with_capacity(rows);
+        for child in self.children.iter().skip(at).take(agents) {
+            let head = child_head(child);
+            let room = self.commentary_room(child);
+            let said = child.commentary.trim();
+            let text = if said.is_empty() { head } else { format!("{head} | {}", carousel(said, room, self.children_phase)) };
+            out.push(paint(clip_cells(&text, self.width), role));
+        }
+        if self.children.len() > CHILD_SLOTS {
+            // The third slot: the affordance. It points at the agents BELOW the window while there are any,
+            // and at the ones above it once the window has reached the end of the list.
+            let below = at + agents < self.children.len();
+            let arrow = if below { "\u{2193}" } else { "\u{2191}" };
+            out.push(paint(clip_cells(&format!("... {arrow}"), self.width), role));
+        }
+        out
     }
     fn session_rows(&self) -> usize { usize::from(self.has_session_content()) }
     fn has_session_content(&self) -> bool {
@@ -560,6 +707,8 @@ impl Editor {
     fn feed_key(&mut self, byte: u8) -> Action {
         if !self.escape.is_empty() {
             self.escape.push(byte);
+            if discard_long_control(&mut self.escape, byte) { return Action::None; }
+            if slash_key(&self.escape) { self.escape.clear(); return self.feed_inner(b'/'); }
             // Every key the draft answers is a row of the table in `keymap`; this decoder only decides
             // when the bytes are one. An exact row performs its act, a prefix of a row waits for the
             // rest, and anything else is swallowed - an escape sequence nobody binds must never be
@@ -574,10 +723,13 @@ impl Editor {
             // ESC + one byte that begins no row is Alt+<key>: drop the ESC and keep the key.
             if self.escape.len() == 2 { self.escape.clear(); return self.feed_inner(byte); }
             // An escape sequence nobody binds: swallow it to its final byte, never insert it.
-            if self.escape.len() <= 16 && !(0x40..=0x7e).contains(&byte) { return Action::None; }
+            if !(0x40..=0x7e).contains(&byte) { return Action::None; }
             self.escape.clear();
             return Action::None;
         }
+        // Inside a paste every byte is data, Tab included: the table binds Tab to the strip's focus now,
+        // and a pasted indentation is not a key.
+        if self.paste && byte == b'\t' { self.insert('\t'); return Action::None; }
         if let Some(act) = keymap::draft_byte(byte) {
             if act != keymap::DraftAct::Type { return self.perform(act); }
         } else if byte < 32 || byte == 127 {
@@ -682,8 +834,25 @@ impl Editor {
                 self.anchor = None;
                 Action::None
             }
-            A::Up => { self.anchor = None; if !self.move_line(true) { self.history(true); } Action::None }
-            A::Down => { self.anchor = None; if !self.move_line(false) { self.history(false); } Action::None }
+            // THE STRIP'S OWN KEYS, WHILE IT HOLDS THEM: with the focus, Up/Down move its window by one
+            // agent and never reach the draft or its history - and WITHOUT it they are the draft's, exactly
+            // as they were before the strip existed.
+            A::Up => {
+                self.anchor = None;
+                if self.children_focus { self.children_move(-1); return Action::None; }
+                if !self.move_line(true) { self.history(true); } Action::None
+            }
+            A::Down => {
+                self.anchor = None;
+                if self.children_focus { self.children_move(1); return Action::None; }
+                if !self.move_line(false) { self.history(false); } Action::None
+            }
+            // Tab hands the keys to the strip and takes them back. With nothing spawned there is no strip to
+            // walk, so the key does nothing at all - it is never a mode with no subject.
+            A::StripFocus => {
+                if self.children_rows() > 0 { self.children_focus = !self.children_focus; }
+                Action::None
+            }
             // Home/End act on the line the cursor is on, not the whole draft (operator 17/11).
             A::LineStart => { self.anchor = None; self.cursor = self.line_start(self.cursor); Action::None }
             A::LineEnd => { self.anchor = None; self.cursor = self.line_end(self.cursor); Action::None }
@@ -878,7 +1047,21 @@ impl Editor {
     /// draft wrapped inside it. Only the reserved rows are erased; the output scroll region never
     /// moves when Enter is pressed.
     pub fn render(&self) -> String {
-        if !self.drawable() { return String::new(); }
+        if !self.drawable() {
+            // A CONSOLE TOO SHORT FOR THE BOX STILL HAS ITS STATUS BAR (Fable, 03/12). Below the rows
+            // the frame needs, this used to return nothing at all: the node wrote a 40-row frame into
+            // a 3-row terminal, the terminal clamped every row past the last onto the last, and
+            // whichever writer went last owned the session status bar - measured idle, no key sent,
+            // the bar rewritten at row 40 / column 77 of a 60x3 window every two seconds.
+            //
+            // The frame is laid out for the rows the console HAS now, so the ONE row that must
+            // survive is drawn here at every height: the bar, at the last row and the console's
+            // width. Nothing else of the box is: the rows above it are the transcript's (the pinned
+            // request on the first of them), the session-status line and the self-wake row have no
+            // row of their own down there, and the run's status line gives way (the host's ticker is
+            // gated on the same floor, `wa-capabilities`'s `status_line_has_a_row`).
+            return format!("\x1b[?25l{}", self.footer_frame());
+        }
         let (lines, cursor) = self.layout();
         let starts = self.line_starts();
         let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
@@ -910,6 +1093,15 @@ impl Editor {
         let wakes = self.wakes_content();
         if !wakes.is_empty() {
             frame.push_str(&format!("\x1b[{};1H\x1b[2K{wakes}", self.wakes_row()));
+        }
+        // The spawned-agents strip: between the wake row and the session-status-content row. Drawn from the
+        // same rows `editor_state` answers with, so the rows a client reads and the rows a terminal shows
+        // cannot disagree.
+        let strip = self.children_row();
+        for (offset, row) in self.children_content().iter().enumerate() {
+            let at = strip + offset;
+            if row.is_empty() || at == 0 || at > self.footer_row() { continue; }
+            frame.push_str(&format!("\x1b[{at};1H\x1b[2K{row}"));
         }
         let border = if self.bash { BASH } else { BORDER };
         frame.push_str(&format!("\x1b[{top};1H\x1b[2K{border}{}{RESET}", "\u{2500}".repeat(self.width)));
@@ -948,25 +1140,8 @@ impl Editor {
             }
         }
         frame.push_str(&format!("\x1b[{};1H\x1b[2K{border}{}{RESET}", bottom, "\u{2500}".repeat(self.width)));
-        // The footer under the box - hints or the last run's numbers on the left, the model on the
-        // right - and the slash menu above the input, opening upward toward the chat.
-        // By CELLS, never by characters: this row carries Nerd Font icons and the footer's own
-        // number runs, and a row one cell too wide WRAPS - which moves the box and the chat above it
-        // (Victor, 19/11: the bounce is the row under the box changing height).
-        let right: String = clip_cells(&self.footer_right, self.width / 2);
-        let right_width: usize = visible_cells(&right);
-        let room = self.width.saturating_sub(right_width + if right.is_empty() { 0 } else { 1 });
-        let bash_hint = BASH_FOOTER.to_string();
-        // The footer is the SESSION STATUS BAR and nothing else: a transient message has the
-        // transcript's own row at the top of the window (`wa_term::transcript`'s notice row), so the
-        // row a reader watches for the run's numbers is never taken by a message (Victor, 23/11
-        // 11:20Z). The note this editor composes is drawn there, by the host, on the next frame.
-        let (color, text) = if self.bash { (BASH, &bash_hint) } else { (HINT, &self.footer) };
-        let footer: String = clip_cells(text, room);
-        frame.push_str(&format!("\x1b[{};1H\x1b[2K{color}{footer}{RESET}", self.footer_row()));
-        if !right.is_empty() {
-            frame.push_str(&format!("\x1b[{};{}H{MODEL}{right}{RESET}", self.footer_row(), self.width - right_width + 1));
-        }
+        // The footer under the box, and the slash menu above the input, opening upward toward the chat.
+        frame.push_str(&self.footer_frame());
         if menu > 0 {
             let selected = self.menu_at.min(items.len() - 1);
             let first = selected.saturating_sub(MENU_MAX - 1).min(items.len().saturating_sub(MENU_MAX));
@@ -983,6 +1158,33 @@ impl Editor {
         if cursor.0 >= first && cursor.0 < first + shown {
             frame.push_str(&format!("\x1b[{};{}H", top + 1 + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1));
             frame.push_str("\x1b[?25h");
+        }
+        frame
+    }
+
+    /// The footer under the box: hints or the last run's numbers on the left, the model on the
+    /// right. ONE composer, so the row the full frame draws and the row a console too short for the
+    /// box draws cannot disagree about the bar.
+    ///
+    /// By CELLS, never by characters: this row carries Nerd Font icons and the footer's own number
+    /// runs, and a row one cell too wide WRAPS - which moves the box and the chat above it (Victor,
+    /// 19/11: the bounce is the row under the box changing height). The right part is placed at
+    /// `width - its own width + 1`, which is only inside the terminal because the editor's width is
+    /// the console's at every height (`wa-capabilities`'s `editor_geometry`).
+    ///
+    /// The footer is the SESSION STATUS BAR and nothing else: a transient message has the transcript's
+    /// own row at the top of the window (`wa_term::transcript`'s notice row), so the row a reader
+    /// watches for the run's numbers is never taken by a message (Victor, 23/11 11:20Z).
+    fn footer_frame(&self) -> String {
+        let right: String = clip_cells(&self.footer_right, self.width / 2);
+        let right_width: usize = visible_cells(&right);
+        let room = self.width.saturating_sub(right_width + if right.is_empty() { 0 } else { 1 });
+        let bash_hint = BASH_FOOTER.to_string();
+        let (color, text) = if self.bash { (BASH, &bash_hint) } else { (HINT, &self.footer) };
+        let footer: String = clip_cells(text, room);
+        let mut frame = format!("\x1b[{};1H\x1b[2K{color}{footer}{RESET}", self.footer_row());
+        if !right.is_empty() {
+            frame.push_str(&format!("\x1b[{};{}H{MODEL}{right}{RESET}", self.footer_row(), self.width - right_width + 1));
         }
         frame
     }
@@ -1167,13 +1369,14 @@ impl Panel {
     pub fn feed(&mut self, byte: u8) {
         if !self.escape.is_empty() {
             self.escape.push(byte);
+            if discard_long_control(&mut self.escape, byte) { return; }
+            if slash_key(&self.escape) { self.escape.clear(); self.feed(b'/'); return; }
             let sequence = self.escape.clone();
             // The page's keys are rows of the same table (`keymap`, surface Panel): an exact sequence is its act,
             // an unknown one is swallowed to its final byte and never typed into the field.
             if let Some(act) = keymap::panel_seq(&sequence) { self.escape.clear(); self.perform(act, byte); return; }
             if sequence.len() == 2 && !matches!(byte, b'[' | b'O') { self.escape.clear(); return; } // Alt+key: ignored
             if sequence.len() >= 3 && (0x40..=0x7e).contains(&byte) { self.escape.clear(); return; }
-            if sequence.len() > 16 { self.escape.clear(); }
             return;
         }
         if byte == 0x1b { self.escape.push(byte); return; } // the first byte of every sequence
@@ -1427,6 +1630,36 @@ pub fn visible_cells(text: &str) -> usize {
     }
     total
 }
+
+/// A right-to-left carousel: `text` sliding leftwards inside `room` cells, `phase` cells further along
+/// each tick. The window walks the text and a three-cell gap, so after the last word there is a blank
+/// before it starts again - a commentary wider than its row keeps moving, one that FITS ITS ROW SITS STILL
+/// (there is nothing to read that the row does not already show). Never a newline, never more than `room`
+/// cells: that is the `Status` block kind's contract (`crate::blocks`), and it is why a strip row's height
+/// can never change.
+pub fn carousel(text: &str, room: usize, phase: usize) -> String {
+    if room == 0 { return String::new(); }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.iter().map(|&ch| cell_width(ch)).sum::<usize>() <= room { return text.to_string(); }
+    let period = chars.len() + CAROUSEL_GAP;
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut at = phase % period;
+    while used < room {
+        let offset = at % period;
+        let ch = if offset < chars.len() { chars[offset] } else { ' ' };
+        let width = cell_width(ch);
+        if used + width > room { break; }
+        out.push(ch);
+        used += width;
+        at += 1;
+    }
+    out
+}
+
+/// The blank a carousel shows between the end of a commentary and its repeat: three cells, so two
+/// sentences sliding past each other are never read as one.
+const CAROUSEL_GAP: usize = 3;
 
 pub fn clip_cells(text: &str, room: usize) -> String {
     let total = visible_cells(text);
@@ -1739,6 +1972,26 @@ mod tests {
             "and the box's divider came back down to row 23: {gone:?}");
     }
 
+    fn terminal_input_check(bytes: &[u8], expected: &str) {
+        let mut e = Editor::default();
+        type_bytes(&mut e, bytes);
+        let mut p = Panel::from_spec(&serde_json::json!({"title":"Name", "input":"line"}), 60, 30);
+        type_panel(&mut p, bytes);
+        assert_eq!(e.text(), expected);
+        assert_eq!(p.text.iter().collect::<String>(), expected);
+    }
+    #[test]
+    fn terminal_input_slash_forms() {
+        for key in [b"/".as_slice(), b"\x1bOo", b"\x1b[47u", b"\x1b[47;1u", b"\x1b[27;1;47~"] {
+            terminal_input_check(&[key, b"help"].concat(), "/help");
+        }
+    }
+    #[test]
+    fn terminal_input_long_control() {
+        for size in [18, 4096] {
+            terminal_input_check(format!("a\x1b[{};34R/b", "1".repeat(size)).as_bytes(), "a/b");
+        }
+    }
     fn type_bytes(editor: &mut Editor, bytes: &[u8]) -> Action {
         let mut action = Action::None;
         for &byte in bytes { action = editor.feed(byte); }
@@ -2547,6 +2800,25 @@ mod tests {
         let frame = e.render();
         assert!(frame.contains("\x1b[21;1H\x1b[2K\x1b[38;2;119;119;119m/ for commands"), "hints at the left edge");
         assert!(frame.contains("\x1b[21;31H\x1b[38;2;153;153;153mgpt-6-luna"), "the model ends at the right edge");
+    }
+
+    /// A CONSOLE TOO SHORT FOR THE BOX STILL DRAWS ITS STATUS BAR (Fable, 03/12). The pinned-request-pty
+    /// row shrinks to 60x3, where 3 rows is below the box's floor: the bar is drawn on the last row at the
+    /// console's width and nothing else of the box is. Before this, `render` returned NOTHING below the
+    /// floor and the node kept drawing a 100-column, 40-row frame into the 3-row window: the bar's model
+    /// was placed at column 77, the terminal clamped the cursor and wrapped it, and the row's assertion
+    /// failed on a frame laid out for a window that no longer existed.
+    #[test]
+    fn a_short_console_draws_the_status_bar_and_nothing_else() {
+        let mut e = Editor::default(); e.row = 2; e.width = 60; e.height = 3;
+        e.footer = "/ for commands".into(); e.footer_right = "deepseek-v4.1-flash\u{b7}high".into();
+        let frame = e.render();
+        assert!(frame.contains("\x1b[3;1H\x1b[2K"), "the bar is on the last of the three rows: {frame:?}");
+        // 24 cells of model in 60 columns: it starts at 60 - 24 + 1 and ends on the last column.
+        assert!(frame.contains("\x1b[3;37H"), "the model is placed inside the console, not past it: {frame:?}");
+        assert!(frame.contains("deepseek-v4.1-flash\u{b7}high"), "and is whole: {frame:?}");
+        assert!(!frame.contains("\u{2500}"), "no box border at a console too short for the box: {frame:?}");
+        assert!(!frame.contains("\u{276f}"), "and no draft row either: {frame:?}");
     }
 
     // ---- the twin-render contract -----------------------------------------------------------------

@@ -223,8 +223,42 @@ That client behaviour is **gone from this file**, on purpose, and nothing else i
 - a client for a node elsewhere: `ssh <host> wa …` directly, or a published release's `wa` with
   `WA_REMOTE`-style configuration - the wrapper only ever saved typing.
 
-Windows keeps `scripts/install.ps1` as the legacy SSH-client installer until a Windows node bundle is
-published; the front door says so in its refusal rather than pretending to install a node there.
+## Windows x64: GitHub Latest client
+
+Once the first Windows-enabled release is promoted to GitHub Latest, paste this into CMD or PowerShell:
+
+```text
+powershell -nop -c "[Net.ServicePointManager]::SecurityProtocol=3072;iex ((New-Object Net.WebClient).DownloadString('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1'))"
+```
+
+This installs native x64 `wa.exe`, `wa-term.exe` and companion runtime files to
+`%LOCALAPPDATA%\WA-Client\bin`, adds that folder to your user PATH and needs no admin.
+The installer also puts ripgrep (`rg.exe`) there for search. It reuses a verified WA copy or
+fetches the pinned Windows x64 archive from the upstream GitHub release, verifying both the
+archive and executable before replacing the prior installation.
+Open a new terminal and run `wa --version`. ARM64 and 32-bit Windows are not supported.
+Close running WA programs before reinstalling. The installer verifies the archive before swapping
+files, keeps the prior files as a backup (the installer prints the location), and never touches
+`%USERPROFILE%\.wasm-agent`, an overridden state home, or an existing managed installation.
+It does not enroll, start a node, create tasks or services, or configure credentials. If another WA
+is earlier on PATH, use the full executable path printed by the installer. The checksum detects
+corruption or mismatched downloads; trust comes from GitHub release access and HTTPS, not the checksum.
+
+`install.sh`, the legacy `scripts/install.ps1` SSH installer, and the managed guest bootstrap are separate.
+
+### How the factory publishes GitHub Latest
+
+`wa factory release` builds the same-commit Windows x64 candidate through the Windows
+publisher's build-only mode. It stages the standalone client automatically, uploads it
+with the Linux bundles and signed checksums to one GitHub prerelease, then verifies the
+release commit and asset digests before promoting an eligible version to Latest.
+The separate managed Windows step reuses the cached build and still publishes to the
+rendezvous channel. No manual ZIP staging or Windows-only tag is needed.
+
+If an older cut published Linux without the Windows client, `wa factory next`
+reports the missing assets and points to `wa factory release`. The normal cut
+uses main's next version, with the same release gates; it does not rewrite the
+existing Latest release. An unavailable GitHub response does not trigger a cut.
 
 ## The trust chain, end to end
 

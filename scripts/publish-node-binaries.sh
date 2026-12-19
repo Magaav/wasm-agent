@@ -210,18 +210,32 @@ else
   TARGET_DIR="$(wa_build_prepare "$ROOT" 2>/dev/null)" || TARGET_DIR=''
   [ -n "$TARGET_DIR" ] || TARGET_DIR="$ROOT/rust/target"
 fi
+# A NAMED TARGET DIR IS STILL PROTECTED (06/12, measured): the release cut names its own dir, so the branch above
+# skipped wa_build_prepare - and with no hold the build cap deleted that very directory mid-compile ("could not
+# write output to .../release-cut/.../out/...wa_", 158 G free). Every deleter asks wa_build_held, so the hold is
+# taken for the dir that actually runs, named or not, and cleared on the way out by this process only.
 export CARGO_TARGET_DIR="$TARGET_DIR"
+if [ -f "$ROOT/scripts/lib/build-target.sh" ]; then
+  . "$ROOT/scripts/lib/build-target.sh"
+  wa_build_hold_write "$TARGET_DIR" "publish-node-binaries" >/dev/null 2>&1 || true
+  trap 'wa_build_hold_clear "$TARGET_DIR"' EXIT
+fi
 
 # The channel's published targets, and a landing publishes BOTH of them in one run: `work` is x86_64 Linux
 # and compiles every update on 2 cores otherwise (measured 2026-11-11: ~100 s incremental, 19 min bootstrap).
 # `wa_node_target_triple` (scripts/lib/node-binaries.sh) maps a node's uname to exactly one of these, and a
 # deploy that finds no row for its triple falls back to building - the cost this pair exists to remove.
-DEFAULT_RELEASE_TARGETS=" aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+# ONE BUILD PER ARCHITECTURE (04/12): the node release is the static musl build the public channel ships too
+# (scripts/release-linux.sh --binaries packages these files), so a release compiles each architecture once.
+# Measured 04/12 on the same rows: musl and glibc binaries within 1% (land-until 13.0 s both, codemode-pending
+# 23.3 s both). A static binary runs on glibc and musl hosts alike, so one row per architecture serves every node.
+DEFAULT_RELEASE_TARGETS=" aarch64-unknown-linux-musl x86_64-unknown-linux-musl"
 [ -n "$TARGETS" ] || TARGETS="$DEFAULT_RELEASE_TARGETS"
 TARGETS="${TARGETS# }"
 # The tag suffix carries the glibc floor: `<triple>.2.31` is cargo-zigbuild's spelling, and the plain
 # triple is what the manifest rows and the node's own detection use.
 ZIG_TARGETS=""
+ZIG_TARGET_ARGS=()
 MANIFEST_TRIPLES=""
 for target in $TARGETS; do
   case "$target" in
@@ -233,10 +247,22 @@ for target in $TARGETS; do
     *) zig_target="$target.$GLIBC_FLOOR" ;;
   esac
   ZIG_TARGETS="$ZIG_TARGETS $zig_target"
+  ZIG_TARGET_ARGS+=(--target "$zig_target")
   MANIFEST_TRIPLES="$MANIFEST_TRIPLES $target"
 done
 ZIG_TARGETS="${ZIG_TARGETS# }"
+[ -n "$ZIG_TARGETS" ] || fail target_value_required
 MANIFEST_TRIPLES="${MANIFEST_TRIPLES# }"
+# THE FLOOR A MANIFEST CLAIMS IS THE FLOOR ITS BYTES HAVE (04/12, after "one build per architecture"). A static
+# musl binary needs no glibc at all, so a release made only of musl targets says `glibc_floor=none`. It used to
+# say 2.31 - the pin of a gnu build that was never made - and a reader of that line was told a requirement the
+# bytes do not have. A release with any gnu target keeps the pin: that is what its gnu binaries were linked for,
+# and what the read-back below holds them to. FLOOR_WORDS is the same fact for the lines a person reads.
+MANIFEST_FLOOR=none
+FLOOR_WORDS="static musl, no glibc floor"
+for target in $MANIFEST_TRIPLES; do
+  case "$target" in *-gnu) MANIFEST_FLOOR="$GLIBC_FLOOR"; FLOOR_WORDS="glibc <= $GLIBC_FLOOR" ;; esac
+done
 
 HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" || fail "not_a_checkout: $ROOT"
 COMMIT="${COMMIT:-$HEAD_SHA}"
@@ -394,12 +420,12 @@ if [ "$ENSURE" = 1 ]; then
     esac
   done
   if [ -z "$ensure_missing" ]; then
-    say "covered: $ensure_tag covers the compiled inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
+    say "covered: $ensure_tag covers the binary inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
     # ...except the components bundle, which no release of any commit covers: it is keyed by the sha256 of
     # THIS commit's components.lock. A landing that only moves the lock lands here, and it is exactly the
     # landing whose nodes could not update at all (24/11).
     if [ "$PUBLISH" = 1 ]; then
-      components_step || true
+      ( components_step ) || say "components: the bundle step ended rc=$? - the node release above stands, and the lines above name why the bundle did not complete"
       publish_report
     fi
     exit 0
@@ -435,7 +461,7 @@ asset_list() {
 
 if [ "$CHECK" = 1 ] && [ -z "$FROM" ]; then
   say "would build $COMMIT for: $MANIFEST_TRIPLES"
-  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target <triple>.$GLIBC_FLOOR (and wa-sentinel likewise)"
+  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor ${ZIG_TARGET_ARGS[*]} (and wa-sentinel likewise)"
   say "zig: ${ZIG_BIN:-none found (a build would refuse with zig_missing; pass WA_ZIG or install pip ziglang)}"
   [ -n "$ZIG_BIN" ] && say "cargo zigbuild uses: CARGO_ZIGBUILD_ZIG_COMMAND=$CARGO_ZIGBUILD_ZIG_COMMAND"
   say "cargo target dir: $TARGET_DIR (one directory for wa-host and wa-sentinel; --target-dir overrides)"
@@ -453,6 +479,46 @@ mkdir -p "$OUT" || fail "bundle_unwritable: $OUT"
 # assets and in its signed SHA256SUMS (see asset_list).
 cp "$ROOT/assets/fonts/waIcons-Regular.ttf" "$OUT/waIcons-Regular.ttf" \
   || fail "font_missing: $ROOT/assets/fonts/waIcons-Regular.ttf" 2
+# THE RELEASE CARRIES ITS OWN INSTALLER (13/12). A tree-less node runs scripts/release-install.sh to install a release,
+# and it used to run the copy its LAST install left - so an installer fix could never reach a node whose old
+# installer refused the update that carried the fix (nextcloud: a 21/11 installer asked for a -gnu row that no release
+# publishes since 04/12). The kit is THIS COMMIT's installer files (git archive of $COMMIT, never the working copy),
+# packed reproducibly (wa_node_installer_pack) so a re-run writes the same bytes and a signature over the sums stays
+# true; it is listed in the signed SHA256SUMS below, and release-install.sh hands the install to it.
+KIT_ASSET="$(wa_node_installer_asset "$COMMIT")" || fail "installer_kit_name: no asset name for $COMMIT" 2
+git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null \
+  || fail "installer_kit_failed: $COMMIT is not a commit in $ROOT, so its installer files cannot be read" 2
+# A COMMIT WITHOUT AN INSTALLER SHIPS NO KIT (measured 13/12, land-signing red on 03f085228): a set built elsewhere from
+# a tree that has no scripts/release-install.sh - a commit cut before the installer existed, or a fixture tree - was
+# refused installer_kit_failed, so the artifacts step stopped accepting sets it had always accepted. Such a release is
+# installed by the installer a node already has (release-install.sh says so when the signed sums name no kit), so it
+# is published without one, by name. A tree that HAS the installer and cannot be packed still fails below.
+if ! git -C "$ROOT" cat-file -e "$COMMIT:scripts/release-install.sh" 2>/dev/null; then
+  say "installer_kit_absent: ${COMMIT:0:12} has no scripts/release-install.sh, so this release carries no installer of its own and its SHA256SUMS name none (a node installs it with the installer it already has)"
+  KIT_ASSET=""
+fi
+if [ -n "$KIT_ASSET" ]; then
+KIT_SRC="$(mktemp -d "${TMPDIR:-/tmp}/wa-installer-kit.XXXXXX")" || fail "installer_kit_unwritable: no scratch directory for the installer kit" 2
+# shellcheck disable=SC2086
+if git -C "$ROOT" archive --format=tar "$COMMIT" -- $WA_NODE_INSTALLER_FILES 2>"$KIT_SRC.err" | tar -x -C "$KIT_SRC" 2>>"$KIT_SRC.err" \
+   && wa_node_installer_pack "$KIT_SRC" "$OUT/.$KIT_ASSET.$$" 2>>"$KIT_SRC.err" \
+   && mv -f "$OUT/.$KIT_ASSET.$$" "$OUT/$KIT_ASSET"; then
+  say "installer kit: $OUT/$KIT_ASSET (the installer files of ${COMMIT:0:12}, handed every install of this release)"
+else
+  fail "installer_kit_failed: the installer files of $COMMIT ($WA_NODE_INSTALLER_FILES) could not be packed into $KIT_ASSET: $(tr '\n' ' ' < "$KIT_SRC.err" 2>/dev/null)- a release without its own installer is installed by whatever installer a node last received, the defect this kit exists to end" 2
+fi
+rm -rf "$KIT_SRC" "$KIT_SRC.err" "$OUT/.$KIT_ASSET.$$" 2>/dev/null
+fi
+
+PARTS_ASSET=""
+if [ -n "$KIT_ASSET" ] || git -C "$ROOT" cat-file -e "$COMMIT:scripts/deploy-shipped.json" 2>/dev/null; then
+  PARTS_ASSET="release-parts-$SHORT.tar"
+  wa_node_parts_pack "$ROOT" "$COMMIT" "$OUT/.$PARTS_ASSET.$$" || fail "release_parts_incomplete: cannot pack the declared parts of $COMMIT" 2
+  if [ -n "$FROM" ] && [ -f "$FROM/$PARTS_ASSET" ] && ! cmp -s "$FROM/$PARTS_ASSET" "$OUT/.$PARTS_ASSET.$$"; then
+    fail "release_parts_mismatch: $FROM/$PARTS_ASSET differs from $COMMIT" 2
+  fi
+  mv -f "$OUT/.$PARTS_ASSET.$$" "$OUT/$PARTS_ASSET" || fail "release_parts_unwritable: $OUT/$PARTS_ASSET" 2
+fi
 
 # ---- the artifact set, from a build here or from --from --------------------------------------------
 emit_manifest() { # <out dir> -> manifest path, after every member is checked
@@ -466,6 +532,8 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
   [ -n "$digest" ] || fail "compiled_inputs_unavailable: no sha256 tool for the compiled-inputs digest" 7
   # A release with no lua_inputs row cannot serve a cover on a tree-less node, so it is refused HERE rather
   # than discovered there: the row is a fact about $COMMIT that its tree answers, exactly like the digest above.
+  binary_digest="$(wa_binary_inputs_digest "$ROOT" "$COMMIT")" || fail "binary_inputs_unavailable: cannot digest what the binary of $COMMIT would consume" 2
+  [ -n "$binary_digest" ] || fail "binary_inputs_unavailable: no sha256 tool for the binary-inputs digest" 7
   lua_digest="$(wa_lua_tree_digest "$ROOT" "$COMMIT")" || fail "lua_inputs_unavailable: cannot digest the Lua tree the binary of $COMMIT embeds" 2
   [ -n "$lua_digest" ] || fail "lua_inputs_unavailable: no sha256 tool for the Lua-tree digest" 7
   {
@@ -480,15 +548,22 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
     [ -n "${ALLOW_UNPUSHED_REASON:-}" ] && echo "unpushed_reason=${ALLOW_UNPUSHED_REASON}"
     echo "compiled_inputs=$digest"
     echo "lua_inputs=$lua_digest"
+    # THE ONE KEY THIS RELEASE IS JUDGED BY (2026-12-03): the compiled inputs AND the files the binary
+    # EMBEDS (lua/ and the AGENTS notes). A cover, a skip and an update compare THIS row; the two above
+    # stay because they name the halves (a tree-less door and lua/core/land.lua read lua_inputs=).
+    echo "binary_inputs=$binary_digest"
     echo "rustc_version=$(rustc --version 2>/dev/null | sed 's/^rustc //')"
     echo "zig_version=$(zig version 2>/dev/null || echo unknown)"
     [ -n "${BUILD_SECONDS:-}" ] && echo "build_seconds=$BUILD_SECONDS"
-    echo "glibc_floor=$GLIBC_FLOOR"
+    echo "glibc_floor=$MANIFEST_FLOOR"
     echo "codemode=$CODEMODE"
     # The frozen identity, never `date` at the moment of writing: see the stamp block above. The fallback
     # only fires on a run that could not write its stamp, and it says so there.
     echo "built_utc=${BUILT_UTC:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-    echo '# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes'
+    # THE HEADER NAMES EVERY COLUMN THE ROWS WRITE (measured 01/12, the v0.1.3 cut's ship): the supervisor's pair was
+    # written into each row with no name here, and publish-artifacts-branch.sh finds a member's columns BY NAME -
+    # manifest_incomplete: the row for aarch64-unknown-linux-gnu names no wa-operations-supervisor_sha256/_bytes column.
+    echo '# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes wa-operations-supervisor_sha256 wa-operations-supervisor_bytes'
     for triple in $MANIFEST_TRIPLES; do
       local wa="$dir/wa-$triple-$SHORT" sentinel="$dir/wa-sentinel-$triple-$SHORT" program="$dir/wa-term-$triple-$SHORT"
       local supervisor="$dir/wa-operations-supervisor-$triple-$SHORT"
@@ -643,7 +718,7 @@ else
   # build-only WINDOW_FLOOR, so a --from publish died with "WINDOW_FLOOR: unbound variable" under set -u -
   # measured 21/11 on land250's ship step, after every artifact had already been verified.)
   ANCESTRY_FLOOR="$WINDOW_FLOOR"
-  say "building $COMMIT for $MANIFEST_TRIPLES (glibc floor $GLIBC_FLOOR, code-mode $CODEMODE${ASSETS:+ from $ASSETS})"
+  say "building $COMMIT for $MANIFEST_TRIPLES ($FLOOR_WORDS, code-mode $CODEMODE${ASSETS:+ from $ASSETS})"
   BUILD_SECONDS=""
   build_started=$(date +%s)
   # The pin this build claims must be the pin it produces: the target's own glibc floor is read back
@@ -653,14 +728,15 @@ else
   [ -n "$ASSETS" ] || export WA_CODEMODE_ALLOW_EMPTY=1
   WA_BUILD_SOURCE_COMMIT="$COMMIT" WA_BUILD_SOURCE_TREE="$(git -C "$ROOT" rev-parse "$COMMIT^{tree}")"
   export WA_BUILD_SOURCE_COMMIT WA_BUILD_SOURCE_TREE
+  # One Cargo scheduler per workspace: repeated --target lets the two architectures
+  # overlap under the same job limit. Separate concurrent commands would contend
+  # for the warm target directory's lock. Copy no binaries until both builds succeed.
+  ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor "${ZIG_TARGET_ARGS[@]}" ) > "$OUT/build-wa.log" 2>&1 \
+    || { tail -20 "$OUT/build-wa.log" >&2; fail "build_failed: wa for $ZIG_TARGETS (log $OUT/build-wa.log)" 8; }
+  ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked --manifest-path wa-sentinel/Cargo.toml "${ZIG_TARGET_ARGS[@]}" ) > "$OUT/build-sentinel.log" 2>&1 \
+    || { tail -20 "$OUT/build-sentinel.log" >&2; fail "build_failed: wa-sentinel for $ZIG_TARGETS (log $OUT/build-sentinel.log)" 8; }
   for zig_target in $ZIG_TARGETS; do
     triple="${zig_target%%.2.*}"
-    started=$(date +%s)
-    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target "$zig_target" ) > "$OUT/build-wa-$triple.log" 2>&1 \
-      || { tail -20 "$OUT/build-wa-$triple.log" >&2; fail "build_failed: wa for $zig_target (log $OUT/build-wa-$triple.log)" 8; }
-    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked --manifest-path wa-sentinel/Cargo.toml --target "$zig_target" ) > "$OUT/build-sentinel-$triple.log" 2>&1 \
-      || { tail -20 "$OUT/build-sentinel-$triple.log" >&2; fail "build_failed: wa-sentinel for $zig_target (log $OUT/build-sentinel-$triple.log)" 8; }
-    say "built $triple in $(( $(date +%s) - started ))s"
     target_dir="$TARGET_DIR"
     wa_bin="$target_dir/$zig_target/release/wa"
     sentinel_bin="$target_dir/$zig_target/release/wa-sentinel"
@@ -680,6 +756,27 @@ else
     supervisor_bin="$target_dir/$zig_target/release/wa-operations-supervisor"
     [ -f "$supervisor_bin" ] || supervisor_bin="$target_dir/$triple/release/wa-operations-supervisor"
     [ -f "$supervisor_bin" ] || fail "binary_missing: no built wa-operations-supervisor for $zig_target under $target_dir" 8
+# NEVER PUBLISH A BINARY THAT NAMES ANOTHER COMMIT (D-35, measured 07/12): the release for ec9bbd05a5e5 uploaded the
+# binary built at 45738c11c60d - cargo had nothing new to compile, so the file in the target directory still carried the
+# older commit - published under the new name. The installer refused it ('parts_other_commit'), correctly: a release that
+# cannot be installed is worse than one never cut. The check is made HERE, before anything is uploaded, and it asks the
+# binary itself (wa_build_info runs --build-info). A CROSS build cannot run on this host, so for it the check is SAID,
+# not silently skipped: the line below prints 'unchecked' and the manifest still carries the source it was asked for.
+host_triple=$( . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null; command -v wa_node_target_triple >/dev/null && wa_node_target_triple || true )
+if [ "$triple" = "$host_triple" ]; then
+  . "$ROOT/scripts/lib/install-record.sh" 2>/dev/null || true
+  named=$(wa_build_info "$wa_bin" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')
+  # AND THE STAMP A PERSON READS (measured: the same file answered build-info with the right commit and --version with
+  # the previous one). A version string that names another commit is the one an operator will quote in a report.
+  said=$("$wa_bin" --version 2>/dev/null | head -1)
+  case "$said" in *"$SHORT"*|"" ) : ;; *) fail "artifact_names_other_commit: the $triple wa binary answers --version with '$said', and this release is $SHORT. Nothing was published" 8 ;; esac
+  case "$named" in "$TAG"|"$SHORT"|"$SHORT"*) : ;; '')
+    say "artifact check UNCHECKED for $triple: the binary cannot name itself (build-info gave nothing)" ;;
+  *) fail "artifact_names_other_commit: the $triple wa binary names ${named:0:12}, and this release is $SHORT (cargo reused a warm build, so the artifact was not rebuilt for this commit). Nothing was published" 8 ;;
+  esac
+else
+  say "artifact check UNCHECKED for $triple: a cross build cannot run on this host ($host_triple)"
+fi
     cp -f "$wa_bin" "$OUT/.wa-$triple-$SHORT.$$" && mv -f "$OUT/.wa-$triple-$SHORT.$$" "$OUT/wa-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$sentinel_bin" "$OUT/.wa-sentinel-$triple-$SHORT.$$" && mv -f "$OUT/.wa-sentinel-$triple-$SHORT.$$" "$OUT/wa-sentinel-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$term_bin" "$OUT/.wa-term-$triple-$SHORT.$$" && mv -f "$OUT/.wa-term-$triple-$SHORT.$$" "$OUT/wa-term-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
@@ -813,7 +910,7 @@ say "pins: $OUT/node-$SHORT.manifest"
 # release's SHA256SUMS - the list the vault's release-signing key signs - so `/icons` can print a curl of a
 # SIGNED asset (lua/core/icons.lua M.fetch_line names the URL). NOT in asset_list(): that list is the
 # manifest's binary set, which a set built on another host is verified against, and a font is not a binary.
-assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf"
+assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET $PARTS_ASSET"
 # SHA256SUMS for the node release, built from the bytes about to be uploaded: the manifest is the pin a
 # deploy verifies (source_commit + sha256/size per triple), and this is the same set in the flat form every
 # other release of this project publishes, so a mirror, an audit or a human with `sha256sum -c` needs no
@@ -920,7 +1017,7 @@ for asset in $assets; do
   if command -v cygpath >/dev/null 2>&1; then p="$(cygpath -m "$p")"; fi
   asset_paths="$asset_paths $p"
 done
-notes="Prebuilt node binaries for $COMMIT (${MANIFEST_TRIPLES// /, }, glibc <= $GLIBC_FLOOR, code-mode $CODEMODE)"
+notes="Prebuilt node binaries for $COMMIT (${MANIFEST_TRIPLES// /, }, $FLOOR_WORDS, code-mode $CODEMODE)"
 # A NODE RELEASE IS NEVER GITHUB'S LATEST (item 28). gh release create marks a new release as the
 # repository's Latest unless told otherwise, so the newest node-<sha12> build - an artifact row
 # keyed by commit, not a product release - took the badge a human is meant to find, and
@@ -948,7 +1045,9 @@ if [ "$PUBLISH" = 1 ]; then
       || fail "publish_failed: gh release create $TAG" 8
     say "published $TAG: https://github.com/$REPO_SLUG/releases/tag/$TAG"
   fi
-  components_step || true
+  # A SUBSHELL: the step's fail() exits, and the node release is already published by now - a components failure
+  # must not skip publish_report (publishing is on by default since 14/12, so it runs on every landing).
+  ( components_step ) || say "components: the bundle step ended rc=$? - the node release above stands, and the lines above name why the bundle did not complete"
   publish_report
 fi
 say "A node then needs nothing but this: bash scripts/deploy.sh (it fetches $TAG for its own triple,"

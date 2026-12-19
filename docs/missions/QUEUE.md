@@ -6,7 +6,8 @@ Order chosen 18/11: unblock missions first, then the vault, then the folder mode
 |---|---|---|---|
 | 1 | change/harness-fixes (62c3c064) | done, tests re-run green; review + land | unblocks every mission on avell (CodeAct, wave refusal, run lock) |
 | 2 | change/harness-fixes-rust | running | sentinel withdraw, log spam, rendezvous address; same area as 1 |
-| 3 | change/vault-one (5cd9a710) | done, ssh/migration proof + cargo (wa-vault 34, wa-kernel-runtime 183, workspace check) re-run green; polish: unused wa-keystore dep; review + rebase on 1 + land | one vault; then migrate the live vaults (avell, laptop) with import-legacy before stopping the Python service |
+| 3 | change/vault-one (5cd9a710) | CLOSED 14/12, NEVER LANDED (read "done" for 25 days; law 21): its fleet SSH recovery was re-done and landed as 551eebdb0 (post-quantum, masters-only); the root-key durability it lacked is the vault-durable-slots work | superseded |
+| 3b | factory-boring | queued (brief factory-boring.md) | Victor 14/12: every friction of 13-14/12 made deterministic so a low-reasoning agent drives `wa factory` with no friction; one item per landing |
 | 4 | change/fleet-wire | queued (brief fleet-wire.md) | Victor 18/11 "i like automatic": SSH access updates on mesh attach; needs 3 landed; mesh/vault area, can run beside 5 |
 | 5 | change/session-home | queued (brief session-home.md) | one lazy folder per session; needs 1 and 3 landed |
 | 6 | change/vault-git-helper | to brief | git/gh credentials through the vault, one repo first |
@@ -15,6 +16,7 @@ Order chosen 18/11: unblock missions first, then the vault, then the folder mode
 | 9 | change/python-codeact | queued (brief python-codeact.md) | Victor 18/11 "all the way": js + py peer run blocks, one WIT tool bridge, composition, locked libraries; after polish-1811 (same files) |
 | 10 | change/green-main | to brief | main has pre-existing failures (5 sentinel, 2 mesh relay, 6 Lua rows, stale ENVELOPE.md); every mission re-proves them |
 | 11 | project manifest, GitHub App token minting | later | after 5 proves the helper |
+| 12 | proof suite rebuild | in progress: change/suite-code-batch | Replace the deleted batch driver on native, one-shot and pooled cores; verify wa:codemode open/advance/finish and reject fallback. Inventory is not execution evidence. |
 
 Rules: one mission per area at a time (missions 1/3/4 touch the same Lua); max 3 on avell; launcher puts
 the toolchain on PATH, runs codemode from the mission dir, says "build here only".
@@ -49,3 +51,24 @@ Approved 18/11 (Victor "ok"): land harness-fixes first, rebase vault-one on it; 
   fabric-bridge (MCP face `wa-fabric`, full orchestration tool set) -> Claude connects to wa-fabric.
 - Approved 18/11 (Victor "go"): change/ab-actions - JSON vs codemode vs CodeAct on 4 read-only real tasks, 3 runs
   each, decision rule fixed up front; runs right after landing round 1 is deployed; baseline for python-codeact.
+
+## 13/12 (owner: session 172e2b45 on avell; Victor: "you own everything ... go until finished e2e")
+
+The 18/11-03/12 entries above are history; this is the live queue.
+
+| # | mission | state | why here |
+|---|---|---|---|
+| 1 | change/connector-token-via-vault | staged 13/12, brief `~/Work/missions/connector-token-via-vault/brief.md` | finishes C2 of mcp-creation-is-boring (C2b client via the vault route, C2c `/mcp <id> login`) under Fable's 03/12 rulings; env-file tokens go stale per process and leak to agent shells; then avell's vault swap and colmeio-cloud through the vault |
+| 2 | change/console-stream | **landed** (phases 0-2: one complete frame, the prompt at Enter; phase 3 / end state 7: the run-journal follower and the console wake hold), brief `~/Work/missions/console-stream/brief.md` | what was left moved to console-stream-2 |
+| 2b | change/console-stream-2 | **done on the branch, waiting for review and landing** (14/12), brief `~/Work/missions/console-stream-2/brief.md`, report `~/Work/missions/console-stream-2/REPORT.md` | A: pair rehearsal - `fleet-install.sh` refused a mismatched `wa`/`wa-term` (`term_protocol=` in `--build-info`), a mismatch is said once with what to do; B: `wa:terminal` removed (one `wa-term` per console); C: protocol 3, the two-way wire behind `term-wire.reply` (idle wire calls 20.8/s -> 1.6/s), reviewed by an independent worker; D declined with numbers; a followed node run draws its user line (switch `follow-user-line.off`). Phase 4 (turn events as a WIT stream) out of scope until it has a consumer |
+| 3 | vault-one-owner | queued, brief `~/Work/missions/vault-one-owner/brief.md` | Victor's vision: one vault, shared across the fabric, values referenced by pointer and masked before any model; later post-quantum. After 1 and 2 |
+| 4 | land-free | running | Victor 15/12 go: every top-level session lands its own proven branch, in parallel, with no operator and no lease; brief `docs/missions/land-free.md` |
+| 5 | land-free-fleet | running | Victor 15/12: landings scale past one laptop - the land cap from the ledger, ordinary branches ride full trains, a peer proves with a signed record; brief `docs/missions/land-free-fleet.md` |
+| 6 | change/wake-core | running (staged 16/12), brief `~/Work/missions/wake-core/brief.md` | Victor 16/12 "apply them all": wake W1 replace-by-key, W2 a session closes its own loop, W4 honest wake_list; evidence `wa turns` clusters T-f69146, T-a711c5, T-0581cd, T-080ebb, T-1c2185, T-1437d1, T-12a916 |
+| 7 | change/wake-events | queued, brief `~/Work/missions/wake-events/brief.md` | W3 wake on operation settle + every_seconds alone, W5 probe sees `last`, can cancel, can back off; after 6 (same files) |
+| 8 | change/wake-owner | queued, brief `~/Work/missions/wake-owner/brief.md` | W6 the selfloop component is the one owner of the wake rules, Lua a seam; after 7 |
+| F9 | [factory-sibling](factory-sibling.md) | queued | Awaiting comparable production train: verify e511e39be |
+| F10 | [factory-deferred](factory-deferred.md) | running (change/factory-deferred) | Accepted: durable benchmark rollout and production median/p90 |
+
+Landed 13/12: change/turns-keeps-newest (harness-polish phase 1); change/mission-presence-other-uid (a reused pid no
+longer blocks `mission.sh start`).

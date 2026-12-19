@@ -2,14 +2,28 @@
 
 ## Deterministic recovery: `/provider`
 
-Both `wa chat` and the window accept bare `/provider` (`/login` is an alias).
-No inference/classifier is used. One management route is listed:
+In `wa chat`, open `/login` for sign-in or `/provider` to switch the current chat.
+OpenCode Go, the Claude subscription and Anthropic API keys use their existing
+credential routes.
 
-- **OpenCode Go** (`opencode-go`): explicit selection, or operator vault key replacement.
+### OpenAI subscription on Linux
 
-(The ChatGPT-subscription route, `openai-sub`, and the plain `gpt` route were removed on
-2026-10-28: neither was used. A `vault.json` entry or `~/.wasm-agent/.../openai-sub/credentials.json`
-left by an older build is ignored, and the node still redacts that file's values while it exists.)
+Choose **OpenAI (ChatGPT subscription)** in `/login` and start device sign-in.
+Enter the code only on the displayed OpenAI page. Finish in the browser and
+choose **Check sign-in and use for this chat**. A pending login can be opened
+again in the same session or cancelled. Use `/provider` to switch, `/model` to
+choose a model and `/reasoning` to select an effort.
+
+WA uses the native Responses connector and the node's private file
+`openai-sub/credentials.json` under its data directory. This is a local
+credential accessible to the OS user, separate from wa-vault. A previous
+Codex CLI sign-in is not imported. Sign in once through the native flow.
+Requests use the WA session ID for cache routing and replay encrypted
+reasoning on the same model. Cache hits depend on the upstream service.
+
+Open `/status` between turns for ChatGPT usage windows and reset times.
+During a turn the panel uses the last reading. A failed lookup does not
+establish that a subscription is exhausted.
 
 Opening management changes neither account nor provider and never replays a failed turn.
 Selection uses the existing persisted settings revision; subsequent turns see the change.
@@ -124,6 +138,17 @@ a key. A stale/wrong instance refuses rather than becoming a different account/s
 The ordinary node door (`POST /login/opencode-go`) can place or replace the Go key and can
 never read one; removing a key stays on the operator page.
 
+**The proxy listener answers only its own Host and never a browser, and a `/login` door only JSON.**
+Every request on the proxy, on every route, must carry one `Host` equal to `127.0.0.1`, `localhost` or `[::1]` with the
+proxy port; any other is refused `403 vault_door_host` before its body is read. A deployment that reaches
+the proxy by another name (a container's DNS name, a published port, a LAN address) lists each exact
+`host:port` in `WA_VAULT_PROXY_HOSTS` (comma-separated). A request carrying `Origin` or `Sec-Fetch-Site`,
+on every route, is refused `403 vault_door_browser` before its body is read or a credential is used. Then,
+before any `/login/*` door reads its body (`opencode-go`, `anthropic-api`, `anthropic/start|finish|use`,
+`mcp/<name>`), `ProxyHandler.door_check` requires `Content-Type: application/json` (else
+`415 vault_door_json_only`). The proxy's clients (wa's `host.http`, node's fetch for `/mcp/`) send JSON
+and neither browser header.
+
 The embedded form additionally uses `/api/embed/go/{prepare,save,state,cancel}` on the
 vault admin origin. All require operator authorization, exact vault identity and a typed
 public scope. Prepare durably fences a UUID operation **without the proposed key**; Save
@@ -160,15 +185,73 @@ token, a service API key) is stored with `/vault`, in the CLI or the window:
   `WASM_AGENT_KEYS_DIR` moves the store).
 - The model is told the names and the path, never a value, and uses a key by reference:
   `curl -H "Authorization: Bearer $(cat ~/.wasm-agent/keys/github.key)" ...`.
+- `/vault --add github` and `/vault --update github` prompt privately and refuse an existing or
+  missing name respectively. `/vault --remove github` requires retyping the name. Removal deletes
+  the local file, not the credential at its provider. In code mode `tools.vault.add("github")`,
+  `.update("github")` and `.remove("github")` return an operator command, not a completed change.
+- New values must be at least four bytes. Existing shorter values are still masked in output.
+- In code mode `tools.vault.key("github")` constructs a frozen reference with `name`, `ref`
+  (`vault:github`) and `value` (`xxxx[...value_masked]`). It does not check existence, retrieve a
+  secret or grant script access. Do not put a secret in a script or tool argument.
 - Every stored value is an exact-value secret for `lua/core/redact.lua`: a tool result that carries
   it (a `cat`, an `env` dump, a verbose curl) is redacted before it is stored, shown or sent.
-- The line itself never reaches a model turn, the transcript (the CLI echoes `/vault <name> ••••`),
+- The line itself never reaches a model turn, the transcript (the CLI echoes `/vault <name> xxxx[...value_masked]`),
   the editor's history, steering, or the window's saved draft.
 
 This is not wa-vault's isolation: the agent's shell runs as the same user and *can* read the file.
 The redaction is exact-value, so the value as stored never reaches a transcript or a provider; a
 transformed copy (base64, split, reversed) would not be recognised, and a command can still send
 the key wherever the command sends it. Keys that need real isolation belong behind a wa-vault route.
+
+## Connector tokens: mcp entries (`/login/mcp/<name>`, `/mcp/<name>/...`)
+
+A remote MCP connector's token lives in wa-vault, and the vault USES it; nothing reads it back
+(C2 of mission mcp-creation-is-boring; `vault/wa_vault.py`, row `scripts/test-vault-mcp-route.py`).
+
+**The door, `POST /login/mcp/<name>`** (proxy listener). Body `{value, upstream, header?, prefix?}`:
+the BARE token, the upstream it is bound to (`https://host[:port]/path`; plain http only to loopback;
+no user, query, fragment or dot segment), the header (default `Authorization`) and its prefix (default
+`"Bearer "` for Authorization, empty otherwise). A pasted value that already starts with the prefix is
+not prefixed twice.
+- It answers only to a non-browser request: `Content-Type: application/json` (else 415
+  `vault_door_json_only`), no `Origin` and no `Sec-Fetch-Site` (else 403 `vault_door_browser`), and
+  a `Host` that is this loopback listener (`127.0.0.1|localhost|[::1]:<proxy port>`, else 403
+  `vault_door_host`: DNS rebinding). A vault reached by another name refuses the door.
+- Storage: `keys/mcp-<name>.<generation>.key` (0600, temp+rename). vault.json `_mcp.<name>` keeps
+  only upstream, header, prefix, set_at and generation (+1 on every store). The store write is the
+  commit point: the new generation's file first, then the store naming it, then the old file is
+  deleted. A failed store write removes the new file and the old token keeps serving.
+- A store that changes the upstream without a new value is refused (409 `vault_rebind_needs_value`):
+  a stored token can never be moved to another host.
+- The log names the entry only.
+
+**The route, `/mcp/<name>/<path>`** (GET, POST, DELETE). The request must name the entry's generation
+in `X-Wa-Vault-Generation` (428 `vault_generation_required` without it, 409 `vault_stale_generation`
+when it differs; nothing is sent either way), so a rebind by anything that reaches the door is not
+followed by a node that did not ask for it. The vault drops the node's credential headers
+(`DROP_REQUEST`), the node's own copy of the bound header, every header carrying the placeholder
+`wa-vault-brokered` and `Accept-Encoding`; it sets `Accept-Encoding: identity` and
+`header: prefix + token` toward the bound upstream only (an empty path requests `/`), follows no
+redirect, refuses an answer that comes back compressed anyway (502 `vault_upstream_encoded`) and
+streams the rest back (SSE), with the token's bytes replaced by `[wa-vault: redacted]`. An absent
+entry is 401 `vault_credential_absent` with `error.type == "wa_vault"`, so a client tells it from
+the upstream's own 401.
+
+**Status and removal.** `GET /status` (and the admin `/api/status`) lists each entry's name, upstream
+host, set_at and generation - never a value. Removal is the operator's only:
+`DELETE /api/mcp/<name>` on the admin listener, with the admin token and `expected_generation`; under
+the store lock it removes the store entry and every key file of the entry. (The page itself has no
+button for it yet.)
+
+**Named residuals.**
+- The door is reachable by the agent's shell: it can place or replace a token of its own
+  (substitution, made visible by the generation), never read one or move a stored one.
+- The redaction matches the token's exact bytes. An upstream that echoes it ENCODED (JSON `\/`,
+  base64, percent-encoding, HTML entities) or only PART of it (`sk-abc...xyz`) is not redacted.
+- The token lives in the vault's Python heap while it is used; a string cannot be wiped.
+- The route has the door's Host check and refuses any `Origin` (403), so a DNS-rebound page cannot name
+  the public generation and read an upstream answer. It does not refuse `Sec-Fetch-*`: Node's fetch,
+  the real client, sends `Sec-Fetch-Mode: cors` (and no Origin, no Sec-Fetch-Site).
 
 ## Production prerequisites (coordinator/operator only)
 
@@ -317,9 +400,8 @@ XChaCha20-Poly1305 blob only that key opens), or - where neither is available, e
 or an unsupported architecture - a 0600 file sealed with a key derived by **Argon2id** from an operator
 passphrase (`WASM_AGENT_VAULT_PASSPHRASE`). Which one is in use is reported, never assumed: `wa vault
 status` prints `protection: dpapi|keyring|passphrase`, and an unknown `WASM_AGENT_VAULT_KEYSTORE` value is a
-refusal rather than a silent downgrade. **TPM 2.0 is not wired**: no `tpm2`/`tss-esapi` crate builds
-offline on this toolchain, and a TPM path that fell back to DPAPI without saying so would be worse than the
-gap. It is a later row, not a claim.
+refusal rather than a silent downgrade. TPM 2.0 is reached through `systemd-creds --user` as an extra
+key slot, not as this primary protection (no `tss-esapi` crate builds offline here): see "Key slots" below.
 
 Which protection is in use is a **fact about the file, not about the process that opens it**. The wrapped
 root is 89 bytes when the passphrase file wrote it (16-byte Argon2id salt in front) and 73 bytes when the
@@ -341,6 +423,71 @@ sealed file and says so once (`vault: keystore_keyring_refused:edquot, using the
 passphrase the answer is the refusal it always was (`keystore_keyring_unavailable`). Tests do not spend the
 machine's keyring budget: a row pins `WASM_AGENT_VAULT_KEYSTORE=passphrase` when its subject is the
 sealed file, and the keyring's own decisions are proved in `wa-keystore`'s tests.
+
+### Key slots: the root key survives a reboot
+
+Measured on avell (14/12): `~/.wasm-agent/vault/root-key.wrap` was 73 bytes - keyring-wrapped only - and the
+06:29 reboot wiped the kernel user keyring, so the only key that could open it was gone and every open answered
+`sealed_blob_refused`. The kernel keyring is a **fast path, not a protection that outlives the machine's uptime**.
+
+The keystore now keeps LUKS-like **key slots** (`rust/wa-keystore/src/slots.rs`): independent wraps of the SAME
+32-byte root key. Adding or removing a slot never changes the root, so no entry is re-encrypted. The manifest
+`root-key.slots` is non-secret (`slot <id> <kind> <file> <created> <last_used>` plus `root_id`, a one-way
+fingerprint so a slot copied from another vault is refused as `root_mismatch`).
+
+| kind | unwrapping key | survives reboot | needs a human |
+| --- | --- | --- | --- |
+| `keyring` | kernel user keyring (`root-key.wrap`) | no | no |
+| `tpm2` | `systemd-creds --user --with-key=host+tpm2 --name=wa-vault-root` (`slot-<id>.cred`) | yes | no |
+| `host` | `systemd-creds --user --with-key=host` - for a host with no TPM; weaker (bound to `/var/lib/systemd/credential.secret`) | yes | no |
+| `passphrase` | Argon2id (64 MiB, 3 passes) of an operator passphrase (`slot-<id>.wrap`) | yes | yes |
+| `recovery` | HKDF of a 160-bit code printed ONCE, `XXXX-XXXX-...` (9 groups, base32, 20-bit checksum) | yes | yes |
+
+`--user` is required: measured with systemd 262, `--user --with-key=tpm2` is refused (`Selected key not
+available in --uid= scoped mode`), `--user --with-key=host+tpm2` round-trips in ~0.25 s, a credential made with
+`--user` does not decrypt without it (`Scope mismatch`), and one made for another `--name` does not decrypt
+(`Name in credential doesn't match expectations`). `systemd-creds` binds TPM PCR 7 by default: a Secure Boot
+policy change can make a `tpm2` slot refuse, which is exactly why a new vault also gets a recovery code.
+
+**Open order**: keyring, then `dpapi`/`tpm2`/`host`, then - only when a passphrase (`WASM_AGENT_VAULT_PASSPHRASE`,
+or `wa vault unlock`) or a recovery code (`wa vault unlock --recovery-code` / `recover`) was supplied - the human
+slots. When the keyring slot failed and another slot opened, the keyring slot is **re-seeded** (atomic rewrite),
+once, with one note (`vault: keyring_reseeded_from:tpm2-ab12 (the keyring slot was keyring_key_lost)`). Opening no
+longer creates a keyring key when the entry is absent (the old path planted a junk key and answered
+`sealed_blob_refused` for an intact file). When nothing opens the refusal is named:
+
+* `vault_locked_after_reboot: the keyring slot was lost (reboot) and no automatic slot is enrolled; run wa vault unlock`
+* `vault_keyring_lost_no_durable_slot: ... see wa vault reinit --i-understand-the-old-entries-are-lost`
+* `passphrase_refused`, `recovery_code_refused`, `recovery_code_malformed` (the checksum caught a typo)
+* `vault_locked: no slot opened (<id>=<reason>, ...); run wa vault unlock`
+
+**Commands**: `wa vault status` (slots, `keyring key: present|lost`, `tpm2: available|absent:<why>`, a WARNING when
+only the keyring slot exists; never a value, never unlocks or creates), `wa vault init [--no-recovery]`,
+`wa vault unlock [--recovery-code] [--stdin]`, `wa vault recover --recovery-code`, `wa vault lock` (drops this
+vault's keyring key - what a reboot does; refused with no durable slot), `wa vault slot add
+tpm2|host|passphrase|recovery|keyring`, `wa vault slot remove <id>` (refuses the last durable slot and the
+`root-key.wrap` slot), `wa vault reinit --i-understand-the-old-entries-are-lost`. A passphrase or code is read from
+the terminal with echo off, or from stdin - never an argument; a recovery code is never read from the environment.
+
+**A new vault** (no forced `WASM_AGENT_VAULT_KEYSTORE`) gets keyring + `tpm2` where `systemd-creds` round-trips
+(+ `passphrase` when `WASM_AGENT_VAULT_PASSPHRASE` is set); `wa vault init` also enrolls `recovery` and prints the
+code once. An implicit creation (first `wa vault set`, the kernel runtime) prints no code - it cannot know a person
+is reading - and says `vault_created_without_durable_slot` when nothing durable was enrolled.
+`WASM_AGENT_VAULT_AUTO_TPM2=off` skips the automatic tpm2 enrollment. A forced protection keeps the old
+single-file layout. `root-key.wrap` stays the keyring slot, so a build from before slots still opens the vault
+while the keyring key is present.
+
+**Migration.** A keyring-only vault whose key is still present: `wa vault slot add tpm2` (no human) and
+`wa vault slot add recovery` (store the printed code offline), optionally `wa vault slot add passphrase`. A vault
+whose keyring key is ALREADY lost has no cryptographic recovery - the root key existed only under the wiped key.
+`wa vault reinit --i-understand-the-old-entries-are-lost` renames the whole directory to `<dir>.lost-<unix-ts>`
+(nothing is deleted) and creates a fresh vault with keyring + tpm2 + recovery; the entries must then be set again
+from their sources. It refuses while the vault opens and while any durable slot exists (then use `unlock`/`recover`).
+
+Guests stay outside the vault (`lua/core/secret_guard.lua` is unchanged); a master's top-level sessions run as the
+same uid, so once one process has opened (or re-seeded) the keyring slot, every one of them takes the fast path.
+Proof: `wa-keystore`'s `slot_tests` (private keyrings, never the user keyring) and `scripts/test-vault-slots.sh`
+(the real binary on scratch vault dirs; tpm2 skips by name without a TPM).
 
 A component is given `seal(context, plaintext)` and `open(context, sealed)` and nothing else: no key
 material crosses the seam in either direction, and the namespace is not an argument (the kernel binds it
@@ -448,6 +595,154 @@ The **fleet key** can live in the vault: `wa vault import-ed25519 fleet --from <
 `wa fleet sign|revoke|rotate|anchor ... --key vault:fleet` (`docs/MESH.md` §1) signs with the seed that never
 leaves the vault. Rotating the fleet key is `wa fleet rotate`; the old key is destroyed with
 `wa vault delete` **after** every node confirms the new one.
+
+### Fleet SSH recovery: `wa vault fleet` and `wa ssh`
+
+The deterministic way into a node whose `wa` is down (13/12: nextcloud's node died after an install, the
+mesh could not reach it, and no node had an SSH route to it). Operator policy, 14/12: **every master has SSH
+to every other master and every guest; a guest has no SSH by default and no access to the collective
+vault.** Code: `rust/wa-vault/src/fleet.rs` (records, roles, grants) and `rust/wa-vault/src/ssh.rs` (the
+run); rows: `scripts/test-fleet-ssh.sh`.
+
+**Roles are read, never passed.** This node's role and every target's role come from `wa nodes --json` (the
+rendezvous-verified role `wa nodes` prints; `master`/`admin` is a master, anything else - including no role
+- is a guest). No command takes a `--role`.
+
+**Entries.** `ssh/<node>` holds the recovery private key(s) for one target: `ssh-mldsa44-ed25519` (hybrid
+ML-DSA-44 + Ed25519) when this host's `ssh-keygen` makes one, and always `ssh-ed25519`, so a target whose
+sshd lacks PQ signatures works today and rotates to PQ later without re-enrolling. Keys are generated by
+`ssh-keygen` in a 0700 scratch directory, read into zeroizing memory, sealed, and the file is shredded.
+`fleet/registry` (also sealed, so editing it is an AEAD failure rather than a new grant) holds the
+non-secret record: role, endpoint, KEX policy, auth decision, key types and fingerprints, pinned host key,
+`enrolled_at`, `enrolled_by`, `held_by`, grants. Nothing prints a private value.
+
+**Post-quantum.** KEX is pinned to `mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com`.
+Enrollment probes the target first (no identity offered, every auth method off) and reads from ssh's own
+debug log the negotiated KEX, the host key (pinned), and `server-sig-algs`. No PQ KEX -> `kex_not_post_quantum`
+and no key is made, unless `--allow-classical-kex` records the exception (then every `wa ssh` prints one
+`WARNING` line). Auth is `pq` when the target announces `ssh-mldsa44-ed25519`; otherwise `classical (target
+sshd lacks PQ signatures)`; an unreachable target is enrolled `unprobed` (PQ offered first, host key pinned
+at the first `wa ssh` - trust on first use, printed).
+
+**Use by reference.** `wa ssh <node> [-- <cmd>]`: a per-run `ssh-agent` in a 0700 scratch dir; the key goes
+only into `ssh-add -`'s stdin; ssh gets an empty environment plus `PATH`, `TERM`, `LANG` and `SSH_AUTH_SOCK`,
+`-F /dev/null`, `IdentitiesOnly=yes` with the PUBLIC half as `IdentityFile`, the pinned known_hosts line
+(`StrictHostKeyChecking=yes`), the pinned KEX. The agent is killed and the directory removed afterwards.
+First line (stderr): `wa ssh <node>: kex <negotiated> (post-quantum|CLASSICAL), key <type> <fp>, host key ...`.
+Refusals by name: `fleet_entry_missing`, `endpoint_unknown`, `vault_sealed`, `kex_not_post_quantum`,
+`guest_no_ssh`, `host_key_mismatch` (never auto-trusted), `auth_refused`, `unreachable`, `roster_unavailable`.
+`secret_guard` is unchanged and is gone THROUGH: `wa ssh <node> -- <cmd>` names no secret root, so a master's
+bash runs it (`scripts/test-secret-guard.lua`).
+
+**Guests.** `wa ssh` on a guest is refused (`guest_no_ssh`) unless a grant for exactly (this guest, that
+target) is recorded in the guest's own vault: the operator runs `wa vault fleet grant <guest> <target>` ON
+that guest (a guest may only name itself; on a master the same command records the decision in the master's
+registry, which does not reach the guest until sync lands), then `wa vault fleet enroll <target> ...` there.
+`wa vault fleet revoke <guest> <target>` removes the grant and the granted entry. `fleet enroll` on a guest without a grant, and `fleet share ... --to <guest>`, are refused
+`guest_not_vault_member`. A granted guest's key is a separate `ssh/<target>` with comment
+`wa-fleet-recovery <target> grant:<guest>`, never a copy of a master's.
+
+**Sync between masters** (`rust/wa-vault/src/fleet_sync.rs`). Enrol a target on one master, then
+`wa vault fleet share <node> --to <master> --out <file>` and, on that master, `wa vault fleet import <file>`:
+`ssh/<node>` and its record are re-sealed in the receiver's own vault and `wa ssh <node>` works there. The
+bundle (`wa-fleet-share-v2`, mode 0600) is sealed with a **hybrid KEM** to the receiver: X25519 to its
+**mesh identity** (the ed25519 `public_key` the signed mesh roster carries for it; ephemeral key per bundle)
+AND ML-KEM-768 (FIPS 203, RustCrypto `ml-kem` 0.3.8) to its pinned ML-KEM key; the content key is
+`SHA-256(domain | X25519 secret | ML-KEM secret | epk | mesh key | ML-KEM key hash | ML-KEM ciphertext)`, so
+the bundle stays confidential if EITHER holds (XChaCha20-Poly1305, header as AAD). It is signed with the
+sender's `node.key`. Only that node's `node.key` opens it; the file, a guest or the relay carrying it see
+ciphertext. **Roles and keys for share, import, pq-key and pq-pin come from the signed mesh roster**
+(`mesh-roster.json`, verified against the fleet key the node's `policy.json` pins as `mesh.roster_key`,
+docs/MESH.md section 1; `WASM_AGENT_MESH_ROSTER`/`WA_GRANT_POLICY` as wa-mesh resolves them), never from
+`wa nodes --json` alone: that list is the rendezvous' unsigned `/nodes` answer, and nothing overlays the signed
+roster onto it, so a rendezvous could otherwise hand out its own key for a master and receive the bundle. The
+signed roster carries levels, not roles: a live node at level 0-1 is a master, 2 and below a guest (the levels
+MESH.md section 1 assigns). The rendezvous answer is cross-checked against it and every disagreement refuses:
+no pinned key or no roster installed -> `roster_unsigned`; a roster that does not verify ->
+`roster_unverified:<why>`/`roster_expired`; a peer whose rendezvous key or role differs from the signed one, or
+that the signed roster does not name or has revoked -> `roster_disagrees:<node> <why>`; this node absent,
+revoked, given another role, or holding a `node.key` the signed roster does not name ->
+`roster_disagrees:<this node> ...`. **The ML-KEM key is pinned, not in the roster:** the signed roster has no
+field for it (adding 1184 bytes per node would change the wa-mesh roster format, another owner). The receiver
+derives it from its own `node.key` seed (`SHA-512("wa-fleet-mlkem768-seed-v1" | seed)`, no second secret file)
+and exports it once, signed by its node key (`wa vault fleet pq-key --out <file>`; refused unless this node's
+`node.key` is the signed roster's key for a master); the sender runs `wa vault fleet pq-pin <file>`, which pins
+it only if the signer is the **signed** roster's key for a master the rendezvous does not contradict
+(`pq_key_unverified`, `pq_key_tampered`, `roster_unsigned`, `roster_disagrees`). A rendezvous therefore cannot
+substitute an ML-KEM key: it would need that master's `node.key` to sign one, and every share re-checks that the
+pin's node key is still the signed roster's key for the peer. The file carrying the pq-key is trusted for
+nothing but its signature. No pin -> `peer_pq_key_unpinned` (never a classical fallback); a pin under a mesh key
+the signed roster no longer carries -> `peer_pq_key_stale`. A `wa-fleet-share-v1` (X25519-only) bundle is
+refused (`bundle_classical_v1`) unless `import --allow-classical-v1`, which accepts it with a `WARNING` line on
+stderr and audits `ok:classical-v1`; nothing writes v1 any more. Both ends then fail closed: sender or receiver
+not a master -> `guest_not_vault_member`; no key -> `peer_key_unknown`; another node's bundle ->
+`bundle_not_for_this_node`; a sender key that is not the signed roster's -> `bundle_sender_unverified`; any
+changed byte -> `bundle_tampered`. The roster's revision is not compared with a previously seen one - nothing on the read path does
+(`refuse_if_not_newer` in wa-mesh-core has no production caller) - so a rolled-back but validly signed and
+unexpired roster is accepted by this check: the rollback protection is who can write `mesh-roster.json`.
+`--out` (share and pq-key) is created new with mode 0600: an existing path or a symlink is refused
+(`bundle_exists`), and the registry records the holder (or drops it, for `--revoke`) and audits `ok` only after
+the file was written; a failed write audits `failed:<reason>`. An import never overwrites an `ssh/<node>` this
+vault holds without a fleet record (`fleet_entry_unregistered`). `--revoke` makes a
+signed revocation: the receiver deletes its synced copy and keeps a per-target tombstone, so replaying an
+older share answers `bundle_superseded`. Import is idempotent (`already held`), never replaces the
+receiver's own enrollment (`kept`), and every share, receive and refusal is an audit line (`fleet-share`,
+`fleet-share-revoke`, `fleet-receive`, `fleet-receive-revoke`). The authorized_keys line keeps
+`by:<enrolling master>`, so removing it on the target revokes every master's copy at once. Limits: the
+signatures (bundle, pq-key) are ed25519, so a quantum attacker could forge them - confidentiality against
+harvest-now-decrypt-later is what v2 buys, not PQ authentication (see the inventory below); and the file
+is the transport - carrying bundles automatically over the mesh is the next slice. Honest boundary: the
+agent runs as the same OS user as the vault, so roles and grants are enforced by these commands, not by
+the OS.
+
+```text
+wa vault fleet enroll <node> --host <h> --user <u> [--port <p>] [--allow-classical-kex]
+wa vault fleet list | grant <guest> <target> | revoke <guest> <target> | remove <node>
+wa vault fleet pq-key --out <file>        # once, on each receiving master; then on the sender: wa vault fleet pq-pin <file>
+wa vault fleet share <node> --to <master> --out <file> [--revoke]   # then on <master>: wa vault fleet import <file> [--allow-classical-v1]
+wa vault fleet authorize --line '<public line>' [--file <authorized_keys>]   # on the target
+wa ssh <node> [-- <command> ...]
+```
+
+**Enrolling this fleet** (masters avell, openclaw, work; guests apps-vnic, nextcloud, mail). On EACH master,
+for every other node (host and user are the operator's - not recorded in this tree, except `openclaw.ohana`
+in docs/EVOLUTION.md):
+
+```text
+# on avell
+wa vault fleet enroll openclaw  --host openclaw.ohana --user <user>
+wa vault fleet enroll work      --host <work-host>      --user <user>
+wa vault fleet enroll apps-vnic --host <apps-vnic-host> --user <user>
+wa vault fleet enroll mail      --host <mail-host>      --user <user>
+wa vault fleet enroll nextcloud --host <nextcloud-host> --user <user>   # add --allow-classical-kex only if the
+                                                                       # probe refuses kex_not_post_quantum
+# on openclaw: the same for avell, work, apps-vnic, mail, nextcloud
+# on work:     the same for avell, openclaw, apps-vnic, mail, nextcloud
+```
+
+Then, on each target, install every line the masters printed (once each, by hand or with
+`wa vault fleet authorize --line '<line>'` run on the target), check with `wa vault fleet list`, and prove
+with `wa ssh <node> -- true`. Guests enrol nothing. Expected from the 14/12 measurements (unverified until
+the probe runs): avell (OpenSSH 10.6) negotiates `mlkem768x25519-sha256` with `pq` auth; openclaw (9.6p1) has
+`sntrup761x25519-sha512@openssh.com` and no PQ signatures, so `classical (target sshd lacks PQ signatures)`;
+nextcloud (Ubuntu 20.04, likely OpenSSH 8.2, which predates sntrup761) will probably need
+`--allow-classical-kex`.
+
+### Post-quantum inventory: what is still classical
+
+Operator 14/12, "post-quantum where we can". Done: `wa ssh` KEX is pinned to PQ hybrids, fleet recovery keys
+are `ssh-mldsa44-ed25519` where sshd allows, and the fleet-sync bundle is hybrid X25519 + ML-KEM-768 (v2).
+Symmetric parts (XChaCha20-Poly1305, SHA-256, Argon2id; the keystore's `root-key.wrap`) are already fine at
+256-bit keys. Still classical-only, listed not implemented:
+
+| Where | Classical today | PQ step | Cost |
+| --- | --- | --- | --- |
+| Mesh identity / roster (`wa-mesh/src/identity.rs`, `wa-mesh-core`, rendezvous binds by key) | ed25519 `node.key` signs hello, roster, fleet key | hybrid ed25519 + ML-DSA-65 signatures, both required to verify | large: new key per node, roster/hello format version, every peer upgraded together; ML-DSA crate not in lockfile; 3.3 KB sigs |
+| Fleet-sync signatures (`fleet_sync.rs` bundle + pq-key) | ed25519 | follows the mesh identity (same key) | small once the mesh has an ML-DSA key; alone it would be a second identity (law 17) |
+| Fleet-sync key distribution | ML-KEM key pinned by file, not in the roster | carry `mlkem768` in the signed roster entry | medium: wa-mesh roster schema + 1184 B per node |
+| Release signing (`wa-host/src/release.rs`, `scripts/sign-release.sh`, `fleet-sign.sh`) | ed25519 `release-signing` / `fleet-release` in the vault | dual signature: keep ed25519, add ML-DSA-65 (or SLH-DSA) line, verifier requires both once trust lists carry both | medium: new vault key kind, trust-file `alg` line, every installer verifies both |
+| Relay transport (`wa-host/src/mesh_transport.rs`, ureq + rustls 0.23 ring provider) | TLS 1.3 ECDHE (X25519/P-256); the ring provider has no X25519MLKEM768 | switch rustls to the aws-lc-rs provider (has X25519MLKEM768) or wait for a pure-Rust PQ group | medium: aws-lc-rs is a C/cmake build on every target incl. Android/Windows; the relay must offer the group too |
+| Vault recovery wrap (`wa-keystore`, `root-key.wrap`) | symmetric only (keyring/DPAPI/Argon2id + XChaCha20) - no public-key step | none needed; a future escrow-to-another-node wrap must use this ML-KEM hybrid | none now |
 
 ### What integration needs (the WASI 0.3 / wasmtime 50 upgrade)
 

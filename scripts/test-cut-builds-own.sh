@@ -35,6 +35,7 @@ export HOME="$R/home" WASM_AGENT_HOME="$R/home" TMPDIR="$R/tmp"
 test_release_vault_start || skip 'the scratch vault did not start (python3/curl/vault missing)'
 trap 'test_release_vault_stop 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "$R"' EXIT
 . "$ROOT/scripts/lib/node-binaries.sh"
+. "$ROOT/scripts/lib/lua-tree.sh"
 . "$ROOT/scripts/lib/release-signing.sh"
 
 COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
@@ -68,6 +69,10 @@ PY
 {
   printf 'source_commit=%s\n' 'a1857d15887cc8f7f3c07419f6af2639e852a8d5'
   printf 'compiled_inputs=%s\n' "$DIGEST"
+  # THE ROWS A COVER IS DECIDED BY (03/12, wa_node_manifest_covers): the publisher writes both beside compiled_inputs=,
+  # and a manifest without them covers nothing - so a fixture without them never was "a release that covers".
+  printf 'lua_inputs=%s\n' "$(wa_lua_tree_digest "$ROOT" "$COMMIT")"
+  printf 'binary_inputs=%s\n' "$(wa_binary_inputs_digest "$ROOT" "$COMMIT")"
   printf 'built_utc=2026-11-24T10:00:00Z\n'
   printf 'build_seconds=120\n'
   printf '%s %s %s %s %s\n' "$TRIPLE" "$(wa_node_sha256 "$cdir/wa-$TRIPLE-$COVER")" "$(wc -c < "$cdir/wa-$TRIPLE-$COVER" | tr -d '[:space:]')" "$(wa_node_sha256 "$cdir/wa-sentinel-$TRIPLE-$COVER")" "$(wc -c < "$cdir/wa-sentinel-$TRIPLE-$COVER" | tr -d '[:space:]')"

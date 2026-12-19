@@ -22,7 +22,7 @@
 pub mod email_index_component;
 pub mod email_outbox_component;
 pub mod outbox_component;
-pub mod whatsapp_index_component;
+pub mod whatsapp_route;
 pub mod tz_component;
 pub mod audio;
 pub mod capabilities;
@@ -54,6 +54,7 @@ pub mod host;
 /// The console's transcript handle: the same calls in process (default) or across the wire to the
 /// terminal program, over `wa-term-proto`: the wire is the only path.
 pub mod screen;
+mod frame_trace;
 pub mod http_transport;
 pub mod limits;
 // The runner itself, from its own crate (`ready-operations-slice-2.md`): the host no longer carries it.
@@ -86,10 +87,14 @@ pub mod fabric;
 /// The tool-progress rows are the runner's now (it waits on the child); the node reads the same store
 /// through `wa_tool_progress`, which both processes link.
 pub mod links;
+pub mod local_token;
 pub mod ux_plugins;
 pub mod screen_guard;
 pub mod selection;
 pub mod tty;
+pub mod run_journal_read;
+#[cfg(target_os = "linux")]
+mod session_events;
 pub mod subagents;
 // The explicit WhatsApp send (docs/HOST.md, "WhatsApp explicit sends"): validate the exact JID, ask
 // the `whatsapp.send` policy, enqueue on `wa:queue`; the `wa-whatsapp` component sends it.

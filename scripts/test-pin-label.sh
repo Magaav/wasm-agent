@@ -129,11 +129,18 @@ shows "the version line names the program" "$OUT" "wasm-agent v"
 shows "...the PRODUCT version, from the tree's VERSION file" "$OUT" "v$(tree_version)"
 # the separator is the middle dot the line uses (U+00B7); built with printf so this file stays ASCII
 DOT=$(printf '\302\267')
-shows "...and the bytes beside it, on the same line" "$OUT" " $DOT v"
+# build_info::display_label preserves node-<sha12> on a release install.
 ok_line=$(printf '%s' "$OUT" | head -1)
+label=${ok_line#*" $DOT "}
+label=${label%% *}
+if [[ "$label" =~ ^(v[0-9a-f]+([+]dirty)?|node-[0-9a-f]{12})$ ]]; then
+  ok "...and the bytes beside it, on the same line"
+else
+  bad "expected a commit or release label" "$ok_line"
+fi
 case "$ok_line" in
-  "wasm-agent v$(tree_version) "* ) ok "...in that order: version first, the sha after the separator" ;;
-  *) bad "the version line is '<program> v<version> . v<sha>'" "$ok_line" ;;
+  "wasm-agent v$(tree_version) $DOT $label"*) ok "...version first, build after the separator" ;;
+  *) bad "expected product version followed by build label" "$ok_line" ;;
 esac
 
 printf 'test-pin-label: %s checks, %s failed\n' "$checks" "$failed"

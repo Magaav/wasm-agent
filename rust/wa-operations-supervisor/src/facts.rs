@@ -23,6 +23,10 @@ thread_local! {
     /// The calling thread's provenance and in-turn flag, stamped by the node beside its owner (29/11).
     static TASK_PROVENANCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static TASK_IN_TURN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether the child whose call this is was granted the `build` lock (docs/EVOLUTION-PLAN.md section 1),
+    /// stamped by the node beside the provenance. The runner builds the shell's environment, and this is the
+    /// one fact it cannot read for itself: absent means not granted.
+    static TASK_BUILD_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 static THREAD: AtomicUsize = AtomicUsize::new(0);
 static BEAT_MS: AtomicU64 = AtomicU64::new(0);
@@ -91,6 +95,7 @@ impl NodeFacts for SupervisorFacts {
             .or_else(|| RELAY_OWNER.lock().ok().and_then(|held| held.clone()))
     }
     fn current_provenance(&self) -> Option<&'static str> { TASK_PROVENANCE.with(|held| held.get()) }
+    fn current_build_lock(&self) -> bool { TASK_BUILD_LOCK.with(|held| held.get()) }
     fn enter_task(&self, _context: TaskContext) {}
     fn leave_task(&self) {}
     fn disk_guard_cached(&self, root: &Path, trigger: &str) -> Result<Value, String> {
@@ -123,13 +128,18 @@ pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
         _ => None,
     };
     let in_turn = args["task_in_turn"].as_bool();
+    // A missing field is NOT granted: an older node that never heard of the lock stamps nothing, and the
+    // default of the law is deny, not inherit.
+    let build_lock = args["task_build_lock"].as_bool().unwrap_or(false);
     let previous = TASK_OWNER.with(|held| held.replace(owner));
     let previous_provenance = TASK_PROVENANCE.with(|held| held.replace(provenance));
     let previous_in_turn = TASK_IN_TURN.with(|held| held.replace(in_turn));
+    let previous_build_lock = TASK_BUILD_LOCK.with(|held| held.replace(build_lock));
     let answer = serve(verb, args);
     TASK_OWNER.with(|held| *held.borrow_mut() = previous);
     TASK_PROVENANCE.with(|held| held.set(previous_provenance));
     TASK_IN_TURN.with(|held| held.set(previous_in_turn));
+    TASK_BUILD_LOCK.with(|held| held.set(previous_build_lock));
     answer
 }
 
@@ -163,6 +173,19 @@ fn serve(verb: &str, args: &Value) -> Result<Value, String> {
             runner::manager().observe_owned_child(id, pid, owner).map_err(|error| error.to_string())
         }
         "beat_age" => Ok(json!({"beat_age_ms": beat_age_ms()})),
+        // THE OWNER SAYS IT IS LEAVING (06/12). The watchdog notices a dead owner within 500 ms, which is right for
+        // a kill -9 and wrong for an ordinary exit: every `wa <verb>` that ran one command left this process behind
+        // for half a second, and a caller that looks at the process group the moment `wa` returns (the agent's own
+        // shell tool) called the command a failure - `wa factory` could not be read by the agents it is written
+        // for. The owner now says so on its way out and waits for this process; the answer goes first, then the
+        // same settle-and-exit the watchdog runs.
+        "owner_exit" => {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                crate::settle_and_exit("the owner said it is exiting".to_string());
+            });
+            Ok(json!({"exiting": true}))
+        }
         other => Err(format!("operations_supervisor_unknown_verb: {other}")),
     }
 }

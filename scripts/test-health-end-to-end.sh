@@ -30,12 +30,12 @@ items="$REPO/.git/wa-factory"
 
 bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out1" 2>&1
 tip=$(g rev-parse HEAD)
-ok 'grep -q "first measurement recorded: 0 red row(s) on ${tip:0:12}" "$items/health.log" && [ "$(jq -r .sha "$items/health.json")" = "$tip" ]' 'the real chain (lane, watchdog, reap) writes a verdict for the tip'
+ok 'grep -q "first measurement recorded: 0 red row(s) on ${tip:0:12}" "$items/health.log" && [ "$(jq -r .sha "$WA_MISSIONS_ROOT/main-health.json")" = "$tip" ]' 'the real chain (lane, watchdog, reap) writes a verdict for the tip'
 ok 'grep -qP "\trequested\t$tip\t" "$items/artifacts.tsv"' 'and requests its artifact'
 
 echo two > "$REPO/b"; g add -A; g commit -qm two; g push -q origin HEAD:main; tip2=$(g rev-parse HEAD)
 E2E_NESTED="$ROOT/scripts/test-factory-health.sh" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out2" 2>&1
 ok 'grep -q "factory health: .* checks passed" "$T/nested.out"' 'the suite ran the health test (fixture runs of factory-health) inside the measured run'
-ok 'grep -q "${tip2:0:12}: no row turned red" "$items/health.log" && [ "$(jq -r .sha "$items/health.json")" = "$tip2" ]' 'and the real measurement still wrote its verdict'
+ok 'grep -q "${tip2:0:12}: no row turned red" "$items/health.log" && [ "$(jq -r .sha "$WA_MISSIONS_ROOT/main-health.json")" = "$tip2" ]' 'and the real measurement still wrote its verdict'
 ok '! grep -qE "judged nothing|STUCK" "$items/health.log" && [ ! -e "$items/health.stuck" ]' 'no run judged nothing'
 echo "health end to end: $n checks passed"

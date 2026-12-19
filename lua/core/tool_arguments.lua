@@ -18,7 +18,7 @@
 -- has been declared or stopped sending it. Until then this module is a measurement, not a wall.
 --
 -- WHAT IT EXCLUDES, in two tables that each say why:
---   * INTERNAL - fields the RUNTIME adds to a call it makes itself (adoption's budget_ms, the reader's
+--   * INTERNAL - fields the RUNTIME adds to a call it makes itself (the reader's
 --     `tool` label, another node's picture request). These are not the model's words and no caller can
 --     reach them; each entry names the code that writes it.
 --   * SYNONYMS - a well-known spelling a handler already maps onto its declared argument (file_tools.ALIASES
@@ -30,11 +30,8 @@ local json = dofile('lua/vendor/json.lua')
 local M = {}
 
 M.INTERNAL = {
-  -- Adoption (`remote {capability:"bash", budget_ms:...}` -> lua/core/server.lua adopt_bash): the caller's
-  -- word about how long IT may wait, never a field of the tool being run.
-  budget_ms = 'adoption wait budget, read by lua/core/server.lua adopt_bash',
   -- The name a reader's row shows for a running command (lua/core/tools.lua bash -> provenance.tool) and the
-  -- label adopt_bash hands `operation await` so the op's own result is drawn under the tool that made it.
+  -- label the pending layer hands `operation await` so the op's own result is drawn under the tool that made it.
   tool = 'the reader label for a command (provenance.tool, operation await)',
   -- A peer's picture bytes as one node's read asks another's (lua/core/remote_image.lua): the field travels
   -- on the wire only, and a peer that predates it answers exactly what it answered before.
@@ -46,13 +43,6 @@ M.INTERNAL = {
   background = 'operation start priority flag, set by lua/core/tools.lua from code mode',
   -- `operation`'s own control flag: the kernel's control call (a catalogue probe), never a model's word.
   control = 'operation control call, sent by the kernel',
-  -- Where a peer call runs (mission remote-bash-runs-in-the-project): cwd_project is the directory the
-  -- CALLER means, written by lua/core/tools.lua peer_args_with_cwd, and cwd_source is the receiving node's own
-  -- name for the rule that answered it, written by lua/core/server.lua wa_peer_dispatch. Neither is a field of
-  -- bash or of operation start - both are the runtime's word ABOUT the call, and the peer consumes them
-  -- before dispatch, so a peer that reads them as unknown fields would be reading the runtime's own bookkeeping.
-  cwd_project = 'the directory a peer call means (lua/core/tools.lua peer_args_with_cwd)',
-  cwd_source = 'which rule chose a peer call directory (lua/core/server.lua wa_peer_dispatch)',
   -- The pending layer asks an await for the command's output in the same call (lua/core/codemode_pending.lua):
   -- the answer is the call's, not a field of the tool the model is naming.
   output = 'code-mode pending: ask the await for output (lua/core/codemode_pending.lua)',
@@ -219,6 +209,11 @@ function M.refusal(name, args, parameters, ctx)
   if type(contract) == 'table' and type(contract.field_intent) == 'function' then
     did, how = contract.field_intent(name, first, declared)
   end
+  -- A time word in another unit (`timeout_ms` for `timeout_seconds`) is answered with the converted value.
+  local converted = nil
+  if did and how == 'time' and type(contract) == 'table' and type(contract.time_convert) == 'function' and type(args) == 'table' then
+    converted = contract.time_convert(first, did, args[first])
+  end
   local shape = nil
   if did and type(contract) == 'table' and type(contract.shape_of) == 'function' then
     shape = contract.shape_of(declared[did])
@@ -236,6 +231,8 @@ function M.refusal(name, args, parameters, ctx)
     message = '`' .. tostring(name) .. '` does not take the argument `' .. first .. '` - its own schema '
       .. 'never declares that name, so nothing ran. It declares: ' .. list .. '.',
     fix = 'drop `' .. first .. '`' .. (did and (', did you mean `' .. did .. '`?') or '')
+      .. (converted and (' `' .. first .. ': ' .. tostring(args[first]) .. '` is `' .. did .. ': '
+        .. tostring(converted) .. '`.') or '')
       .. ' `' .. tostring(name) .. '` takes: ' .. list .. '.'
       .. (did and shape and (' `' .. did .. '` is ' .. shape .. '.') or ''),
     input = table.concat(unknown, ', '),

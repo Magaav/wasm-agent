@@ -56,20 +56,26 @@ ok(own and own.text ~= "" and not own.dim, "a session's own call is its own row"
 
 -- ---- item 3: why there is no model ----------------------------------------------------
 
--- The sentence is the default cause: a shell with no provider env on a node that has one.
+-- Stub the observed provider state, not the environment of the machine running the test.
 local provider = dofile("lua/core/provider.lua")
-local why = provider.why_unconfigured()
-ok(why:find("this shell has no provider env", 1, true) ~= nil,
-  "the default cause names the environment, not a mood (got " .. tostring(why) .. ")")
-ok(why:find("wa-serve has one", 1, true) ~= nil, "and says the node has one")
-ok(why:find("wa chat", 1, true) ~= nil, "and the one command that runs inside it")
-ok(why:find("/login", 1, true) ~= nil, "and the other way out")
-ok(why:find("local mode (no model configured)", 1, true) == nil,
-  "never the sentence that named no cause")
+provider.model_less = function() return false end
+provider.settings = function() return { provider = "" } end
+local why = provider.why_unconfigured({ vault_url = "" })
+ok(why:find("no model provider is configured here", 1, true) ~= nil,
+  "the default cause names local setup (got " .. tostring(why) .. ")")
+ok(not why:find("wa-serve", 1, true), "does not assume a managed node or its credentials")
+ok(why:find("/login", 1, true) ~= nil, "names the setup command")
+provider.model_less = function() return true, "test policy" end
+ok(provider.why_unconfigured():find("declared model-less", 1, true) ~= nil,
+  "intentional model-less mode is not missing provider setup")
+provider.model_less = function() return false end
+provider.vault_status_cached = function() return nil, { code = "test_offline" } end
+local vault = provider.why_unconfigured({ vault_url = "http://example.invalid", provider_id = "test" })
+ok(vault:find("test_offline", 1, true) ~= nil, "observed vault failure retains its diagnostic")
 
 -- The banner prints it in the model line, so it is a whole line of the welcome box.
 local banner = cli_view.banner({ live = false, limit = 200, model = "none - " .. why })
-ok(banner:find("model: none - this shell has no provider env", 1, true) ~= nil,
+ok(banner:find("model: none - no model provider is configured here", 1, true) ~= nil,
   "the welcome box says model: none - <the cause>")
 ok(not banner:find("local mode", 1, true), "and nothing in it still says local mode")
 

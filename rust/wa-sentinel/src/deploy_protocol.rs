@@ -29,9 +29,11 @@ pub(crate) fn validate(request: &Value, id: &str) -> Result<()> {
     if request["id"].as_str() != Some(id) { bail!("request id does not match durable filename"); }
     if request["queued_at"].as_u64().filter(|n| *n > 0).is_none() { bail!("missing queued_at"); }
     if request["queued_at"].as_u64().unwrap_or(0) > now_epoch() { bail!("future_queued_at"); }
-    if request["session"].as_str().unwrap_or("").is_empty() { bail!("protocol deploy requires parent session"); }
+    if request["session"].as_str().unwrap_or("").is_empty() { bail!("protocol deploy requires parent session: add --session <id of the top-level session that receives the result>"); }
     if request.get("owner").is_some() && request["owner"].as_str().filter(|s|!s.is_empty()).is_none() { bail!("invalid_owner_scope"); }
     for field in ["prompt","reason"] { if request.get(field).is_some() && !request[field].is_string() { bail!("invalid_text_field:{field}"); } }
+    // The list is closed on purpose, and "requeued" is not on it: a request that failed at its bound comes back
+    // as the intent it was, and the fact that it came back lives beside the box (main.rs requeued_at), never in it.
     let object=request.as_object().context("request_not_object")?;
     if object.keys().any(|k| !["verb","id","expected_sha","queued_at","session","owner","prompt","reason"].contains(&k.as_str())) { bail!("unknown_intent_field"); }
     if id.is_empty() || !id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-') { bail!("unsafe_request_id"); }
@@ -136,7 +138,13 @@ pub(crate) fn admit(request:&Value) -> Result<PathBuf> {
     let active_file=sentinel_dir().join("protocol-effect.json");
     if active_file.exists() {
         let active:Value=serde_json::from_slice(&std::fs::read(&active_file)?)?;
-        if !reservation_released(&active)? {bail!("prior_protocol_effect_unsettled:{}; reconcile, never replay",active["id"]);}
+        if !reservation_released(&active)? {
+            // BEFORE the refusal: an effect whose own installer REFUSED has no unknown outcome, so it settles
+            // itself and releases its reservation (settle_refused says why this is not a replay).
+            settle_refused(&active)?;
+            let now:Value=serde_json::from_slice(&std::fs::read(&active_file)?)?;
+            if !reservation_released(&now)? {bail!("prior_protocol_effect_unsettled:{}; reconcile, never replay",now["id"]);}
+        }
     }
     let lock=std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("effect.lock"))?;
     lock.lock()?;
@@ -165,6 +173,41 @@ fn same_effect(active:&Value,effect:&Value)->bool {
     active==effect
 }
 
+/// A REFUSED INSTALLER MUST NOT BOLT THE DOOR (06/12, measured): a deploy refused with
+/// `refused(target_not_proven)` left the reservation `admitted`, and every later deploy was refused for thirteen
+/// hours until an operator deleted the record by hand. The outcome was never unknown: the installer's own result
+/// says it exited before touching the install.
+///
+/// Evidence read, never assumed: `result.json` with `ok:false`, an EMPTY `node_sha256` (nothing was installed) and
+/// a detail starting `refused(`. Any other failure keeps the reservation and its refusal, because a half-installed
+/// node is exactly the unknown this guard exists for. No installer is replayed and no return cursor is reset.
+pub(crate) fn settle_refused(active:&Value)->Result<bool> {
+    if active["phase"].as_str()!=Some("admitted") {return Ok(false);}
+    let id=active["id"].as_str().context("settle_refused_id_missing")?;
+    let dir=sentinel_dir().join("deploy-protocol").join(id);
+    let effect:Value=serde_json::from_slice(&std::fs::read(dir.join("effect.json"))?)?;
+    if !same_effect(active,&effect) {return Ok(false);}
+    let result:Value=match std::fs::read(dir.join("result.json")) {Ok(raw)=>serde_json::from_slice(&raw)?,Err(_)=>return Ok(false)};
+    let detail=result["detail"].as_str().unwrap_or("").to_owned();
+    let installed=result["node_sha256"].as_str().unwrap_or("");
+    let refused=result["ok"].as_bool()==Some(false) && installed.is_empty() && detail.starts_with("refused(");
+    if !refused {return Ok(false);}
+    let evidence=dir.join(format!("refused-evidence-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+    std::fs::create_dir_all(&evidence)?;
+    for name in ["intent.json","binding.json","ack.json","effect.json","state.json","result.json"] {
+        let file=dir.join(name);if file.exists(){std::fs::copy(&file,evidence.join(name))?;}
+    }
+    std::fs::copy(sentinel_dir().join("protocol-effect.json"),evidence.join("reservation.json"))?;
+    let receipt=json!({"ok":true,"id":id,"effect":effect,"reason":"the installer refused before installing",
+        "at":now_epoch(),"failure_class":"refused_preinstall","installation_occurred":false,
+        "effect_replayed":false,"reservation_released":true,"detail":detail,"evidence":evidence});
+    wa_operation::atomic_json(&dir.join("preinstall-retirement.json"),&receipt)?;
+    let mut settled=active.clone();
+    settled["phase"]=json!("aborted_preinstall");settled["retired_at"]=json!(now_epoch());
+    wa_operation::atomic_json(&sentinel_dir().join("protocol-effect.json"),&settled)?;
+    audit("protocol-effect-refused-settled",id,&detail);
+    Ok(true)
+}
 pub(crate) fn reservation_released(active:&Value)->Result<bool> {
     if active["phase"]=="verified" {return Ok(true);}
     if active["phase"]!="aborted_preinstall" {return Ok(false);}
@@ -178,12 +221,29 @@ pub(crate) fn reservation_released(active:&Value)->Result<bool> {
 /// exact capture + unchanged live target creation generation + exact retained source.
 /// This never calls the installer or claims installation verification.
 pub(crate) fn retire_preinstall(id:&str,reason:&str)->Result<Value> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref()==Ok("1") {bail!("preinstall_retirement_requires_external_executor");}
+    // BY ROLE, NOT BY "INSIDE A TURN" (Victor, 07/12): a top-level session retires its own refused deploy; only a
+    // child (a subagent) is turned away. The turn marker used to refuse here too, which made every refused deploy
+    // wait for a human at a shell.
     if std::env::var("WASM_AGENT_PROVENANCE").as_deref()==Ok("child") {bail!("sentinel_coordinator_only: preinstall retirement requires external operator");}
     if reason.trim().is_empty() || reason.len()>600 || reason.contains(['\n','\r','\0']) {bail!("preinstall_reason_required");}
     if id.is_empty() || !id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-') {bail!("preinstall_id_invalid");}
     let lock=open_lock(&sentinel_dir().join("protocol-effect.lock"))?;lock.lock()?;
     let dir=sentinel_dir().join("deploy-protocol").join(id);
+    // THE INSTALLER'S OWN REFUSAL NEEDS NO LIVE GENERATION (measured 07/12: the node restarted overnight and this
+    // verb answered `preinstall_target_generation_changed` for ever, to the operator as well, over a result that said
+    // `refused(target_not_proven) ... Nothing was built`). The generation proof below exists for an installer that
+    // left no result of its own; one that recorded its refusal and an empty node_sha256 is settled by that record,
+    // the same rule and the same receipt `admit` applies (settle_refused), whatever process is running now.
+    if let (Ok(raw_effect),Ok(raw_active))=(std::fs::read(dir.join("effect.json")),std::fs::read(sentinel_dir().join("protocol-effect.json"))) {
+        if let (Ok(effect),Ok(active))=(serde_json::from_slice::<Value>(&raw_effect),serde_json::from_slice::<Value>(&raw_active)) {
+            if same_effect(&active,&effect) && active["phase"]=="admitted" && settle_refused(&active)? {
+                let mut receipt:Value=serde_json::from_slice(&std::fs::read(dir.join("preinstall-retirement.json"))?)?;
+                receipt["operator_reason"]=json!(reason);
+                wa_operation::atomic_json(&dir.join("preinstall-retirement.json"),&receipt)?;
+                return Ok(receipt);
+            }
+        }
+    }
     let intent:Value=serde_json::from_slice(&std::fs::read(dir.join("intent.json"))?)?;validate(&intent,id)?;
     let binding=sentinel_return::bind_parent(id)?;
     if binding["owner"]!=intent["owner"] {bail!("preinstall_owner_mismatch");}
@@ -316,7 +376,8 @@ fn embedded_preinstall_capture<'a>(intent:&Value,effect:&Value,state:&Value,text
 /// Explicit verification-only recovery after a terminal failed return. Never
 /// reset observer/delivery cursors or call the installer. Original evidence stays.
 pub(crate) fn reconcile(id:&str,reason:&str)->Result<Value> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref()==Ok("1") {bail!("protocol_reconcile_requires_external_executor");}
+    // By role (Victor, 07/12): a top-level session reconciles its own deploy; only a child is turned away.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref()==Ok("child") {bail!("sentinel_coordinator_only: protocol reconcile is a top-level session's or the operator's");}
     if reason.trim().is_empty() || reason.len()>600 || reason.contains(['\n','\r','\0']) {bail!("protocol_reconcile_reason_required");}
     verify_install_inner(id,Some(reason),false)
 }
@@ -335,7 +396,8 @@ fn historical_native_identity()->Result<Value> {
 /// Explicit historical verification: current published main may have advanced,
 /// but installed source/artifacts must still match the original admitted effect.
 pub(crate) fn reconcile_historical(id:&str,reason:&str)->Result<Value> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref()==Ok("1") {bail!("protocol_reconcile_requires_external_executor");}
+    // By role (Victor, 07/12): a top-level session reconciles its own deploy; only a child is turned away.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref()==Ok("child") {bail!("sentinel_coordinator_only: protocol reconcile is a top-level session's or the operator's");}
     if reason.trim().is_empty() || reason.len()>600 || reason.contains(['\n','\r','\0']) {bail!("protocol_reconcile_reason_required");}
     verify_install_inner(id,Some(reason),true)
 }

@@ -14,7 +14,7 @@ local jobs={
  {id='extra-handler',name='<img src=x onerror=alert(1)>',enabled=false,revision=3,trigger={kind='event',topic='sentinel.return'},action={kind='run'},queued=1},
  {id='dynamic-event',name='Dynamic',enabled=false,revision=1,trigger={kind='event',topic='custom.changed'},action={kind='run'}},
  {id='scheduled',name='Timer',enabled=true,revision=1,trigger={kind='schedule',every_seconds=60},action={kind='run'}},
- {id='subagent-return-observe',name='Observer',enabled=false,revision=4,trigger={kind='schedule',every_seconds=30},action={kind='run'}}
+ {id='on-stale',name='Observer',enabled=false,revision=4,trigger={kind='event',topic='node.run_finished'},action={kind='run'}}
 }
 host.jobs=function(action,args)
  calls[#calls+1]=action;assert(action=='list' and args=='{}','view must only list')
@@ -29,7 +29,8 @@ ok(byid['sentinel.return'].handler_count==2 and byid['sentinel.return'].enabled_
 ok(byid['sentinel.return'].handlers[2].last_delivery.state=='unknown','unknown remains visible')
 ok(byid['custom.changed'].handlers[1].enabled==false,'configured custom topic discovered disabled')
 ok(not byid.scheduled,'schedule is not an event-job topic')
-ok(byid['subagent.return'].state:find('disabled',1,true),'disabled producer source job shown')
+ok(byid['node.stale'].state:find('disabled',1,true),'disabled producer source job shown')
+ok(byid['subagent.return']==nil,'the retired onSubagentReturn producer is not listed: the completion outbox is the one child-return path')
 ok(byid['sentinel.return'].source_job:find('not configured',1,true),'missing optional observer separately shown')
 ok(byid.beforeFinalAnswer.state:find('not implemented',1,true),'before final explicitly absent')
 ok(byid.final_answer_begin.kind=='display telemetry','provider phase not execution barrier')
@@ -53,7 +54,7 @@ for _,bad in ipairs({false,'bad',{},{{id='bad',trigger={kind='event'},action={ki
 end
 jobs[#jobs].enabled=true
 p=hooks.catalogue(jobs);local source_on
-for _,row in ipairs(p.events)do if row.id=='subagent.return' then source_on=row end end
+for _,row in ipairs(p.events)do if row.id=='node.stale' then source_on=row end end
 ok(source_on.state:find('enabled',1,true),'changed source approval reflected without catalogue mutation')
 host.getenv=function(name)if name=='WA_GRAPH_PATCH_AUDIT' then return '1' end return real_getenv(name)end
 p=hooks.catalogue({});byid={};for _,row in ipairs(p.events)do byid[row.id]=row end

@@ -18,6 +18,10 @@
 //! 3. **One cap.** Past `cap_percent` (default 85) of the filesystem, the node runs the same clean
 //!    before it starts new heavy work and refuses by name (`disk_cap`) when cleaning cannot help.
 //!
+//! The one directory outside the root it reclaims is the node's own scratch beside it (`<home>/.wa-scratch`,
+//! where scratch-home.sh puts row and fast-run homes), by the same retention rule and never while a live run
+//! holds its lock (`scratch_group`, factory-boring item 17).
+//!
 //! WHAT THIS DELIBERATELY DOES NOT DO. It never moves or deletes the scattered directories that
 //! predate the root (`~/wt-*`, `rust/target-*` beside a checkout, `/tmp/wa-*`): `wa clean --dry-run`
 //! reports them and the operator decides. It never removes a worktree whose work is not landed, or
@@ -518,6 +522,162 @@ pub fn worktree_verdict(path: &Path) -> Verdict {
 }
 
 // ---------------------------------------------------------------------------------------------------
+// liveness: is a live session or a running process working in this tree?
+// ---------------------------------------------------------------------------------------------------
+//
+// WHY. On 09/12 `wa clean` removed the bound worktrees of two live sessions because their branches were
+// merged and clean (les-b31ac33fa1bc): the landed rule judges the *branch*, never whether someone is
+// still working in the tree. `scripts/reap-worktrees.mjs` already asks the session store; this is the
+// same question, asked here because this is the deletion that ran. Fail closed: an unreadable store
+// keeps every worktree, with the reason named.
+
+/// The live half of the session store, and the working directories of running processes.
+#[derive(Default)]
+pub struct Liveness {
+    /// Session ids (as `lua/core/workspaces.lua` cleans them for a directory name).
+    ids: Vec<String>,
+    /// The worktrees those sessions are bound to, canonicalized where possible.
+    trees: Vec<PathBuf>,
+    /// Every running process's working directory.
+    cwds: Vec<(u32, PathBuf)>,
+    /// Set when the store exists and could not be read: then nothing is provably dead.
+    unreadable: Option<String>,
+}
+
+fn clean_session_id(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+}
+
+fn canon(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The session store beside the root (`<root>/memory.db`, the file `reap-worktrees.mjs` reads). No
+/// store means no session can be bound to a tree on this root; a store that cannot be read means
+/// liveness is unknown, and unknown keeps.
+pub fn liveness(root: &Path) -> Liveness {
+    let mut live = Liveness { cwds: process_cwds(), ..Default::default() };
+    let db = root.join("memory.db");
+    if !db.is_file() {
+        return live;
+    }
+    let query = "SELECT id, COALESCE(worktree, '') FROM sessions WHERE ended_at IS NULL \
+                 OR id IN (SELECT session_id FROM runs WHERE ended_at IS NULL)";
+    let output = std::process::Command::new("sqlite3")
+        .args(["-readonly", "-separator", "\t", "-noheader"])
+        .arg(&db)
+        .arg(query)
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.splitn(2, '\t');
+                let id = parts.next().unwrap_or("").trim();
+                let tree = parts.next().unwrap_or("").trim();
+                if !id.is_empty() {
+                    live.ids.push(clean_session_id(id));
+                }
+                if !tree.is_empty() {
+                    live.trees.push(canon(Path::new(tree)));
+                }
+            }
+        }
+        Ok(out) => {
+            live.unreadable = Some(format!(
+                "session store unreadable ({}): {}",
+                db.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+        Err(error) => live.unreadable = Some(format!("session store unreadable ({}): sqlite3: {error}", db.display())),
+    }
+    live
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwds() -> Vec<(u32, PathBuf)> {
+    let mut cwds = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if let Ok(cwd) = std::fs::read_link(entry.path().join("cwd")) {
+                cwds.push((pid, cwd));
+            }
+        }
+    }
+    cwds
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cwds() -> Vec<(u32, PathBuf)> {
+    Vec::new()
+}
+
+/// Every path a live process holds on this machine: its working directory and each file it has open
+/// (`/proc/<pid>/cwd` and `/proc/<pid>/fd/*`, Linux). This process is not counted. Other platforms: none.
+#[cfg(target_os = "linux")]
+pub fn held_paths() -> Vec<(u32, PathBuf)> {
+    let me = std::process::id();
+    let mut held = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if pid == me {
+                continue;
+            }
+            if let Ok(cwd) = std::fs::read_link(entry.path().join("cwd")) {
+                held.push((pid, cwd));
+            }
+            if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        if target.is_absolute() {
+                            held.push((pid, target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    held
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn held_paths() -> Vec<(u32, PathBuf)> {
+    Vec::new()
+}
+
+/// A BUILD DIR ANOTHER PROCESS HOLDS IS NEVER DELETED (factory-boring item 24, 13/12): an install's build dir
+/// vanished mid-build. `Some(reason)` names the process and the path it holds under `dir`.
+pub fn held_by(dir: &Path, held: &[(u32, PathBuf)]) -> Option<String> {
+    let tree = canon(dir);
+    held.iter()
+        .find(|(_, path)| path.starts_with(dir) || path.starts_with(&tree))
+        .map(|(pid, path)| format!("held: process {pid} holds {}", path.display()))
+}
+
+/// Why this tree must stay because someone is working in it, or `None` when nobody provably is.
+pub fn in_use(path: &Path, live: &Liveness) -> Option<String> {
+    if let Some(why) = &live.unreadable {
+        return Some(format!("liveness unproven: {why}"));
+    }
+    let tree = canon(path);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if let Some(id) = name.strip_prefix("wa-worktree-") {
+        if live.ids.iter().any(|live_id| live_id == id) {
+            return Some(format!("bound to live session {id}"));
+        }
+    }
+    if live.trees.iter().any(|bound| bound == &tree || bound.starts_with(&tree)) {
+        return Some("bound to a live session in the session store".into());
+    }
+    if let Some((pid, cwd)) = live.cwds.iter().find(|(_, cwd)| cwd.starts_with(&tree)) {
+        return Some(format!("in use: process {pid} works in {}", cwd.display()));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------------------
 // the plan
 // ---------------------------------------------------------------------------------------------------
 
@@ -559,6 +719,7 @@ pub fn plan_with_cap(root: &Path, days: u64, now: u64, cap: u64) -> Result<Vec<G
         return Err(format!("root_missing: {} is not a directory", root.display()));
     }
     let pins = read_pins(root);
+    let live = liveness(root);
     let mut groups = Vec::new();
 
     // ---- worktrees: only a landed, clean, unpinned, attached one goes ------------------------------
@@ -593,7 +754,7 @@ pub fn plan_with_cap(root: &Path, days: u64, now: u64, cap: u64) -> Result<Vec<G
         let (bytes, files) = measure(&path);
         let (delete, reason) = match guard_inside(root, &path) {
             Err(reason) => (false, reason),
-            Ok(_) => match pinned(root, &path, &pins) {
+            Ok(_) => match pinned(root, &path, &pins).or_else(|| in_use(&path, &live)) {
                 Some(reason) => (false, reason),
                 None => match worktree_verdict(&path) {
                     Verdict::Landed => {
@@ -611,7 +772,7 @@ pub fn plan_with_cap(root: &Path, days: u64, now: u64, cap: u64) -> Result<Vec<G
     // ---- the build root: one root, one child per tree, and a hard cap ------------------------------
     // The cap is a rule about SPACE, not about age, so it is judged here - where the plan is made -
     // and not inside the deletion loop: `--dry-run` must show the same victims the real run takes.
-    groups.push(build_group(root, days, now, cap));
+    groups.push(build_group(root, days, now, cap, &pins, &held_paths()));
 
     // ---- retention groups: older than N days, and settled -----------------------------------------
     // `build` is judged above: its children are cargo target dirs, not things with an age.
@@ -658,7 +819,73 @@ pub fn plan_with_cap(root: &Path, days: u64, now: u64, cap: u64) -> Result<Vec<G
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         groups.push(Group { name: group, entries });
     }
+    groups.push(scratch_group(root, days, now, &pins, &live));
     Ok(groups)
+}
+
+/// The directory beside the root where rows and fast runs make their scratch homes: `<home>/.wa-scratch`,
+/// the candidate `scripts/lib/scratch-home.sh` (wa_scratch_root) picks when a tree lives inside the store - which
+/// every session worktree and land tree does. It is the node's own scratch, not a scattered pre-root directory.
+pub const SCRATCH_DIR: &str = ".wa-scratch";
+
+/// THE SCRATCH ROOT IS RECLAIMED BY THE SAME RETENTION RULES (docs/missions/factory-boring.md item 17). Measured
+/// 13-14/12: a 20 GB child scratch pushed the disk over the 85 % cap, and the node's scratch beside the root (14 GB)
+/// was reachable by no `wa clean` - the fast path sweeps only its own dead `wa-fast-*` dirs at its own start. A child
+/// of `<home>/.wa-scratch` goes when it is older than the retention, is not pinned, nobody works in it, it is not a
+/// symlink, and no live run holds its `lock` (the same held-flock question as wa_scratch_live). Nothing else outside
+/// the root is touched: the other scattered families stay report-only ([`outside`]).
+fn scratch_group(root: &Path, days: u64, now: u64, pins: &[PathBuf], live: &Liveness) -> Group {
+    let mut entries = Vec::new();
+    let Some(dir) = root.parent().map(|home| home.join(SCRATCH_DIR)) else {
+        return Group { name: "scratch", entries };
+    };
+    if let Ok(children) = std::fs::read_dir(&dir) {
+        for child in children.flatten() {
+            let path = child.path();
+            let is_link = std::fs::symlink_metadata(&path).map(|meta| meta.file_type().is_symlink()).unwrap_or(true);
+            let (bytes, files) = if is_link { (0, 0) } else { measure(&path) };
+            let (delete, reason) = if is_link {
+                (false, "symlink: never followed out of the scratch root".to_string())
+            } else if let Some(why) = pinned(root, &path, pins).or_else(|| in_use(&path, live)) {
+                (false, why)
+            } else if scratch_live(&path) {
+                (false, "a live run holds its lock".into())
+            } else {
+                let age = age_days(&path, now);
+                if age < 0.0 {
+                    (false, "its modification time cannot be read".into())
+                } else if age < days as f64 {
+                    (false, format!("{age:.1} day(s) old, under the {days}-day retention"))
+                } else {
+                    (true, format!("{age:.1} day(s) old, over the {days}-day retention"))
+                }
+            };
+            entries.push(Entry { path, bytes, files, delete, reason });
+        }
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Group { name: "scratch", entries }
+}
+
+/// Does a live run hold `<dir>/lock`? The question scripts/lib/scratch-home.sh (wa_scratch_live) asks: a run holds an
+/// EXCLUSIVE flock on it for its whole life, a killed run's lock is released by the kernel. No lock file: not a run's
+/// dir. A lock that cannot be opened or tried is answered LIVE - a deletion never rests on a question it could not ask.
+#[cfg(unix)]
+fn scratch_live(dir: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let lock = dir.join("lock");
+    if !lock.exists() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().append(true).open(&lock) else { return true };
+    // SAFETY: flock on a descriptor this function owns; it is released when `file` drops at return.
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    !taken
+}
+
+#[cfg(not(unix))]
+fn scratch_live(dir: &Path) -> bool {
+    dir.join("lock").exists()
 }
 
 /// A build island's verdict: whose output it is, and whether that tree is finished.
@@ -750,7 +977,7 @@ pub fn build_cap_bytes() -> u64 {
 ///   3. past the **cap**, the oldest build output goes first until the space fits. The tree being
 ///      built right now is not special here: the plan is about space, and a build that needs room it
 ///      does not have has to wait for the sweep `scripts/lib/build-target.sh` runs before it starts.
-fn build_group(root: &Path, days: u64, now: u64, cap: u64) -> Group {
+fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf], held: &[(u32, PathBuf)]) -> Group {
     let build_root = root.join("build");
     let target_root = build_root.join("target");
     let mut entries = Vec::new();
@@ -759,12 +986,15 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64) -> Group {
         for child in children.flatten() {
             let path = child.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if name == "target" || PROTECTED.contains(&name.as_str()) {
+            // The component store has its own retention policy in wa_build_store_put.
+            if matches!(name.as_str(), "target" | "store" | "build.lock") || PROTECTED.contains(&name.as_str()) {
                 continue;
             }
             let (bytes, files) = measure(&path);
             let (delete, reason) = match guard_inside(root, &path) {
                 Err(reason) => (false, reason),
+                Ok(_) if pinned(root, &path, pins).is_some() => (false, pinned(root, &path, pins).unwrap_or_default()),
+                Ok(_) if held_by(&path, held).is_some() => (false, held_by(&path, held).unwrap_or_default()),
                 Ok(_) => (true, "an island from the layout this replaced: the node has one build root (build/target) now, and old space goes before a build uses new".to_string()),
             };
             entries.push(Entry { path, bytes, files, delete, reason });
@@ -780,7 +1010,11 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64) -> Group {
             let (bytes, files) = measure(&path);
             let (delete, reason) = match guard_inside(root, &path) {
                 Err(reason) => (false, reason),
-                Ok(_) => island_verdict(&path, days, now),
+                Ok(_) => match pinned(root, &path, pins).or_else(|| held_by(&path, held)) {
+                    // les-65edca07c804: a pin the plan did not read is not a pin.
+                    Some(reason) => (false, reason),
+                    None => island_verdict(&path, days, now),
+                },
             };
             entries.push(Entry { path, bytes, files, delete, reason });
         }
@@ -801,6 +1035,15 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64) -> Group {
                 break;
             }
             let entry = &mut entries[index];
+            // A pin outranks the cap: the space it holds is the operator's choice, and it is named in
+            // the plan as kept, never silently evicted to fit.
+            if !entry.delete && pinned(root, &entry.path, pins).is_some() {
+                continue;
+            }
+            // A held build dir outranks the cap too: deleting it is the mid-build vanish of item 24.
+            if !entry.delete && held_by(&entry.path, held).is_some() {
+                continue;
+            }
             if entry.delete {
                 // Already going for its own reason: its bytes are part of the reclaim either way.
                 over = over.saturating_sub(entry.bytes);
@@ -932,6 +1175,7 @@ pub struct CleanOptions {
 
 pub fn clean(root: &Path, options: &CleanOptions) -> Result<Value, String> {
     let groups = plan(root, options.days, options.now)?;
+    let pins = read_pins(root);
     let mut freed: u64 = 0;
     let mut deleted: u64 = 0;
     let mut islands_deleted: u64 = 0;
@@ -954,11 +1198,16 @@ pub fn clean(root: &Path, options: &CleanOptions) -> Result<Value, String> {
             } else if options.dry_run {
                 deleted += 1;
                 freed = freed.saturating_add(entry.bytes);
+            } else if !entry.path.exists() {
+                // Already gone - a build island this run took together with its worktree, and counted
+                // then. Removing it again only produced "No such file" refusals (36 in one run on 09/12,
+                // les-65edca07c804), which read as failures that were not.
             } else {
                 // The island has to be named BEFORE the tree goes: `build_island` canonicalizes the tree
                 // path, and a removed worktree has no path to canonicalize.
                 let island = if group.name == "worktrees" {
-                    build_island(&entry.path).filter(|island| island.exists())
+                    build_island_in(&root.join("build"), &entry.path)
+                        .filter(|island| island.exists() && pinned(root, island, &pins).is_none())
                 } else {
                     None
                 };

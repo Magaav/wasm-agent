@@ -1,13 +1,16 @@
 name	file	token	path	takers	longest_hold_s	rule
 landing-lease	scripts/landing-queue.mjs	holdLease(dir, lease)	<git dir>/wa-landing-queue (sqlite lease)	lease path (the granted lander)	1800	lease-only
 offlease-slot	scripts/landing-queue.mjs	tryLease(items, lease)	<git dir>/wa-factory offlease-tree, offlease-tree-2 (sqlite lease)	off-lease proofs (low-priority.sh)	3600	low-only: the lease path never takes it
+preview-proof	scripts/landing-queue.mjs	tryLease(items, previewLease)	<git dir>/wa-factory/leases/preview-<candidate-key>.sqlite	one predicted proof per candidate; its matching static door can join before enqueuing	3600	low-only: the landing lease is never held while joining
+prove-slot	scripts/landing-queue.mjs	tryLease(items, 'prove-slot-'	<git dir>/wa-factory prove-slot-1..N (sqlite lease; WA_PROVE_SLOTS, default about a third of the cores)	a worker's own proof (prove, low-priority.sh)	14400	low-only: the lease path never takes it
+prove-branch	scripts/landing-queue.mjs	tryLease(items, branchLease)	<git dir>/wa-factory prove-branch-<branch slug> (sqlite lease; holder in prove-branches/<slug>.json)	a worker's own proof (prove), one per branch	14400	low-only: the lease path never takes it; a second prove of the same branch refuses at once (prove_running)
 door-wait-helper	scripts/landing-queue.mjs	function waitLeaseSync(	(the polling wait every door lease goes through)	door, door proof	3600	shared, bounded 3600 s (door_busy)
 door-wait-helper	scripts/landing-queue.mjs	tryLease(items, uuid)	(the poll inside waitLeaseSync)	door, door proof	3600	shared, bounded 3600 s (door_busy)
-door-proof-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'door-proof-tree'	<git dir>/wa-factory/door-proof-tree (sqlite lease)	door proofs (low-priority.sh)	3600	low-only: the lease path never takes it
+door-proof-slot	scripts/lib/door-slots.mjs	tryLease(items, name)	<git dir>/wa-factory door-proof-tree, door-proof-tree-2..N (sqlite lease; WA_DOOR_SLOTS, default 2)	door proofs (low-priority.sh)	3600	low-only: the lease path never takes it
 static-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'static-tree'	<git dir>/wa-factory/static-tree (sqlite lease)	the static door (seconds of static checks; no proof runs under it)	120	shared, bounded 3600 s (door_busy)
 gate-lane	scripts/gate-lane.mjs	holdLease(dir, lease)	<lane dir> (sqlite lease, capacity N)	gate-lane callers (merge lane, disk floor) - not the landing queue	3600	shared, bounded by the lane queue; not on the landing path
 merge-lane-tree	scripts/merge-lane.mjs	holdReuseLock(	<git dir>/wa-merge-lane-tree.lock	merge lane (delivery trigger) - not the landing queue	3600	shared, bounded; not on the landing path
-build-host	scripts/lib/build-target.sh	flock -o -w "${WA_BUILD_HOST_LOCK_WAIT	<build root>/build.lock	lease builds; low-priority.sh and background-lane.sh announce it held and never queue on it	3600	lease-only: everything under low-priority.sh / background-lane.sh skips it (WA_BUILD_HOST_LOCK_HELD=1)
+build-host	scripts/lib/build-target.sh	flock -o -w "${WA_BUILD_HOST_LOCK_WAIT	<build root>/build.lock	lease builds; low-priority.sh and background-lane.sh announce it held and never queue on it; a child task queues only with the parent's build grant (WASM_AGENT_BUILD_LOCK=queue, else it is refused by name: build_lock_not_granted)	3600	lease-only: everything under low-priority.sh / background-lane.sh skips it (WA_BUILD_HOST_LOCK_HELD=1)
 build-target	scripts/lib/build-target.sh	.wa-build.lock	<build root>/target/<tree>/.wa-build.lock	the builds of that one tree	1800	per-tree: one tree, one owner
 build-target	scripts/lib/build-target.sh	flock -w "${WA_BUILD_LOCK_WAIT	<build root>/target/<tree>/.wa-build.lock	the builds of that one tree	1800	per-tree: one tree, one owner
 component-src	scripts/build-components.sh	.src.lock	<component build root>/.src.lock	every component build	1200	split: <root>-background for everything under low-priority.sh and background-lane.sh
@@ -25,14 +28,18 @@ health	scripts/factory-health.sh	flock -n 9	<git dir>/wa-factory/health.lock	fac
 health	scripts/factory-health.sh	flock -w "${WA_HEALTH_WAIT	<git dir>/wa-factory/health.lock	the one waiting health run	7200	single-run: health only
 health-wait	scripts/factory-health.sh	flock -n 8	<git dir>/wa-factory/health.wait	the one waiting health run	-	single-run: -n
 health-wait	scripts/factory-health.sh	flock -u 8	<git dir>/wa-factory/health.wait	the one waiting health run	-	single-run: -n
-artifact	scripts/factory-artifact.sh	artifact.lock	<git dir>/wa-factory/artifact.lock	release artifact build	3600	single-run: -n
-release-lane	factory/release-lane.sh	release-lane.lock	<items>/release-lane.lock	release lane	3600	single-run: -n
 snapshot	factory/reboot-snapshot.sh	.snapshot.lock	<out>/.snapshot.lock	reboot snapshot	60	single-run: -n
 main-binary	factory/lib/main-binary.sh	.build.lock	<target>/.build.lock	health build of main	1800	single-run: -n
 main-binary	factory/lib/main-binary.sh	flock -n 8	<target>/.build.lock	health build of main	1800	single-run: -n
 main-binary	factory/lib/main-binary.sh	flock -n 9	<dir>/.build.lock	health supervisor build	1800	single-run: -n
 mission-start	scripts/mission.sh	flock -n 9	<mission>/start.flock	one mission start/amend/clean	30	per-mission: -n
 mission-start	scripts/mission.sh	(flock -n on $LOCK)	<mission>/start.flock	one mission start/amend/clean (its refusal message)	30	per-mission: -n
-fast-run	scripts/fast.sh	"$stale/lock"	<scratch>/wa-fast-*/lock	one fast.sh run (reclaim probe)	-	per-run: -n
+fast-run	scripts/lib/scratch-home.sh	"$dir/lock"	<scratch>/wa-fast-*/lock	one fast.sh run (reclaim probe: wa_scratch_live, asked by the fast.sh reclaim loop)	-	per-run: -n
 fast-run	scripts/fast.sh	"$work/lock"	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n
 fast-run	scripts/fast.sh	flock -n 8	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n
+windows-publish-cache	scripts/publish-windows.sh	exec 9>"$CACHE/$VERSION.lock"	<home>/.wasm-agent/build/windows-publish/<commit>/<version>.lock	local Windows publisher, including --build-only	-	shared: serializes one commit/version on this build host through build and publication; not a landing lease lock
+windows-publish-cache	scripts/publish-windows.sh	flock -x 9	<home>/.wasm-agent/build/windows-publish/<commit>/<version>.lock	local Windows publisher, including --build-only	-	shared: serializes one commit/version on this build host through build and publication; not a landing lease lock
+windows-publish-channel	scripts/publish-windows.sh	flock -x 8	<remote release directory inode>	remote Windows publisher	-	shared: serializes Windows publications to this directory through descriptor readback or rollback; not a landing lease lock
+engine-release	scripts/engine-release.sh	exec 8>>"$target/.engine-release.lock"	<engine target>/.engine-release.lock	engine release builds sharing a Cargo target	-	shared: protects build through executable snapshot
+engine-release	scripts/engine-release.sh	flock -w "${WA_BUILD_LOCK_WAIT:-1800}" 8	<engine target>/.engine-release.lock	engine release builds sharing a Cargo target	-	shared: waits up to WA_BUILD_LOCK_WAIT seconds (default 1800), not a hold limit
+ledger-flight	scripts/lib/fast-ledger.sh	"$flight_fd"	<ledger store>/flight/<row and runtime digest>	cacheable Lua and shell workers on a miss	-	shared, held through row execution and store; wait at most 15 s then run independently

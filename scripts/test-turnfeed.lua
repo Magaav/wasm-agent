@@ -611,6 +611,60 @@ eq(machine_gate.changed, now_stats.changed, "over the same state-changing turns 
 eq(cli.run({ "turns", "--gate", "--since", "last tuesday" }), 2, "and refuses an unreadable window by name")
 exec("DELETE FROM harness_events WHERE session_id=?", { gate_session })
 exec("DELETE FROM sessions WHERE id=?", { gate_session })
+
+-- --------------------------------------------------------------------------- what the report leaves out
+-- (08/12) Three ways the command answered less than it was asked and did not say so, each measured on
+-- avell: a cap that cut the NEWEST notes, `--json` ignored when it was the last word, and "nothing
+-- hurt" notes ranked as problems.
+local every = core.notes({ node = "here" })
+check(#every >= 3, "the fixtures still hold enough notes to cap")
+local _, no_cap = core.notes({ node = "here" })
+eq(no_cap, nil, "a read under the cap says nothing about a cap")
+local newest, cap_info = core.notes({ node = "here", limit = 2 })
+check(#newest >= 1 and #newest <= 2, "a capped read returns no more than the cap")
+check(type(cap_info) == "table" and cap_info.limit == 2, "and says it was capped, with the cap")
+check(type(cap_info) == "table" and cap_info.total >= #every, "and how many turn notes the window holds")
+for back = 0, #newest - 1 do
+  eq(newest[#newest - back].message, every[#every - back].message,
+    "a capped read keeps the NEWEST notes, oldest first (position " .. back .. " from the end)")
+end
+
+check(core.is_quiet({ hurt = 'No harness friction worth tracking.' }), 'do not rank the standard no-friction reply')
+check(core.is_quiet({ hurt = 'No harness friction identified.', focus = 'None.' }), 'no friction identified is quiet')
+check(not core.is_quiet({ hurt = 'No harness friction except for a missed wake.' }), 'retain qualified complaints')
+check(not core.is_quiet({ hurt = 'No harness friction identified.', focus = 'Show the missing id.' }), 'retain a specific focus')
+local loud, quiet_count = core.split_quiet(every)
+check(quiet_count >= 1, "the one-line 'nothing hurt' note is counted as quiet")
+eq(#loud + quiet_count, #every, "and every note is either ranked or counted, never dropped")
+for _, note in ipairs(loud) do check(note.session ~= D, "the quiet session's note is not among the ranked") end
+check(core.is_quiet({ hurt = "nothing; a direct reply needed no tools.", focus = "none." }),
+  "a labelled 'nothing / none' note is quiet")
+check(core.is_quiet({ hurt = "Nothing hurt this turn and nothing to increment.", focus = "" }),
+  "the one line the section asks for is quiet")
+check(not core.is_quiet({ hurt = "nothing told me the grant semantics before I built on them", focus = "" }),
+  "a complaint that merely begins with 'nothing' stays ranked")
+check(not core.is_quiet({ hurt = "nothing this turn", focus = "let edit accept an anchor from a bash result" }),
+  "a note that names a point is never quiet")
+
+local left_out = table.concat(core.report({ clusters = core.clusters_of(loud), markers = core.fixed(),
+  note_count = #every, nodes = { "here" }, quiet_count = 3, capped = { limit = 2, total = 9 } }), "\n")
+contains(left_out, "the newest 2 of 9 turn notes", "a capped report says what it read and out of how many")
+contains(left_out, "quiet: 3 notes said nothing hurt", "and how many notes it did not rank")
+local whole = table.concat(core.report({ clusters = core.clusters_of(loud), markers = core.fixed(),
+  note_count = #every, nodes = { "here" } }), "\n")
+absent(whole, "capped:", "an uncapped report does not mention a cap")
+absent(whole, "quiet:", "and a report with no quiet note does not mention one")
+
+printed = {}
+print = function(line) printed[#printed + 1] = tostring(line) end
+local last_code = cli.run({ "turns", "--no-peers", "--no-digest", "--json" })
+print = real_print
+eq(last_code, 0, "`--json` as the last word still answers 0")
+local decoded, last_json = pcall(json.decode, table.concat(printed, "\n"))
+check(decoded and type(last_json) == "table" and last_json.schema == 1,
+  "and answers in machine form - the option is read wherever it stands")
+check(decoded and type(last_json) == "table" and type(last_json.quiet) == "number" and last_json.quiet >= 1,
+  "the machine form counts the quiet notes too")
 -- --------------------------------------------------------------------------- cleanup
 for _, id in ipairs(session_ids) do
   exec("DELETE FROM messages WHERE session_id=?", { id })

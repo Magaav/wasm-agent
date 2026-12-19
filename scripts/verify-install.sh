@@ -199,7 +199,98 @@ elif [ -f "$STRAY_RECORD" ]; then
   record ok "there is no second install record" "$STRAY_RECORD is the install directory itself"
 fi
 
-# 2. worktree comparison (hash equality is the only honest proof that what runs is what is in the tree)
+# 2. THE INSTALL AGAINST THE COMMIT IT NAMES (mission an-install-is-one-commit, Fable 02/12).
+# The block that stood here compared the install with a WORKTREE (WA_DEPLOY_ROOT / runtime-worktree.txt), which
+# asked the wrong question and could not answer at all on a node with no checkout: on avell 02/12 it reported
+# "shipped scripts/deploy.sh == repo" red against every candidate tree, while what was actually true was that the
+# install held the previous commit's script and installed.txt named a newer one. What an install must satisfy is
+# its OWN record: <install>/shipped.txt lists every part of the commit installed.txt names, with the digest of the
+# bytes that were installed (scripts/lib/shipped-manifest.sh). So this reads no tree and no git, and a treeless
+# node answers the same question. "Behind main" is a SEPARATE row below and a note, never a failure here.
+SHIPPED_LIB=""
+for shipped_lib in "$INSTALL_DIR/scripts/lib/shipped-manifest.sh" "$(dirname "$0")/lib/shipped-manifest.sh"; do
+  [ -f "$shipped_lib" ] && { . "$shipped_lib"; SHIPPED_LIB="$shipped_lib"; break; }
+done
+SHIPPED_COMMIT=""; SHIPPED_PARTS_FROM=""
+if [ -z "$SHIPPED_LIB" ] || ! command -v wa_shipped_manifest_verify >/dev/null 2>&1; then
+  record fail "the install is one commit" "scripts/lib/shipped-manifest.sh is not in this install, so the parts it holds cannot be compared with the commit it names"
+else
+  SHIPPED_COMMIT="$(wa_shipped_commit "$INSTALL_DIR")"
+  SHIPPED_PARTS_FROM="$(wa_shipped_parts_from "$INSTALL_DIR")"
+  SHIPPED_OUT="$(wa_shipped_manifest_verify "$INSTALL_DIR" "$CONFIG" 2>&1)"; SHIPPED_RC=$?
+  SHIPPED_BAD="$(printf '%s\n' "$SHIPPED_OUT" | grep -v '^ok ' | grep -v '^$' || true)"
+  part_row() { # <scope> <rel> <label>
+    local line
+    line="$(printf '%s\n' "$SHIPPED_BAD" | grep -F "$1 $2" | head -1)"
+    if [ -z "$line" ]; then
+      record ok "shipped $3 == the install record" "$SHIPPED_COMMIT"
+    else
+      record fail "shipped $3 == the install record" "$line"
+    fi
+  }
+  for rel in scripts/deploy.sh scripts/upgrade.sh scripts/measure-sentinel-io.ps1 scripts/codemode-build.mjs scripts/check-embedded-runtime.lua; do
+    part_row install "$rel" "$rel"
+  done
+  SKILL_BAD="$(printf '%s\n' "$SHIPPED_BAD" | grep -c ' config skills/' || true)"
+  if [ "$SKILL_BAD" = "0" ]; then
+    record ok "shipped skills == the install record" "every skill part matches what $SHIPPED_COMMIT lists"
+  else
+    record fail "shipped skills == the install record" "$SKILL_BAD skill part(s) are not the bytes this install shipped"
+  fi
+  if [ "$SHIPPED_RC" = "0" ]; then
+    record ok "the install is one commit" "$SHIPPED_COMMIT - $(printf '%s' "$SHIPPED_OUT" | sed -n 's/^ok //p') parts, from ${SHIPPED_PARTS_FROM:-an unnamed source}"
+  else
+    record fail "the install is one commit" "$(printf '%s\n' "$SHIPPED_OUT" | grep -v '^ok ' | grep -v '^$' | head -6 | tr '\n' ';')"
+  fi
+  # THE RECORD AND THE MANIFEST ARE ONE CLAIM, so they must be the same claim: installed.txt names the commit, the
+  # manifest names the commit of every part. (installed.txt may name it short, so either may be the prefix.)
+  #
+  # TWO TRUTHS, ONE SHAPE (GATE 1, Fable 03/12). A staged-tree node (scripts/lib/node-binaries.sh wa_node_kind) can run
+  # a release binary built from an earlier commit with the same compiled inputs, while its scripts and Lua are the
+  # tree's: `wa --version` says "node-896df3244557 · tree e449e58a". The manifest then names the parts' commit as
+  # `commit` and the programs' as `programs_commit` (scripts/lib/shipped-manifest.sh), and the record names the same
+  # two (commit= and binary_commit=). That shape is accepted when BOTH halves agree and the node really reads its own
+  # tree; anything else is a real mismatch and fails, naming the half that disagrees. An embedded node runs the Lua
+  # its binary carries, so a split there is accepted only where the install proved the two Lua trees equal
+  # (cover_lua_verified=yes, scripts/upgrade.sh).
+  one_commit() { case "$1" in "$2"*) return 0 ;; esac; case "$2" in "$1"*) return 0 ;; esac; return 1; }
+  SHIPPED_PROGRAMS=""
+  command -v wa_shipped_programs_commit >/dev/null 2>&1 && SHIPPED_PROGRAMS="$(wa_shipped_programs_commit "$INSTALL_DIR")"
+  if [ -n "${RECORD_COMMIT:-}" ] && [ -n "$SHIPPED_COMMIT" ] && [ -z "$SHIPPED_PROGRAMS" ]; then
+    record "$(one_commit "$SHIPPED_COMMIT" "$RECORD_COMMIT" && printf 'ok' || printf 'fail')" \
+      "the parts and the record name one commit" "installed.txt ${RECORD_COMMIT:0:12}, the parts ${SHIPPED_COMMIT:0:12}"
+  elif [ -n "${RECORD_COMMIT:-}" ] && [ -n "$SHIPPED_COMMIT" ]; then
+    RECORD_BINARY="$(sed_field binary_commit)"
+    [ -n "$RECORD_BINARY" ] && [ "$RECORD_BINARY" != unknown ] || RECORD_BINARY="$(sed_field binary_source_commit)"
+    NODE_KIND=""
+    if ! command -v wa_node_kind >/dev/null 2>&1; then
+      for nb_lib in "$INSTALL_DIR/scripts/lib/node-binaries.sh" "$(dirname "$0")/lib/node-binaries.sh"; do
+        [ -f "$nb_lib" ] && { . "$nb_lib" >/dev/null 2>&1; break; }
+      done
+    fi
+    command -v wa_node_kind >/dev/null 2>&1 && NODE_KIND="$(wa_node_kind "$INSTALL_DIR")"
+    RELEASE_SAID="$(sed_field binary_release)"
+    TWO_TRUTHS="tree ${SHIPPED_COMMIT:0:12} (installed.txt commit=${RECORD_COMMIT:0:12}), programs ${SHIPPED_PROGRAMS:0:12} (installed.txt binary_commit=${RECORD_BINARY:-none}${RELEASE_SAID:+, $RELEASE_SAID})"
+    if ! one_commit "$SHIPPED_COMMIT" "$RECORD_COMMIT"; then
+      record fail "the parts and the record name one commit" "the tree half disagrees: installed.txt commit=${RECORD_COMMIT:0:12}, the parts ${SHIPPED_COMMIT:0:12} (programs ${SHIPPED_PROGRAMS:0:12})"
+    elif [ -z "$RECORD_BINARY" ] || [ "$RECORD_BINARY" = unknown ] || ! one_commit "$SHIPPED_PROGRAMS" "$RECORD_BINARY"; then
+      record fail "the parts and the record name one commit" "the programs half disagrees: the parts say programs ${SHIPPED_PROGRAMS:0:12}, installed.txt binary_commit=${RECORD_BINARY:-none}"
+    elif [ "$NODE_KIND" = staged-tree ]; then
+      record ok "the parts and the record name one commit" "$TWO_TRUTHS - a staged-tree node: binary and programs from ${SHIPPED_PROGRAMS:0:12}, scripts and Lua from ${SHIPPED_COMMIT:0:12}"
+    elif [ "$NODE_KIND" = embedded ] && [ "$(sed_field cover_lua_verified)" = yes ]; then
+      record ok "the parts and the record name one commit" "$TWO_TRUTHS - an embedded node whose release Lua was proven equal to the tree's (cover_lua_verified=yes)"
+    else
+      record fail "the parts and the record name one commit" "$TWO_TRUTHS, on a ${NODE_KIND:-node of unknown kind (scripts/lib/node-binaries.sh not found)} that runs the Lua its binary carries and never proved it equal to the tree's - the install is two commits"
+    fi
+  else
+    record skip "the parts and the record name one commit" "no commit in installed.txt or in the parts manifest"
+  fi
+fi
+true
+
+# 2b. THE BUILD TREE, when this machine has one. These compare the install with the tree that built it, which needs a
+# checkout; none of them decides whether the install is one commit (2 does), and a node with no checkout skips them
+# by name. TREE is the tree this verifier runs from or the runtime worktree - never a candidate commit.
 TREE="$(resolve_root)"
 if [ -n "$TREE" ] && git -C "$TREE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   HEAD_COMMIT="$(git -C "$TREE" rev-parse --short HEAD 2>/dev/null)"
@@ -207,11 +298,19 @@ if [ -n "$TREE" ] && git -C "$TREE" rev-parse --is-inside-work-tree >/dev/null 2
     if [ "$RECORD_COMMIT" = "$HEAD_COMMIT" ]; then
       record ok "installed commit is the tree HEAD" "$HEAD_COMMIT"
     elif git -C "$TREE" merge-base --is-ancestor "$RECORD_COMMIT" HEAD 2>/dev/null; then
-      record skip "installed commit is the tree HEAD" \
-        "tree is ahead by $(git -C "$TREE" rev-list --count "$RECORD_COMMIT"..HEAD 2>/dev/null) - deploy pending"
+      record skip "installed commit is the tree HEAD"         "tree is ahead by $(git -C "$TREE" rev-list --count "$RECORD_COMMIT"..HEAD 2>/dev/null) - deploy pending"
     else
-      record fail "installed commit is the tree HEAD" \
-        "installed $RECORD_COMMIT is not an ancestor of tree $HEAD_COMMIT (the install is ahead - a downgrade)"
+      record fail "installed commit is the tree HEAD"         "installed $RECORD_COMMIT is not an ancestor of tree $HEAD_COMMIT (the install is ahead - a downgrade)"
+    fi
+    # BEHIND MAIN IS A NOTE, NOT A FAILURE (Fable 02/12): an install one commit behind origin/main is an install
+    # that is ONE COMMIT, which is what this verifier is about. Calling it a failure sent a reader hunting a drift
+    # that did not exist - measured on avell 02/12, where the real fault was parts of two commits in one install.
+    if git -C "$TREE" rev-parse -q --verify origin/main >/dev/null 2>&1; then
+      BEHIND="$(git -C "$TREE" rev-list --count "$RECORD_COMMIT..origin/main" 2>/dev/null || true)"
+      case "$BEHIND" in ''|0) record ok "behind origin/main" "the installed commit contains origin/main" ;; *)
+        record skip "behind origin/main" "$BEHIND commits behind origin/main - a note, not a failure: the install is still one commit" ;; esac
+    else
+      record skip "behind origin/main" "this checkout has no origin/main to compare with"
     fi
   fi
   if [ -n "$(git -C "$TREE" status --porcelain 2>/dev/null)" ]; then
@@ -219,56 +318,25 @@ if [ -n "$TREE" ] && git -C "$TREE" rev-parse --is-inside-work-tree >/dev/null 2
   else
     record ok "the tree is clean"
   fi
-
   INSTALLED_WA="$INSTALL_DIR/wa.exe"; [ -x "$INSTALLED_WA" ] || INSTALLED_WA="$INSTALL_DIR/wa"
   BUILT_WA="$TREE/rust/target/release/wa.exe"; [ -f "$BUILT_WA" ] || BUILT_WA="$TREE/rust/target/release/wa"
   if [ -f "$BUILT_WA" ]; then
-    record "$([ "$(sha "$INSTALLED_WA")" = "$(sha "$BUILT_WA")" ] && echo ok || echo fail)" \
-      "installed node == built node" "installed $(sha "$INSTALLED_WA" | head -c 12) built $(sha "$BUILT_WA" | head -c 12)"
-    record "$([ "$(sha "$INSTALLED_WA")" = "$(sed_field sha256)" ] && echo ok || echo fail)" \
-      "installed node == installed.txt sha256"
+    record "$([ "$(sha "$INSTALLED_WA")" = "$(sha "$BUILT_WA")" ] && echo ok || echo fail)"       "installed node == built node" "installed $(sha "$INSTALLED_WA" | head -c 12) built $(sha "$BUILT_WA" | head -c 12)"
+    record "$([ "$(sha "$INSTALLED_WA")" = "$(sed_field sha256)" ] && echo ok || echo fail)"       "installed node == installed.txt sha256"
   else
     record skip "installed node == built node" "no built node at $BUILT_WA"
   fi
-
   BUILT_SENT="$TREE/rust/wa-sentinel/target/release/wa-sentinel.exe"
   [ -f "$BUILT_SENT" ] || BUILT_SENT="$TREE/rust/wa-sentinel/target/release/wa-sentinel"
   INSTALLED_SENT="$INSTALL_DIR/wa-sentinel.exe"; [ -x "$INSTALLED_SENT" ] || INSTALLED_SENT="$INSTALL_DIR/wa-sentinel"
   if [ -f "$BUILT_SENT" ]; then
-    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sha "$BUILT_SENT")" ] && echo ok || echo fail)" \
-      "installed sentinel == built sentinel" "installed $(sha "$INSTALLED_SENT" | head -c 12) built $(sha "$BUILT_SENT" | head -c 12)"
-    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sed_field sentinel_sha256)" ] && echo ok || echo fail)" \
-      "installed sentinel == installed.txt sentinel_sha256"
+    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sha "$BUILT_SENT")" ] && echo ok || echo fail)"       "installed sentinel == built sentinel" "installed $(sha "$INSTALLED_SENT" | head -c 12) built $(sha "$BUILT_SENT" | head -c 12)"
+    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sed_field sentinel_sha256)" ] && echo ok || echo fail)"       "installed sentinel == installed.txt sentinel_sha256"
   else
     record skip "installed sentinel == built sentinel" "no built sentinel at $BUILT_SENT"
   fi
-
-  for rel in scripts/deploy.sh scripts/upgrade.sh scripts/measure-sentinel-io.ps1 scripts/codemode-build.mjs scripts/check-embedded-runtime.lua; do
-    src="$TREE/$rel"; dst="$INSTALL_DIR/$rel"
-    if [ -f "$src" ]; then
-      record "$([ -f "$dst" ] && cmp -s "$src" "$dst" && echo ok || echo fail)" \
-        "shipped $rel == repo" "$dst"
-    else
-      record skip "shipped $rel == repo" "no $src in the tree"
-    fi
-  done
-  for src in "$TREE"/scripts/wave-* "$TREE"/scripts/lib/wave-* "$TREE/scripts/lib/full-gate-proof.mjs"; do
-    [ -f "$src" ] || continue
-    rel="${src#"$TREE/"}"; dst="$INSTALL_DIR/$rel"
-    record "$([ -f "$dst" ] && cmp -s "$src" "$dst" && echo ok || echo fail)" \
-      "shipped $rel == repo" "$dst"
-  done
-  if [ -d "$TREE/skills" ]; then
-    while IFS= read -r -d '' src; do
-      rel="${src#"$TREE/"}"; dst="$CONFIG/$rel"
-      record "$([ -f "$dst" ] && cmp -s "$src" "$dst" && echo ok || echo fail)" \
-        "shipped $rel == repo" "$dst"
-    done < <(find "$TREE/skills" -type f -print0)
-  else
-    record skip "shipped skills == repo" "no skills in the tree"
-  fi
 else
-  record skip "worktree comparison" "no worktree resolvable (WA_DEPLOY_ROOT / runtime-worktree.txt) - hash calls not run"
+  record skip "the build tree" "no worktree resolvable (WA_DEPLOY_ROOT / runtime-worktree.txt): the tree comparisons cannot be asked, and whether the install is one commit was answered above without one"
 fi
 
 # The current writer and runtime reader share wa_config_dir. Legacy <home>/skills
@@ -305,14 +373,48 @@ else
     *) record fail "the self-wake loop" "$WAKE_LINES" ;;
   esac
 fi
-SERVE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
-if command -v powershell.exe >/dev/null 2>&1; then
+# WHO LISTENS ON THE PORT IS ASKED OF WHATEVER THIS MACHINE HAS, NOT OF `ss` ALONE (lesson les-f74ed81fd1cd).
+# `ss` is an optional utility - a slim image ships no iproute2, a container no netstat, a PATH may carry
+# neither - and this line used to read its absence as "nothing is listening", so a healthy install came back
+# FAILED because a program nobody promised was not installed. The question goes through the shared probe
+# instead (ss, then netstat, then the kernel's own /proc/net/tcp: the same expression deploy.sh reads), and
+# the probe also says whether this machine could be asked at all. A machine with none of the three is
+# "not checked", never a failure: an install is not judged on tools it does not require.
+LISTENER=""; LISTEN_VIA=""
+if command -v wa_port_pid >/dev/null 2>&1 && command -v wa_port_probe >/dev/null 2>&1; then
+  LISTEN_VIA="$(wa_port_probe)"
+  [ -n "$LISTEN_VIA" ] && LISTENER="$(wa_port_pid "$PORT")"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  # An install older than scripts/lib/service-target.sh keeps the probes this file shipped with.
   LISTENER="$(powershell.exe -NoProfile -Command "Get-NetTCPConnection -State Listen -LocalPort $PORT -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { \$_.OwningProcess }" 2>/dev/null | tr -d '\r')"
-else
+  LISTEN_VIA="powershell.exe"
+elif command -v ss >/dev/null 2>&1; then
   LISTENER="$(ss -ltnp 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$" { if (match($0,/pid=[0-9]+/)) print substr($0,RSTART+4,RLENGTH-4) }' | head -1)"
+  LISTEN_VIA="ss"
 fi
-record "$([ -n "$SERVE_PID" ] && [ "$SERVE_PID" = "$LISTENER" ] && echo ok || echo fail)" \
-  "the listener is the recorded pid" "serve.pid ${SERVE_PID:-none}, listener ${LISTENER:-none}"
+# 3c. WHICH PID IS THE NODE (02/12): one answer, shared with deploy.sh and upgrade.sh through
+#     scripts/lib/service-target.sh. Under a unit it is systemd's MainPID and serve.pid is NOT read - a copy
+#     beside a unit goes stale the moment systemd restarts the node on its own (measured on avell 02/12: the
+#     file named 2335382, the unit's MainPID was 1133); without a unit the file must name the process on the
+#     port, and a disagreement is said by name, not trusted. OK means the machine's own answer names the pid
+#     on the port; a file that names anything else is a stale RECORD, and the red says so with both pids.
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""
+if command -v wa_read_node_pid >/dev/null 2>&1; then
+  wa_read_node_pid
+else
+  WA_NODE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
+  WA_NODE_PID_SOURCE="$( [ -n "$WA_NODE_PID" ] && echo file || echo none )"
+  WA_NODE_PID_CLAIM="serve.pid $INSTALL_DIR/serve.pid names ${WA_NODE_PID:-nothing}; no service-target helper beside this script, so nothing asked the machine which pid is the node"
+fi
+if [ -z "$LISTEN_VIA" ]; then
+  record skip "the pid on :$PORT is the node" \
+    "not checked: ss, netstat and /proc/net/tcp are all absent, so this machine cannot name the process on :$PORT ($WA_NODE_PID_CLAIM)"
+elif [ -n "$WA_NODE_PID" ] && [ "$WA_NODE_PID" = "$LISTENER" ] && [ "$WA_NODE_PID_SOURCE" != port ]; then
+  record ok "the pid on :$PORT is the node" "$WA_NODE_PID_CLAIM (asked via $LISTEN_VIA)"
+else
+  record fail "the pid on :$PORT is the node" \
+    "$WA_NODE_PID_CLAIM; listener ${LISTENER:-none} (asked via $LISTEN_VIA)"
+fi
 
 # 4. the supervisor
 SENTINEL="$INSTALL_DIR/wa-sentinel.exe"; [ -x "$SENTINEL" ] || SENTINEL="$INSTALL_DIR/wa-sentinel"

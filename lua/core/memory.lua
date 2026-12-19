@@ -336,6 +336,44 @@ local function migrate()
   exec("CREATE INDEX IF NOT EXISTS sessions_owner_idx ON sessions(user_id, node_id, updated_at)")
   -- Status coverage must not visit transcript payload pages on every metadata refresh.
   exec("CREATE INDEX IF NOT EXISTS messages_status_coverage ON messages(session_id,seq) WHERE role<>'summary'")
+  -- A SUBAGENT IS A SESSION (subagent redesign, phase 1). A child's lifecycle lives on its own session row, the one
+  -- truth every process reads: `wa serve` sees a child the CLI started, and the completion outbox settles it
+  -- without asking the in-memory table of a process that may be gone (lua/core/child_state.lua). The runtime writes
+  -- every transition (rust/wa-capabilities/src/subagents/session_row.rs); `parent_session_id` above is the parent.
+  -- `kind`: 'main' | 'child'. `child_id`: the newest subagent task of this session (a continuation re-arms it).
+  -- `state`: queued|running|paused|completed|failed|cancelled|lost ('' for a main session). `result`: the settled
+  -- result as JSON text. `lease_until`: renewed at the child's step boundaries; a lease that expired while its host
+  -- process (`host_pid`/`host_boot`) is gone settles the row `lost`. `delivered_at`/`delivered_via`: the ONE
+  -- compare-and-set that makes a settlement reach its parent once (await, result, or the completion notice).
+  -- Defaults keep every existing row a 'main' session with no lifecycle; child rows are backfilled once from
+  -- record.json (child_state.backfill). No old table is dropped.
+  add_column("sessions", "kind", "TEXT NOT NULL DEFAULT 'main'")
+  add_column("sessions", "child_id", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "profile", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "state", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "result", "TEXT")
+  add_column("sessions", "error", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "run_started_at", "REAL")
+  add_column("sessions", "settled_at", "REAL")
+  add_column("sessions", "lease_until", "REAL")
+  add_column("sessions", "last_progress_at", "REAL")
+  add_column("sessions", "delivered_at", "REAL")
+  add_column("sessions", "delivered_via", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "timeout_s", "INTEGER NOT NULL DEFAULT 0")
+  add_column("sessions", "host_pid", "INTEGER NOT NULL DEFAULT 0")
+  add_column("sessions", "host_boot", "TEXT NOT NULL DEFAULT ''")
+  -- THE CHILD'S TURN INPUT LIVES ON ITS ROW (subagent redesign step 5): the spec the spawner admitted the
+  -- child with - prompt, context, profile, allowed_tools, instructions, limits, model, provider, role, depth
+  -- and its locks (may_land/may_spawn/paths/nodes) - as JSON text, written by M.start before the runtime is
+  -- asked to admit it. The turn that runs the child rebuilds itself from this column (wa_subagent_run in
+  -- lua/core/subagents.lua), so what a child was asked to do, and what it may do, is readable by every
+  -- process and outlives the runtime's own record.json. Empty for a session that is not a child.
+  add_column("sessions", "child_spec", "TEXT NOT NULL DEFAULT ''")
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_idx ON sessions(child_id) WHERE kind='child'")
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_parent_idx ON sessions(parent_session_id, state) WHERE kind='child'")
+  -- The completion tick asks every two seconds for live child rows whose lease expired; without this it scans
+  -- every session (one per subagent ever started).
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_lease_idx ON sessions(state, lease_until) WHERE kind='child'")
   exec("CREATE TRIGGER IF NOT EXISTS sessions_changed AFTER UPDATE ON sessions " ..
        "WHEN NEW.changed_at = OLD.changed_at BEGIN " ..
        "UPDATE sessions SET changed_at = unixepoch('subsec') WHERE id = NEW.id; END")
@@ -960,6 +998,28 @@ function M.latest_thread(user_id, node_id)
   return rows[1]
 end
 
+-- A SUBAGENT IS A SESSION (subagent redesign phase 1) put a child's lifecycle on its session row (see
+-- `migrate` below): kind, child_id, profile, state, result, error and the lease/delivery columns. That is the
+-- ledger `lua/core/child_state.lua` reads BY ID (`SELECT *`); it is not part of the thread list's row shape. The
+-- list's `state` is the ENGINE view's derived value ('unfinished'/'answered', ...), and it is opt-in
+-- (`opts.states`). Returning the lifecycle columns here silently changed every caller: a row listed without
+-- the flag carried `state = ""` where it used to carry no key at all (scripts/test-recovery.lua), and the
+-- native answer stopped matching the memory component's own projection of the same list
+-- (scripts/test-memory-component.lua parity: the component selects an explicit column list, so only the native
+-- query leaked). So the native list strips them and the lifecycle stays reachable where step 3 needs it: by
+-- session id through child_state.
+local LIFECYCLE_COLUMNS = { "kind", "child_id", "profile", "state", "result", "error", "run_started_at", "settled_at",
+  "lease_until", "last_progress_at", "delivered_at", "delivered_via", "timeout_s", "host_pid", "host_boot",
+  "child_spec" }
+local function thread_row(row)
+  for _, column in ipairs(LIFECYCLE_COLUMNS) do row[column] = nil end
+  return row
+end
+
+-- Node-state notes stay in the ledger but are neither a question nor an answer.
+-- Use the writer's phase, not text that a reader might also type.
+local recovery_turn = "NOT (role='user' AND phase='session_update')"
+
 -- `opts.states` adds each session's derived state (see "interruptions" below) to
 -- the row: the engine view lists threads, and a thread that died mid-answer must
 -- be distinguishable from a settled one without opening it.
@@ -972,6 +1032,16 @@ function M.list_sessions(user_id, limit, opts)
   -- native query rather than being silently ignored.
   if not opts.path then
     local rows = seam_or_native("sessions", { user_id = user_id, limit = limit, states = opts.states and true or false })
+    if rows and opts.states then
+      -- Components that return the literal tail need the native batch query
+      -- when a node update is last, not one lookup per affected thread.
+      for _, row in ipairs(rows) do
+        if row.last_role == "user" and row.last_phase == "session_update" then
+          rows = nil
+          break
+        end
+      end
+    end
     if rows ~= nil then
       for _, row in ipairs(rows) do
         if opts.states then
@@ -1001,7 +1071,7 @@ function M.list_sessions(user_id, limit, opts)
   sql = sql .. " FROM sessions s"
   if opts.states then
     sql = sql .. " LEFT JOIN messages l ON l.session_id=s.id " ..
-                 "AND l.seq=(SELECT MAX(seq) FROM messages WHERE session_id=s.id)"
+                 "AND l.seq=(SELECT MAX(seq) FROM messages WHERE session_id=s.id AND " .. recovery_turn .. ")"
   end
   local params, where = {}, {}
   if user_id and user_id ~= "" then where[#where + 1] = "s.user_id=?"; params[#params + 1] = user_id end
@@ -1021,6 +1091,7 @@ function M.list_sessions(user_id, limit, opts)
   sql = sql .. " ORDER BY s.updated_at DESC LIMIT ?"
   params[#params + 1] = limit
   local rows = query(sql, params)
+  for _, row in ipairs(rows) do thread_row(row) end
   if opts.states then
     for _, row in ipairs(rows) do
       local last = row.last_seq and { role = row.last_role, ok = row.last_ok, phase = row.last_phase,
@@ -1167,6 +1238,9 @@ end
 
 function M.process_identity() return process_identity() end
 
+-- WHAT THIS PROCESS LAST CLAIMED, per session: presence_beat re-takes the row with it (see there).
+local presence_claims = {}
+
 function M.presence_begin(session_id, opts)
   opts = opts or {}
   if type(session_id) ~= "string" or session_id == "" then return nil, "presence_requires_session" end
@@ -1184,6 +1258,7 @@ function M.presence_begin(session_id, opts)
     .. "ON CONFLICT(session_id) DO UPDATE SET pid=excluded.pid,boot=excluded.boot,role=excluded.role,"
     .. "lease=excluded.lease,started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at",
     {session_id, who.pid, who.boot, tostring(opts.role or ""), lease, now, now})
+  presence_claims[session_id] = { role = tostring(opts.role or ""), lease = lease }
   return { pid = who.pid, boot = who.boot, lease = lease, at = now }
 end
 
@@ -1194,6 +1269,20 @@ function M.presence_beat(session_id)
   if who.pid == 0 then return false end
   exec("UPDATE session_presence SET heartbeat_at=? WHERE session_id=? AND pid=? AND boot=?",
     {host.now(), session_id, who.pid, who.boot})
+  -- A BEAT THAT MOVED NO ROW IS NOT A BEAT (measured 06/12). There is ONE row per session and the last process to
+  -- open the session holds it: `wa serve` opened this one, and from then on every turn the terminal's own process
+  -- served updated "WHERE pid = mine" - nothing - so the heartbeat stood still while the session was working.
+  -- The landing lane read that as owner_ended, rejected two proved branches and stopped itself twice. The process
+  -- that is serving a step IS the live one: when the row names another process, this one takes it back with
+  -- what it claimed when it opened the session.
+  local claim = presence_claims[session_id]
+  if claim then
+    local ok, rows = pcall(query, "SELECT pid,boot FROM session_presence WHERE session_id=?", { session_id })
+    local row = ok and type(rows) == "table" and rows[1] or nil
+    if not row or tonumber(row.pid) ~= who.pid or tostring(row.boot or "") ~= who.boot then
+      M.presence_begin(session_id, claim)
+    end
+  end
   return true
 end
 
@@ -1201,9 +1290,29 @@ function M.presence_end(session_id)
   if type(session_id) ~= "string" or session_id == "" then return false end
   if not presence_table() then return false end
   local who = process_identity()
+  presence_claims[session_id] = nil
   exec("DELETE FROM session_presence WHERE session_id=? AND pid=? AND boot=?",
     {session_id, who.pid, who.boot})
   return true
+end
+
+-- THE END AN OPERATOR ASKED FOR, AND THE ONE A DEATH LEFT (U2, measured 05/12): `wa session end` writes a
+-- self_wake_pauses row kind='end'; a host that stops writes ended_at and no such row. A wake that finds the
+-- session ended and no operator end is a session coming back after its host restarted - it is live, and a
+-- lease that refused it as owner_ended was reading a death that was only a restart.
+function M.ended_by_operator(session_id)
+  if type(session_id) ~= "string" or session_id == "" then return false end
+  local ok, rows = pcall(query, "SELECT 1 AS held FROM self_wake_pauses WHERE session_id=? AND kind='end'", { session_id })
+  if not ok or type(rows) ~= "table" then return false end
+  return rows[1] ~= nil
+end
+
+-- <session_id> <self_wake> -> bool: THE ONE PLACE A WAKE MAY REOPEN A SESSION (U2, measured 05/12). A wake
+-- reopens a session its host died under; it never reopens one an operator ended by name, because that end is
+-- a decision and a restart is not.
+function M.reopen_after_wake(session_id, self_wake)
+  if self_wake and M.ended_by_operator(session_id) then return false end
+  return M.reopen_session(session_id)
 end
 
 function M.presence(session_id)
@@ -1224,6 +1333,23 @@ function M.presence_live(session_id, max_age)
   local age = math.max(0, host.now() - (tonumber(row.heartbeat_at) or 0))
   if max_age and age > max_age then return nil, "stale_presence", row end
   return row
+end
+
+-- A SESSION A PROCESS OPENS AGAIN IS LIVE AGAIN (R3, Fable 03/12). `ended_at` is written by finish_session and
+-- cleared HERE and nowhere else: a resumed chat or a mission amend that reopens a closed session is live, and a wake it
+-- schedules must not be retired by the bound on a close that happened before it (lua/core/selfloop.lua retire_ended),
+-- nor held by an end by name that came before it.
+-- The one caller is lua/core/agent.lua M.new, for every opener except a subagent and a wake's own turn.
+function M.reopen_session(session_id)
+  if type(session_id) ~= "string" or session_id == "" then return false end
+  local changed = exec("UPDATE sessions SET ended_at=NULL, updated_at=? WHERE id=? AND ended_at IS NOT NULL",
+    {host.now(), session_id})
+  -- AN END BY NAME DOES NOT OUTLIVE A PERSON COMING BACK (Fable 03/12): the 'end' hold `wa session end` leaves
+  -- (lua/core/selfloop.lua end_session) goes with the reopen, so what the returning session schedules fires. A PARK
+  -- is the operator's word and is not touched here; only `wa session release` lifts it. The table may not exist yet
+  -- on a ledger that never held a wake, so the delete is never fatal.
+  pcall(exec, "DELETE FROM self_wake_pauses WHERE session_id=? AND kind='end'", {session_id})
+  return (tonumber(type(changed) == "table" and changed.changes) or 0) == 1
 end
 
 function M.finish_session(session_id)
@@ -1825,7 +1951,8 @@ end
 function M.session_state(session_id)
   local session = M.session(session_id)
   if not session then return nil end
-  local rows = query("SELECT * FROM messages WHERE session_id=? ORDER BY seq DESC LIMIT 1", {session_id})
+  local rows = query("SELECT * FROM messages WHERE session_id=? AND " .. recovery_turn ..
+    " ORDER BY seq DESC LIMIT 1", {session_id})
   local last = rows[1]
   local state = classify(last)
   local pending = nil
@@ -1857,6 +1984,74 @@ end
 function M.message_count(session_id)
   local rows = query("SELECT COUNT(*) AS n FROM messages WHERE session_id=?", {session_id})
   return tonumber(rows[1] and rows[1].n) or 0
+end
+
+-- ------------------------------------------------------- the agents one session spawned
+-- THE STRIP ABOVE THE WINDOW'S STATUS BAR reads exactly this, and it reads it ONCE per session read
+-- (lua/core/server.lua's wa_session), never from a poller of its own.
+--
+-- A line is three facts, in this order: the child's own id, the state its session row records - the row the
+-- runtime writes at every transition (lua/core/child_state.lua) - and the newest thing the child SAID. That
+-- last one is the child's last assistant text on ONE line: whitespace collapsed, cut to CHILD_SAY_MAX and
+-- marked with an ellipsis rather than cut silently. A child that has not spoken yet gets NO commentary at
+-- all, which is not the same answer as "": "" would be drawn as a gap, and the window is told to show the
+-- state alone.
+M.CHILD_SAY_MAX = 300
+
+-- One line of text, at most `max` characters of it. `utf8.offset` is the rule lua/core/update_screen.lua
+-- already clips its banner with: a byte slice would split a multi-byte character and put a replacement glyph
+-- in the operator's row.
+local function one_line(text, max)
+  local s = tostring(text or ""):gsub("%s+", " ")
+  s = s:gsub("^ ", ""):gsub(" $", "")
+  local length = utf8.len(s) or #s
+  if length <= max then return s end
+  local cut = utf8.offset(s, max + 1) or (max + 1)
+  return (s:sub(1, cut - 1):gsub(" $", "")) .. "\226\128\166"
+end
+
+-- The children of one parent session, newest first, as the window draws them.
+--
+-- "Newest" is the last thing that HAPPENED to the child - its settlement, else its last step, else its start -
+-- not the row's updated_at, which a delivery or a later settle of an older child also touches. That instant
+-- travels with the row as `at`, so a reader that re-sorts cannot disagree with this order.
+--
+-- ONE extra read per child, and it walks the ledger's own index (messages_session_idx is (session_id, seq)):
+-- it starts at that session's tail and stops at the first assistant row, so a session with a dozen children
+-- cannot turn its transcript read into a transcript scan. `opts.limit` bounds the list to what a strip can
+-- ever show, at 24.
+function M.children_of(parent_session_id, opts)
+  opts = opts or {}
+  local parent = tostring(parent_session_id or "")
+  if parent == "" then return {} end
+  local limit = tonumber(opts.limit) or 24
+  if limit < 1 then return {} end
+  if limit > 64 then limit = 64 end
+  local max = tonumber(opts.commentary_max) or M.CHILD_SAY_MAX
+  local rows = query("SELECT id, child_id, state, started_at, run_started_at, last_progress_at, settled_at "
+    .. "FROM sessions WHERE kind='child' AND parent_session_id=? ORDER BY "
+    .. "MAX(COALESCE(settled_at,0),COALESCE(last_progress_at,0),COALESCE(run_started_at,0),COALESCE(started_at,0)) DESC,"
+    .. " id ASC LIMIT ?", { parent, limit })
+  local children = {}
+  for _, row in ipairs(rows) do
+    local session_id = tostring(row.id or "")
+    -- The id the child is known by and the operator types: `child_id` on a row the runtime wrote, and the
+    -- session id on a row that names none, never an empty string in the row.
+    local child = tostring(row.child_id or "")
+    local said = query("SELECT content FROM messages WHERE session_id=? AND role='assistant' "
+      .. "AND content IS NOT NULL AND content<>'' ORDER BY seq DESC LIMIT 1", { session_id })[1]
+    local at = tonumber(row.settled_at) or tonumber(row.last_progress_at) or tonumber(row.run_started_at)
+      or tonumber(row.started_at) or 0
+    local commentary = said and one_line(said.content, max) or ""
+    children[#children + 1] = {
+      id = child ~= "" and child or session_id,
+      session_id = session_id,
+      state = tostring(row.state or "") ~= "" and tostring(row.state) or "queued",
+      at = at,
+      commentary = commentary ~= "" and commentary or nil,
+    }
+  end
+  return children
 end
 
 -- Write down that a thread was picked up while unfinished, once per point where

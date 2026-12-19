@@ -5104,7 +5104,7 @@ function renderControls() {
   for (const provider of providers) {
     const option = document.createElement("option");
     option.value = provider.id;
-    option.textContent = provider.configured ? provider.label : provider.label + " (no key)";
+    option.textContent = provider.configured ? provider.label : provider.label + (provider.id === "openai-sub" ? " (sign in)" : " (no key)");
     if (provider.id === settings.provider) option.selected = true;
     providerSelect.append(option);
   }
@@ -5301,7 +5301,9 @@ async function post(path, body) {
   let failure = "";
   let payload = null;
   try {
-    const response = await apiFetch(path, {
+    // The change is for THIS conversation (and becomes the default a new one starts from): another open
+    // session keeps the provider and model it was using.
+    const response = await apiFetch(target ? path + "?" + new URLSearchParams({session_id: target}) : path, {
       method: "POST",
       headers: apiHeaders({ "Content-Type": Number.isFinite(settings.settings_revision) ? "application/json" : "text/plain; charset=utf-8" }),
       body: Number.isFinite(settings.settings_revision) ? JSON.stringify({value:body, revision:settings.settings_revision}) : body,
@@ -9517,7 +9519,8 @@ function mcpRefusalText(answer){
       unknown_connector:'no connector has that key',
       unknown_peer:'that peer is not in the federation catalog'},
     hint=hints[error];
-  return hint?`${error} - ${hint}`:error;
+  const note=answer&&typeof answer.note==='string'?answer.note:'';
+  return hint?`${error} - ${hint}`:(note?`${error} - ${note}`:error);
 }
 document.getElementById('mcp-box').addEventListener('mcp-action',async event=>{
   const {action,args}=event.detail;if(action==='list'){await refreshMcps();return;}

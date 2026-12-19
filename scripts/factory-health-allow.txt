@@ -1,0 +1,14 @@
+# ROWS A FULL RUN MAY REPORT RED AND A RELEASE MAY STILL BE CUT (Fable 01/12, amendment 17:04Z).
+#
+# scripts/factory-health.sh confirms every red row of a full run ALONE. A row that is green alone is flaky and
+# does not block a green verdict; when the confirm runs 0 rows ("flaky (alone 0/0)") it proved nothing, and a
+# "0 blocking green" verdict can then hide a row that is deterministically red in the tree being released.
+# A release keeps health's verdict only when every full-run red behind it is named HERE (see
+# lua/core/land.lua, M.health_gate_keep): this file is the reviewable statement of which rows that is acceptable
+# for, and it is read from the tree being released, so the bytes that ship decide.
+#
+# One row per line: <row name>  [# reason]. A name with no reason is read as "no reason given".
+# Measured 01/12 (health 15:13Z, 644df553c598, 2 flaky): both rows below were waved through "alone 0/0", and the
+# v0.1.3 cut's own gate then stopped on fast-skip-count after 50 minutes.
+factory-locks     # its narrow-plan row was refused narrow_under_suite_lock because main-health itself holds the suite lock while it runs; fixed on main in 6c109860 (#290) - remove this line once a green verdict exists on a tree that has it
+fast-skip-count   # refused(real_node_home): the health tree and the cut's tree live under ~/.wasm-agent, inside the operator store; runner placement bug, fix in main-health-fixture-and-home - remove this line when that lands

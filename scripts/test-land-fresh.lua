@@ -1,4 +1,4 @@
--- `wa land` -- THE INSTALL PROOF: the `fresh` step of a release (`wa release cut`).
+-- `wa land` -- THE INSTALL PROOF: the `fresh` step of a release (`wa factory release`).
 --
 -- WHY THIS ROW EXISTS (Fable 22/11, Victor 23/11): a release published its public bundle and called itself done
 -- without anyone installing it. A channel entry can exist and be fresh and still name bytes a machine refuses -
@@ -169,6 +169,20 @@ refused_proof("freshI", { fresh_fails = "index_invalid" }, "fresh_index_invalid"
 local nothing = refused_proof("freshJ", { fresh_nothing = true }, "fresh_nothing_proved", "proved nothing on this machine")
 contains(tostring((nothing or {}).observed), "riscv64", "a run that proves nothing quotes why")
 refused_proof("freshK", { fresh_silent = true }, "fresh_no_verdict", "answered no verdict")
+
+-- GO -> PROVED (Fable 01/12, item 4): the proof records how long this release took to be provable, from the SAME
+-- go as the publish step - so the status line can say when a clean scratch home installed and updated to the
+-- version this cut published, and the operator no longer checks it by hand (hand step 9 of the v0.1.3 cut).
+fresh_fixture()
+local timed = fresh_run("freshT", published_channel())
+timed.journal.created_at = host.now() - 300
+local timed_passed = land.impl.fresh(timed, {})
+eq(timed_passed, true, "a timed run proves its install (" .. tostring((timed.journal.fresh or {}).state) .. ")")
+local proved_seconds = (timed.journal.fresh or {}).seconds_from_go
+eq(type(proved_seconds), "number", "the proof records go -> proved seconds")
+eq(proved_seconds ~= nil and proved_seconds >= 298 and proved_seconds <= 305, true,
+  "and measures them from the run's own opening, not from a clock read later", proved_seconds)
+eq((timed.journal.fresh or {}).at ~= nil, true, "with the moment it was proved")
 
 R.stop_vault()
 print(string.format("land-fresh ok (%d checks)", R.count()))

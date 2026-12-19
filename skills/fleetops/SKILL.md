@@ -27,7 +27,7 @@ Read this before any change to fleet control. The incidents that produced it are
 | **pins / operators** | each node *pins* the operator list it was bound with (`WASM_AGENT_NETWORK_ADMINS`) and the fleet key it trusts | that node's own config, not yours |
 | **sentinel** (`wa-sentinel`) | the supervisor outside the node: it installs, restarts and deploys when the node is idle | runs beside the node |
 | **services** | long-lived WASI components (WhatsApp, email, STT workers) with their own kv and grants | see the `services` tool |
-| **jobs / operations** | durable queued work and supervised long runs | `jobs`, `operation` |
+| **jobs / operations** | durable queued work and supervised long runs | `jobs`, `bash({command, wait_s:0})` + wait/read/cancel(op) |
 
 `docs/FABRIC.md` has the layers and their real names; `docs/MESH.md` has the roster and the verbs;
 `docs/SENTINEL.md` has the deploy path; `docs/SERVICE-COMPONENTS.md` has component upgrade.
@@ -39,7 +39,7 @@ components and the features they carry, running operations and jobs, and recent 
 telemetry and lessons. It is read-only, and it names fields it could not read rather than filling
 them with zeros: a `missing` list on a node is the answer, not a failure.
 
-Start there. Then narrow with `nodes` (the registry view), `services {action:"list"}`, `operation`
+Start there. Then narrow with `nodes` (the registry view), `services {action:"list"}`, `pending()`
 (running work) and `jobs`.
 
 ## Diagnosing a node that is offline
@@ -68,7 +68,7 @@ the design, and it is why "repairing" the control plane detaches nodes that were
 | **Never hand-edit a production checkout** (`orca/projects/wasm-agent`, a deployed tree) | it is someone's verified tree; an uncommitted edit there is invisible to review, to the gate and to the next deploy | land it through Git (`change/<name>` -> main), or make the change in a lane |
 | **Never deploy from a dirty tree** | the deploy ships a commit; a dirty tree means the thing you tested is not the thing that ships | commit, verify `git status` is clean, then `wa-sentinel request deploy` with a session continuation |
 | **Never stop or restart a node by image name, and never replace the window** | "wa" matches every node on the box, including ones you did not start; the client reloads itself | stop by the pid in `serve.pid`; queue an upgrade through the sentinel (`skills/self-update/SKILL.md`) |
-| **Never manufacture settlement** for an operation whose effect is unknown | replaying an unknown effect is how one incident becomes two | reconcile (`operation` / `resources`), report it as unknown |
+| **Never manufacture settlement** for an operation whose effect is unknown | replaying an unknown effect is how one incident becomes two | reconcile (wait(op) / `resources`), report it as unknown |
 
 A guard hook refuses the first two of these commands by default (`docs/HOOK-EVENTS.md`,
 "Shipped default guard"). It is a refusal with this table's pointer, not a limit on your work: the

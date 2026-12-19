@@ -40,8 +40,12 @@ local forwarded, admitted = {}, {}
 local owner = 'message-contract-owner'
 local child_sid = memory.start_session('', 'subagent', {user_id = owner})
 local main_sid = memory.start_session('', 'chat', {user_id = owner})
+-- THE CHILD THIS FIXTURE MODELS WAS GRANTED THE steer LOCK (docs/EVOLUTION-PLAN.md section 1): the law
+-- refuses a steer on a child whose parent did not grant it, and this row is about the KEY - a keyed
+-- steer is accepted and deduplicated - not about the grant. The refusal by name for an ungranted child
+-- is asserted in scripts/test-spawn-locks.lua, so both halves of the law stay proved.
 local receipt = {subagent_id = 'fixture-child', session_id = child_sid, profile = 'explore',
-  parent_session_id = 'fixture-parent', state = 'running', settled = false}
+  parent_session_id = 'fixture-parent', state = 'running', settled = false, steer = true}
 host.subagent = function(action, raw)
   native_calls = native_calls + 1
   local args = json.decode(raw)
@@ -134,9 +138,11 @@ check(api.control({action = 'message', id = receipt.subagent_id, idempotency_key
   {user_id = owner, role = 'master', subagent = {depth = 1}}).error == 'subagent_recursion_forbidden', 'child_recursion_check_unchanged')
 check(native_calls == before, 'recursion_refusal_precedes_native_lookup')
 receipt.profile = 'orchestration-worker'
-for _, action in ipairs({'message', 'steer'}) do
-  check(api.control({action = action, id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx).error == 'worker_followup_requires_report', 'active_worker_still_refused_' .. action)
-end
+-- A running worker gets no NEXT TURN before its report, but a requirement for the turn it runs is a steer
+-- (factory-boring item 34: refusing it forced three cancel+restart cycles on 14/12).
+check(api.control({action = 'message', id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx).error == 'worker_followup_requires_report', 'active_worker_message_still_refused')
+local appended = api.control({action = 'steer', id = receipt.subagent_id, text = 'also cover the cancel path', idempotency_key = 'active-worker-steer'}, ctx)
+check(appended.error == nil and appended.state == 'queued', 'active_worker_steer_appends_a_requirement')
 receipt.profile = 'explore'
 host.subagent = real_native
 for _, session in ipairs({child_sid, 'missing-session'}) do

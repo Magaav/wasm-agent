@@ -55,6 +55,16 @@ M.WINDOWS = {
   ["deepseek-v4.1-flash"] = { context = 1000000, output = 384000 },
   ["deepseek-v4-flash"]   = { context = 1000000, output = 384000 },
   ["deepseek-v4-pro"]     = { context = 1000000, output = 384000 },
+  -- ANTHROPIC'S CURRENT MODELS, from their own pages (platform.claude.com/docs/en/models/overview and
+  -- /models/haiku-5-5/overview, read 02/12): every one of them carries a 1M-token context window and a
+  -- 128K-token maximum output. They are here rather than only in a provider profile because the window
+  -- belongs to the model: an api-key route and a subscription route naming the same id must be told the
+  -- same number, and a cold node with no pi store and no catalogue cache would otherwise compact at the
+  -- global default - ten times too early on a 1M window (the bug this table exists for).
+  ["claude-haiku-5-5"]  = { context = 1000000, output = 128000 },
+  ["claude-sonnet-5-5"] = { context = 1000000, output = 128000 },
+  ["claude-opus-5-5"]   = { context = 1000000, output = 128000 },
+  ["claude-fable-5-2"]  = { context = 1000000, output = 128000 },
 }
 
 -- Does this model take IMAGE input? (mission run-block-images-reach-model, item 4)

@@ -69,10 +69,13 @@ fn embedded_preinstall_requires_pinned_script_failed_result_and_owned_native_exi
 #[test]
 fn reconciliation_inside_turn_refuses_before_touching_runtime_state() {
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    let original=std::env::var_os("WASM_AGENT_IN_TURN");std::env::set_var("WASM_AGENT_IN_TURN","1");
-    assert!(reconcile("fixture","explicit test").unwrap_err().to_string().contains("external_executor"));
-    assert!(reconcile_historical("fixture","explicit test").unwrap_err().to_string().contains("external_executor"));
-    assert!(retire_preinstall("fixture","explicit test").unwrap_err().to_string().contains("external_executor"));
-    assert!(deploy_bootstrap::execute(&"a".repeat(40),"owner","parent","explicit test").unwrap_err().to_string().contains("external_executor"));
-    match original {Some(v)=>std::env::set_var("WASM_AGENT_IN_TURN",v),None=>std::env::remove_var("WASM_AGENT_IN_TURN")}
+    // 07/12: the door is the ROLE. A child (a subagent task) is refused before any runtime state is read; a top-level
+    // session's own turn is not (deploy_protocol_tests: a_top_level_session_retires_...).
+    let original=std::env::var_os("WASM_AGENT_PROVENANCE");std::env::set_var("WASM_AGENT_PROVENANCE","child");
+    let refused=|e:anyhow::Error|{let t=e.to_string();t.contains("external_executor")||t.contains("coordinator_only")};
+    assert!(refused(reconcile("fixture","explicit test").unwrap_err()));
+    assert!(refused(reconcile_historical("fixture","explicit test").unwrap_err()));
+    assert!(refused(retire_preinstall("fixture","explicit test").unwrap_err()));
+    assert!(refused(deploy_bootstrap::execute(&"a".repeat(40),"owner","parent","explicit test").unwrap_err()));
+    match original {Some(v)=>std::env::set_var("WASM_AGENT_PROVENANCE",v),None=>std::env::remove_var("WASM_AGENT_PROVENANCE")}
 }

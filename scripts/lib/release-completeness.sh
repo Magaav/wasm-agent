@@ -177,6 +177,8 @@ wa_release_node_assets() { # <repo> <commit> [workdir]
     curl -fsSL -m "$(wa_release_seconds)" "$file" -o "$work/node-$short.manifest" 2>/dev/null || return 2
     manifest="$work/node-$short.manifest"
   fi
+  # An exact lookup must not accept a manifest advertising another source.
+  [ "$(sed -n 's/^source_commit=//p' "$manifest")" = "$commit" ] || return 2
   wa_release_manifest_assets "$manifest"
 }
 
@@ -239,15 +241,38 @@ for r in doc.get("releases") or []:
 
 wa_release_completeness() { # <repo> <commit> <workdir>
   local repo="$1" commit="$2" work="$3" short slug lock_tag names name asset url status rc=0 missing="" unknown=""
+  local node_tag indexed cover="" cover_tag cover_source cover_manifest cover_note=""
   short="${commit:0:12}"
+  node_tag="node-$short"
   slug="$(wa_release_repo_slug "$repo")" || { printf 'unknown\n'; return 2; }
   if ! names="$(wa_release_node_assets "$repo" "$commit" "$work")"; then
-    printf 'unknown node-%s.manifest could not be read from %s\n' "$short" "$slug"
-    printf '%s is NOT installable by download: node-%s.manifest missing (or unreadable)\n' "$short" "$short"
-    return 1
+    if command -v wa_node_index_source >/dev/null 2>&1 \
+       && indexed="$(wa_node_index_source "$repo" "$commit")" \
+       && names="$(wa_release_node_assets "$repo" "$indexed" "$work")"; then
+      node_tag="node-${indexed:0:12}"
+      cover_note=" ($node_tag is the indexed source of $short)"
+      printf 'cover %s %s\n' "$node_tag" "$indexed"
+    # NO RELEASE OF ITS OWN IS NOT "NOT INSTALLABLE" WHEN A PUBLISHED RELEASE COVERS IT (03/12). A docs-only commit
+    # never gets node-<its sha12>: publish --ensure answers "covered" and the deploy installs the covering release.
+    # Whether one covers it is ONE question with ONE owner (scripts/lib/node-binaries.sh, wa_node_release_cover_find:
+    # the release's binary_inputs= and lua_inputs= are this commit's), asked here only when that lib is loaded
+    # (scripts/check-release-complete.sh loads it); then the COVERING release's assets are the ones a node fetches.
+    elif command -v wa_node_release_cover_find >/dev/null 2>&1 && [ -n "$work" ] \
+       && cover="$(wa_node_release_cover_find "$repo" "$commit" "$work/cover" 2>/dev/null)"; then
+      read -r cover_tag cover_source cover_manifest <<<"$cover"
+      names="$(wa_release_manifest_assets "$cover_manifest")"
+      node_tag="$cover_tag"
+      cover_note=" ($cover_tag covers $short: same binary_inputs= and lua_inputs=, source_commit $cover_source)"
+      printf 'cover %s %s\n' "$cover_tag" "$cover_source"
+    else
+      [ -z "$cover" ] || printf 'nocover %s\n' "$cover"
+      printf 'unknown node-%s.manifest could not be read from %s\n' "$short" "$slug"
+      printf '%s is NOT installable by download: node-%s.manifest missing (or unreadable)\n' "$short" "$short"
+      return 1
+    fi
   fi
   for asset in $names; do
-    url="$(wa_release_asset_url "$slug" "node-$short" "$asset")"
+    url="$(wa_release_asset_url "$slug" "$node_tag" "$asset")"
     status="$(wa_release_http_status "$url")" || true
     case "$status" in
       200) printf '200 %s %s\n' "$asset" "$url" ;;
@@ -313,9 +338,71 @@ wa_release_completeness() { # <repo> <commit> <workdir>
     done <<< "$doors_lines"
   fi
   case "$rc" in
-    0) printf 'complete node-%s and %s answer 200 for every asset\n' "$short" "${lock_tag:-the components bundle}" ;;
+    0) printf 'complete %s and %s answer 200 for every asset%s\n' "$node_tag" "${lock_tag:-the components bundle}" "$cover_note" ;;
     1) printf '%s is NOT installable by download: %s missing\n' "$short" "$missing" ;;
     *) printf '%s: what this commit needs could not be asked (%s); that is not the same as installable\n' "$short" "${unknown:-an unanswerable question}" ;;
   esac
   return "$rc"
 }
+
+# Publication gate, intentionally stronger than the cheap HEAD-based status
+# check. Use a fresh download and the released commit's lock, never a cache or
+# the working tree. The component format pins WASM bytes, not JSON descriptors.
+wa_release_verify_components() ( # <repo> <commit> <github-slug>
+  local repo="$1" commit="$2" slug="$3" work lock sha tag line name hash bytes seen=0
+  local -a patterns=(--pattern components.lock)
+  local row='^([a-z0-9][a-z0-9_-]*)[[:blank:]]+([0-9a-f]{64})[[:blank:]]+([1-9][0-9]*)[[:blank:]]*$'
+  work=$(mktemp -d "${TMPDIR:-/tmp}/wa-release-components.XXXXXX") || return 2
+  trap 'rm -rf -- "$work"' EXIT
+  lock="$work/expected.lock"
+  git -C "$repo" show "$commit:components.lock" > "$lock" || return 2
+  sha=$(wa_release_sha256_stdin < "$lock") || return 2
+  tag="components-${sha:0:12}"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    if ! [[ "$line" =~ $row ]]; then
+      printf 'component_lock_invalid: %s has a row without an exact hash and size\n' "$commit" >&2
+      return 2
+    fi
+    name=${BASH_REMATCH[1]}
+    if [ -e "$work/$name.pin" ]; then
+      printf 'component_lock_invalid: duplicate %s\n' "$name" >&2
+      return 2
+    fi
+    printf '%s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" > "$work/$name.pin" || return 2
+    patterns+=(--pattern "$name.wasm" --pattern "$name.json")
+    seen=$((seen + 1))
+  done < "$lock"
+  [ "$seen" -gt 0 ] || { printf 'component_lock_invalid: no pins at %s\n' "$commit" >&2; return 2; }
+  mkdir "$work/assets" || return 2
+  gh release download "$tag" --repo "$slug" --dir "$work/assets" "${patterns[@]}" || {
+    printf 'component_release_unavailable: %s could not be downloaded\n' "$tag" >&2
+    return 2
+  }
+  cmp -s "$lock" "$work/assets/components.lock" || {
+    printf 'component_release_lock_mismatch: %s/components.lock missing or different\n' "$tag" >&2
+    return 1
+  }
+  local pin actual asset
+  for pin in "$work"/*.pin; do
+    name=${pin##*/}; name=${name%.pin}
+    read -r hash bytes < "$pin" || return 2
+    for asset in "$name.wasm" "$name.json"; do
+      if [ ! -s "$work/assets/$asset" ]; then
+        printf 'component_release_missing: %s/%s missing or empty\n' "$tag" "$asset" >&2
+        return 1
+      fi
+    done
+    actual=$(wc -c < "$work/assets/$name.wasm" | tr -d '[:space:]') || return 2
+    if [ "$actual" != "$bytes" ]; then
+      printf 'component_size_mismatch: %s/%s.wasm has %s bytes, expected %s\n' "$tag" "$name" "$actual" "$bytes" >&2
+      return 1
+    fi
+    actual=$(wa_release_sha256_stdin < "$work/assets/$name.wasm") || return 2
+    if [ "$actual" != "$hash" ]; then
+      printf 'component_hash_mismatch: %s/%s.wasm\n' "$tag" "$name" >&2
+      return 1
+    fi
+  done
+  printf 'verified %s: released lock and %s component asset pairs\n' "$tag" "$seen"
+)

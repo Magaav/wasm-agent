@@ -85,8 +85,9 @@ class Stub(BaseHTTPRequestHandler):
         # The subscription's own windows, as the real API sends them on every reply (measured 29/11 through the
         # vault): /status must draw them (lua/core/observed_limits.lua).
         if not openai:
-            for name, value in (("5h-utilization", "0.12"), ("5h-reset", "1796002200"), ("5h-status", "allowed"),
-                                ("7d-utilization", "0.34"), ("7d-reset", "1796511600"), ("7d-status", "allowed")):
+            now = int(time.time())
+            for name, value in (("5h-utilization", "0.12"), ("5h-reset", str(now + 5 * 3600)), ("5h-status", "allowed"),
+                                ("7d-utilization", "0.34"), ("7d-reset", str(now + 7 * 86400)), ("7d-status", "allowed")):
                 self.send_header("anthropic-ratelimit-unified-" + name, value)
         self.end_headers()
         for event in events:
@@ -282,6 +283,14 @@ def run(scratch):
     call(vport, "POST", "/anthropic/v1/messages", {"model": "m", "max_tokens": 1, "messages": []})
     ok(messages_calls[-1][0].get("authorization") == "Bearer sk-ant-oat01-ACCESS-ONE-B", "the switched-to account's token is used")
     ok(json.load(open(vault.STORE_PATH))["anthropic"]["active"] == "account-1", "the choice persists in the vault store")
+    # THE WHOLE PROXY IS NOT A BROWSER'S: a page's no-preflight text/plain POST carries Origin (and
+    # Sec-Fetch-Site), and the vault must not spend the credential on a request the page wrote.
+    for header, value in (("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")):
+        before = len(messages_calls)
+        status, raw = call(vport, "POST", "/anthropic/v1/messages", {"model": "m", "max_tokens": 1, "messages": []},
+                           {"Content-Type": "text/plain;charset=UTF-8", header: value})
+        ok(status == 403 and json.loads(raw)["error"]["code"] == "vault_door_browser" and len(messages_calls) == before,
+           "/anthropic/v1/messages carrying %s is refused 403 vault_door_browser, nothing sent upstream (answered %d)" % (header, status))
 
     # A refused refresh: shown on the account, answered 401, nothing sent upstream.
     REFRESH["sk-ant-ort01-REFRESH-ONE-B"] = None
@@ -310,7 +319,10 @@ def run(scratch):
     os.makedirs(os.path.join(home, ".wasm-agent"))
     base_env = {k: v for k, v in os.environ.items()
                 if not k.startswith("WASM_AGENT_") and not k.startswith("WA_VAULT") and k not in ("OPENAI_API_KEY", "OPENCODE_GO_API_KEY")}
+    # A row about the route's request shape ("exactly one tool, run"), not routing: its fresh node starts with
+    # orchestration off - a new wa chat session otherwise declares route_task too (node default on, 08/12).
     base_env.update({"HOME": home, "WASM_AGENT_HOME": home, "WASM_AGENT_LUA_ROOT": ROOT,
+                     "WASM_AGENT_ORCHESTRATION_DEFAULT": "off",
                      "WASM_AGENT_RENDEZVOUS": "", "WASM_AGENT_RELAY": "", "WASM_AGENT_DB": "",
                      "WASM_AGENT_PI_MODELS_STORE": os.path.join(scratch, "no-pi-store.json")})
     vaulted = dict(base_env, WASM_AGENT_VAULT_URL="http://127.0.0.1:%d" % vport)

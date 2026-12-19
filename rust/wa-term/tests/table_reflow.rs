@@ -39,6 +39,59 @@ fn transcript(width: usize) -> Transcript {
     t
 }
 
+#[test]
+fn enter_frames_match_fresh_layout() {
+    use wa_term::scroll::vt::Vt;
+    use wa_term::terminal_editor::{Action, Editor};
+    use wa_term::transcript::request_rows;
+
+    let history = || {
+        let mut t = Transcript::default();
+        t.write(&(table_lines().join("\n") + "\n").repeat(80));
+        t
+    };
+    let said = "inspect the previous table and explain the last column in detail\n[Image #1] compare this";
+    let mut t = history();
+    let mut editor = Editor::default();
+    editor.height = 8;
+    for byte in format!("\x1b[200~{said}\x1b[201~").bytes() { editor.feed(byte); }
+    let mut vt = Vt::new(84, 28);
+    let mut region = 0;
+    for (step, (width, height)) in [(84,28), (84,28), (84,28), (84,28), (42,24), (98,30), (98,30), (98,30)].into_iter().enumerate() {
+        editor.width = width;
+        editor.row = height - 1;
+        if step == 1 {
+            assert!(matches!(editor.feed(b'\r'), Action::Submit(line) if line == said));
+            t.request_pending(said, width);
+        }
+        if step == 2 { editor.status = true; }
+        if matches!(step, 4 | 5) { vt.resize(width, height); t.dirty = true; }
+        if step == 6 { assert!(t.request_adopt(said, &request_rows(said, width))); }
+        if step == 7 { t.write("answer starts\n"); }
+        let want = editor.out_bottom();
+        if want != region {
+            vt.feed_str(&format!("\x1b[1;{want}r"));
+            for row in want + 1..=height { vt.feed_str(&format!("\x1b[{row};1H\x1b[2K")); }
+            region = want;
+            t.dirty = true;
+        }
+        if t.dirty { vt.feed_str(&t.render(width, want)); t.dirty = false; }
+        vt.feed_str(&editor.render());
+
+        let mut fresh = history();
+        if step > 0 { fresh.write_marked(&request_rows(said, width), true); }
+        if step == 7 { fresh.write("answer starts\n"); }
+        let mut full = Vt::new(width, height);
+        full.feed_str(&fresh.render(width, want));
+        full.feed_str(&editor.render());
+        for row in 0..height {
+            assert_eq!(vt.row(row), full.row(row), "frame {step}, row {row}");
+            assert_eq!(vt.sgr(row), full.sgr(row), "styles frame {step}, row {row}");
+        }
+        if step > 0 { assert!(vt.text().contains("[Image #1]")); }
+    }
+}
+
 fn written() -> Transcript {
     let mut t = transcript(80);
     t.write(&(table_lines().join("\n") + "\n"));

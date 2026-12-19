@@ -110,12 +110,17 @@ if [ -z "$bin" ]; then
 else
   native_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
   echo "== scripts/test-mesh-component.lua"
-  home=$(mktemp -d "${TMPDIR:-/tmp}/wa-mesh-component-XXXXXX")
+  home=$(mktemp -d "${TMPDIR:-/tmp}/wa-mesh-component-XXXXXX") || exit 1
+  # Cargo's development override has no install pin. Bind the Lua run to a scratch
+  # copy of the bytes just exercised by the Rust tests, without editing the build.
+  . "$ROOT/scripts/lib/deploy-components.sh"
+  cp "$artifact" "$home/mesh.wasm" && wa_component_sha256 "$home/mesh.wasm" > "$home/mesh.wasm.sha256" || {
+    rm -rf "$home"; exit 1; }
   # `env` rather than a prefix assignment list: a Windows path inside a `NAME=value` word is one word
   # for `env` and a parser adventure for the shell.
   env "WASM_AGENT_LUA_ROOT=$(native_path "$ROOT")" "WASM_AGENT_HOME=$(native_path "$home")" \
     WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 \
-    WA_MESH_COMPONENT=1 "WA_MESH_COMPONENT_WASM=$(native_path "$artifact")" \
+    WA_MESH_COMPONENT=1 "WA_MESH_COMPONENT_WASM=$(native_path "$home/mesh.wasm")" \
     "WA_MESH_COMPONENT_MANIFEST=$(native_path "$manifest")" \
     "WA_SCRIPT=$(native_path "$ROOT/scripts/test-mesh-component.lua")" \
     timeout 120 "$bin" --db "$(native_path "$home/t.db")" || status=1

@@ -29,10 +29,21 @@ interface types {
         /// machine's own states, never a second vocabulary.
         status: string,
         reason: string,
-        /// The model's prompt, bounded to 400 bytes exactly as the native view bounds it.
+        /// The model's prompt, bounded to 400 bytes exactly as the native view bounds it. The view is
+        /// the only thing cut: the stored row, and the wake turn it renders, keep the whole prompt.
         prompt: string,
         /// The whole prompt's length, so a caller can tell a sliced view from a short one.
         prompt-bytes: u64,
+        /// True when `prompt` above is a slice of a longer stored prompt.
+        prompt-cut: bool,
+        /// The replace-by key: the `key` the wake was scheduled with, else its trimmed reason. A new
+        /// wake with the same key replaces a pending row instead of stacking beside it.
+        key: string,
+        /// True for the wake whose own turn is asking (`list`'s `current`): its turn is running, it is
+        /// not pending, and it ends with that turn.
+        current: bool,
+        /// One sentence a reader needs beside the row (`ends with this turn` for `current`).
+        note: option<string>,
         due-at: option<f64>,
         every-seconds: option<f64>,
         /// The subscriptions an event wake waits on. A job id (no dot), a bus topic pattern, or
@@ -89,7 +100,17 @@ interface types {
         /// The probe *script*. It is data the model wrote; it is run by the node, not by this seam,
         /// and it is never logged.
         probe: string,
+        /// The replace-by key (at most 200 bytes after trimming); absent or empty means the trimmed
+        /// reason. A `pending` row of the same session with the same key is UPDATED in place.
+        key: option<string>,
         now: f64,
+    }
+
+    /// What scheduling decided: the wake, and the id of the pending row it replaced when one with
+    /// the same key existed. The replaced row keeps its id, so `replaced` equals `wake.id`.
+    record schedule-report {
+        wake: wake,
+        replaced: option<string>,
     }
 
     /// Who a call is for. The component checks ownership against the `sessions` row itself, so a
@@ -151,6 +172,9 @@ interface types {
     record finish-report {
         status: string,
         due-at: option<f64>,
+        /// A repeating row that did NOT re-arm because a newer pending row with its key was scheduled
+        /// while it ran: that row's id.
+        superseded-by: option<string>,
     }
 
     /// One line of the stored turn trace. `lua/core/selfloop.lua` writes the same shape, and the
@@ -284,6 +308,8 @@ interface types {
         not-for-subagent,
         reason-required,
         reason-too-long,
+        /// The replace-by key is over 200 bytes.
+        key-too-long,
         prompt-too-long,
         probe-too-long,
         /// A time wake and an event wake are two different promises; one call makes one.
@@ -331,16 +357,18 @@ interface types {
 interface selfloop {
     use types.{caller, dispatch-outcome, due-wake, error, event-fact, finish-report, notes,
         notes-archive, notes-compact-report, notes-read-answer, notes-version, notes-write-report,
-        probe-decision, probe-result, publish-report, schedule-request, tick-plan, turn-request, wake, wake-summary,
+        probe-decision, probe-result, publish-report, schedule-request, schedule-report, tick-plan, turn-request, wake, wake-summary,
         wake-page, wake-turn};
 
     /// Schedule the model's own next turn: at a time (`in-seconds`, or `at`), or on an event
     /// (`on`). A repeating wake re-arms the same row after each turn, so its cadence survives the
-    /// turn that used it.
-    schedule: func(request: schedule-request) -> result<wake, error>;
+    /// turn that used it. A pending row with the same key is replaced in place (`replaced`); a
+    /// dispatching one is left alone and the new row is inserted beside it.
+    schedule: func(request: schedule-request) -> result<schedule-report, error>;
 
-    /// The wakes this session has, pending first, oldest due first, at most 100.
-    %list: func(who: caller, all: bool, now: f64) -> result<wake-page, error>;
+    /// The wakes this session has, pending first, oldest due first, at most 100. `current` is the
+    /// wake whose own turn is asking: it is marked, and never counted as pending.
+    %list: func(who: caller, all: bool, current: option<string>, now: f64) -> result<wake-page, error>;
 
     /// Cancel one pending wake. A `dispatching` row is refused: the run is already handed over.
     cancel: func(who: caller, id: string, now: f64) -> result<string, error>;

@@ -303,8 +303,15 @@ ELAPSED=$(( $(date +%s) - START ))
 [ "$CODE" = 0 ] || fail "a deploy that installed must exit 0 (it exited $CODE)"
 FIRST="$(head -1 "$W/out.txt")"
 case "$FIRST" in
-  "checking for updates  0:00") : ;;
+  "from "*" -> checking for updates  0:00") : ;;   # it names what this node runs, before the network (C2, 03/12)
   *) fail "the FIRST line must be the work starting, before anything is fetched or asked, got: $FIRST" ;;
+esac
+# BEFORE ANYTHING IS DONE, FROM -> TO (C2 a, 03/12): the second line names the commit this node runs and the one
+# the update installs - the words are lua/core/update_screen.lua M.from_to's, the same /update prints.
+SECOND="$(sed -n 2p "$W/out.txt")"
+case "$SECOND" in
+  "from "*" -> "*) : ;;
+  *) fail "the second line must be the from/to line, before the work, got: $SECOND" ;;
 esac
 LAST_NEWEST="$(tail -1 "$W/out.txt")"
 case "$LAST_NEWEST" in
@@ -348,14 +355,20 @@ if command -v script >/dev/null 2>&1; then
   PTY_CODE=$?
   [ "$PTY_CODE" = 0 ] || fail "the pty run must exit 0 (it exited $PTY_CODE)"
   # A terminal: the phase line is erased and rewritten, so the raw bytes carry a carriage return and an
-  # erase-to-end-of-line, and the run leaves TWO lines behind (what happened, and the log).
+  # erase-to-end-of-line, and the run leaves THREE lines behind: the from/to line printed before the work (C2 a,
+  # 03/12: the "from" was printed nowhere), what happened, and the log.
   tr -cd '\r' < "$W/pty.txt" | grep -q . || fail 'a terminal must get the phase rewritten in place (no carriage return was written)'
   tr -cd '\033' < "$W/pty.txt" | grep -q . || fail 'a terminal must get the erase-to-end-of-line sequence when the line is redrawn'
   PTY_LINES=$(awk 'END{print NR}' "$W/pty.txt")
-  [ "$PTY_LINES" = 2 ] || fail "a terminal must be left with TWO lines after the run (what happened, and the log), got $PTY_LINES"
+  [ "$PTY_LINES" = 3 ] || fail "a terminal must be left with THREE lines after the run (from/to, what happened, and the log), got $PTY_LINES"
+  # What the terminal SHOWS, not the raw bytes: every line a tty gets starts with the redraw (\r + erase), so a
+  # raw '^from ' never matches. Each line is what is left after its last carriage return, with the erase removed.
+  awk '{ sub(/\r$/, ""); n = split($0, seg, "\r"); s = seg[n]; gsub(/\033\[K/, "", s); print s }' "$W/pty.txt" > "$W/pty-shown.txt"
+  sed 's/^/  tty | /' "$W/pty-shown.txt"
+  head -1 "$W/pty-shown.txt" | grep -q '^from ' || fail 'a terminal must keep the from/to line printed before the work'
   # a pipe never rewrites: no carriage return and no escape byte in the captured output
   tr -cd '\r' < "$W/out.txt" | grep -q . && fail 'a pipe got a carriage return: the line was rewritten into a captured log'
-  echo '  ok: a terminal got one line rewritten in place (\r + erase) and was left with 2 lines; a pipe got none'
+  echo '  ok: a terminal got one line rewritten in place (\r + erase) and was left with 3 lines; a pipe got none'
 else
   echo '  skip: no script(1) to drive a pty'
 fi

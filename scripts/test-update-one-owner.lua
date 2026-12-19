@@ -126,12 +126,25 @@ end
 check(#others == 0, 'no second author of the verdict sentences: ' .. table.concat(others, '; '))
 print(string.format('  scanned %d file(s) in %s/lua/core', #entries, root))
 
-local chat = read(root .. '/lua/core/chat.lua')
+-- /update's lines live in lua/core/update_slash.lua since 03/12 (chat.lua runs it), so that is the file judged here.
+check(read(root .. '/lua/core/chat.lua'):find('lua/core/update_slash.lua', 1, true) ~= nil, 'chat.lua runs update_slash for /update')
+local chat = read(root .. '/lua/core/update_slash.lua')
 check(chat:find('lua/core/update_screen.lua', 1, true) ~= nil, '/update calls the owner')
-check(chat:find('screen.updated', 1, true) ~= nil and chat:find('screen.not_updated', 1, true) ~= nil,
-  'and builds SUCCESS and FAILURE lines with it')
+-- /update cannot print the CLI's "updated to" line: the install replaces the process that would print it (the sentinel
+-- wakes the session with the result). What it says is the owner's: the from/to line before, then queued / current /
+-- not updated (C2 a, 03/12 - it used to print "updated to" for a request that was only queued).
+check(chat:find('screen.from_to', 1, true) ~= nil and chat:find('screen.queued', 1, true) ~= nil
+  and chat:find('screen.not_updated', 1, true) ~= nil and chat:find('screen.current', 1, true) ~= nil,
+  'and builds its before, queued, current and failure lines with it')
 local init = read(root .. '/lua/core/init.lua')
 check(init:find('lua/core/update_screen.lua', 1, true) ~= nil, 'the CLI calls the same owner')
+check(init:find('screen.from_to', 1, true) ~= nil and init:find('screen.updated', 1, true) ~= nil,
+  'and draws the same from/to line before the work and the updated line after it')
+check(screen.from_to({ from_version = '0.1.3', from_commit = '81611d2af2f9', to_version = 'v0.1.4', to_commit = 'node-75077892aa' })
+  == 'from v0.1.3 (81611d2a) -> v0.1.4 (75077892)', 'the from/to line: ' ..
+  tostring(screen.from_to({ from_version = '0.1.3', from_commit = '81611d2af2f9', to_version = 'v0.1.4', to_commit = 'node-75077892aa' })))
+check(screen.queued({ to_version = '0.1.4', to_commit = '75077892aa' }) == 'queued: v0.1.4 (75077892) installs when this node is idle. This is not done yet.',
+  'the queued line')
 
 print(string.format('update one owner ok (%d checks; four sentences, both surfaces, no second author)', checks))
 

@@ -1,0 +1,15 @@
+# wa-ledger stands alone on purpose: it is not a member of rust/Cargo.toml, has no dependency and so no lock
+# entry, and a change to it reaches no row of the product. `rustc -O src/main.rs` builds it too.
+[package]
+name = "wa-ledger"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "wa-ledger"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = 3

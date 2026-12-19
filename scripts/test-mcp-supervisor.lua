@@ -35,7 +35,8 @@ eq(session.not_submitted(nil),false,'no error text proves nothing')
 
 -- ---- a real session: started, then healthy ---------------------------------------------------------
 local server={id='supervisor',transport='stdio',program=node,args={root..'/scripts/fixtures/mcp-peer.mjs'},tools={echo='read'},timeout_seconds=5}
-local ctx={user_id='master',role='master',session_id='supervisor-row'}
+-- person=true: this fixture is the operator setting up its own connector (mcp.is_person grants 'read' only to a mark).
+local ctx={user_id='master',role='master',session_id='supervisor-row',person=true}
 local probe=mcp.invoke({action='probe',server=server},ctx)
 check(probe.ok and probe.schema_hash,'real probe')
 local input={action='call',server=server,tool='echo',arguments_json='{"value":"fixture"}',read_tools={'echo'},schema_hash=probe.schema_hash,persistent_read=true}

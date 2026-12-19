@@ -27,7 +27,13 @@ function M.eligible(memory,role,ctx,mode)
   -- Explicit wrapper authorization never grants a missing primitive or delegation.
   -- `run` is the declared door since 19c773a03 (27/11); a profile that still names `codemode` means the same.
   if not (allowed.run or allowed.codemode) or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
-  if child.id~='orchestration-worker' then return false end
+  -- THE LOCK IS THE RULE (subagent redesign step 8): a child's code mode is decided by the primitives it
+  -- actually holds - `run` plus read/write/edit/bash, all five, just above - and by nothing else. The id
+  -- branch that used to stand here (`child.id~=orchestration-worker` -> false) decided nothing: no shipped
+  -- preset but orchestration-worker holds bash and run (explore and guest hold neither), so every builtin
+  -- child that reaches this line either holds the five or is refused above. It only ever answered for an
+  -- operator's own authorized profile - a preset like any other - and that answer was a profile id standing
+  -- in for the locks, which is the one thing this redesign removes.
  end
  if mode=='native' then return true end -- historical MASTER opt-in, still native-fenced
  if not memory or not ctx.session_id or not memory.session_worktree then return false end
@@ -70,7 +76,7 @@ end
 -- usually filtered before they are worth reading, which is exactly what a script does; offering them
 -- on two routes left an empty-context model choosing between them and missing both (29/10).
 function M.connector(name)
- return type(name)=='string' and (name:sub(1,4)=='mcp_' or name:sub(1,5)=='peer_')
+ return type(name)=='string' and name:sub(1,4)=='mcp_'
 end
 function M.enforced(ctx)
  local p=ctx and ctx.codemode_policy
@@ -138,8 +144,10 @@ local function listed_names(catalog)
  end
  return function(name)
   local base=name:match('^(.-)'..HASH)
-  if base and base~='' and count[base]==1 and not full[base] and not ours(base) then return base end
-  return name
+  -- The member the sandbox binds (P3: a peer's tool keeps its own name, which may carry a `-`; the guest's
+  -- identifier rule maps it to `_`, as for every catalogue name - same length, one spelling).
+  if base and base~='' and count[base]==1 and not full[base] and not ours(base) then return (base:gsub('[^%w_]','_')) end
+  return (name:gsub('[^%w_]','_'))
  end
 end
 M.listed_name=function(catalog,name) return listed_names(catalog)(name) end
@@ -163,25 +171,15 @@ function M.connector_index(catalog)
  local whatsapp=nil
  local loaded,module=pcall(dofile,'lua/core/whatsapp.lua')
  if loaded and type(module)=='table' and module.tool then whatsapp=module end
- -- TWO TOOLS UNDER ONE ADVERTISED NAME (Fable's read of 49f75388a, change 1): the line prints both names -
- -- neither is shadowed - and says why the same name appears twice, in one clause. A clean catalogue answers
- -- an empty table and changes no byte of the index.
- local collisions={}
- local fed_ok,fed=pcall(dofile,'lua/core/federation.lua')
- if fed_ok and type(fed)=='table' and type(fed.collisions)=='function' then
-  local c_ok,c=pcall(fed.collisions)
-  if c_ok and type(c)=='table' then collisions=c end
- end
  for _,item in ipairs(catalog or {})do
   local f=item['function'] or {};local name=f.name
   if M.connector(name) then
    local text=tostring(f.description or '')
    local server=text:match('^MCP (%S+) / ([^:]+):')
-   -- A peer's group KEY stays 'peer <name>' so it can never merge with a local connector that happens to
-   -- carry the same id (a node literally named `mail` next to a `mail` connector); the LABEL is the node's
-   -- own name, which is the "<peer>: <tool>" the brief asks for. The tools' own names already start
-   -- `peer_<peer>__`, so the node is said once by the label and once by the name - never by "this node".
-   if not server then server=text:match('^%[on peer ([^%]]+)%]');if server then server='peer '..server end end
+   -- A peer's group KEY stays 'peer <names>' so it can never merge with a local connector that happens to
+   -- carry the same id (a node literally named `mail` next to a `mail` connector); the LABEL is the nodes that
+   -- serve the tools (lua/core/federation.lua schemas: "[on <node>, ...]"), and the head says how to call there.
+   if not server then server=text:match('^%[on ([^%]]+)%]');if server then server='peer '..server end end
    -- One surface, one line per name: the nine `mcp_whatsapp_<verb>` tools are the same family on every
    -- node (#118), so they are grouped under the surface rather than listed as nine unrelated connectors.
    if not server and whatsapp and whatsapp.tool(name) then server='whatsapp' end
@@ -212,10 +210,6 @@ function M.connector_index(catalog)
   if family then
    for _,name in ipairs(list) do if not whatsapp.tool(name) then family=false end end
   end
-  local clashes,clashed={},{}
-  for _,name in ipairs(list) do
-   if collisions[name] and not clashed[name] then clashed[name]=true;clashes[#clashes+1]=name end
-  end
   if family then
    for _,name in ipairs(list) do
     lines[#lines+1]='- '..sigs[name]
@@ -242,19 +236,16 @@ function M.connector_index(catalog)
    end
    lines[#lines+1]='- '..(server:gsub('^peer ',''))..': '..shown
   end
-  if #clashes>0 then
-   -- Said once, next to the line it qualifies, and only when there is one: a call or a select by such a
-   -- name is refused by name with both tools, so a model that reads this one clause never spends a call
-   -- finding out.
-   lines[#lines] = lines[#lines]..' [name collision: '..table.concat(clashes,', ')..' stands for more than one tool]'
-  end
  end
  -- WHERE THE CONNECTORS LIVE (mission peer-tools-say-where-they-live, item 2). This sentence said "on this
  -- node" over a list that also carries one group per peer: a model read work's colmeio-cloud tools as its own
  -- node's (avell, 30/11) and spent four calls on a path that was not here. The exact names keep the node in
- -- the name (`peer_<peer>__<tool>`), the group label is the peer's own name, and the sentence no longer claims
- -- a home for anything. Shorter than what it replaces, measured in scripts/test-peer-tools-where.lua.
+ -- the label (P3: a peer's tool keeps its own name; the label names the nodes that serve it and the head says the
+ -- one spelling that runs it there), and the sentence claims no home for anything.
  local head='Connectors (code mode only; exact callable names with their arguments, ? = optional'
+ local peers=false
+ for _,server in ipairs(order)do if server:sub(1,5)=='peer ' then peers=true end end
+ if peers then head=head..'; a group named by nodes runs there: tools.at("<node>").<name>(args)' end
  if shaped then head=head..'; → what the script receives, keys only' end
  return head..'; await searchTools("select:<name>") gives a full schema):\n'..table.concat(lines,'\n')
 end
@@ -268,7 +259,7 @@ local GUIDANCE_LINES={
  -- when a script ends while a call is still running, or it treats the call as lost and repeats the effect.
  'A call still running when your script ends is not cancelled: it keeps running as a pending operation and its id is in the result - wait(op) resumes it in a later script, cancel(op) stops it.',
  'How to work: 1) Gather - one script runs every independent read together (Promise.all) and returns only what you need. 2) Reflect - read the result\'s summary line, one status per call: 200 done, 202 still running, 400 fix that call, 403/404/500 the world said no, so do not reshape it. 3) Act - one script for the effects, each awaited; effects are never replayed, so after an unknown outcome read the state before trying again. 4) Stop at 200 - an effect that answered 200 is done; do not re-read to verify it.',
- 'Other wasm-agent nodes: tools.nodes() lists them; tools.remote({node, capability, ...}) runs a capability there. WhatsApp is mcp_whatsapp_* on every node.',
+ 'Other wasm-agent nodes: tools.nodes() lists them; tools.at(node).<tool>(args) runs a tool there, with its own arguments and answer. WhatsApp is mcp_whatsapp_* on every node.',
  'Calls are always fresh; reuse an earlier result only by asking for it (results.get).',
  '`vars` is your session state: whatever you assign to it, functions included, persists across scripts and turns.',
  'Use full paths, as given (programs and files); never `~`.',
@@ -284,7 +275,8 @@ function M.peer_index()
  -- The peers this node KNOWS, not only the ones that answered just now: a sentence that changes when a peer
  -- merely goes offline is a prompt prefix that misses its cache for every later session (item 5). Whether one
  -- answers is a result-time fact, and `tools.nodes()` is the call that says so.
- return 'Other nodes on this fabric (tools.nodes() is current): '..table.concat(names,', ',1,math.min(#names,12))..(#names>12 and (', +'..(#names-12)..' more') or '')
+ -- THE ONE SENTENCE ABOUT A CALL ON A PEER (mission peer-is-local, P3): the same tool, the same arguments, one more word.
+ return 'Other nodes on this fabric (tools.nodes() is current; tools.at(node).<tool>(args) runs any tool on one, same arguments and answer): '..table.concat(names,', ',1,math.min(#names,12))..(#names>12 and (', +'..(#names-12)..' more') or '')
 end
 -- ONE guidance source, for every thread (Victor 21/11: one path): raw_code.guidance_for() - the
 -- run-tool sentence with the batching instruction riding inside it. The codemode lines above are never

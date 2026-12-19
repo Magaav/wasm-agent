@@ -22,23 +22,29 @@ local function check(value, label)
   checks = checks + 1
   if not value then error('SERVICES CLI CHECK FAILED: ' .. label) end
 end
-local function sleep_ms(ms)
-  local began = host.monotonic_ms()
-  while host.monotonic_ms() - began < ms do end
-end
-
 assert(json.decode(host.sql_exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)', '[]')).ok)
 local master = { role = 'master' }
+-- THIS MACHINE HAS NO UNIT for these checks (02/12): the one answer asks the unit first, and a test that stayed
+-- silent would read the host's own wa-serve.service into the fixture (measured: the run was gated with "served
+-- by pid 1133 (the unit wa-serve.service)" and every lifecycle check after it failed).
+local function run(argv)
+  return cli.run(argv, {
+    exec = function() return '{"code":1,"stdout":"","stderr":"no such unit"}' end,
+    read_file = function(path) error('no such file: ' .. tostring(path)) end,
+    paths = {},
+  })
+end
+
 
 -- Refusals: each one is a code AND a reason, because a script that stops a service must not read
 -- "it refused" as "it stopped".
-check(cli.run({}) == 2, 'no verb is a usage refusal')
-check(cli.run({ 'help' }) == 0, 'help is a request, never a change')
-check(cli.run({ 'frobnicate' }) == 2, 'an unknown verb is refused')
-check(cli.run({ 'start' }) == 2, 'start without a name is refused')
-check(cli.run({ 'status', 'no-such-service' }) == 1, 'status of a service this node does not store is refused')
-check(cli.run({ 'stop', 'no-such-service' }) == 1, 'stop of a service this node does not store is refused')
-check(cli.run({ 'enable', 'no-such-service' }) == 1, 'enable of a service this node does not store is refused')
+check(run({}) == 2, 'no verb is a usage refusal')
+check(run({ 'help' }) == 0, 'help is a request, never a change')
+check(run({ 'frobnicate' }) == 2, 'an unknown verb is refused')
+check(run({ 'start' }) == 2, 'start without a name is refused')
+check(run({ 'status', 'no-such-service' }) == 1, 'status of a service this node does not store is refused')
+check(run({ 'stop', 'no-such-service' }) == 1, 'stop of a service this node does not store is refused')
+check(run({ 'enable', 'no-such-service' }) == 1, 'enable of a service this node does not store is refused')
 
 -- The verb exists in the CLI an operator runs: `lua/core/init.lua` is the dispatch table `wa` falls
 -- through to ("unknown command" came from there), and it must route `services` to this module.
@@ -58,50 +64,64 @@ check(services.control({ action = 'stop', name = 'x' }, { role = 'guest' }).erro
 check(services.control({ action = 'start', name = 'x' }, { role = 'master', subagent = {} }).error == 'services_management_forbidden_for_subagent', 'a child agent cannot start one')
 check(services.control({ action = 'stop', name = 'x' }, { role = 'master', subagent = {} }).error == 'services_management_forbidden_for_subagent', 'a child agent cannot stop one')
 
--- The lifecycle through the CLI, on a fixture this node has. `scripts/fast.sh` builds `svc-echo` for
--- this row and hands it over as `WA_SVC_ECHO_COMPONENT_WASM` (installed, pinned, in the row's own
--- component directory); a checkout run can name the same variable by hand. A run with no service
--- artifact at all reports the skip instead of claiming a pass.
-local installed = {}
-if host.components then
-  for _, component in ipairs(json.decode(host.components()) or {}) do
-    if component.ok and (component.name == 'svc-echo' or component.name == 'svc-echo-v1') then
-      installed[#installed + 1] = component.name
-    end
+-- A missing optional fixture skips only the lifecycle. An invalid installation is a failure.
+local fixture
+for _, c in ipairs(host.components and json.decode(host.components()) or {}) do
+  if c.name == 'svc-echo' or c.name == 'svc-echo-v1' then
+    assert(c.ok and c.sha256, c.name .. ': ' .. tostring(c.error))
+    fixture = fixture or c
   end
 end
-if #installed == 0 and (host.getenv('WA_SVC_ECHO_COMPONENT_WASM') or '') ~= '' then
-  installed[1] = 'svc-echo'
-end
-if #installed == 0 then
+if not fixture then
+  assert((host.getenv('WA_SVC_ECHO_COMPONENT_WASM') or '') == '', 'requested svc-echo not installed')
   print('services cli checks: ' .. checks .. ' (no service fixture installed; lifecycle checks skipped)')
   return
 end
-local name = installed[1]
+local name = fixture.name
+
+-- A running handle alone does not prove the guest ran. Both kernel contracts emit a heartbeat
+-- after startup. The service log survives stop, so enable must produce its own heartbeat.
+local function logs()
+  local reply = services.control({ action = 'logs', name = name }, master)
+  assert(reply.ok and reply.log, name .. ': ' .. tostring(reply.error))
+  return reply.log, reply.bytes or 0
+end
+local function launch(verb, label)
+  local _, offset = logs()
+  check(run({ verb, name }) == 0, label)
+  local deadline = host.monotonic_ms() + 5000
+  repeat
+    local log, size = logs()
+    if size < offset then offset = 0 end -- rotated at start
+    local fresh = log:sub(math.max(1, #log - (size - offset) + 1))
+    if fresh:find('heartbeat\n', 1, true) then break end
+    assert(host.monotonic_ms() < deadline, verb .. ': no new heartbeat: ' .. fresh)
+    host.sleep('50')
+  until false
+  local row = services.inventory().services[1]
+  assert(row.name == name and row.live.sha256 == fixture.sha256, verb .. ': wrong service or pin')
+  return row
+end
+
 local put = services.control({ action = 'put', definition = { name = name }, expected_revision = services.inventory().revision }, master)
 check(put.ok and put.enabled == false, 'the fixture is stored disabled')
 
-check(cli.run({ 'list' }) == 0, 'list prints')
-check(cli.run({ 'list', '--json' }) == 0, 'list --json prints the registry answer')
-check(cli.run({ 'start', name }) == 0, 'start runs it')
-sleep_ms(1500)
-local row = services.inventory().services[1]
+check(run({ 'list' }) == 0, 'list prints')
+check(run({ 'list', '--json' }) == 0, 'list --json prints the registry answer')
+local row = launch('start', 'start runs it')
 check(row.live.state == 'running', 'running after `wa services start`: ' .. tostring(row.live.state))
 check(row.enabled == false, 'start does not decide the boot question')
-check(cli.run({ 'status', name }) == 0, 'status prints')
-check(cli.run({ 'status', name, '--json' }) == 0, 'status --json prints the host answer')
-check(cli.run({ 'stop', name }) == 0, 'stop stops it')
-sleep_ms(200)
+check(run({ 'status', name }) == 0, 'status prints')
+check(run({ 'status', name, '--json' }) == 0, 'status --json prints the host answer')
+check(run({ 'stop', name }) == 0, 'stop stops it')
 row = services.inventory().services[1]
 check(row.live.state == 'not_running', 'stopped after `wa services stop`: ' .. tostring(row.live.state))
 check(row.enabled == false, 'stop does not decide the boot question either')
 
-check(cli.run({ 'enable', name }) == 0, 'enable')
-sleep_ms(1500)
-row = services.inventory().services[1]
+row = launch('enable', 'enable')
 check(row.enabled == true and row.live.state == 'running', 'enable starts it and remembers the boot decision')
 check(services.autostart().started[name] ~= nil, 'and autostart finds it already running')
-check(cli.run({ 'disable', name }) == 0, 'disable')
+check(run({ 'disable', name }) == 0, 'disable')
 row = services.inventory().services[1]
 check(row.enabled == false and row.live.state == 'not_running', 'disable stops it and forgets the boot decision')
 check(services.control({ action = 'remove', name = name, expected_revision = services.inventory().revision }, master).ok, 'the fixture is removed again')

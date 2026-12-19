@@ -100,7 +100,7 @@ function M.decide(facts)
   if tool == "write" or tool == "edit" then
     target = facts.path
     if M.inside(target, canonical) then reason = tool .. " of a file inside the canonical checkout" end
-  elseif tool == "bash" or tool == "operation" then
+  elseif tool == "bash" then
     reason = M.bash_mutates(facts.command, canonical)
     target = facts.command
   end
@@ -116,7 +116,7 @@ function M.decide(facts)
     worktree = worktree ~= "" and worktree or nil,
     holder = holder and {id = holder.id, owner = holder.owner, kind = holder.kind, branch = holder.branch} or nil,
     next = "Work in your own worktree" .. (worktree ~= "" and (" (" .. worktree .. ")") or "")
-      .. " on a change/<name> branch, commit and push it, and land it with `node scripts/landing-queue.mjs land`."
+      .. " on a change/<name> branch, commit it, prove it (`node scripts/landing-queue.mjs prove`) and ask the lane to land it (`node scripts/lane-owner.mjs request`)."
       .. (holder and (" The tree is held by " .. tostring(holder.owner) .. " (" .. tostring(holder.kind or "landing")
         .. " on " .. tostring(holder.branch or "?") .. "), so an edit now would also land someone else's merge.") or
         " Nobody holds the landing lease now; if you believe this edit is the landing itself, take the lease first (`node scripts/landing-queue.mjs acquire`)."),
@@ -152,8 +152,7 @@ end
 
 -- `guard(name, args, ctx)`: the refusal, or nil to let the call through.
 function M.guard(name, args, ctx)
-  if name ~= "write" and name ~= "edit" and name ~= "bash" and name ~= "operation" then return nil end
-  if name == "operation" and (args or {}).action ~= "start" then return nil end
+  if name ~= "write" and name ~= "edit" and name ~= "bash" then return nil end
   if type(args) ~= "table" then return nil end
   local cwd = (ctx and (ctx.worktree or ctx.cwd)) or (platform and platform.cwd and platform.cwd()) or ""
   local repo = repository_of(cwd)

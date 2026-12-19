@@ -238,7 +238,7 @@ impl Observations {
                     Some(installer_outcome::Outcome::Uninstalled(why)) => {
                         match installer_outcome::fail_unobserved(id, &why) {
                             Ok(true) => audit("return-observation-failed", id,
-                                &format!("{problem}; the installer ended and nothing was installed, so the request failed with its own reason and was re-queued once (no retirement)")),
+                                &format!("{problem}; the installer ended and nothing was installed, so the request failed with its own reason (answered: not re-queued, no retirement)")),
                             Ok(false) => {}
                             Err(error) => audit("return-observation-failed", id, &format!("{problem}; could not record the installer's failure: {error:#}")),
                         }

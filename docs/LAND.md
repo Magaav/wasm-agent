@@ -35,7 +35,7 @@ and `scripts/test-fast-rows.sh` (the narrowing's three rules).
 
 A LANDING is not a release. It merges onto main, regenerates the derived files, runs the tests the branch
 ITSELF added or changed, pushes, installs THIS node and reads the install record back, and measures main's
-health afterwards. No artifacts, no signature, no publish, no ring, and **no gate**: `wa release cut` is the
+health afterwards. No artifacts, no signature, no publish, no ring, and **no gate**: `wa factory release` is the
 command that runs the gate and makes the release.
 
 ```bash
@@ -171,8 +171,39 @@ time, never coverage.
 
 `scripts/lib/fast-rows.sh` is where a narrowing is stopped from meaning less than a full run: the always-on
 core rows are added whatever the request says (the row-environment probe, and the ten `scripts/test-land-*.lua`
-parts), the contract checks inside `scripts/fast.sh` are not narrowable at all, an unknown row is a refusal by
-name, and an empty request is refused (a plan that maps nothing asks for the whole suite, never for silence).
+parts), an unknown row is a refusal by name, and an empty request is refused (a plan that maps nothing asks for
+the whole suite, never for silence).
+
+THE CHECKS ARE ROWS TOO (02/12). `scripts/fast.sh` runs ~186 named checks beside its Lua rows, and until then
+every one of them ran on every narrowed run. The cost was measured on the door proofs of 01/12: `landing-queue`
+alone - a check that drives a whole landing - took 530-657 s in 13 of 15 of them, for a ship that had changed ONE
+Lua path, because its test file MENTIONS that path. A check has a row now, in the same file and the same shape
+as a Lua test's row (`wa_fast_core_checks`, `wa_fast_check_map`):
+
+* a RULED check runs when the diff reaches the files it tests and what those import (derived from the files, not
+  listed), or when the round changed the check's own script - and it does not run for a mention;
+* the NAMED core (`prompt-docs`, `instructions`, `features-registry`, `fast-binary`, `scratch-home`,
+  `fast-result`, `cli-help`, `orphan-tests`) runs in every plan, whatever the diff says;
+* a check no rule covers yet still runs on every narrowed run - `wa_fast_unruled_checks` prints that remainder by
+  name, and scripts/test-fast-rows.sh judges both lists against the runner;
+* a FULL run is unchanged and executes every check, and the whole suite runs beside the train in main-health on
+  every landing, so a check a narrowed run leaves out is guarded there, not gated here.
+
+A check the selection skips is printed by name (`fast: <name> NOT RUN: ...`) and is not counted as ran, passed or
+skipped - the same way a check `WA_FAST_CHECKS` does not name is not.
+
+### The precheck: the consistency rows first, about a minute
+
+Before the gate's checks start, the gate step runs `bash scripts/precheck.sh` in the merged tree: the rows listed in
+`scripts/precheck-rows.txt` - each one says that something pinned, generated or listed matches its source
+(component-pins, test-components-lock-follows-source, test-codemode-seam-bytes, refusal codes, prompt-docs,
+instructions, fast-rows, ...). They run through `scripts/fast.sh` with `WA_FAST_ALONE=1`, `WA_FAST_ROWS` and
+`WA_FAST_CHECKS`, so the ledger is the gate's own, and only the components those rows declare are built. A red row
+stops the gate at once - `gate_failed`-shaped, error `precheck_failed`, detail `failed at precheck: <the row's own
+FAIL line>`, the evidence in the gate's log; a green precheck hands over to the gate unchanged (its retry of only
+the failed rows included). Measured 10/12: a landing failed after 1487 s at gate 'fast' on three of these rows.
+`--no-precheck` skips it; a tree without the script runs none and says so; `--dry-run` prints it. A worker runs the
+same list on its own worktree before handing a branch back: `bash scripts/precheck.sh` (`--list` prints the rows).
 
 **A failing row is still re-run once alone** under the machine's highest weight, and a row that passes alone
 is reported `flaky under load: <name>` and **still stops the landing** - narrowing changes what runs, never
@@ -205,15 +236,15 @@ The report ends with a `## cost` table: the path taken, every step's seconds, th
 expected, and the average of the finished runs in the journal. A number nobody compares is a number nobody can
 improve; the point of the plan is that "~40 minutes every round" became a measurement per round, per path.
 
-## The release loop: `wa release cut`
+## The release loop: `wa factory release`
 
 A landing can end at main (`wa land --branches <b> --until main`: exit 0, result `stopped_at_until`, and the
 last lines say the landing is complete). A release is then its own command, cut from **origin/main's tip**:
 
-    wa release cut --dry-run      # the plan, and "signing: ready|not ready (<why>)", "publishing: ...", "ancestry: ..."
-    wa release cut                # gate (every check) -> artifacts -> sign -> ship -> publish -> deploy
-    wa release cut --no-deploy    # everything but the ring
-    wa release cut --run <id> --resume
+    wa factory release --dry-run      # the plan, and "signing: ready|not ready (<why>)", "publishing: ...", "ancestry: ..."
+    wa factory release                # gate (every check) -> artifacts -> sign -> ship -> publish -> deploy
+    wa factory release --no-deploy    # everything but the ring
+    wa factory release --run <id>     # continue that exact run, from the step that stopped
 
 It is this same machine with nothing to land (`wa land --release` is the same door): `collect` reads main's
 tip into a detached worktree, `review`, `merge`, `push` and `main` are recorded `skipped` ("nothing to land"),
@@ -221,8 +252,38 @@ the gate is never narrowed (a check that already passed on the same tree object 
 and the rest runs as in a landing. It pushes no landing branch and moves no main. Before the journal, the fetch
 and the build it asks three questions and refuses by name with the fix: can the signer reach the vault, is `gh`
 signed in where the publish runs, and does main contain the previous release from a full (not shallow) history.
-A bare `wa land --resume` never continues a release run, and a bare `wa release cut --resume` never continues a
-landing.
+A bare `wa land --resume` never continues a release run, and a bare `wa factory release` never continues a
+landing: the cut is named by `--run <id>`, and `--resume` is not a flag of `wa factory release` (`docs/FACTORY.md`).
+
+**The cut starts itself inside the release lane's own unit.** `wa factory release` on a node with systemd starts a
+transient user unit (`wa-release-cut-<epoch>`) whose `EnvironmentFile=` is the lane's one file,
+`~/.wasm-agent/lane/release.env` - the only place the vault's admin URL and the token's path live - and whose
+`PATH` is discovered rather than guessed: the caller's own tool directories, `~/.cargo/bin` (cargo,
+cargo-zigbuild), `~/.local/bin` (zig), mise's `gh`, then the system dirs. It also gets `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` (addresses only) so `gh` can read its token from the desktop keyring. No secret is
+read, printed or copied by this program: systemd reads the file, and the paths and addresses are what appears in
+the command and in the dry run. A node with no `systemd-run`, or with no lane environment file, says so by name
+and runs the cut in the shell it was given; `--in-lane` asks for that deliberately. The child carries
+`--in-lane`, so a cut can never start a second unit in a loop.
+
+The gate accepts **factory health's verdict for the same tree**: `scripts/factory-health.sh` writes one
+`factory-health: <sha12> judged: ... 0 blocking green` line per judgement, and a release whose tree object is
+the tree of a commit judged green records every check as kept-from-health (with the verdict line and the judged
+commit in the journal) instead of running the suite again. The comparison is the tree, not the commit, because a
+merge commit carries its own timestamp - the 01/12 case was health judging `644df553` green while main had moved
+to a merge of the same content. A tree health did not judge runs the gate as before; `--full` or `--checks` is a
+human asking for the rows and overrides the keep.
+
+**What the verdict must rest on.** "0 blocking green" is a statement about the red rows health ran ALONE: a row
+red in the full run and green alone is flaky, `flaky (alone a/b)`. When `b` is 0 the confirm ran no row at all -
+it proved nothing - and the verdict can hide a row that is deterministically red in the tree being released
+(measured 01/12: `factory-locks` and `fast-skip-count` were waved through `(alone 0/0)` and the v0.1.3 cut's own
+gate then stopped on `fast-skip-count`). So the run behind the verdict is read, and when any red was confirmed
+with a 0-row run, EVERY full-run red of that run must be named in `scripts/factory-health-allow.txt` (read from
+the tree being released, one row per line with its reason). The reds, how each was confirmed, the hole and the
+allow-list go into the journal (`gate_health`) and into the gate step's detail; a red the file does not name
+refuses the keep BY NAME and the gate runs. A red whose confirm really ran needs no entry. `--gate-full` is the
+old behaviour on demand: the gate itself, never the kept verdict, and the evidence says so.
 
 `linux` publishes the PUBLIC channel - `releases/index-linux.json`, the bundle a machine with NO node installs
 from (`scripts/install.sh` -> `scripts/linux/bootstrap.sh`) - and `fresh` then INSTALLS what it published: the
@@ -233,6 +294,13 @@ release through that install's own updater. A proof it attempted and that failed
 (`fresh_install_failed`, `fresh_health_failed`, `fresh_updater_not_current`, ...); a proof this machine cannot
 make is `not_proved` with the exact reason. The report carries it as `## install proofs`: one line per proof,
 proved or not proved and why, with macOS and Windows named as not proved (no public channel) instead of implied.
+
+### What a release cost: go -> published
+
+The publish step records `at` and `seconds_from_go` (from the run's own opening, never from a clock read later),
+and the `fresh` step records the same measure for the install proof. `wa land status` prints it on its first line
+and `wa factory status` prints it against the `cut -> published` target, which until 01/12 was a target nobody
+measured. A run that published nothing prints no number - absent is absent, never a zero.
 
 ## Resumable, and what it refuses to repeat
 
