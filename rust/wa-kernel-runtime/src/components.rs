@@ -521,7 +521,6 @@ fn fail(error: &str, phase: &str, issued: bool) -> Value {
 /// tools/call). The schema hash is the component's pinned sha256: the same bytes answer with the
 /// same tools, so a changed component is refused before anything is sent to it.
 pub fn mcp(request: &Value) -> Value {
-    let action = request.get("action").and_then(Value::as_str).unwrap_or_default();
     let name = request.get("component").and_then(Value::as_str).unwrap_or_default();
     // An explicit directory wins: verify runs a release's own staged bytes, and making
     // WA_COMPONENTS_DIR process-wide there races every other caller in the same process - the
@@ -534,6 +533,13 @@ pub fn mcp(request: &Value) -> Value {
         Ok(installed) => installed,
         Err(error) => return fail(&error.to_string(), "load", false),
     };
+    mcp_loaded(&installed, request)
+}
+
+/// Same MCP protocol and grant checks, using a snapshot from `load_in`. A proof must run
+/// exactly the pinned bytes and manifest it keyed, even across multiple calls or an install.
+pub fn mcp_loaded(installed: &Installed, request: &Value) -> Value {
+    let action = request.get("action").and_then(Value::as_str).unwrap_or_default();
     let grant = match Grant::from_request(request) {
         Ok(grant) => grant,
         Err(error) => return fail(&error.to_string(), "grant", false),
@@ -574,7 +580,7 @@ pub fn mcp(request: &Value) -> Value {
         stdin.push(b'\n');
     }
     let issued = action == "call";
-    let run = match run(&installed, &grant, stdin, timeout_ms) {
+    let run = match run(installed, &grant, stdin, timeout_ms) {
         Ok(run) => run,
         // Refused before instantiation (grant, compile, link): nothing reached the component.
         Err(error) => return fail(&error.to_string(), "start", false),
