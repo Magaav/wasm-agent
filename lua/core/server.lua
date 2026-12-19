@@ -986,19 +986,16 @@ function wa_update(payload, session)
 end
 
 -- ---- vault keys ----------------------------------------------------------
--- `/vault` in the window: `{name, value}` -> `<name>.key` beside the node (lua/core/keys.lua). Master
--- only. The reply carries the name, the path and the stored names - never the value - and nothing of
--- the request is written to a transcript, the ledger or a log.
+-- Master window, top-level session only.
 function wa_vault_key(payload, session)
   if not require_master(session) then return json.encode({ error = "forbidden" }) end
   local keys = dofile("lua/core/keys.lua")
   local ok, request = pcall(json.decode, payload or "")
   if not ok or type(request) ~= "table" then return json.encode({ error = "invalid_request" }) end
-  if request.list == true then return json.encode({ ok = true, names = keys.names(), dir = keys.dir() }) end
-  local result = keys.set(request.name, request.value)
-  request.value = nil
-  result.names = keys.names()
-  return json.encode(result)
+  if type(request.session_id) ~= 'string' or not keys.top_level(dofile('lua/core/memory.lua').session(request.session_id)) then
+    return json.encode({error='top_level_required'})
+  end
+  return json.encode(keys.control(request))
 end
 
 -- ---- nodes ---------------------------------------------------------------

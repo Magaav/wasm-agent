@@ -60,6 +60,18 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             }
             unlock_command(&options, true)
         }
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        "migrate-keyring" => {
+            let base = wa_keystore::Options::new(vault_dir(&options)?);
+            let proof = if options.has("--recovery-code") {
+                base.with_recovery_code(read_secret(&options, "recovery code", false)?.as_str())
+            } else {
+                base.with_passphrase(read_secret(&options, "passphrase", false)?.as_str())
+            };
+            wa_keystore::Keystore::migrate_keyring(&proof).map_err(keystore_error)?;
+            println!("keyring v2 verified");
+            Ok(())
+        }
         "lock" => lock_command(&options),
         "slot" => slot_command(&options),
         "reinit" => reinit_command(&options),
@@ -311,6 +323,33 @@ fn fleet_command(options: &Flags) -> Result<(), String> {
             println!("{}", fleet::remove(&mut vault, &node, &operator_actor())?);
             Ok(())
         }
+        "share-string" | "import-string" => {
+            use std::io::Read;
+            let id = arg(1)?;
+            let sharing = sub == "share-string";
+            let direction = if sharing { "--to" } else { "--from" };
+            let peer = options.flag(direction).ok_or_else(|| format!("flag_required:{direction}"))?;
+            let path = if sharing { options.flag("--out").ok_or("flag_required:--out")? } else { arg(2)? };
+            if options.has("--allow-classical-v1") || options.has("--allow-classical-kex") || options.has("--revoke") {
+                return Err("string_flag_invalid".into());
+            }
+            let roster = fleet::Roster::read_signed()?;
+            let me = fleet_sync::NodeKey::load()?;
+            let mut vault = open_vault(options)?;
+            let actor = operator_actor();
+            if sharing {
+                let bundle = fleet_sync::share_string(&mut vault, &roster, &me, &id, &peer, &actor, now_ms())?;
+                write_private(Path::new(&path), &serde_json::to_vec(&bundle).map_err(|_| "bundle_encode")?)?;
+                println!("sealed string/{id} for {peer}");
+            } else {
+                let mut text = String::new();
+                std::fs::File::open(path).map_err(|_| "bundle_unreadable")?
+                    .take(fleet_sync::MAX_BUNDLE as u64 + 1).read_to_string(&mut text).map_err(|_| "bundle_unreadable")?;
+                fleet_sync::import_string(&mut vault, &roster, &me, &id, &peer, &text, &actor)?;
+                println!("imported string/{id} from {peer}");
+            }
+            Ok(())
+        }
         "share" => {
             let node = arg(1)?;
             let peer = options.flag("--to").ok_or_else(|| "flag_required:--to".to_string())?;
@@ -485,6 +524,8 @@ usage: wa vault fleet <command>
   pq-key [--out <file>]
                      masters: this node's ML-KEM-768 public key, signed by its node.key
   pq-pin <file>      pin a master's pq-key after checking the signer is the roster's key for it
+  share-string <id> --to <master> --out <file>
+  import-string <id> <file> --from <master>
   share <node> --to <master> --out <file> [--revoke]
                      masters only: seal ssh/<node> and its record for one verified master
                      (hybrid KEM: its roster mesh key as X25519 + its pinned ML-KEM-768 key;
@@ -515,7 +556,8 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
   status                      where the vault is, its key slots and whether the keyring key
                               survived (never a value; does not unlock or create anything)
   init [--no-recovery]        create a vault: keyring + tpm2 (where available) + a recovery
-                              code printed ONCE
+                              code printed ONCE; --no-recovery requires another durable slot
+  migrate-keyring [--recovery-code] [--stdin]  Verify human recovery and migrate this Linux vault
   unlock [--recovery-code] [--stdin]
                               open with a passphrase (or recovery code) from the terminal or
                               stdin and re-seed the keyring slot
@@ -542,6 +584,14 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
   import-provider-keys --from <keys-dir>
   audit verify | audit tail [--lines N]
   fleet ...                   fleet SSH recovery entries (wa vault fleet help)";
+
+/// Private local operator bridge. No caller-selected vault, actor or output path.
+pub fn control_string(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    static CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CONTROL.lock().map_err(|_| "vault_locked")?;
+    let mut vault = open_vault(&Flags::parse(&[])?).map_err(|_| "vault_unavailable")?;
+    fleet_sync::string_control(&mut vault, &operator_actor(), request)
+}
 
 fn operator_actor() -> Actor {
     let user = std::env::var("USERNAME")
@@ -648,25 +698,31 @@ fn status_command(options: &Flags) -> Result<(), String> {
         );
     }
     println!("durable slots: {} (automatic: {})", inspection.durable, inspection.automatic_durable);
-    if inspection.durable == 0 {
-        println!(
-            "WARNING: only the volatile keyring slot protects this vault - the next reboot locks it for good. \
-             Run: wa vault slot add tpm2 (no human; where tpm2 is available) and wa vault slot add recovery"
-        );
-    }
-    if inspection.keyring_key == "lost" {
-        if inspection.automatic_durable > 0 {
-            println!("keyring: lost (reboot); the next open re-seeds it from an automatic slot");
-        } else if inspection.durable > 0 {
-            println!("LOCKED: vault_locked_after_reboot - run wa vault unlock (passphrase) or wa vault recover --recovery-code");
-        } else {
-            println!(
-                "LOCKED: vault_keyring_lost_no_durable_slot - the entries cannot be opened; \
-                 see wa vault reinit --i-understand-the-old-entries-are-lost"
-            );
-        }
+    if let Some(advice) = keyring_advice(&inspection.keyring_key, inspection.durable, inspection.automatic_durable) {
+        println!("{advice}");
     }
     Ok(())
+}
+
+fn keyring_advice(state: &str, durable: usize, automatic: usize) -> Option<&'static str> {
+    match (state, durable, automatic) {
+        ("lost", 0, _) => Some("LOCKED: vault_keyring_lost_no_durable_slot - the entries cannot be opened; see wa vault reinit --i-understand-the-old-entries-are-lost"),
+        ("lost", _, 0) => Some("LOCKED: vault_locked_after_reboot - use the enrolled passphrase (wa vault unlock) or recovery code (wa vault recover --recovery-code)"),
+        ("lost", _, _) => Some("keyring: lost; the next open will try automatic slots; re-seeding requires a successful open"),
+        ("present", 0, _) => Some("WARNING: only the volatile keyring slot protects this vault - the next reboot locks it for good. Run: wa vault slot add recovery"),
+        (_, 0, _) => Some("WARNING: no durable slot; check keyring access before rebooting"),
+        _ => None,
+    }
+}
+
+#[test]
+fn lost_key_status_does_not_suggest_adding_slots() {
+    let lost = keyring_advice("lost", 0, 0).unwrap();
+    assert!(lost.contains("reinit") && !lost.contains("slot add"));
+    assert!(keyring_advice("present", 0, 0).unwrap().contains("slot add recovery"));
+    assert!(!keyring_advice("lost", 1, 0).unwrap().contains("reinit"));
+    assert!(keyring_advice("lost", 1, 1).unwrap().contains("try automatic"));
+
 }
 
 /// Read a passphrase or recovery code: from stdin (`--stdin`, or whenever stdin is not a terminal), or
@@ -751,20 +807,13 @@ fn has_root(dir: &Path) -> bool {
 fn create_vault(options: &Flags, dir: &Path) -> Result<(), String> {
     let mut keystore =
         wa_keystore::Keystore::open(&wa_keystore::Options::from_env(dir)).map_err(keystore_error)?;
-    keystore.ensure_root().map_err(keystore_error)?;
     let recovery = if options.has("--no-recovery") {
+        keystore.ensure_root().map_err(keystore_error)?;
         None
     } else {
-        Some(keystore.add_slot(wa_keystore::SlotRequest::Recovery).map_err(keystore_error)?)
+        Some(keystore.create_with_recovery().map_err(keystore_error)?)
     };
-    if recovery.is_some() {
-        // The "created without a durable slot" note is stale once the recovery slot exists.
-        if let Some(note) = keystore.note().filter(|note| !note.contains("vault_created_without_durable_slot")) {
-            eprintln!("vault: {note}");
-        }
-    } else {
-        print_note(&keystore);
-    }
+    print_note(&keystore);
     println!("vault: {} created", dir.display());
     print_slots(&keystore);
     if let Some(added) = &recovery {
@@ -910,10 +959,10 @@ fn open_policy(options: &Flags) -> Result<Policy, String> {
 }
 
 pub fn open_vault(options: &Flags) -> Result<Vault, String> {
-    let (keystore, dir) = open_keystore(options)?;
+    let store = FileStore::exclusive(vault_dir(options)?)?;
+    let (keystore, _) = open_keystore(options)?;
     let policy = open_policy(options)?;
     let sealer = keystore.for_namespace("vault");
-    let store = FileStore::new(&dir);
     let mut vault = Vault::open(
         Box::new(sealer),
         Box::new(store),
@@ -990,6 +1039,20 @@ impl Flags {
             .iter()
             .find(|(flag, _)| flag == name)
             .and_then(|(_, value)| value.clone())
+    }
+}
+
+#[test]
+fn string_commands_require_explicit_peers_and_hybrid_delivery() {
+    for (command, error) in [
+        ("fleet share-string test --out bundle", "flag_required:--to"),
+        ("fleet share-string test --to peer", "flag_required:--out"),
+        ("fleet import-string test bundle", "flag_required:--from"),
+        ("fleet import-string test bundle --from peer --allow-classical-v1", "string_flag_invalid"),
+        ("fleet share-string test --to peer --out bundle --revoke", "string_flag_invalid"),
+    ] {
+        let args: Vec<_> = command.split_whitespace().map(str::to_string).collect();
+        assert_eq!(dispatch(&args).unwrap_err(), error);
     }
 }
 

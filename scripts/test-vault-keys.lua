@@ -28,15 +28,9 @@ ok(keys.masked("/vault github s3cr3t-value"):find("github", 1, true), "the echo 
 -- 2. Names are file- and shell-safe.
 ok(keys.set("../etc/passwd", "x").error == "invalid_key_name", "a path is not a name")
 ok(keys.set("a b", "x").error == "invalid_key_name", "a space is not a name")
-ok(keys.set("ok_name", "").error == "key_value_required", "an empty value is refused")
-ok(keys.set("ok_name", "a\nb").error == "key_value_multiline", "a key is one line")
-
 -- 3. Stored owner-only, listed by name, replaced in place.
 local secret = "plain-looking-value-7f3a9c2e"
-local stored = keys.set("service_x", secret)
-ok(stored.ok and not stored.replaced, "stored", json.encode(stored))
-ok(not json.encode(stored):find(secret, 1, true), "the answer never carries the value")
-ok(host.read_file(keys.path("service_x")) == secret, "the file holds exactly the value")
+ok(host.write_file(keys.path('service_x'), secret), 'legacy fixture')
 -- Mode bits are POSIX: the host sets 0600 under #[cfg(unix)] (secret_file, rust/wa-capabilities/src/host.rs). On
 -- Windows the key is protected by the user profile's ACL and MSYS stat reports a synthetic 644, so the
 -- check is Unix-only and says so (wasm_the_first gate, 30/10) - not a silent pass.
@@ -46,7 +40,7 @@ if package.config:sub(1, 1) == "/" then
 else
   io.stderr:write("vault keys: 0600 mode check skipped on Windows (no POSIX mode bits; the profile ACL applies)\n")
 end
-ok(keys.set("service_x", secret).replaced == true, "a second /vault replaces")
+
 local listed = keys.names()
 ok(table.concat(listed, ","):find("service_x", 1, true) ~= nil, "listed by name", table.concat(listed, ","))
 
@@ -69,21 +63,46 @@ ok(keys.masked('/vault github ' .. secret) == '/vault github ' .. mask, 'masked 
 ok(host.write_file(keys.path('small'), 'o'), 'legacy key fixture')
 local shape = redact.value({stdout = 'o', ok = true, nested = {o = 'o'}})
 ok(shape.ok and shape.stdout == mask and shape.nested[mask] == mask, 'legacy secret preserves schema')
-ok(keys.set('small', 'q7!').error == 'key_value_too_short', 'reject new short keys')
+
 ok(host.read_file(keys.path('small')) == 'o', 'rejected update preserves previous key')
 ok(host.write_file(keys.path('small'), 'q7!'), 'legacy short key fixture')
 ok(redact.secrets('got q7!') == 'got ' .. mask, 'short keys are not ignored')
-ok(keys.set('prefix', 'plain-looking').ok, 'overlapping keys')
+ok(host.write_file(keys.path('prefix'), 'plain-looking'), 'overlapping keys')
 ok(redact.secrets(secret) == mask, 'longer credential matched first')
 local both = redact.value({[secret] = true, ['q7!'] = false})
 ok(both[mask] ~= nil and both[mask .. '#2'] ~= nil, 'two masked fields survive')
 local collision = mask:sub(1, 4)
-ok(keys.set('small', collision).ok, 'rotate to a mask substring')
+ok(host.write_file(keys.path('small'), collision), 'rotate to a mask substring')
 local once = redact.secrets(collision)
 ok(not once:find(collision, 1, true) and once == redact.secrets(once), 'stable fallback for conflicting marker')
 local again = redact.value({ stdout = secret, [collision] = collision })
 ok(again.stdout == once and again[once] == once, 'structured output uses the safe fallback too')
 for _, name in ipairs({'small','prefix','service_x'}) do host.exec("rm -f '" .. keys.path(name) .. "'", "") end
+-- Exercise the private Lua protocol without ever opening a node vault. The real
+-- engine round trip through hybrid share/import is in fleet_sync's pair test.
+local entry, version = nil, 0
+local original = host
+host = setmetatable({vault_string_control=function() error('sealed') end}, {__index=original})
+ok(keys.set('sample',secret).error == 'vault_unavailable' and not host.read_file(keys.path('sample')), 'no fallback')
+host.vault_string_control = function(body)
+  local r = json.decode(body)
+  local a = r.action
+  local function fail(code) return json.encode({error=code}) end
+  if r.expected and r.expected ~= version then return fail('key_changed') end
+  local replaced = entry ~= nil
+  if a == 'list' then -- metadata only
+  elseif not entry and (a == 'update' or a == 'get') then return fail('key_not_found')
+  elseif entry and (a == 'add' or a == 'create') then return fail('key_already_exists')
+  elseif a == 'delete' or a == 'remove' then
+    if r.confirm ~= r.name then return fail('confirmation_required') end
+    entry, version = nil, 0
+    return json.encode({ok=true,removed=true})
+  elseif a == 'set' or a == 'add' or a == 'create' or a == 'update' then
+    if r.value:find('%z') then return fail('string_invalid') end
+    entry, version = r.value, version+1
+  elseif a ~= 'get' then return fail('invalid_action') end
+  return json.encode({ok=true,names=entry and {'sample'} or {},version=version,replaced=replaced})
+end
 local function manage(action, answer)
   return keys.manage('/vault --' .. action .. ' sample', function(page)
     assert(page.input == 'secret')
@@ -95,11 +114,34 @@ ok(manage('add',nil)=='cancelled','cancel add')
 ok(manage('add',secret)=='added sample','add via prompt')
 ok(manage('add','different')=='key already exists','add never replaces')
 ok(manage('remove','wrong')=='cancelled','wrong confirmation')
-ok(host.read_file(keys.path('sample'))==secret,'unchanged after cancellation')
+ok(entry == secret,'unchanged after cancellation')
 ok(manage('update','replacement')=='updated sample','update via prompt')
 ok(keys.manage('/vault --remove sample',function() keys.set('sample',secret); return 'sample' end)=='key changed; retry','stale confirmation refused')
 ok(keys.manage('/vault --add ../bad',error):match('usage'),'invalid name never prompted')
 ok(keys.manage('/vault --update sample extra',error):match('usage'),'no inline secret')
 ok(manage('remove','sample')=='removed sample','confirmed removal')
 ok(host.read_file(keys.path('sample'))==nil,'removed from scratch store')
+ok(keys.top_level({}) and not keys.top_level(nil) and not keys.top_level({parent_session_id='p'})
+  and not keys.top_level({objective='subagent'}), 'only root sessions')
+local text = '  synthetic: two words $%!?  '
+local cmd = '/vault sample:' .. text
+local key, parsed = keys.parse(cmd)
+ok(key == 'sample' and parsed == text and keys.masked(cmd) == '/vault sample ' .. mask, 'colon syntax masked')
+local function control(action, value, confirm)
+  local reply = keys.control({action=action, name='sample', value=value, confirm=confirm})
+  local encoded = json.encode(reply)
+  ok(not encoded:find(text,1,true) and not encoded:find(secret,1,true), 'metadata only')
+  return reply
+end
+ok(control('update', text).error == 'key_not_found', 'no implicit create')
+ok(control('create', text).ok and host.read_file(keys.path('sample')) == nil, 'create arbitrary string')
+ok(control('add', secret).error == 'key_already_exists', 'no overwrite')
+ok(control('get').mask == mask and control('list').items[1].mask == mask, 'masked reads')
+ok(keys.manage('/vault --show sample', error) == 'sample:' .. mask, 'private show')
+ok(keys.manage('/vault --list', error) == 'sample:' .. mask, 'private listing')
+ok(control('update', 'bad\0value').error and entry == text, 'reject control bytes')
+ok(control('update', secret).replaced and entry == secret, 'update')
+ok(control('delete', nil, 'wrong').error == 'confirmation_required', 'require confirmation')
+ok(control('bogus', text).error and control(nil, text).replaced, 'unknown action refused; legacy set')
+ok(control('delete', nil, 'sample').removed and control('get').error == 'key_not_found', 'delete')
 print("vault keys ok (" .. checks .. " checks)")

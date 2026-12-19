@@ -17,6 +17,7 @@ pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("append_file", WritesFiles, crate::host::append_file, "Append text to a file, created owner-only, and fsync it before answering"),
     plain!("append_bytes", WritesFiles, crate::host::append_bytes, "Append BYTES to a file, created owner-only, and fsync it before answering; no UTF-8 decoding, so a binary chunk is written exactly as given"),
     plain!("rename_file", WritesFiles, crate::host::rename_file, "Rename a file atomically; refuses an existing target, so two writers cannot take the same spool"),
+    plain!("vault_string_control", WritesFiles, crate::host::vault_string_control, "Private operator sealed string management; metadata replies only"),
     plain!("remove_file", WritesFiles, crate::host::remove_file, "Remove a file (no reach beyond write_file with empty text); a directory is refused"),
     plain!("path_kind", ReadOnly, crate::host::path_kind, "Classify a path as file/dir/missing/other without reading it"),
     // What a path IS, for the one decision that must not be made from a name: whether a program is the
