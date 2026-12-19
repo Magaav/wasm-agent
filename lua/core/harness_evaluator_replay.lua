@@ -263,7 +263,7 @@ local function install_decisions(task, decisions_dir, record)
   end
   -- The effect note is installed for the names this task itself used; the sink's default refusal covers
   -- every other hooked tool - both are refusals, and both are recorded.
-  local used = {}
+  local used = { remote = true } -- tools.at routing still uses the remote hook name
   for _, name in ipairs((task.catalogue or {}).tools_used or {}) do used[name] = true end
   -- Every effect tool this node's catalogue knows, not only the ones the task used: a call nested inside
   -- `tool_call` is matched by the inner name read from the arguments, so its decision has to exist before

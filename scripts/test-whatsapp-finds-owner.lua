@@ -245,8 +245,9 @@ ok(two.ok == false and two.error == 'whatsapp_account_ambiguous',
 ok(local_calls == 0 and #served == 0, 'and nothing is asked: no local job, no guessed hop: ' .. json.encode(two))
 ok(type(two.candidates) == 'table' and #two.candidates == 2,
   'both nodes are named: ' .. json.encode(two.candidates))
-ok(tostring(two.ask_with):find('tools.remote({node="', 1, true) ~= nil
-  and tostring(two.ask_with):find('capability="mcp_whatsapp_read"', 1, true) ~= nil,
+-- P3: the one spelling of a call on a node, tools.at("<node>").<tool>(args).
+ok(tostring(two.ask_with):find('tools.at("', 1, true) ~= nil
+  and tostring(two.ask_with):find('").mcp_whatsapp_read(', 1, true) ~= nil,
   'with the exact call that asks one of them: ' .. tostring(two.ask_with))
 ok(tostring(two.note):find('no node in this fleet', 1, true) == nil,
   'and the sentence above is NOT used: ' .. tostring(two.note))
@@ -290,7 +291,7 @@ ok(type(by_roster.candidates) == 'table' and #by_roster.candidates == 2,
   'both are named: ' .. json.encode(by_roster.candidates))
 ok(by_roster.candidates[1].age_s ~= nil and by_roster.candidates[1].age_s >= 3,
   'with how old the roster answer is: ' .. json.encode(by_roster.candidates[1]))
-ok(tostring(by_roster.ask_with):find('capability="mcp_whatsapp_read"', 1, true) ~= nil,
+ok(tostring(by_roster.ask_with):find('").mcp_whatsapp_read(', 1, true) ~= nil,
   'and the exact call: ' .. tostring(by_roster.ask_with))
 
 -- ---- 7. the last corner: nobody in the fleet holds it, and this node queued a send anyway -------
@@ -337,7 +338,7 @@ ok(#served == 0 and local_calls == 0, 'nothing was asked: no hop, no local queue
 ok(type(weak_send.candidates) == 'table' and weak_send.candidates[1]
   and weak_send.candidates[1].name == 'openclaw',
   'the node that can answer is named: ' .. json.encode(weak_send.candidates))
-ok(tostring(weak_send.ask_with):find('capability="mcp_whatsapp_send"', 1, true) ~= nil,
+ok(tostring(weak_send.ask_with):find('").mcp_whatsapp_send(', 1, true) ~= nil,
   'with the exact call to make: ' .. tostring(weak_send.ask_with))
 
 -- ---- 9. no ping-pong: a call that ARRIVED from a peer is answered or refused here (MUST 2) ------

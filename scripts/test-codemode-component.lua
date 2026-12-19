@@ -74,6 +74,7 @@ local catalog = {
   -- The fenced example (item 29, 15/12): `node_update` in a script now files an operator request, so the
   -- generic "a fenced tool refuses" case asks `session_worktree`, which is still direct-call only.
   schema('session_worktree', 'Point a session at its worktree'),
+  schema('run', 'Code mode entry point'),
   schema('tool_call', 'Outer facade'),
   schema('operation', 'Operations'),
 }
@@ -81,8 +82,8 @@ local function current_catalog() return catalog end
 local dispatched = {}
 -- Every tool call the guest asked for, across the whole run (see the probe after the comparison loop).
 local suite_dispatched = 0
-local function dispatch(name, params, fragment)
-  dispatched[#dispatched + 1] = { name = name, args = fragment }
+local function dispatch(name, params, fragment, node)
+  dispatched[#dispatched + 1] = { name = name, args = fragment, node = node }
   if name == 'read' then return { ok = true, text = string.rep('x', 200 * 1024) } end
   return { ok = true, name = name, limit = (type(params) == 'table' and params.limit) or nil }
 end
@@ -173,6 +174,8 @@ local function fields(result)
 end
 
 local scripts = {
+  -- A callable alias would start a second script before the outer loop can refuse it.
+  { label = 'nested run is direct-only', code = 'await tools.run({});', forbidden = true },
   { label = 'trivial script', code = 'return 1' },
   { label = 'one tool call', code = 'const r = await tools.sessions({limit:2}); return r;' },
   { label = 'ten parallel calls', code = 'const rs = await Promise.all([1,2,3,4,5,6,7,8,9,10].map(i=>tools.sessions({limit:i}))); return rs.length;' },
@@ -203,6 +206,20 @@ local scripts = {
   -- half - the journal, the attempts reference and the telemetry hash must go through the same normaliser,
   -- or `prior`/`{reuse}`/`results.diff` answer differently depending on which loop drove the script.
   { label = 'a tool called with no argument', code = 'const now = await tools.time(); return now.time ~= nil;' },
+  -- ONE SPELLING on both loops (mission peer-is-local, P3): tools.at(node) is the harness prologue BOTH
+  -- loops run, and the node rides as one argument more that settle_call takes out. Compared field for field:
+  -- a call on a node by name (this suite's own session node, 'seam'), the refusal of an empty node, the
+  -- refusal of a member that is not a tool, and the retired name refused by name - byte-identical on both.
+  { label = 'tools.at(node) is the local call plus a node', code = 'const r = await tools.at("seam").sessions({limit:1}); return JSON.stringify(r);' },
+  { label = 'escaped selector stays addressed', code = [=[return await tools.at('peer"\\name').sessions({})]=],
+    addressed = [=[peer"\name]=] },
+  { label = 'control selector never runs locally', code = [=[return await tools.at('peer\nname').sessions({})]=],
+    forbidden = true },
+  { label = 'null selector never runs locally', code = [=[return await tools.sessions({$node:null})]=],
+    forbidden = true },
+  { label = 'tools.at with no node is refused the same way', code = 'try { tools.at(""); return "no refusal"; } catch (e) { return String(e.message); }' },
+  { label = 'tools.at(node) on a name that is not a tool', code = 'try { await tools.at("ghost-node").nope_tool({}); return "no refusal"; } catch (e) { return String(e.message); }' },
+  { label = 'tools.at(node).remote is refused by name', code = 'try { await tools.at("ghost-node").remote({}); return "no refusal"; } catch (e) { return String(e.message); }' },
 }
 
 -- Can THIS binary carry a failed script's reason across the component boundary? The node maps the guest's
@@ -247,11 +264,15 @@ for _, script in ipairs(scripts) do
   dispatched = {}
   policy.pin(memory, 'master', left_ctx)
   local first = native.run(memory, { code = script.code }, 'master', left_ctx, catalog, current_catalog, dispatch, execution)
+  if script.addressed then check(#dispatched == 1 and dispatched[1].node == script.addressed, script.label .. ": native target") end
+  if script.forbidden then check(#dispatched == 0, script.label .. ": native dispatched nothing") end
   local native_calls = #dispatched
   suite_dispatched = suite_dispatched + native_calls
   dispatched = {}
   policy.pin(memory, 'master', right_ctx)
   local second = component.run(memory, { code = script.code }, 'master', right_ctx, catalog, current_catalog, dispatch, execution)
+  if script.addressed then check(#dispatched == 1 and dispatched[1].node == script.addressed, script.label .. ": component target") end
+  if script.forbidden then check(#dispatched == 0, script.label .. ": component dispatched nothing") end
   local component_calls = #dispatched
   comparisons = comparisons + 1
   local left, right = fields(first), fields(second)
@@ -281,11 +302,12 @@ check(type(filed) == 'table' and filed.state == 'waiting_operator' and filed.eff
 
 -- Refusals unchanged, read the way the model reads them: the discovery view still marks the fenced
 -- names `callable:false` with their route, and the guest's own tool table still does not contain them.
-local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,session_worktree,tool_call,sessions"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
+local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,session_worktree,tool_call,sessions,run"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
   'master', ctx, catalog, current_catalog, dispatch, execution)
 local rows = decode(decode(listing.value))
 local seen = {}
 for _, row in ipairs(type(rows) == 'table' and rows or {}) do seen[row.n] = row.c end
+check(seen.run == false, 'run stays listed but direct-only: ' .. text(listing.value))
 check(seen.session_worktree == false, 'a fenced tool stays refused inside code mode: ' .. text(listing.value))
 -- node_update is still direct-call only (lua/core/codemode.lua DIRECT_ONLY): listed callable:false, and a
 -- script's call files a request instead of running (asserted above).

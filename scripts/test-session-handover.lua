@@ -2,7 +2,7 @@
 --
 -- A session that should take over another one's work had no way to do it: notes_read reads only the caller's own
 -- notes, nothing moved a session's wakes or its op wake subscriptions, and the only read of another session was
--- its transcript (`session`). What this row pins, on the real ledger of a scratch home (no model, no node: the
+-- its transcript (`session`). What this row pins, on the real ledger of a scratch home (no live model or node: the
 -- node's stop door is replaced, so no live port is reached):
 --   * session_handover({from, to}) parks `from`, copies its notes into `to` under "handed over from <from> at
 --     <time>: <reason>" (from's notes archived and left as they are), moves its pending wakes, its open op
@@ -20,15 +20,53 @@ local home_guard = dofile("scripts/lib/test-home-guard.lua")
 local guard_reason = home_guard.reason({ home = os.getenv("WASM_AGENT_HOME") or "",
   scratch = os.getenv("GATE_ROOT") or os.getenv("TMPDIR") or "" })
 if guard_reason then error("this test writes a ledger: it refuses to run (" .. guard_reason .. ")") end
-host.http = function() error('unexpected HTTP in a hermetic row') end
+local http_calls = 0
+host.http = function()
+  http_calls = http_calls + 1
+  error('unexpected HTTP in a hermetic row')
+end
+host.http_stream = host.http
+
+-- Share the spy across dofile loads, including a fresh agent started by the code under test.
+local load_file = dofile
+local getenv = host.getenv
+host.getenv = function(name)
+  -- Keep real provider pinning in the control turn, but don't discover an inherited vault.
+  if name == 'WASM_AGENT_VAULT_URL' or name == 'WASM_AGENT_OPENCODE_GO_VAULT_URL' then
+    return nil
+  end
+  if name == 'WASM_AGENT_LLM_API_KEY' then return 'offline-fixture' end
+  if name == 'WASM_AGENT_PROVIDER' then return 'opencode-go' end
+  if name == 'WASM_AGENT_LLM_MODEL' then return 'deepseek-v4.1-flash' end
+  return getenv(name)
+end
+local provider = load_file('lua/core/provider.lua')
+local provider_calls = 0
+local control_prompt = 'Reply to the offline handover control.'
+local control_reply = 'Offline handover control reached the provider.'
+local saw_control_prompt = false
+provider.complete_with = function(_, messages)
+  provider_calls = provider_calls + 1
+  local last = messages[#messages]
+  saw_control_prompt = last and last.role == 'user' and last.content == control_prompt
+  return { content = control_reply, tool_calls = {} }
+end
+provider.complete = function(messages, ...)
+  return provider.complete_with(nil, messages, ...)
+end
+local park = load_file('lua/core/session_park.lua')
+park.stop_run = function() return { ok = false, status = 404, error = 'run_not_found' } end
+dofile = function(path)
+  if path == 'lua/core/provider.lua' then return provider end
+  if path == 'lua/core/session_park.lua' then return park end
+  return load_file(path)
+end
 
 local json = dofile('lua/vendor/json.lua')
 local memory = dofile('lua/core/memory.lua'); memory.setup()
 local selfloop = dofile('lua/core/selfloop.lua'); selfloop.setup()
 local inbox = dofile('lua/core/session_inbox.lua'); inbox.setup()
 local pending = dofile('lua/core/codemode_pending.lua')
-local park = dofile('lua/core/session_park.lua')
-park.stop_run = function() return { ok = false, status = 404, error = 'run_not_found' } end
 local tools = dofile('lua/core/tools.lua')
 
 local checks, failed = 0, 0
@@ -146,6 +184,17 @@ local code = park.cli('handover', { third, fourth, '--reason', 'cli' }, { user_i
 print = real_print
 check(code == 0 and lines[1] == 'handed over ' .. third .. ' to ' .. fourth .. ' (by ' .. lines[1]:match('%(by (.-)%)$') .. ')'
   and table.concat(lines, '\n'):find('run of ' .. third .. ': idle', 1, true), 'wa session handover <from> <to>: ' .. table.concat(lines, ' / '))
+
+check(provider_calls == 0, 'handover fixture makes zero provider calls (saw ' .. provider_calls .. ')')
+
+-- Exercise the same spy through a normal turn, not by calling the spy directly.
+local before_control = provider_calls
+local agent = dofile('lua/core/agent.lua')
+local bot = agent.new(session('handover-positive-control'), function() end, 'master', 'master', '')
+local reply = bot:run(control_prompt)
+check(provider_calls == before_control + 1 and saw_control_prompt and reply == control_reply,
+  'a normal turn sends the control prompt to the provider once and returns its offline reply')
+check(http_calls == 0, 'neither handover nor the control attempts HTTP (saw ' .. http_calls .. ')')
 
 print(string.format('ok session-handover: %d checks, %d failed', checks, failed))
 if failed > 0 then error('session-handover failed') end

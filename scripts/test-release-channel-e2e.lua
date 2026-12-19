@@ -12,7 +12,8 @@
 --
 -- WHAT RUNS HERE, and what does not:
 --   real: the step (lua/core/land.lua impl.linux), scripts/publish-linux-channel.sh,
---         scripts/release-linux.sh, scripts/lib/build-receipt.mjs, scripts/lib/cargo-executable.mjs,
+--         scripts/release-linux.sh, scripts/publish-windows.sh (build-only cache hit),
+--         scripts/stage-windows-client.py, scripts/lib/build-receipt.mjs, scripts/lib/cargo-executable.mjs,
 --         scripts/check-linux-channel-fresh.sh, the signature (a SCRATCH wa-vault, scripts/lib/
 --         test-release-vault.sh, never the operator's) and its verification against the tree's trusted keys,
 --         the git history and its remotes, the JSON index, and the commit the step pushes (index entry +
@@ -23,6 +24,7 @@
 --         the sentinel build with the `compiler-artifact` message naming its executable); `gh`
 --         (scripts/lib/fake-gh.sh); and the TOOLCHAIN precondition (scripts/lib/build-requirements.sh), which
 --         stats a rustup toolchain this fixture home does not have and is not the subject of this row.
+--         The Windows candidate is seeded in the scratch build cache; Docker and remote SSH are forbidden.
 --   The scratch HOME and the stand-ins' PATH are scripts/test-release-channel-e2e.sh's, which refuses to run
 --   on the operator's home.
 --
@@ -140,6 +142,10 @@ printf 'stand-in cargo: unsupported %s\n' "$*" >&2; exit 1
 write_file(stub_bin .. "/rustc", "#!/bin/sh\nprintf 'rustc 1.89.0 (fixture %s)\\n' \"$*\"\n")
 must("chmod +x '" .. stub_bin .. "/node' '" .. stub_bin .. "/cargo' '" .. stub_bin .. "/rustc'" ..
   " && ln -sf '" .. stub_bin .. "/cargo' '" .. stub_bin .. "/cargo-zigbuild'", "exec bits for the stand-ins")
+for _, tool in ipairs({ "docker", "ssh", "scp" }) do
+  write_file(stub_bin .. "/" .. tool, "#!/bin/sh\necho 'unexpected " .. tool .. " in release-channel-e2e' >&2\nexit 1\n")
+  must("chmod +x '" .. stub_bin .. "/" .. tool .. "'")
+end
 local step_env = table.concat({ "export PATH=" .. stub_bin .. ":$PATH", "FAKE_GH_STATE=" .. gh_state,
   "WA_REAL_NODE=" .. real_node, "WA_FAKE_BUILD_ROOT=" .. build_root, "WA_FAKE_CARGO_DIR=" .. cargo_dir }, " ") .. "; "
 local routed_exec = land.exec
@@ -164,6 +170,7 @@ local function origin_main() return (must("git -C " .. repo .. " ls-remote origi
 -- copy that can drift.
 local function install_real_chain()
   local files = { "scripts/release-linux.sh", "scripts/publish-linux-channel.sh", "scripts/codemode-build.mjs",
+    "scripts/publish-windows.sh", "scripts/stage-windows-client.py", "scripts/install-windows.ps1",
     "scripts/install.sh", "scripts/linux/bootstrap.sh", "lua/core/mcp.lua", "rust/Cargo.toml",
     "rust/wa-sentinel/Cargo.toml" }
   -- THE LIBRARY IS COPIED BY RULE, NOT BY A LIST (Fable, 24/11). This row used to copy two .mjs files by name
@@ -231,6 +238,31 @@ local function channel_run(id, says)
     release_dir = dir .. "/release", artifacts = { signed = true, dir = dir .. "/release" } } }
 end
 
+-- Seed the actual Windows publisher cache *after* committing the fixture tree. The real
+-- --build-only path verifies the cached ZIP and returns its receipt; the real stager then
+-- checks the full commit and every member before the combined release can become Latest.
+local function windows_candidate(commit)
+  local version = "0.1.0-" .. commit:sub(1, 12)
+  local dir = home .. "/.wasm-agent/build/windows-publish/" .. commit .. "/" .. version
+  local zip = dir .. "/wasm-agent-" .. version .. "-windows-x64.zip"
+  must("mkdir -p '" .. dir .. "' && python3 - '" .. zip .. "' '" .. commit .. "' <<'PY'\n" .. [[
+import hashlib, json, pathlib, sys, zipfile
+path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
+records = []
+with zipfile.ZipFile(path, 'w') as package:
+    for name in ('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
+                 'WebView2Loader.dll', 'ui/index.html', 'LICENSE'):
+        data = (name + ' from ' + commit).encode()
+        package.writestr(name, data)
+        records.append(dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    package.writestr('manifest.json', json.dumps(dict(schema=1, source_commit=commit,
+                     target='x86_64-pc-windows-gnu', files=records)))
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+path.with_suffix('.zip.sha256').write_text(f'{digest}  {path.name}\n')
+PY
+]], "seed the same-commit Windows candidate")
+end
+
 -- ------------------------------------------------------------------ the cut: published, and FROM the receipt
 behaviour.gh_authed, behaviour.gh_present = true, true
 behaviour.channel_fails, behaviour.channel_wrong_commit = "", ""
@@ -241,6 +273,7 @@ local short = sha:sub(1, 12)
 -- The node release this cut makes, named as a tag: the freshness check compares the channel's newest entry with
 -- the newest node release, and a fixture with no tag would pass that check for the wrong reason.
 must("git -C " .. repo .. " tag node-" .. short, "the node release tag the cut makes")
+windows_candidate(sha)
 local run = channel_run("e2eA")
 local passed, result = land.impl.linux(run, { signer = "local" })
 eq(passed, true, "the release channel step publishes over the real scripts and the real signature (" ..
@@ -268,6 +301,14 @@ contains(manifest, "local_only=0", "and says it is not a test bundle")
 local tag = tostring((run.journal.linux or {}).tag or "")
 contains(must("ls '" .. gh_state .. "/" .. tag .. "' 2>/dev/null"), name .. ".tar.gz",
   "the signed set was uploaded to the release " .. tag)
+local assets = gh_state .. "/" .. tag
+eq(must("cat '" .. gh_state .. "/latest'"), tag, "the combined release is Latest")
+eq(must("cat '" .. assets .. ".commit'"), sha, "Latest targets the commit used by both packages")
+eq(read_file(assets .. "/install-windows.ps1"), read_file(repo .. "/scripts/install-windows.ps1"),
+  "Latest carries the tree's Windows installer")
+must("sha256sum -c wa-windows-x64.zip.sha256", "the uploaded Windows ZIP matches its stable checksum", assets)
+eq(must("python3 -m zipfile -l '" .. assets .. "/wa-windows-x64.zip' | grep -c '^wa.exe '"), "1",
+  "the staged Windows client ZIP is on the same release")
 local index_commit = tostring((run.journal.linux or {}).index_commit or "")
 eq(must("git -C " .. repo .. " diff --name-only " .. sha .. " " .. index_commit),
   "lua/core/build_identity.lua\nreleases/index-linux.json",

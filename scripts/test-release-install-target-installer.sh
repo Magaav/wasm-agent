@@ -100,6 +100,11 @@ make_install() {
   cat > "$install/scripts/upgrade.sh" <<'STUB'
 #!/usr/bin/env bash
 printf 'candidate=%s\nhandoff=%s\nscript=%s\n' "$1" "${WA_RELEASE_INSTALL_HANDOFF:-}" "${WA_UPGRADE_CALLER_SCRIPT:-}" > "$WA_TEST_UPGRADE_RECORD"
+if [ -n "${WA_UPGRADE_PARTS_DIR:-}" ]; then
+  printf 'stamp=%s\n' "$(cat "$WA_UPGRADE_PARTS_DIR/parts-commit.txt")" >> "$WA_TEST_UPGRADE_RECORD"
+  [ "${WA_SOURCE_UI_DIR:-}" = "$WA_UPGRADE_PARTS_DIR/ui" ] && [ -f "$WA_SOURCE_UI_DIR/index.html" ] || exit 2
+  cp "$WA_UPGRADE_PARTS_DIR/scripts/upgrade.sh" "$WA_TEST_UPGRADE_RECORD.parts"
+fi
 echo "upgrade-stub: recorded, refusing on purpose" >&2
 exit 1
 STUB
@@ -113,7 +118,7 @@ run_install() {
   env -i HOME="$HOME_DIR" PATH=/usr/local/bin:/usr/bin:/bin WA_INSTALL_DIR="$install" \
     WA_NODE_BINARIES_URL="$base" WA_NODE_RELEASE_REPO=fixture/repo WA_RELEASE_KEYS="$KEY" \
     WA_UPGRADE_PARTS_KEPT=1 WA_TEST_UPGRADE_RECORD="$W/upgrade.rec" "$@" \
-    timeout 120 bash "$install/scripts/release-install.sh" "$commit" > "$W/out" 2>&1
+    timeout 120 bash "$install/scripts/release-install.sh" "$commit" ${TEST_COVER:+--cover-commit "$TEST_COVER"} > "$W/out" 2>&1
   echo $?
 }
 recorded() { sed -n "s/^$1=//p" "$W/upgrade.rec" 2>/dev/null; }
@@ -194,6 +199,64 @@ mkdir -p "$W/extra/scripts"; cp "$W/evil.sh" "$W/extra/scripts/release-install.s
 tar -cf "$W/kit-extra.tar" -C "$W/extra" scripts/release-install.sh scripts/evil.sh
 ok "$(wa_node_installer_members_ok "$W/kit-a.tar" && echo 1 || echo 0)" "   the packed kit holds only the installer's files"
 ok "$(! wa_node_installer_members_ok "$W/kit-extra.tar" 2>/dev/null && echo 1 || echo 0)" "   and a tar with another member is not a kit"
+
+# Real committed declaration, signed fixture, no parts-kept opt-out. Simulate a
+# transfer backend that reports progress on stderr on successful downloads.
+REV="$(git -C "$ROOT" rev-parse HEAD)"; SHORT="${REV:0:12}"
+ASSET="release-parts-$SHORT.tar"; REL="$W/parts-release"; INST="$W/parts-install"
+mkdir "$REL"
+wa_node_parts_pack "$ROOT" "$REV" "$REL/$ASSET" || fail_hard 'parts packaging failed'
+wa_node_parts_pack "$ROOT" "$REV" "$W/again.tar" && cmp "$REL/$ASSET" "$W/again.tar" || fail_hard 'parts not reproducible'
+# Exercise the real installed stager, independently of the handoff stub below.
+# Read the two upgrade lists from Git, not from the archive under test.
+. "$ROOT/scripts/lib/shipped-manifest.sh"
+mkdir "$W/unpacked"
+wa_node_parts_unpack "$W/again.tar" "$REV" "$W/unpacked" "$ROOT/scripts/lib/shipped-set.mjs" || fail_hard unpack
+ui="$(git -C "$ROOT" show "$REV:scripts/upgrade.sh" | sed -nE 's/^UI_(FONT_)?FILES="(.*)"$/\2/p' | tr ' ' '\n' | sed 's,^,ui/,')"
+stage_release() {
+  wa_shipped_stage_parts "$W/unpacked" "$W/stage-install" "$W/stage-config" node "$ui" "$W/staged"
+}
+stage_release >/dev/null || fail_hard 'real upgrade staging failed'
+for rel in ui/index.html ui/render.wasm ui/fonts/waIcons-Regular.ttf scripts/upgrade.sh; do
+  git -C "$ROOT" show "$REV:$rel" | cmp - "$W/stage-install/$rel.ship.$$" || fail_hard "wrong staged bytes: $rel"
+done
+rm "$W/unpacked/ui/index.html"
+ok "$(! stage_release > "$W/refusal" 2>&1 && grep -q 'cannot ship ui/index.html' "$W/refusal" && echo 1 || echo 0)" 'real stager refuses missing index (Mail)'
+mkdir "$W/wrong-stamp"
+ok "$(! wa_node_parts_unpack "$W/again.tar" "$C1" "$W/wrong-stamp" 2>/dev/null && echo 1 || echo 0)" 'wrong full commit stamp refused'
+# A committed declaration missing a required file cannot produce an archive.
+mkdir "$W/incomplete"; git -C "$W/incomplete" init -q
+cp -R "$W/wrong-stamp/." "$W/incomplete/"
+rm -f "$W/incomplete/ui/fonts/waIcons-Regular.ttf" "$W/incomplete/parts-commit.txt"
+git -C "$W/incomplete" add -f . || fail_hard 'fixture add failed'
+tree="$(git -C "$W/incomplete" write-tree)" || fail_hard 'fixture tree failed'
+ok "$(! wa_node_parts_pack "$W/incomplete" "$tree" "$W/bad.tar" > "$W/missing" 2>&1 && grep -q 'ui/fonts/waIcons-Regular.ttf' "$W/missing" && echo 1 || echo 0)" 'publisher refuses missing UI font even when present in checkout'
+rm -f "$W/incomplete/scripts/upgrade.sh"
+git -C "$W/incomplete" add -f . || fail_hard 'fixture add failed'
+tree="$(git -C "$W/incomplete" write-tree)" || fail_hard 'fixture tree failed'
+ok "$(! wa_node_parts_pack "$W/incomplete" "$tree" "$W/bad.tar" > "$W/missing" 2>&1 && grep -q 'missing part: scripts/upgrade.sh' "$W/missing" && echo 1 || echo 0)" 'publisher refuses incomplete parts' "$(cat "$W/missing" 2>/dev/null)"
+git -C "$ROOT" show "$REV:scripts/upgrade.sh" > "$W/expected"
+for f in $WA_NODE_INSTALLER_FILES; do mkdir -p "$W/noisy/$(dirname "$f")"; cp "$ROOT/$f" "$W/noisy/$f"; done
+sed -i '/^wa_node_binary_download() {/a\  echo transfer-progress >&2' "$W/noisy/scripts/lib/node-binaries.sh"
+wa_node_installer_pack "$W/noisy" "$REL/$(wa_node_installer_asset "$REV")" || fail_hard pack
+make_release "$REL" "$REV" "$MUSL" "$HOST_MACHINE" 0
+make_install "$INST" stale
+for state in cold warm; do
+  code="$(run_install "$INST" "$REL" "$REV" WA_UPGRADE_PARTS_KEPT=0)"
+  ok "$(has transfer-progress && has upgrade_refused && [ "$(recorded stamp)" = "$REV" ] && cmp -s "$W/expected" "$W/upgrade.rec.parts" && echo 1 || echo 0)" \
+    "$state: signed declared parts of the binary reach upgrade despite progress" "$(show)"
+  if [ "$state" = cold ]; then mv "$REL/$ASSET" "$W/offline"; fi
+done
+printf bad >> "$INST/node-binaries/$SHORT/$MUSL/$ASSET"
+code="$(run_install "$INST" "$REL" "$REV" WA_UPGRADE_PARTS_KEPT=0)"
+ok "$(has release_parts_mismatch && [ ! -f "$W/upgrade.rec" ] && echo 1 || echo 0)" 'warm cache tampering refused' "$(show)"
+mv "$W/offline" "$REL/$ASSET"
+make_install "$W/cover" gnu
+cp "$W/noisy/scripts/lib/node-binaries.sh" "$W/cover/scripts/lib/"
+code="$(TEST_COVER="$REV" run_install "$W/cover" "$REL" "$C1" WA_UPGRADE_PARTS_KEPT=0)"
+ok "$(has transfer-progress && has upgrade_refused && [ "$(recorded stamp)" = "$REV" ] && echo 1 || echo 0)" 'noisy cover uses source parts' "$(show)"
+code="$(TEST_COVER="$REV" run_install "$INST" "$W/rel-foreign" "$C1" WA_UPGRADE_PARTS_KEPT=0)"
+ok "$(has 'release_download_failed(8)' && has node_target_unpublished && has node_release_unavailable && echo 1 || echo 0)" 'both failed download diagnostics survive' "$(show)"
 
 echo "test-release-install-target-installer: $checks checks, $failed failed"
 [ "$failed" = "0" ]

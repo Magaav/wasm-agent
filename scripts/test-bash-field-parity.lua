@@ -84,11 +84,11 @@ local CASES = {
   },
 }
 
--- 1. THE FIELDS THEMSELVES: every field bash declares is covered here AND can be carried by `operation start`,
---    which a peer's (and a script's) handled bash dispatches to.
-local bash_fields, operation_fields = {}, {}
+-- 1. THE FIELDS THEMSELVES: every field bash declares is covered here. A handled bash starts its work through the
+--    supervisor with bash's own fields (lua/core/tools.lua supervise; the `operation` tool that also declared them is
+--    retired, mission peer-is-local P2), so the rows below are the whole parity.
+local bash_fields = {}
 for field in pairs((tools.parameters('bash', 'master') or {}).properties or {}) do bash_fields[field] = true end
-for field in pairs((tools.parameters('operation', 'master') or {}).properties or {}) do operation_fields[field] = true end
 local declared = {}
 for field in pairs(bash_fields) do declared[#declared + 1] = field end
 table.sort(declared)
@@ -96,8 +96,6 @@ check(#declared >= 4, 'bash declares its fields: ' .. table.concat(declared, ', 
 for _, field in ipairs(declared) do
   check(CASES[field] ~= nil,
     'the parity row covers every field bash declares: ' .. field .. ' has a case')
-  check(operation_fields[field] == true,
-    'the operation start declares ' .. field .. ', so a handled call can carry it')
 end
 for field in pairs(CASES) do
   check(bash_fields[field] == true,

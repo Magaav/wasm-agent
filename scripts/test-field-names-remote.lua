@@ -12,6 +12,13 @@ local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
   scratch = os.getenv('GATE_ROOT') or os.getenv('TMPDIR') or '' })
 if reason then error('this test refuses to run (' .. reason .. ')') end
 local json = dofile('lua/vendor/json.lua')
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 local memory = dofile('lua/core/memory.lua'); memory.setup()
 local nodes = dofile('lua/core/nodes.lua')
 local tools = dofile('lua/core/tools.lua'); local policy = dofile('lua/core/codemode_policy.lua')
@@ -28,7 +35,7 @@ local path = root .. '/a.txt'
 assert(host.write_file(path, 'alpha\nbeta\n'))
 local self_name = nodes.node_name()
 
-local wrong = tools.dispatch(memory, 'remote', { node = self_name, capability = 'read', path_str = path }, 'master', ctx)
+local wrong = at_dispatch(tools, memory, { node = self_name, capability = 'read', path_str = path }, 'master', ctx)
 check(type(wrong) == 'table' and tostring(wrong.error):find('unknown_argument:path_str', 1, true) ~= nil,
   'a remote call with an unknown field is refused by name: ' .. json.encode(wrong or {}):sub(1, 240))
 check(type(wrong) == 'table' and wrong.did_you_mean == 'path',
@@ -41,7 +48,7 @@ check(type(wrong) == 'table' and tostring(wrong.suggested_shape or '') == 'strin
 -- peer call with path_str answered unknown_argument:path_str - did you mean path?, did=path. Same answer,
 -- same owner.
 
-local right = tools.dispatch(memory, 'remote', { node = self_name, capability = 'read', path = path }, 'master', ctx)
+local right = at_dispatch(tools, memory, { node = self_name, capability = 'read', path = path }, 'master', ctx)
 check(type(right) == 'table' and tostring(right.error or ''):find('path_str', 1, true) == nil,
   'and with the right field the call gets past the naming refusal: ' .. json.encode(right or {}):sub(1, 240))
 print(('field names remote: %d check(s), %d failed'):format(checks, failed))

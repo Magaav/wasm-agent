@@ -47,7 +47,9 @@ local huge={ok=false,failed=1,note='LAST METADATA CAVEAT '..secret,complete=fals
  {error='late refusal '..secret,effect='none',metadata={sensitive=secret}},
  {type='image',source='authored-nontext-reference',metadata={sensitive=secret}}
 }}
-tools.dispatch=function(m,n,a,r,c)
+-- P3 (mission peer-is-local): the multi-result vehicle was the retired remote batch; it is a read on a peer now,
+-- tools.at(node).read - the dispatcher's call with the node (8th argument).
+tools.dispatch=function(m,n,a,r,c,cp,same,where)
  if n=='write' then write_count=write_count+1 end
  if n=='read' and a.path=='typed-fixture' then
   return contract.materialize(parse('{"ok":true,"data":{"null":null,"object":{},"array":[],"nested":[null,{},[],false,0]},"metadata":{"sensitive":'..json.encode(secret)..','..json.encode(secret)..':"authored secret-key value","caveat":"LAST TYPED CAVEAT"}}'))
@@ -55,14 +57,12 @@ tools.dispatch=function(m,n,a,r,c)
   return contract.materialize(parse('{"ok":true,"data":{'..json.encode(secret)..':1,'..json.encode(short_secret)..':2}}'))
  elseif n=='read' and a.path=='refused-fixture' then return {ok=false,error='private refusal '..secret,effect='none',metadata={sensitive=secret}}
  elseif n=='read' and a.path=='unknown-fixture' then error('private unknown '..secret)
- elseif n=='remote' and a.capability=='batch' and a.calls and a.calls[1] and a.calls[1].path=='oversize-fixture' then return huge
- elseif n=='remote' and a.capability=='batch' and a.calls and a.calls[1] and a.calls[1].path=='expansion-fixture' then return {ok=true,note=short_secret,results={{content=string.rep(short_secret,5400),eof=true,selection='expansion-frame',version='expansion-version',edit_lines={start_line=1,end_line=1}}}} end
- return dispatch(m,n,a,r,c)
+ elseif n=='read' and type(where)=='table' and a.path=='oversize-fixture' then return huge
+ elseif n=='read' and type(where)=='table' and a.path=='expansion-fixture' then return {ok=true,note=short_secret,results={{content=string.rep(short_secret,5400),eof=true,selection='expansion-frame',version='expansion-version',edit_lines={start_line=1,end_line=1}}}} end
+ return dispatch(m,n,a,r,c,cp,same,where)
 end
 local function batch_call(names)
- local calls={}
- for _,path in ipairs(names) do calls[#calls+1]={capability='read',path=path} end
- return 'await tools.remote({node:"fixture-peer",capability:"batch",calls:'..json.encode(calls)..'});'
+ return 'await tools.at("fixture-peer").read({path:'..json.encode(names[1])..'});'
 end
 local function run(name,tool,args,verify,saved_sid)
  local sid=saved_sid or memory.start_session('','model boundary '..name,{user_id='master'})
@@ -127,8 +127,8 @@ if env('WA_BOUNDARY_PHASE')=='restart' then
  local cached=tools.dispatch(memory,'tool_call',{cursor=cursor},'master',{session_id=sid,user_id='master',role='master'})
  check(not cached.error,'cached page answers after a restart')
  local saved=tools.dispatch
- tools.dispatch=function(m,n,a,r,c)if n=='remote' then return cached end;return saved(m,n,a,r,c)end
- code('restart','await tools.remote({node:"fixture-peer",capability:"batch",calls:[{capability:"read",path:"doc4.txt"}]}); await showCall({version:1,call:1});',function(r)
+ tools.dispatch=function(m,n,a,r,c,cp,same,where)if n=='read' and type(where)=='table' then return cached end;return saved(m,n,a,r,c,cp,same,where)end
+ code('restart','await tools.at("fixture-peer").read({path:"doc4.txt"}); await showCall({version:1,call:1});',function(r)
   check(r.ok and r.shown[1].complete and r.shown[1].result.results[1].content:find('FINAL DOC4 CAVEAT',1,true),'restart captured last caveat visible after all boundaries')
   check(r.shown[1].result.results[1].content:find('<redacted>',1,true)~=nil,'restart captured content still sanitized')
  end,sid)
@@ -169,14 +169,14 @@ for i=1,4 do contents[i]=string.rep('\\"\t café 🐋\n',650)..secret..' FINAL D
 -- presents exactly that answered page, so every boundary assertion is about real page bytes.
 local doc_calls={}
 for i=1,4 do doc_calls[i]={name='read',arguments={path=root..'/doc'..i..'.txt',limit=2000}} end
--- No required workspace here on purpose: a bound session fences `remote` (workspace_execution_context_
+-- No required workspace here on purpose: a bound session fences a peer call (workspace_execution_context_
 -- unsupported), and this row is about the privacy boundary a presented batch crosses. The binding itself
 -- is asserted by every other case in this file.
 local doc_ctx={session_id=memory.start_session('','model boundary docs',{user_id='master'}),user_id='master',role='master'}
 local real_page=tools.dispatch(memory,'tool_call',{calls=doc_calls},'master',doc_ctx)
 assert(real_page.next_cursor and real_page.last_index==3 and real_page.total==4,'the routed batch pages four documents')
 local page_guard=tools.dispatch
-tools.dispatch=function(m,n,a,r,c)if n=='remote' then return real_page end;return page_guard(m,n,a,r,c)end
+tools.dispatch=function(m,n,a,r,c,cp,same,where)if n=='read' and type(where)=='table' then return real_page end;return page_guard(m,n,a,r,c,cp,same,where)end
 local captured,docctx=code('docs',batch_call({'doc1.txt','doc2.txt','doc3.txt','doc4.txt'})..' await showCall({version:1,call:1});',function(r)
  local page=r.shown[1].result;check(r.shown[1].complete and page.next_cursor and page.last_index==3 and page.total==4,'honest captured-page and unread batch coverage')
  for i,item in ipairs(page.results)do check(item.content==clean_text(contents[i]) and item.eof and item.selection~=nil,'whole authored doc/frame visible '..i)end
@@ -187,7 +187,7 @@ memory.meta_set('boundary-cached-session',docctx.session_id);memory.meta_set('bo
 for i=1,4 do assert(host.write_file(root..'/doc'..i..'.txt','changed live file'))end
 local next_page=tools.dispatch(memory,'tool_call',{cursor=cursor},'master',docctx)
 check(not next_page.error,'the cached continuation answers after the live files changed')
-tools.dispatch=function(m,n,a,r,c)if n=='remote' then return next_page end;return page_guard(m,n,a,r,c)end
+tools.dispatch=function(m,n,a,r,c,cp,same,where)if n=='read' and type(where)=='table' then return next_page end;return page_guard(m,n,a,r,c,cp,same,where)end
 code('cached',batch_call({'doc4.txt'})..' await showCall({version:1,call:1});',function(r)
  -- The cached page is presented, not refetched: the authored last caveat is there, redacted at the
  -- boundary, and the changed live file is not what the model sees.
@@ -196,11 +196,11 @@ code('cached',batch_call({'doc4.txt'})..' await showCall({version:1,call:1});',f
  check(presented:find('changed live file',1,true)==nil,'a cached answer is evidence, not the changed live file')
 end,docctx.session_id)
 tools.dispatch=page_guard
-code('expansion','await tools.remote({node:"fixture-peer",capability:"batch",calls:[{capability:"read",path:"expansion-fixture"}]}); await showCall({version:1,call:1});',function(r)
+code('expansion','await tools.at("fixture-peer").read({path:"expansion-fixture"}); await showCall({version:1,call:1});',function(r)
  check((r.calls[1].bytes or (r.calls[1].evidence or {}).bytes)<output.MAX_BYTES and r.presentation_partial and not r.shown[1].complete and not r.shown[1].coverage[1].visible,'budget measures FINAL sanitized expansion, not fitting raw bytes')
  check(r.shown[1].metadata.note=='<redacted>' and r.presentation_redacted,'short configured secret sanitized in partial metadata')
 end,doc_ctx.session_id)
-local partial,partialctx=code('partial','try { await tools.remote({node:"fixture-peer",capability:"batch",calls:[{capability:"read",path:"oversize-fixture"}]}); } catch (_) {} await showCall({version:1,call:1});',function(r)
+local partial,partialctx=code('partial','try { await tools.at("fixture-peer").read({path:"oversize-fixture"}); } catch (_) {} await showCall({version:1,call:1});',function(r)
  local shown=r.shown[1]
  check(r.presentation_partial and not shown.complete and not r.calls[1].ok,'oversized failed capture honestly partial after boundary')
  check(shown.metadata.note=='LAST METADATA CAVEAT <redacted>' and shown.coverage[2].error=='late refusal <redacted>' and shown.coverage[2].effect=='none','late caveat/error/effect survives normal boundaries')

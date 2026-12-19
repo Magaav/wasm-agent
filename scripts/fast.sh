@@ -252,8 +252,15 @@ if [ -n "$fast_build_target" ]; then
   # prove's cap evicts it the same way it evicted health's (02/12: 511 of 659 rows, and the next victim would have
   # been a door proof, read as 500 reds of a branch). So every run writes its own hold entry (per pid, with its
   # start time) and clears it on exit; the deleters ask wa_build_held before anything goes.
-  fast_build_hold=$(wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" 2>/dev/null) || fast_build_hold=''
-  [ -n "$fast_build_hold" ] && echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
+  # wa-fast-build-hold: begin
+  # Run in this shell: command substitution records an already-exited subshell's BASHPID.
+  if ! wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" >/dev/null; then
+    echo "fast: cannot hold build target $fast_build_target; refusing to run unprotected" >&2
+    exit 3
+  fi
+  fast_build_hold=1
+  echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
+  # wa-fast-build-hold: end
   # NOT exported: a row inherits what it is given, and `CARGO_TARGET_DIR` in a row's environment means
   # "the caller named this directory" to `scripts/lib/fast-binary.sh` - the row would then resolve the
   # fast path against this run's build dir instead of its own fixture (measured on this branch: the
@@ -1005,7 +1012,40 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$ms" "$f" "$(printf '%s' "$last" | tr '\t' ' ' | cut -c1-160)" "$kind"
 }
 export -f lua_run run_lua native wa_fast_row_exec wa_fast_row_seconds wa_fast_watchdog
-xargs -P "$jobs" -I{} bash -c 'run_lua "$1"' _ {} < "$work/lua.list" > "$work/lua.tsv"
+# A worktree-local hint, never a source of rows. Stably partition the already ordered list
+# so ties and the no-timings order stay exactly as they were within each group.
+wa_fast_lua_prioritize() { # <hint> <ordered list>
+  local hint=$1 list=$2 tmp
+  [ -f "$hint" ] && [ -s "$hint" ] || return 0
+  # Stage beside the list, but never truncate a fixed staging path left by another writer.
+  tmp=$(mktemp "$list.priority.XXXXXX") || return 1
+  if awk 'FILENAME == ARGV[1] {failed[$0]=1; next}
+       ($0 in failed) {print; next}
+       {rest[++n]=$0}
+       END {for (i=1; i<=n; i++) print rest[i]}' "$hint" "$list" > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$list"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+wa_fast_lua_save_failures() { # <hint> <final Lua TSV>
+  local hint=$1 rows=$2 tmp
+  [ -s "$rows" ] && [ ! -d "$hint" ] || return 0
+  # A same-directory rename lets overlapping readers see either complete snapshot.
+  tmp=$(mktemp "$hint.XXXXXX" 2>/dev/null) || return 0
+  if ! awk -F'\t' '$1 ~ /^[1-9][0-9]*$/ && $5=="code" {print $3}' "$rows" > "$tmp" ||
+     ! mv -f "$tmp" "$hint"; then
+    rm -f "$tmp"
+  fi
+}
+lua_failure_hint=''
+if lua_gitdir=$(git rev-parse --absolute-git-dir 2>/dev/null); then
+  lua_failure_hint="$lua_gitdir/wa-fast-lua-failures"
+  wa_fast_lua_prioritize "$lua_failure_hint" "$work/lua.list" || true
+fi
+lua_batch_complete=0
+xargs -P "$jobs" -I{} bash -c 'run_lua "$1"' _ {} < "$work/lua.list" > "$work/lua.tsv" && lua_batch_complete=1
 # The rows the machine could not run: retried once, one at a time, AFTER the batch, so the retry is
 # genuinely alone on the machine. A row that passes then is a pass (reported as one); a row that still
 # cannot run is marked `, environment` in its FAIL line, which is what the landing queue reads.
@@ -1034,6 +1074,10 @@ if [ -n "$envrows" ]; then
     else record_row fail lua "$f" "$c" "$(( $(fast_now_ms) - s ))" "$([ "$kind" = environment ] && echo 1 || echo 0)" "$(first_error_of "$log")"; fi
   done <<< "$envrows"
 fi
+# An interrupted batch or a check-only run must not replace the last Lua snapshot.
+if [ "$lua_batch_complete" = 1 ] && [ -s "$work/lua.list" ] && [ -n "$lua_failure_hint" ]; then
+  wa_fast_lua_save_failures "$lua_failure_hint" "$work/lua.tsv" 2>/dev/null || true
+fi
 lua_total=$(wc -l < "$work/lua.list"); lua_fail=$(awk -F'\t' '$1!=0' "$work/lua.tsv" | wc -l)
 # THE ROWS THE STOP KEPT FROM RUNNING, counted and named: a skip is never a pass.
 lua_notrun=$(awk -F'\t' '$5=="notrun"' "$work/lua.tsv" | wc -l)
@@ -1057,7 +1101,7 @@ if [ -s "$work/lua.tsv" ]; then
     ls -1t "$rows_dir"/*.tsv 2>/dev/null | tail -n +41 | xargs -r rm -f
   }
 fi
-ran=$((ran + lua_total)); fails=$((fails + lua_fail));
+ran=$((ran + lua_total - lua_notrun)); fails=$((fails + lua_fail));
 awk -F'\t' '$1!=0{ if ($5=="hung") printf "FAIL lua %s (hung): %s\n",$3,$4; else if ($5=="environment") printf "FAIL lua %s (exit %s, environment): %s\n",$3,$1,$4; else printf "FAIL lua %s (exit %s): %s\n",$3,$1,$4 }' "$work/lua.tsv"
 # refusals-that-help (e): the one line above names the row and its first error. A mission then re-runs the
 # row by hand to learn the rest, so each failed row also gets: EVERY assertion the row printed (not the
@@ -1087,7 +1131,7 @@ done
 # Which tree and which binary produced the verdicts below: a report that cannot say this is not a report
 # (refusals-that-help (e)). The binary is the one every Lua row in this run was given.
 echo "fast: tree $(git rev-parse --short HEAD 2>/dev/null || echo unknown) binary ${FAST_LUA_BIN:-${WA_BIN:-unknown}}"
-echo "fast: lua $((lua_total - lua_fail))/$lua_total passed ($(wa_fast_row_skips | grep -c . ) excluded: scripts/fast-path.exclude)"
+echo "fast: lua $((lua_total - lua_fail - lua_notrun))/$lua_total passed ($(wa_fast_row_skips | grep -c . ) excluded: scripts/fast-path.exclude)"
 [ "$envleft" -gt 0 ] && echo "fast: $envleft of them never ran: the machine ran out of processes (fork/spawn), see scripts/lib/fast-environment.sh"
 # A hung row is neither a pass nor a verdict on the code, and it is counted apart from both: its process
 # group was killed (scripts/lib/fast-watchdog.sh), so the run that follows it is not measuring a tree that
@@ -1119,9 +1163,9 @@ done
 # whether the variables this runner sets arrive in the node (`scripts/test-fast-row-environment.lua`), so a
 # probe that skipped - the table it reads was dropped, which is exactly the incident - would otherwise let
 # the run call itself green by saying nothing. Its own failure is already a FAIL row; this covers the
-# silent case.
+# silent case. A first-red stop is not an execution: its placeholder exit 0 does not require a marker.
 probe_row=scripts/test-fast-row-environment.lua
-probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f{print $1}' "$work/lua.tsv" 2>/dev/null | head -1)
+probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f {print ($5=="notrun" ? $5 : $1); exit}' "$work/lua.tsv" 2>/dev/null)
 if [ "${probe_status:-missing}" = "0" ] && ! grep -q '^fast row environment ok' "$work/logs/$(basename "$probe_row").out" 2>/dev/null; then
   fails=$((fails + 1))
   echo "FAIL fast-row-environment (exit 1): the probe row passed without confirming the table it was given: $(last_line_of "$work/logs/$(basename "$probe_row").out")"
@@ -1763,6 +1807,8 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 # a second release path, so its row stays. The release-lane row is gone with the lane itself.
 check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
+check factory-speed python3 -B scripts/test-factory-speed.py
+check speed-journal python3 -B scripts/test-speed-journal.py
 # The record equals the last logged verdict (factory-boring item 5): a flaky-only tip turns the record green in
 # the step health.log says green; a broken tip stays red; a verdict about another commit is refused.
 check health-record-final bash scripts/test-health-record-final.sh
@@ -2082,6 +2128,7 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # session as thread. The answer's first line must be on the pane before the last delta, its last line (no newline)
   # exactly once after the run and after a later catch_up. On the base the last line is never drawn (4 of 10 failed).
   WA_BIN="$bin" check follow-answer-pty node scripts/test-follow-answer-pty.mjs
+  WA_BIN="$bin" check table-submit-pty node scripts/test-table-submit-pty.mjs
   # A RUN BLOCK'S RESULT IS ONE ROW THE READER OPENS (chat-view-round-2, item 4, Victor 23/11: "script
   # output should show 'script output · <n> chars' so we can expand"): the real binary in a private tmux
   # pty against a local SSE fixture - one row with the count, Ctrl+O opens it in place and folds it back,
@@ -2641,7 +2688,11 @@ if [ "${WA_LIVE_GUARD:-1}" != 0 ] && [ -f "$ROOT/scripts/live-home-guard.sh" ]; 
   else ran=$((ran + 1)); record_row pass checks live-home-guard 0 0 0 ''; fi
 fi
 
-if [ "$fails" = 0 ]; then
+if [ "$fails" = 0 ] && [ "$lua_notrun" -gt 0 ]; then
+  # A stopped batch normally has a recorded red. Without one it still cannot certify the selected rows.
+  exit_code=1
+  verdict_line="fast path FAILED (Lua rows not run, but no failure recorded, ${elapsed}s)"
+elif [ "$fails" = 0 ]; then
   exit_code=0
   verdict_line="fast path ok ($ran checks, $skipped skipped, ${elapsed}s)"
 elif [ "${envfails:-0}" -gt 0 ] && [ "${envfails:-0}" = "$fails" ]; then

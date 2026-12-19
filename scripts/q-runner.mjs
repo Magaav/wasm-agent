@@ -24,7 +24,7 @@ import {openJournal, nextRunnable, openRequests, transition, verdict, lastState,
 import {TRAIN_MAX, TRAIN_ALONE_WHY, touchesTrainAlone, classOf, resolveCommit} from './lib/landing-queue.mjs';
 import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
 import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane, rejectionClass, ENVIRONMENT_ATTEMPTS, ENVIRONMENT_BACKOFF_S} from './lib/lane-lease.mjs';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
 import {wakeSession, notifyOwner} from './lib/queue/wake.mjs';
 
@@ -202,19 +202,44 @@ export async function runTrain(db, opts = {}) {
     log(riders.length ? `#${head.id} ${head.branch}: handed over with ${riders.map((r) => `#${r.id} ${r.branch}`).join(', ')} - one train, the checks once`
       : `#${head.id} ${head.branch}: handed over alone: no other admitted request can ride`);
   }
+  const handoffAt = Math.floor(Date.now() / 1000);
   const members = [head, ...riders];
   const branches = members.map((r) => r.branch);
   const staggerMs = opts.staggerMs ?? 200;
-  const results = await Promise.all(members.map(async (row, i) => {
-    // The head starts first, so it is normally the one granted; the train forms whichever of them is.
-    if (i) await new Promise((r) => setTimeout(r, i * staggerMs));
-    const train = members.length > 1 ? {head: head.id, with: branches.filter((b) => b !== row.branch)} : null;
-    const done = await runRequest(db, row, {...opts, train});
-    if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, done.payload || {cause: done.cause});
-    if (done.outcome === 'landed' && opts.onLanded) opts.onLanded(row, done);
-    return {id: row.id, branch: row.branch, ...done};
-  }));
-  return {...results[0], members: results};
+  // A request can arrive after this handoff. Observe the journal while the real lander is
+  // busy. Preview only the first eligible successor, behind these exact admitted tips.
+  let timer, looking = false, finished = false, attempted = null;
+  async function lookAhead() {
+    if (looking || finished) return;
+    looking = true;
+    try {
+      const next = openRequests(db).find(row => !members.some(member => member.id === row.id)
+        && lastState(db, row.id) === 'queued' && !backingOff(db, row.id, Date.now() / 1000));
+      if (!next || attempted === next.id) return;
+      const approval = await opts.previewGate(next);
+      if (!approval.ok || finished) return;
+      attempted = next.id;
+      opts.preview({base: upstream, predecessors: members.map(member => member.sha), next});
+    } catch (error) { log('queue preview unavailable: ' + error.message); }
+    finally { looking = false; }
+  }
+  if (opts.preview && upstream) {
+    timer = setInterval(lookAhead, 5000);
+    timer.unref();
+    void lookAhead();
+  }
+  try {
+    const results = await Promise.all(members.map(async (row, i) => {
+      // The head starts first, so it is normally the one granted; the train forms whichever of them is.
+      if (i) await new Promise((r) => setTimeout(r, i * staggerMs));
+      const train = members.length > 1 ? {head: head.id, handoffAt, with: branches.filter((b) => b !== row.branch)} : null;
+      const done = await runRequest(db, row, {...opts, train});
+      if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, done.payload || {cause: done.cause});
+      if (done.outcome === 'landed' && opts.onLanded) opts.onLanded(row, done);
+      return {id: row.id, branch: row.branch, ...done};
+    }));
+    return {...results[0], members: results};
+  } finally { finished = true; clearInterval(timer); }
 }
 
 /// Block until something is queued - on the journal's own write, not on a clock. The fallback poll exists for
@@ -272,14 +297,14 @@ if (invokedDirectly) {
   const step = owned ? landingQueueLand({canonical})
     : landQuick({missionsDir: missions, repo, landerRepo: flags['lander-repo'] || null, dryRun: Boolean(flags['dry-run'])});
   const home = os.homedir();
-  const gate = owned ? async (row) => {
+  const gate = owned ? async (row, audit = true) => {
     const tip = spawnSync('git', ['-C', canonical, 'rev-parse', `refs/heads/${row.branch}^{commit}`], {encoding: 'utf8'});
     const proofsOut = spawnSync(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'history', '--proves', '--json', '--limit', '400'],
       {cwd: canonical, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024});
     let proofs = [];
     try { proofs = JSON.parse(proofsOut.stdout || '[]'); } catch { proofs = []; }
     const answer = admit({home, request: row, proofs, tip: (tip.stdout || '').trim()});
-    laneAudit(home, {event: answer.ok ? 'admitted' : (answer.wait ? 'waiting' : 'refused'), id: row.id, branch: row.branch, sha: row.sha, cause: answer.cause, why: answer.why,
+    if (audit) laneAudit(home, {event: answer.ok ? 'admitted' : (answer.wait ? 'waiting' : 'refused'), id: row.id, branch: row.branch, sha: row.sha, cause: answer.cause, why: answer.why,
       owner: answer.lease ? answer.lease.session : (answer.owner || undefined), authority: answer.basis || undefined,
       proof_seconds: answer.proof ? answer.proof.seconds : undefined});
     return answer;
@@ -319,11 +344,22 @@ if (invokedDirectly) {
   // caps belong to the rows above.
   const steps = {merge: step, rows: noopStep('rows'), push: noopStep('push')};
   const resume = async () => resumeInFlight(db, {repo, log});
+  let activePreview;
+  const preview = ({base, predecessors, next}) => {
+    if (activePreview) return;
+    const child = spawn(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'),
+      'preview', '--repo', canonical, '--branch', next.branch, '--tip', next.sha, '--base', base,
+      '--predecessors', predecessors.join(',')], {cwd: canonical, stdio: ['ignore', 'inherit', 'inherit']});
+    activePreview = child;
+    child.once('error', error => log('queue preview unavailable: ' + error.message));
+    child.once('close', () => { activePreview = null; });
+  };
   const loop = async () => {
     await resume();
     for (;;) {
       // THE OWNED LANE HANDS OVER A TRAIN (runTrain): the head and every admitted request that can ride with it, at once.
-      const done = owned ? await runTrain(db, {repo, canonical, steps, log, gate, onRejected: onRejectedTold, onLanded})
+      const done = owned ? await runTrain(db, {repo, canonical, steps, log, gate, previewGate: row => gate(row, false),
+        preview: process.env.WA_QUEUE_LOOKAHEAD === '0' || flags['dry-run'] ? null : preview, onRejected: onRejectedTold, onLanded})
         : await runOnce(db, {repo, steps, log, gate, onRejected: onRejectedTold, onLanded});
       // A WAITING LANE (no owner, or STOPPED) is not work: it re-asks once a minute, never a spin.
       if (done && done.outcome === 'waiting') { log(`#${done.id} waiting: ${done.why}`); if (flags.once) return; await new Promise((r) => setTimeout(r, 60_000)); continue; }

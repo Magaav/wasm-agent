@@ -547,6 +547,73 @@ wa_node_manifest_triples() {
   awk '!/=/ && NF >= 5 && $1 !~ /^#/ {printf "%s%s", (n++ ? " " : ""), $1} END {if (n) printf "\n"}' "$1" 2>/dev/null
 }
 
+# A separate signed asset keeps the shell-only bootstrap kit readable by older nodes.
+wa_node_parts_unpack() { # archive commit fresh-private-directory
+  local archive="$1" commit="$2" dest="$3" listing
+  listing="$(LC_ALL=C tar -tvf "$archive")" || return 2
+  printf '%s\n' "$listing" | awk '
+    !/^-/ || NF != 6 || $6 !~ /^[a-zA-Z0-9_][a-zA-Z0-9_.\/-]*$/ ||
+    $6 ~ /\/(\.|\.\.|\.git)?(\/|$)/ || seen[$6]++ {exit 1}
+  ' || { echo 'release_parts_unsafe: unexpected archive member' >&2; return 2; }
+  tar --no-same-owner --no-same-permissions -xf "$archive" -C "$dest" || return 2
+  printf '%s\n' "$commit" | cmp -s - "$dest/parts-commit.txt" || { echo 'release_parts_stamp_mismatch' >&2; return 2; }
+  [ -f "$dest/scripts/deploy-shipped.json" ] && [ -f "$dest/scripts/upgrade.sh" ] &&
+    [ -f "$dest/scripts/lib/shipped-set.mjs" ] &&
+    "${NODE_BIN:-node}" "${4:-$dest/scripts/lib/shipped-set.mjs}" --check "$dest"
+}
+
+# upgrade.sh adds these two literal lists outside the declaration. Read them
+# as data from the target revision; never source target shell on the signer.
+wa_node_parts_ui() {
+  LC_ALL=C awk -F '"' '
+    /^UI_(FONT_)?FILES=/ {
+      if (NF != 3 || $3 != "" || ++seen[$1] != 1 || !$2) exit 1
+      n = split($2, names, " ")
+      for (i = 1; i <= n; i++) {
+        if (names[i] !~ /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$/) exit 1
+        print "ui/" names[i] "\tinstall"
+      }
+    }
+    END { if (!seen["UI_FILES="] || !seen["UI_FONT_FILES="]) exit 1 }
+  ' "$1/scripts/upgrade.sh" || { echo 'release_parts_ui_invalid: expected literal upgrade UI lists' >&2; return 2; }
+}
+
+# Expand against the commit, not the publisher checkout. Compare expansions after
+# unpacking too: an omitted skill or glob member can shrink the set silently.
+wa_node_parts_pack() ( # repo commit output
+  set -o pipefail
+  local root="$1" commit="$2" out="$3" work tree reader ui scope rel staged dst
+  work="$(mktemp -d "${TMPDIR:-/tmp}/wa-parts.XXXXXXXX")" || return 2
+  trap 'rm -rf "$work"' EXIT
+  # Do not run code from a --commit tree on the signing host.
+  tree="$work/tree"; reader="$(dirname "${BASH_SOURCE[0]}")/shipped-set.mjs"
+  mkdir "$tree" "$work/check" || return 2
+  git -C "$root" archive --format=tar "$commit" | tar -xf - -C "$tree" || return 2
+  # Only ordinary files are eligible. Never follow a target link on the signer.
+  find "$tree" -type l -delete || return 2
+  node "$reader" --check "$tree" || return 2
+  node "$reader" --parts "$tree" > "$work/list" || return 2
+  wa_node_parts_ui "$tree" > "$work/ui" || return 2
+  cat "$work/list" "$work/ui" > "$work/expected" || return 2
+  awk -F '\t' 'NF != 2 || $1 !~ /^[a-zA-Z0-9_][a-zA-Z0-9_.\/-]*$/ || $1 ~ /\/(\.|\.\.|\.git)?(\/|$)/ {exit 1}
+    !seen[$1]++ {print $1}' "$work/expected" > "$work/files" || return 2
+  printf '%s\n' "$commit" > "$tree/parts-commit.txt" || return 2
+  tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' \
+    --no-recursion -cf "$out" -C "$tree" parts-commit.txt --verbatim-files-from -T "$work/files" || return 2
+  wa_node_parts_unpack "$out" "$commit" "$work/check" "$reader" || return 2
+  node "$reader" --parts "$work/check" | cmp - "$work/list" || return 2
+  # Exercise upgrade's actual staging on fresh destinations, using only trusted
+  # publisher helpers. Compare rows too: a failed producer in process substitution
+  # can otherwise leave stage_parts successful with a partial declaration.
+  . "$(dirname "$reader")/shipped-manifest.sh" || return 2
+  ui="$(cut -f1 "$work/ui")" || return 2
+  wa_shipped_stage_parts "$work/check" "$work/install" "$work/config" node "$ui" "$work/stage" >/dev/null || return 2
+  awk -F '\t' '{print $2 "\t" $1}' "$work/stage" | cmp - "$work/expected" || return 2
+  while IFS=$'\t' read -r scope rel staged dst; do
+    cmp "$tree/$rel" "$staged" || return 2
+  done < "$work/stage"
+)
+
 # ---- THE INSTALLER BELONGS TO THE RELEASE (13/12) -------------------------------------------------------------
 # A release-installed node used to run whatever scripts/release-install.sh (and the lib beside it) its LAST install
 # left - so a fix to installer logic could never reach a node whose old installer blocked the very update that would

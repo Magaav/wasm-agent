@@ -32,6 +32,20 @@ const read = p => SCRIPTS[p] || '';
 const pick = (changed, required = '') => select({fastText: FAST, changed, required, read}).names.sort();
 
 ok(checksOf(FAST).size === 5, 'every check line is read, a comment is not', JSON.stringify([...checksOf(FAST).keys()]));
+const commandRows = checksOf([
+  "printf 'the check was not run: %s' \"$reason\"",
+  'echo "example: check_alone imaginary bash scripts/not-run.sh"',
+  'true # check commented bash scripts/absent.sh',
+  '  VAR="two words" WA_BIN="$bin" check_alone isolated bash "scripts/first.sh"',
+  'ready && check isolated node scripts/second.mjs',
+  'check other bash factory/test-other.sh',
+].join('\n'));
+ok(JSON.stringify([...commandRows.keys()]) === '["isolated","other"]',
+  'quoted diagnostics and comments are not check commands', JSON.stringify([...commandRows.keys()]));
+ok([...commandRows.get('isolated')].join(',') === 'scripts/first.sh,scripts/second.mjs',
+  'assignment prefixes, conditionals and quoted driver paths preserve both drivers');
+ok(['if ', '! ', 'time ', '{ '].every(prefix => checksOf(`${prefix}check guarded bash scripts/run.sh`).has('guarded')),
+  'command wrappers do not hide real checks');
 ok(JSON.stringify(pick(['docs/x.md'])) === JSON.stringify(['cli-help', 'prompt-docs']),
   'a docs change runs only the core checks', JSON.stringify(pick(['docs/x.md'])));
 ok(pick(['lua/core/remote_transfer.lua']).includes('names-a-module'), 'a check whose script names a changed path runs');
@@ -46,9 +60,31 @@ ok(pick(['scripts/test-block-resize-pty.mjs']).includes('block-resize-pty'), 'a 
 ok(CORE.includes('prompt-docs') && CORE.includes('orphan-tests'), 'the core set holds the whole-tree contract checks');
 
 // The real runner: every check name the selector can return is a check fast.sh really has.
-const real = checksOf(fs.readFileSync(path.join(ROOT, 'scripts/fast.sh'), 'utf8'));
+const fastText = fs.readFileSync(path.join(ROOT, 'scripts/fast.sh'), 'utf8');
+const real = checksOf(fastText);
 ok(real.size > 100, `the real runner's checks are read (${real.size})`);
 ok(CORE.every(name => real.has(name)), 'every core check exists in scripts/fast.sh', CORE.filter(n => !real.has(n)).join(', '));
+
+// These split queue checks drive the real queue in a private repository. The checkout's
+// runner is not the fixture's runner. Delta and deploy also inspect this tree directly.
+const isolated = ['lane', 'recovery', 'ship', 'train', 'prove', 'seat'].map(n => `landing-queue-${n}`);
+const queuePlan = (changed, engine = null, required = '') =>
+  select({fastText, changed, engine, required}).names.filter(n => isolated.includes(n));
+const engine = {fromRequired: true};
+const expanded = isolated.join('\n');
+const selector = 'scripts/lib/fast-' + 'rows.sh';
+ok(!queuePlan([selector]).length, 'a selector-only change does not drive the isolated queue fixtures');
+ok(!queuePlan([selector], engine, expanded).length, 'an expanded engine plan applies the same queue fixture rule up front');
+for (const input of ['scripts/lib/landing-' + 'queue-fixture.mjs', 'scripts/lib/module-map-' + 'merge.mjs']) {
+  ok(queuePlan([selector, input], engine, expanded).length === isolated.length, `the merged diff still reaches every fixture through ${input}`);
+}
+const laneScript = 'scripts/test-landing-' + 'queue-lane.mjs';
+ok(queuePlan([laneScript]).join() === 'landing-queue-lane', 'one changed fixture script runs only its own isolated check');
+ok(queuePlan(['scripts/q-' + 'runner.mjs']).join() === 'landing-queue-train', 'a dynamic import reaches just the train check');
+ok(queuePlan([selector], engine, '*\n').length === isolated.length, 'an unknown input overrides the fixture rule');
+const kept = ['landing-queue-deploy', 'landing-queue-delta', 'windows-compile'];
+const projected = select({fastText, changed: [selector], engine, required: kept.join('\n')});
+ok(kept.every(n => projected.names.includes(n)), 'the engine keeps tree readers and checks whose raw Rust paths may be projected away');
 
 // Node Rust becomes the Lua it reaches (rust-reach.mjs), so a host-function change is not the whole suite.
 const HUNK = '@@ -1 +1 @@\n+    "read_range" => read_range(args),\n+fn append_bytes(p: &Path) {}\n-    let dir = "dir";\n';
@@ -81,6 +117,14 @@ ok(reach({changed: ['rust/components/codemode/src/lib.rs'], hunks, lua: LUA}).pa
   for (const f of ['scripts/ship-check.sh', 'scripts/parse-check.mjs', 'scripts/lib/main-red-attribution.sh', 'scripts/lib/base-verdict.sh']) {
     fs.copyFileSync(path.join(ROOT, f), path.join(repo, f));
   }
+  // A missing queue inventory runs the affected group, but that conservative run is
+  // not evidence that an arbitrary file in the merged tree has a test.
+  fs.writeFileSync(path.join(repo, 'scripts/fast.sh'), `check landing-queue-lane node ${laneScript}\n`);
+  const unknown = spawnSync('bash', ['-c', '. "$1" && wa_fast_checks_for "$2" && wa_fast_required_rows "$2"',
+    'fixture', path.join(ROOT, selector), 'unknown-input.xyz'], {cwd: repo, encoding: 'utf8'});
+  ok(unknown.status === 3 && /^run\tlanding-queue-lane\t/m.test(unknown.stdout) && /^full\tunknown-input.xyz\t/m.test(unknown.stdout),
+    'an unreadable queue closure cannot turn an unknown path into a narrow plan', unknown.stdout + unknown.stderr);
+  fs.unlinkSync(path.join(repo, 'scripts/fast.sh'));
   fs.writeFileSync(path.join(repo, 'docs-note.md'), 'base\n');
   repoGit('add', '-A'); repoGit('commit', '-qm', 'base');
   const base = repoGit('rev-parse', 'HEAD').stdout.trim();

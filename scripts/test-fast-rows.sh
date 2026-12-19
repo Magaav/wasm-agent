@@ -330,8 +330,52 @@ ok
 [ -n "$(wa_fast_unruled_checks)" ] || fail "every check of the runner is ruled: the remainder is empty, so this list is not being derived"
 ok
 
+# The same specifier in different directories is not the same dependency.
+# Keep breadth-first order across files, deduplicate on resolved paths, and stop at hop three.
+mkdir -p "$WORK/imports/left" "$WORK/imports/right"
+(
+  cd "$WORK/imports" || exit 1
+  echo "import './child'; require('../shared'); import 'node:fs'" > left/main
+  echo 'export {x} from "./child"; import("../shared"); import "./absent"' > right/main
+  echo "import '../second'" > left/child
+  echo "import '../left/child'" > right/child
+  echo "import './third'" > second
+  echo "import './fourth'" > third
+  touch shared fourth
+  wa_fast_check_imports left/main missing right/main
+) > "$WORK/imports.out" || fail 'import scan failed'
+printf '%s\n' left/child shared right/child second third > "$WORK/imports.expected"
+diff -u "$WORK/imports.expected" "$WORK/imports.out" || fail 'wrong import order, base or depth'
+ok
+# A failed scan must not leave a valid-looking snapshot that authorizes skips.
+if ( wa_fast_check_imports() { return 2; }; wa_fast_check_snapshot ) > "$WORK/incomplete"; then
+  fail 'dependency scan failure allowed a narrowed plan'
+fi
+ok
+
+
 # 1. THE PLAN OF A 1-PATH LUA SHIP HAS NO landing-queue AND NO queue-* CHECK.
-plan_lua="$(wa_fast_checks_for lua/core/agent.lua)" || fail "a narrowed plan for one Lua path was refused"
+# All of these diffs are questions about the same tree. Compare the public
+# single-query entry once, then reuse its production discovery for the batch.
+snapshot=$(wa_fast_check_snapshot) || fail "could not capture the check dependencies"
+plan_lua="$(wa_fast_check_decisions "$snapshot" lua/core/agent.lua)" || fail "a narrowed plan for one Lua path was refused"
+[ "$plan_lua" = "$(wa_fast_checks_for lua/core/agent.lua)" ] || fail "batch and single-check decisions differ"
+
+# Missing dependencies must widen only the affected question. A damaged snapshot
+# must not be taken for a complete plan by the public entry or path reachability.
+partial_status=0
+wa_fast_check_decisions "${snapshot%end}" lua/core/agent.lua >/dev/null || partial_status=$?
+[ "$partial_status" = 2 ] || fail "partial dependency snapshot accepted"
+ok
+removed="scripts/deleted-fixture-$$.mjs"
+[ ! -e "$removed" ] || fail "deletion fixture exists"
+removed_plan=$(wa_fast_check_decisions "$snapshot" "$removed") || fail "deleted script refused"
+for name in $(awk -F'|' '$1 == "group" { q=($2=="@queue-code") } q && $1 == "check" { print $2 }' <<< "$snapshot"); do
+  awk -F'\t' -v n="$name" '$1=="run" && $2==n && $4=="fallback" {found=1} END{exit !found}' <<< "$removed_plan" || fail "deleted script did not widen $name"
+done
+grep -q $'\tfallback$' <<< "$removed_plan" || fail "no fallback was exercised"
+[ "$(wa_fast_check_decisions "$snapshot" lua/core/agent.lua)" = "$plan_lua" ] || fail "a deletion leaked into the next query"
+ok
 ran_lua="$(ran_of "$plan_lua")"
 queue_ran="$(grep -xE 'landing-queue|queue-[a-z-]+' <<< "$ran_lua" || true)"
 [ -z "$queue_ran" ] || fail "the plan of a 1-path Lua ship still runs a queue check: $queue_ran"
@@ -358,7 +402,7 @@ for path in "scripts/landing-""queue.mjs" "scripts/lib/landing-""queue.mjs" \
             "scripts/ship-""check.sh" "scripts/lib/landing-""baseline.mjs" "scripts/""gate-lane.mjs" \
             "scripts/""queue.mjs" "scripts/no-progress-""watchdog.sh" "scripts/lib/low-""priority.sh" \
             "scripts/fast.sh" "scripts/lib/fast-""rows.sh" "scripts/lib/ship-""select.mjs"; do
-  plan="$(wa_fast_checks_for "$path")" || fail "the check selection for $path was refused"
+  plan="$(wa_fast_check_decisions "$snapshot" "$path")" || fail "the check selection for $path was refused"
   for name in $QUEUE_CHECKS; do
     grep -qxF -- "$name" <<< "$(ran_of "$plan")" || fail "a change to $path does not run $name"
   done
@@ -368,14 +412,14 @@ ok
 # queue's own list (QUEUE_CODE) does not carry scripts/lib/queue/*.mjs - they are the checks' own fixtures - so the
 # event is judged by the check whose script imports it (scripts/test-queue-pin.mjs imports steps.mjs).
 mod="scripts/lib/""queue/steps.mjs"
-mod_ran="$(ran_of "$(wa_fast_checks_for "$mod")")"
+mod_ran="$(ran_of "$(wa_fast_check_decisions "$snapshot" "$mod")")"
 grep -qxF queue-pin <<< "$mod_ran" || fail "a change to $mod does not run the check that imports it: $mod_ran"
 [ "$(grep -c '^queue-' <<< "$mod_ran")" -ge 1 ] || fail "a change to $mod ran no queue check at all"
 [ "$(grep -c '^queue-' <<< "$mod_ran")" -lt 11 ] || fail "a change to $mod ran the whole group: the per-check import reach is gone"
 ok
 # EACH CHECK IS ITS OWN ROW: the round that changed one check's script runs THAT check, and does not drag the
 # whole area with it (queue-pin's script changed -> queue-pin, and not landing-queue beside it).
-plan_one_check="$(wa_fast_checks_for scripts/test-queue-pin.mjs)" || fail "the check selection for one check script was refused"
+plan_one_check="$(wa_fast_check_decisions "$snapshot" scripts/test-queue-pin.mjs)" || fail "the check selection for one check script was refused"
 [ "$(ran_of "$plan_one_check" | grep -c '^queue-')" = 1 ] || fail "a changed check script ran more than its own check: $(ran_of "$plan_one_check" | tr '\n' ' ')"
 grep -qxF queue-pin <<< "$(ran_of "$plan_one_check")" || fail "a changed check script did not run its own check"
 ok
@@ -403,7 +447,7 @@ unset WA_FAST_CHECK_SELECTION
 ok
 # ...and the core is in every plan that exists: a document, a Lua path, a queue path, and a check's own script.
 for path in docs/HOST.md lua/core/agent.lua "$ENTRY" "scripts/test-queue-""pin.mjs"; do
-  plan="$(wa_fast_checks_for "$path")" || fail "the check selection for $path was refused"
+  plan="$(wa_fast_check_decisions "$snapshot" "$path")" || fail "the check selection for $path was refused"
   for name in $core_checks; do
     grep -qxF -- "$name" <<< "$(ran_of "$plan")" || fail "the plan for $path drops the never-dropped check $name"
   done
@@ -425,7 +469,7 @@ imported="$(wa_fast_check_imports "$ENTRY")"
 first_import="$(printf '%s\n' "$imported" | head -1)"
 [ -n "$first_import" ] || fail "$ENTRY imports nothing: the closure assertion below would be vacuous"
 grep -qF -- "$first_import" <<< "$(wa_fast_check_map)" && fail "$first_import is listed in the rule: it is an import, and a list of imports drifts"
-import_ran="$(ran_of "$(wa_fast_checks_for "$first_import")")"
+import_ran="$(ran_of "$(wa_fast_check_decisions "$snapshot" "$first_import")")"
 for name in $QUEUE_CHECKS; do
   grep -qxF -- "$name" <<< "$import_ran" || fail "an imported module ($first_import) no longer reaches $name"
 done
@@ -472,7 +516,8 @@ node --input-type=module -e "
   const touched = pick([process.argv[1]]);
   const lost = queue.filter(n => !touched.includes(n));
   if (lost.length) { console.error('a ship touching the queue does not plan: ' + lost.join(', ')); process.exit(1); }
-" ok
+" "$ENTRY" || fail "ship selector disagrees with the queue plan"
+ok
 # ---- 10. A ROW THE CHANGE DELETED IS DROPPED, NOT REFUSED (measured 11/12) ------------------------------
 # The plan is DERIVED from a change's paths, and every table it derives from can outlive a file: a row this change
 # deleted is still in factory/module-map.json and in the base, and scripts/fast-path.exclude can still name it.

@@ -55,6 +55,24 @@ use `wa bind run` to keep its explicit foreground, model-free transport alive.
 - `/revoke <id-or-unique-name>`: type `REVOKE` to revoke the exact accepted binding
   at the registry. Target checks fresh registry approval before every remote call.
 
+### Accepted is not mesh-ready
+
+`wa accept` reports `binding_accepted: true` separately from `enrollment`. If the mesh
+cannot authorize a dry-run `status` for the exact ID, enrollment is `incomplete`.
+Acceptance exits nonzero in that case (except when mesh is explicitly disabled by the
+host's gate). **Do not repeat acceptance**: the guest grant already committed.
+
+For an existing guest, run `wa bind check apps-vnic` on the operator. This reads a
+fresh, unique accepted binding and checks the operator's verified roster, not the
+peer's installation. An unsigned newer draft cannot supply missing membership.
+If the ID is absent, give the verified ID and public key to the authorized fleet
+signer for review and a current signed roster under the existing key. If no signer
+is available, stop. Once that roster is active on the operator, check again by ID.
+For `signed_member`, an already pinned operator can run `wa fleet push-roster <id>`
+when installation is needed. Require its successful mesh `status` verification;
+installation alone isn't proof. On refusal stop; don't promote, change pins, or
+retry through a different transport. Neither acceptance nor check pushes a roster.
+
 Consent lasts 24 hours by default; pairing lasts ten minutes. A node may instead ask for a
 no-expiry (permanent) consent, which is the choice an operator makes for his own device when he does
 not want to re-consent every day: it stays bound and in sync until he revokes it. That is a

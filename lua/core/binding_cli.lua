@@ -19,6 +19,7 @@ function M.run(command,arg,read,output)
   local result
   if command=='bind' then
     if arg=='status' then result=binding.status()
+    elseif arg:match('^check%s+') then result=binding.check(arg:match('^check%s+(.+)$'))
     elseif arg=='run' then
       if repl then local refused={ok=false,error='binding_run_native_cli_only; this conversation already owns its transport'};output(json.encode(refused));return refused end
       result=host.binding_transport and json.decode(host.binding_transport('start')) or {error='binding_host_upgrade_required'}

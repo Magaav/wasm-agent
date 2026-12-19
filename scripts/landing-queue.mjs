@@ -66,7 +66,7 @@ import {deployGate} from './lib/deploy-gate.mjs';
 import {sessionContext} from './lib/lane-guard.mjs';
 import {waAncestor as waAncestorOf, LANE_MARKERS} from './lib/lane-guard.mjs';
 import {flakyList, forgive, runAloneWith} from './lib/proof-forgive.mjs';
-import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
+import {holdLease, leaseHeld, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {proveSlots, proveEnvironment} from './lib/prove-budget.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
@@ -1532,13 +1532,18 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
   // forced: a ship stopped at the holder's bound comes back here (Fable 01/12): nothing slower than the bound runs on
   // the lease, and nothing is unlandable - it is proven off the lease whatever its plan says.
   const forced = Boolean(options.offLeaseForced);
-  const tip = resolveCommit(canonical, options.branch);
-  if (!tip) return {action: 'skipped'};
   // JOB 3 (lease-is-seconds): a proof covers the TREE this branch would produce on the main it would land on, never a
   // tip by itself. Main moves between a proof and its landing, the tree changes, and then - and only then - is the ship
   // proven again, for what moved since the base it was proven on.
   const state = provenTree(db, canonical, options.branch);
-  if (!forced && state.proof) {
+  const {tip} = state;
+  if (!tip) return {action: 'skipped'};
+  // Forced means the checks exceeded the lease bound, not that a green door proof expired.
+  // A full door plan would otherwise run a second time on the off-lease line. Match the fresh
+  // candidate's proof, not just the last green for this branch (main may have moved again).
+  const doorProven = state.proof?.command === SHIP_CHECK && state.proven?.at === 'door'
+    && state.proven.tip === tip && state.proven.merged === state.proof.tree && state.proven.digest === state.digest;
+  if (state.proof && (!forced || doorProven)) {
     say(`off the lease: ${options.branch} would produce ${String(state.tree).slice(0, 12)} on ${state.base.slice(0, 12)}, already proven by ${state.proof.verified_by} ${age(state.proof.verified_at)} ago (${state.proof.command})`);
     return {action: 'proven-before'};
   }
@@ -1694,7 +1699,7 @@ export function provenTree(db, canonical, branch) {
   const tip = resolveCommit(canonical, branch);
   const proven = lastProvenFact(db, branch);
   if (!base || !tip) return {base, tip, tree: null, digest: null, proof: null, proven, conflict: false};
-  const tree = candidateTree(canonical, base, branch);
+  const tree = candidateTree(canonical, base, tip);
   if (!tree) return {base, tip, tree: null, digest: null, proof: null, proven, conflict: false};
   if (typeof tree === 'object') return {base, tip, tree: null, digest: null, proof: null, proven, conflict: true};
   const digest = treeDigest(canonical, tree).retest;
@@ -1703,12 +1708,12 @@ export function provenTree(db, canonical, branch) {
 
 // Job 3's other half: the tree to diff FROM when a ship that was proven has to be proven again because main moved.
 // Null when there is nothing to re-prove (never proven, already covered, or the same tree).
-export function reproveFrom(db, canonical, branch, merged) {
+export function reproveFrom(db, canonical, branch, merged, digest = null) {
   if (!merged) return null;
   const proven = lastProvenFact(db, branch);
   if (!proven || !proven.merged) return null;
   if (proven.merged === merged) return null;
-  try { if (proofOf(db, treeDigest(canonical, merged).retest)) return null; } catch { return null; }
+  try { if (proofOf(db, digest ?? treeDigest(canonical, merged).retest)) return null; } catch { return null; }
   return proven.merged;
 }
 
@@ -2353,10 +2358,13 @@ function landingPaths(root = SELF_ROOT) {
 // here, bounded (WA_LANDING_TRAIN_GATHER_S, default 180 s): a sibling has arrived once it has a row of its own -
 // waiting, or already ended (refused at the door, say). Past the bound it goes without the late ones, which keep their
 // place and land after it.
-async function gatherRiders(db, {id, branches}) {
+async function gatherRiders(db, {id, branches, handoffAt}) {
   if (!branches.length) return;
   const holder = db.prepare('SELECT created_at FROM queue WHERE id=?').get(id);
-  const since = (holder && holder.created_at ? holder.created_at : now()) - 120;
+  // A sibling can finish while this member is still proving at the static door.
+  const entered = holder?.created_at || now();
+  const since = Number.isSafeInteger(handoffAt) && handoffAt > 0 && handoffAt <= entered
+    ? handoffAt : entered - 120;
   const boundS = Number(process.env.WA_LANDING_TRAIN_GATHER_S || 180);
   const arrived = b => Boolean(db.prepare('SELECT 1 FROM queue WHERE branch=? AND id<>? AND created_at>=? LIMIT 1').get(b, id, since));
   let late = branches.filter(b => !arrived(b));
@@ -2440,10 +2448,73 @@ function staticDoor(options, ctx) {
   return planLine;
 }
 
-function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, diffBase = null, why = null}) {
+// A speculative result is private until the real static door has independently merged and
+// selected its scope. Include the expected parent tree: two merges can arrive at the same
+// content from different baselines. lastProvenFact must not see a prediction as a worker proof.
+function doorCandidateKey(repo, base, tip, merged, diffBase) {
+  return crypto.createHash('sha256').update(JSON.stringify([
+    gitOk(repo, ['rev-parse', base + '^{tree}']).trim(), tip,
+    gitOk(repo, ['rev-parse', merged + '^{tree}']).trim(), diffBase || '',
+  ])).digest('hex');
+}
+
+function previewNext(options) {
+  requireTheLane('preview', options);
+  const {canonical, dir, db} = open(options);
+  const {tip, base, branch} = options;
+  const parents = String(options.predecessors || '').split(',');
+  if (![base, tip, ...parents].every(sha => /^[0-9a-f]{40}$/.test(sha))
+      || parents.includes(tip) || resolveCommit(canonical, branch) !== tip || resolveCommit(canonical, 'origin/main') !== base) return;
+  const items = path.join(dir, '..', 'wa-factory');
+  if (heavyRuns(items, db) >= 2) return;
+  // No branch, index or worktree is moved by this prediction. Any conflict abandons it.
+  let parent = base;
+  for (const sha of [...parents, tip]) {
+    const tree = candidateTree(canonical, parent, sha);
+    if (typeof tree !== 'string' || !tree) return;
+    const merged = gitOk(canonical, ['-c', 'user.name=landing-queue', '-c', 'user.email=queue@localhost',
+      'commit-tree', tree, '-p', parent, '-p', sha, '-m', 'Queue prediction']).trim();
+    if (sha === tip) {
+      const diffBase = reproveFrom(db, canonical, branch, merged);
+      if (!diffBase) return;
+      const key = doorCandidateKey(canonical, parent, tip, merged, diffBase);
+      const previewLease = 'preview-' + key;
+      fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+      if (fs.existsSync(path.join(dir, previewLease + '.json')) || !tryLease(items, previewLease)) return;
+      try {
+        return doorProof(options, {canonical, dir, db, owner: {id: 'queue-preview'}, merged, tip,
+          base: parent, diffBase, preview: true, why: 'is next behind the active train', planLine: 'predicted merge'});
+      } finally { releaseLease(previewLease); }
+    }
+    parent = merged;
+  }
+}
+
+function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, base, diffBase = null, why = null, preview = false}) {
   const items = path.join(dir, '..', 'wa-factory');
   // One of WA_DOOR_SLOTS door slots (scripts/lib/door-slots.mjs; Fable 01/12): never one tree for every lander.
-  const slot = takeDoorSlotSync(items, options.branch, {say});
+  const key = doorCandidateKey(canonical, base, tip, merged, diffBase);
+  const receipt = path.join(dir, 'preview-' + key + '.json');
+  if (!preview && leaseHeld(items, 'preview-' + key)) {
+    say('static door: joining the active predicted proof for ' + merged.slice(0, 12));
+    const deadline = Date.now() + 3600000;
+    while (Date.now() < deadline && leaseHeld(items, 'preview-' + key)) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
+  if (!preview && fs.existsSync(receipt)) {
+    const evidence = readFileJson(receipt);
+    if (evidence?.key === key && evidence.log && fs.existsSync(evidence.log)) {
+      const digest = treeDigest(canonical, merged).retest;
+      recordProof(db, {digest, tree: merged,
+        by: owner.id, command: SHIP_CHECK, log: evidence.log});
+      logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged,
+        seconds: evidence.seconds, at: 'preview', digest}));
+      say('static door: reused the predicted merge proof for ' + merged.slice(0, 12));
+      return;
+    }
+  }
+  const slot = takeDoorSlotSync(items, options.branch, preview ? {deadlineS: 0, spareOnly: true} : {say});
   const tree = path.join(items, slot.name);
   try {
     if (!fs.existsSync(path.join(tree, '.git'))) {
@@ -2452,27 +2523,42 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
       const add = git(canonical, ['worktree', 'add', '-q', '--detach', tree, merged]);
       if (add.status !== 0) { say(`static door: no proof tree (${String(add.stderr).trim()}); the lease runs its checks`); return; }
     }
-    git(tree, ['checkout', '-q', '--detach', '--force', merged]);
-    git(tree, ['clean', '-q', '-fd']);
-    if (resolveCommit(tree, 'HEAD') !== merged) { say('static door: the proof tree did not read back as the merge; the lease runs its checks'); return; }
+    if (git(tree, ['checkout', '-q', '--detach', '--force', merged]).status !== 0
+        || git(tree, ['clean', '-q', '-fd']).status !== 0 || resolveCommit(tree, 'HEAD') !== merged) { say('static door: the proof tree did not read back as the merge; the lease runs its checks'); return; }
     const started = Date.now();
     const startedAt = now();
-    const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
-    const phasesFile = path.join(dir, `door-proof-phases-${tip.slice(0, 12)}.json`);
-    const resultFile = path.join(dir, `door-proof-result-${tip.slice(0, 12)}.json`);
+    const stem = preview ? `preview-${key}` : `door-proof-${tip.slice(0, 12)}`;
+    const log = path.join(dir, stem + '.log');
+    const phasesFile = path.join(dir, preview ? stem + '-phases.json' : `door-proof-phases-${tip.slice(0, 12)}.json`);
+    const resultFile = path.join(dir, preview ? stem + '-result.json' : `door-proof-result-${tip.slice(0, 12)}.json`);
     fs.rmSync(phasesFile, {force: true});
     fs.rmSync(resultFile, {force: true});
     say(`static door: ${options.branch} ${why || (options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path')}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}${diffBase ? ` (the diff is from ${diffBase.slice(0, 12)}, where it was last proven)` : ''}`);
     const run = spawnSync('bash', ['-c', LOW_CMD(SHIP_CHECK)], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
-      env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main'), WA_SHIP_BASE_NAME: 'ship-base-door-' + slot.slot,
+      env: {...checksEnvironment(canonical), WA_SHIP_BASE: base, WA_SHIP_BASE_NAME: 'ship-base-door-' + slot.slot,
         WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile,
-        ...(diffBase ? {WA_SHIP_DIFF_BASE: diffBase} : {})}});
+        WA_SHIP_DIFF_BASE: diffBase || base}});
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);
     // ONE LINE PER PROOF, ANY END (job 1): the door proof is a proof too.
-    const proofRecord = fields => ({mission: '', branch: options.branch, sha: merged, base: resolveCommit(canonical, 'origin/main'),
+    const proofRecord = fields => ({mission: '', branch: options.branch, sha: merged, base,
       diff_base: diffBase, started_at: startedAt, ended_at: now(), planned_scope: planLine, logFacts: parseProofLog(readFileText(log)),
       phases: readFileJson(phasesFile), result: readFileJson(resultFile), log, ...fields});
+    if (preview) {
+      // Only the direct green path is transferable. A red forgiven against a hypothetical
+      // baseline is never evidence about real main. Foreground proof handles all other exits.
+      const directGreen = run.status === 0 && /^ship-check: green in \d+s$/.test(String(run.stdout || '').trimEnd().split('\n').at(-1));
+      const reusable = directGreen && resolveCommit(tree, 'HEAD') === merged &&
+        !gitOk(tree, ['status', '--porcelain', '--untracked-files=no']).trim();
+      logRow(db, 0, 'preview-finished', JSON.stringify({branch: options.branch, tip, key, seconds: took,
+        reusable, exit: run.status, log}));
+      if (reusable) {
+        const tmp = receipt + '.' + process.pid;
+        fs.writeFileSync(tmp, JSON.stringify({key, log, seconds: took}));
+        fs.renameSync(tmp, receipt);
+      }
+      return;
+    }
     if (run.status === 0) {
       finishProof(items, proofRecord({verdict: 'green'}));
       const digest = treeDigest(canonical, merged).retest;
@@ -2508,15 +2594,24 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
       if (add.status !== 0) { say(`static door: no tree (${String(add.stderr).trim()}); the landing runs them first instead`); return; }
     }
     git(tree, ['merge', '--abort']);
-    git(tree, ['reset', '-q', '--hard', 'origin/main']);
+    const base = resolveCommit(canonical, 'origin/main');
+    if (git(tree, ['reset', '-q', '--hard', base]).status !== 0) return null;
     git(tree, ['clean', '-q', '-fd']);
-    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
+    const tip = resolveCommit(canonical, options.branch);
+    if (!tip) return null;
+    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '-q', '--no-ff', '-m', 'static door', tip]);
     if (m.status !== 0) { git(tree, ['merge', '--abort']); return null; }   // the landing names a conflict itself
     const res = hasChecks ? runStaticChecks(tree) : {failed: [], ran: [], seconds: 0};
+    // --plan can materialise a base worktree and build the engine, all while holding the shared
+    // static tree. An ordinary hit needs no plan; offLeaseProof and the lease check their own
+    // candidates. Forced re-entry still needs routing when the proof wasn't made at the door.
+    const merged = !res.failed.length && db ? resolveCommit(tree, 'HEAD') : null;
+    const digest = merged ? treeDigest(canonical, merged).retest : null;
+    let already = digest ? proofOf(db, digest) : null;
     let planLine = null;
-    if (options.ship && !res.failed.length && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
+    if (options.ship && merged && (!already || options.offLeaseForced) && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
       const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', timeout: 120000,
-        env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
+        env: {...checksEnvironment(canonical), WA_SHIP_BASE: base}});
       planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || null;
     }
     if (!res.failed.length) {
@@ -2528,11 +2623,11 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
       // lease-is-seconds - a ship that WAS proven and whose proof no longer covers the tree this merge produces (main
       // moved under it). That re-proof runs here, off the lease, and for what moved only. A tree that already has a
       // proof is never run again: the proof is the record.
-      const merged = resolveCommit(tree, 'HEAD');
-      const already = db && merged ? proofOf(db, treeDigest(canonical, merged).retest) : null;
-      const staleFrom = db && merged ? reproveFrom(db, canonical, options.branch, merged) : null;
+      // A worker may have finished during --plan.
+      if (!already && digest) already = proofOf(db, digest);
+      const staleFrom = !already && merged ? reproveFrom(db, canonical, options.branch, merged, digest) : null;
       if (!already && planLine && db && (options.offLeaseForced || staleFrom || (!planLine.startsWith('plan full') && touchesLandingPath(canonical, resolveCommit(canonical, 'origin/main'), options.branch)))) {
-        out.proof = {merged, tip: resolveCommit(canonical, options.branch), planLine, diffBase: staleFrom || null, why: staleFrom ? 'was proven, and main moved since' : options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'};
+        out.proof = {merged, base, tip, planLine, diffBase: staleFrom || null, why: staleFrom ? 'was proven, and main moved since' : options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'};
       } else if (already) {
         say(`static door: ${options.branch} on ${merged.slice(0, 12)} is already proven (${already.verified_by}); no proof run`);
       }
@@ -2823,7 +2918,7 @@ async function commandLand(options) {
     if (trainOff) say(`#${id} train-decision: off: ${trainOff}`);
     else if (aloneWhy) say(`#${id} train-decision: alone: ${aloneWhy}`);
     if (trainAllowed) {
-      await gatherRiders(db, {id, branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
+      await gatherRiders(db, {id, handoffAt: Number(options.trainHandoffAt), branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
       const skipped = [];
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
@@ -3695,6 +3790,7 @@ async function main() {
     }
   }
   else if (command === 'prove') result = await commandProve(options);
+  else if (command === 'preview') result = previewNext(options);
   else if (command === 'preflight') result = await commandPreflight(options);
   else if (command === 'release') result = commandRelease(options);
   else if (command === 'reconcile') result = commandReconcile(options);

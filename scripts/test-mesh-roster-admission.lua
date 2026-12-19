@@ -33,27 +33,18 @@ end
 
 -- 1. Mesh off: the old behaviour, byte for byte. A call costs nothing when the pins already refuse it.
 nodes.mesh_enabled=function() return false end
-local refused=tools.dispatch(memory,'remote',{node=PEER,capability='ls',args={path='/'}},'master')
+local refused=tools.dispatch(memory,'ls',{path='/'},'master',nil,nil,nil,{node=PEER})
 check(type(refused)=='table' and refused.error=='not_peer_operator','mesh off -> the pins still refuse locally')
 check(#sent==0,'mesh off -> nothing was sent to the peer')
 check(has(refused.source,'nothing was sent'),'mesh off -> the refusal still says nothing was sent')
 
 -- 2. Mesh on: the roster is the second door. The client tries, and the target's own admission answers.
 nodes.mesh_enabled=function() return true end
-local answered=tools.dispatch(memory,'remote',{node=PEER,capability='ls',args={path='/'}},'master')
+local answered=tools.dispatch(memory,'ls',{path='/'},'master',nil,nil,nil,{node=PEER})
 check(#sent==1,'mesh on -> the call is attempted, not refused on the pins')
 check(type(answered)=='table' and answered.ok==true and answered.via=='stub','mesh on -> the peer answer is returned')
 check(sent[1].capability=='ls','mesh on -> the same capability travels')
 
--- 3. The batch path has the same rule, one line apart from the other, so it is proved separately.
-sent={}
-local batched=tools.dispatch(memory,'remote',{node=PEER,calls={{capability='ls',args={path='/'}}}},'master')
-check(#sent==1 and type(batched)=='table' and not batched.error,'mesh on -> the batch path attempts too')
-local refused_batch
-nodes.mesh_enabled=function() return false end
-sent={}
-refused_batch=tools.dispatch(memory,'remote',{node=PEER,calls={{capability='ls',args={path='/'}}}},'master')
-check(type(refused_batch)=='table' and refused_batch.error=='not_peer_operator' and #sent==0,
-  'mesh off -> the batch path still refuses on the pins')
+-- 3. The caller-side batch was the retired remote tool's (mission peer-is-local, P3); one path is left to prove.
 
 print(('mesh roster admission ok (%d checks)'):format(checks))

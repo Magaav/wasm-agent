@@ -9,7 +9,7 @@
 //   headers  - the provider accepted the request and sent no response headers at all (30 s hold)
 //   stream   - one content chunk arrived, then ten seconds of silence mid-stream
 //   bash     - a local shell call (sleep 30) is running
-//   remote   - tools.remote to a peer endpoint that accepts and never answers
+//   remote   - tools.at(peer).read to a peer endpoint that accepts and never answers (P3: remote is retired)
 //   subagent - a supervised child whose own provider call is held
 //
 // It also reads back what the ledger and the screen must say about it: an input|interrupt row stamped
@@ -232,7 +232,7 @@ const server = http.createServer((req, res) => {
       if (round === 1) {
         sse(res, toolCallChunk('tool_search', {names: ['remote']}));
       } else {
-        sse(res, toolCallChunk('remote', {node: 'ghost', capability: 'read', path: '/etc/hostname'}));
+        sse(res, toolCallChunk('run', {code: 'return await tools.at("ghost").read({path: "/etc/hostname"});'}));
       }
       sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
       res.write('data: [DONE]\n\n');
@@ -829,7 +829,7 @@ const SCENARIOS = [
    ready: () => providerCalls().length >= 1 && Boolean(state.panePid)
      && descendants(state.panePid).some(process_ => process_.comm === 'sleep')},
   {name: 'remote', opts: {reply: 'remote-tool', promptWaitMs: 3500},
-   what: 'Esc while tools.remote waits on a peer that never answers',
+   what: 'Esc while tools.at(peer) waits on a peer that never answers',
    ready: () => state.peerHeld > 0},
   {name: 'subagent', opts: {reply: 'subagent-start'},
    what: 'Esc while the run waits on a supervised child (its own provider call held)',

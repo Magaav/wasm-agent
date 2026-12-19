@@ -135,14 +135,14 @@ do
   end
   local real_find = nodes.find
   nodes.find = function(sel) return { node_id = 'parity-peer', name = 'parity-peer', online = true } end
-  for _, case in ipairs({ { 'operation', { action = 'await', id = 'op-1', wait_ms = 10 } },
-      { 'bash', { command = 'true' } }, { 'grep', { pattern = 'x', path = '/r' } } }) do
+  -- P3: the call on a peer is the tool's own call with the node (the retired remote's routing words are gone;
+  -- `operation` is retired by name, P2).
+  for _, case in ipairs({ { 'bash', { command = 'true' } }, { 'grep', { pattern = 'x', path = '/r' } } }) do
     crossed = {}
-    local answer = real_dispatch(memory, 'remote', { node = 'parity-peer', capability = case[1],
-      args = case[2] }, 'master', { user_id = 'master' })
+    local answer = real_dispatch(memory, case[1], case[2], 'master', { user_id = 'master' }, nil, nil, { node = 'parity-peer' })
     local sent = crossed[1] and crossed[1].args or {}
     check(crossed[1] ~= nil and crossed[1].capability == case[1],
-      'a remote ' .. case[1] .. ' crosses as its own capability: ' .. json.encode(crossed[1] or {}):sub(1, 160))
+      'a peer ' .. case[1] .. ' crosses as its own capability: ' .. json.encode(crossed[1] or {}):sub(1, 160))
     check(sent.node == nil and sent.capability == nil,
       'and never carries the routing words: ' .. json.encode(sent):sub(1, 200))
     for key, value in pairs(case[2]) do

@@ -707,6 +707,14 @@ local function released(F, repo, root, sha, installed)
   return nil, is, journal
 end
 
+-- Node downloads and the Linux index do not prove GitHub Latest serves the
+-- Windows client. Only a measured gap is a reason to cut again.
+local function latest_client_gap(F, root)
+  local code, reason = sh(F, "bash -c " .. q('. "$1" && wa_release_latest_client_gap') .. " _ "
+    .. q(root .. "/scripts/lib/release-latest.sh"))
+  return code == 0 and reason ~= "" and reason or nil
+end
+
 function M.release(F, opts)
   local door = "release" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory release" .. (opts.commit and (" --commit " .. opts.commit) or "")
@@ -715,6 +723,7 @@ function M.release(F, opts)
   local root = M.scripts_root(F, repo)
   fetch(F, repo)
   local sha = main_tip(F, repo)
+  local tip = sha
   if opts.commit then
     local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
     if code ~= 0 or sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. named .. " origin/main") ~= 0 then
@@ -727,20 +736,22 @@ function M.release(F, opts)
   local facts = { "commit " .. short(sha) .. (opts.commit and "" or " (origin/main)") }
 
   local how, is, journal, last = released(F, repo, root, sha)
+  local gap = sha == tip and latest_client_gap(F, root)
+  if gap then facts[#facts + 1] = gap end
   local tag = journal and type(journal.publish) == "table" and journal.publish.tag or nil
-  if how == "download" then
+  if not gap and how == "download" then
     facts[#facts + 1] = "a release that installs " .. short(sha) .. " by download exists" .. (tag and (" (" .. tostring(tag) .. ")") or "")
     return answer(door, "released", facts, "wa factory deploy", "it installs it on this node")
   end
   -- A LUA-ONLY RELEASE PUBLISHES NO NODE RELEASE (land.lua: the cut's lua-scripts-only set, chosen when a published
   -- release holds this host program): its signed Lua-tree record is the release, and a tree node installs it.
-  if how == "lua_only" then
+  if not gap and how == "lua_only" then
     facts[#facts + 1] = tostring(journal.plan.lua_only)
     facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
     return answer(door, "released (Lua only)", facts, "wa factory deploy",
       "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
   end
-  if how == "index_only" then
+  if not gap and how == "index_only" then
     facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit)
       .. "): only release metadata differs, so a cut of it would publish the same program again"
     return answer(door, "nothing to release", facts, "wa factory deploy --commit " .. short(last.commit),
@@ -753,7 +764,7 @@ function M.release(F, opts)
     if last ~= "" then facts[#facts + 1] = "last step: " .. last end
     return answer(door, "cutting", facts, again, cut_hint(F) .. "; this only reads")
   end
-  if journal and type(journal.publish) == "table" and journal.publish.state == "published" then
+  if journal and is ~= true and type(journal.publish) == "table" and journal.publish.state == "published" then
     facts[#facts + 1] = tostring(tag) .. " is published (cut " .. tostring(journal.run) .. ")"
     facts[#facts + 1] = is == nil and "the download check did not answer in 45 s" or "its assets do not all answer by download yet"
     return answer(door, "published, not yet installable", facts, again, "the channel answers within a minute of a publish")
@@ -1060,35 +1071,40 @@ function M.next(F)
   if not sha then return answer("next", "main unknown", { "origin/main could not be read in " .. repo }, "wa factory status", nil, 1) end
   local installed, _, update = M.installed()
   local facts = { "origin/main " .. short(sha) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
-  if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
-    return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
+  local gap = latest_client_gap(F, root)
+  if gap then
+    facts[#facts + 1] = gap
+  else
+    if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
+      return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
+    end
+    local how, _, journal, last = released(F, repo, root, sha, installed)
+    if how == "current" then
+      facts[#facts + 1] = "installed release " .. last.tag .. " (" .. short(last.commit) .. "); origin/main differs only in release metadata"
+      return answer("next", "up to date", facts, "none - this node runs the current release; a new change starts with: wa factory land <branch>")
+    end
+    if how == "index_only" then
+      facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit) .. "): only release metadata differs"
+      return answer("next", "the last release is main's code", facts, "wa factory deploy --commit " .. short(last.commit), "it installs " .. last.tag)
+    end
+    if how == "download" then
+      facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
+      return answer("next", "a release waits to be installed", facts, "wa factory deploy")
+    end
+    if how == "lua_only" then
+      facts[#facts + 1] = "cut " .. tostring(journal.run) .. " released " .. short(sha) .. " as a Lua-tree record (no node release)"
+      return answer("next", "a Lua-only release waits to be installed", facts, "wa factory deploy",
+        "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
+    end
+    facts[#facts + 1] = "no release installs " .. short(sha) .. " by download yet"
   end
-  local how, _, journal, last = released(F, repo, root, sha, installed)
-  if how == "current" then
-    facts[#facts + 1] = "installed release " .. last.tag .. " (" .. short(last.commit) .. "); origin/main differs only in release metadata"
-    return answer("next", "up to date", facts, "none - this node runs the current release; a new change starts with: wa factory land <branch>")
-  end
-  if how == "index_only" then
-    facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit) .. "): only release metadata differs"
-    return answer("next", "the last release is main's code", facts, "wa factory deploy --commit " .. short(last.commit), "it installs " .. last.tag)
-  end
-  if how == "download" then
-    facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
-    return answer("next", "a release waits to be installed", facts, "wa factory deploy")
-  end
-  if how == "lua_only" then
-    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " released " .. short(sha) .. " as a Lua-tree record (no node release)"
-    return answer("next", "a Lua-only release waits to be installed", facts, "wa factory deploy",
-      "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
-  end
-  facts[#facts + 1] = "no release installs " .. short(sha) .. " by download yet"
   -- A RED MAIN IS RED HERE TOO (factory-boring item 4): the same judgement `wa factory release` refuses by.
   local judged, record = health_of(F, sha)
   if judged == "red" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
     return answer("next", "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left")
   end
-  return answer("next", "main is not released", facts, "wa factory release")
+  return answer("next", gap and "a public client cut is due" or "main is not released", facts, "wa factory release")
 end
 
 -- ------------------------------------------------------------------------------------------------------ the CLI

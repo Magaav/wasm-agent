@@ -16,7 +16,7 @@ local ctx={role='master',session_id='component-fixture',person=true}
 local function control(action,extra)local args=extra or {};args.action=action;args.expected_revision=mcp.inventory().revision;return mcp.control(args,ctx)end
 
 -- Definitions: a component takes no command; its grants are references; send stays on the operator route.
-local base={id='echo',name='Echo',transport='component',component='mcp-echo',tools={echo='read',env='read',spin='read'},timeout_seconds=5}
+local base={id='echo',name='Echo',transport='component',component='mcp-echo',tools={echo='read',env='read',spin='read'},timeout_seconds=1}
 check(mcp.validate(base)==nil,'component definition accepted')
 check(mcp.validate({id='x',transport='component',component='Bad/Name',tools={}})=='invalid_mcp_component','component name fenced')
 check(mcp.validate({id='x',transport='component',component='c',program='node',tools={}})=='mcp_component_takes_no_command','no program on a component')
@@ -32,8 +32,14 @@ check(mcp.validate({id='w',transport='component',component='mcp-whatsapp',tools=
 local missing=mcp.invoke({action='probe',server={transport='component',component='not-installed-'..host.uuid():sub(1,8):lower():gsub('[^a-z0-9]','a'),tools={}}},ctx)
 check(missing.ok==false and missing.tool_call_issued==false and missing.outcome=='not_submitted','missing component is not submitted')
 
-local installed=false
-for _,c in ipairs(json.decode(host.components()) or {})do if c.name=='mcp-echo' and c.ok then installed=true end end
+local installed
+for _,c in ipairs(json.decode(host.components()))do
+  if c.name==base.component then
+    assert(c.ok,'mcp-echo install: '..tostring(c.error))
+    installed=c.sha256
+    check(type(installed)=='string' and #installed==64,'verified mcp-echo digest')
+  end
+end
 if not installed then print('component checks: '..checks..' (mcp-echo not installed; runtime checks skipped)');return end
 
 -- Grants beyond the manifest are refused before instantiation.
@@ -46,7 +52,12 @@ local def=base;def.env={WA_ECHO='MCP_COMPONENT_TEST_VALUE'}
 check(control('put',{definition=def}).ok,'store disabled component definition')
 local probed=control('probe',{id='echo'})
 check(probed.ok,'component probe: '..tostring(probed.error))
-check(probed.session_mode=='component' and type(probed.schema_hash)=='string' and #probed.schema_hash==64,'schema hash is the component pin')
+check(probed.session_mode=='component' and probed.component==base.component and probed.tool_call_issued==false,'component probe, no tool issued')
+check(probed.component_sha256==installed and probed.schema_hash==installed,'schema and guest match the installed pin')
+-- Same tool and arguments, but a different approved catalogue must fail before execution.
+local stale=mcp.invoke({action='call',server=def,tool='echo',arguments_json='{}',schema_hash=string.rep('0',64)},ctx)
+check(stale.ok==false and stale.error=='mcp_tool_schemas_changed' and stale.phase=='load'
+  and stale.tool_call_issued==false and stale.outcome=='not_submitted','stale schema refused before dispatch')
 check(probed.tools[1].input_schema_json:find('"value":{}',1,true)~=nil,'exact schema string through serde')
 check(control('enable',{id='echo'}).ok,'enable after probe')
 local names={};for _,s in ipairs(mcp.schemas())do names[s['function'].name:match('^mcp_echo_(%a+)_')]=s['function'].name end
@@ -55,18 +66,23 @@ check(codemode.connector(names.echo),'component tools are connector tools: calla
 
 local rawargs='{"value":{"empty":{},"array":[],"nil":null}}'
 local result=tools.dispatch(memory,names.echo,{},'master',{session_id='component-fixture',tool_arguments_json=rawargs})
-check(result.ok and result.tool_call_issued,'one real component call')
+check(result.ok and result.session_mode=='component' and result.tool_call_issued,'one real component call')
 local exact=json.encode(result.result)
 check(exact:find('"empty":{}',1,true) and exact:find('"array":[]',1,true) and exact:find('"nil":null',1,true),'arguments survive exactly')
 
 -- The sandbox: only granted env keys exist, no filesystem.
-local seen=tools.dispatch(memory,names.env,{},'master',{session_id='component-fixture'}).result.structuredContent
+local env=tools.dispatch(memory,names.env,{},'master',{session_id='component-fixture'})
+check(env.ok and env.session_mode=='component' and env.tool_call_issued,'env reached the guest')
+local seen=env.result.structuredContent
 check(seen.fs_root_readable==false,'no filesystem inside the component')
 local only_granted=true;for _,k in ipairs(seen.vars or {})do if k~='WA_ECHO' then only_granted=false end end
 check(only_granted,'no inherited environment: only granted keys')
 
 -- Deadline: a component that never returns is stopped, and the call is reported unknown, not ok.
 local spun=tools.dispatch(memory,names.spin,{},'master',{session_id='component-fixture'})
-check(spun.ok==false and spun.outcome=='unknown','a stuck component hits the deadline, outcome unknown')
+check(spun.ok==false and spun.tool_call_issued and spun.outcome=='unknown' and spun.phase=='tools/call',
+  'a stuck component was issued, outcome unknown')
+check(spun.error=='component_deadline' and spun.detail.component_exit=='component_deadline'
+  and spun.detail.component_sha256==installed,'the pinned guest hit its deadline, not an unrelated failure')
 
 print('component checks: '..checks)

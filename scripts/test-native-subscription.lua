@@ -28,16 +28,34 @@ check(adapter.configured(),'native credential configures without Pi')
 check(provider.serves('gpt-6.1-sol')==true,'native owned catalogue serves chosen model')
 check(provider.serves('missing-model')==false,'unknown native model refused loudly')
 check(provider.budget('gpt-5.3-codex-spark').context==128000 and provider.budget('gpt-6.1-sol').context==272000,'owned per-model windows without Pi store')
-local limits=adapter.limits();check(limits.rolling.percent==23,'native limits use native auth')
 local panel=dofile('lua/core/status.lua')
+local function snapshot()
+ return table.concat(panel.session_lines('native-test',{cached=true,limits_marker=true,width=60}),"\n")
+end
+local http=host.http
+host.http=function()error('no request on cold snapshot')end
+local cold=snapshot()
+check(dofile('lua/core/redact.lua').text(cold)==cold,'marker survives chat redaction')
+local scope=cold:match('limits:openai%-sub:(%x+):null')
+check(scope and #scope==64 and not cold:find('fixture',1,true),cold)
+host.http=http
+local limits=adapter.limits();check(limits.rolling.percent==23,'native limits use native auth')
 local rendered=table.concat(panel.session_lines('native-test',{width=60}),"\n")
 check(rendered:find('5h') and rendered:find('23%%') and rendered:find('7d') and rendered:find('61%%') and rendered:find('ChatGPT') and rendered:find('Reasoning'),rendered)
-local cached=table.concat(panel.session_lines('native-test',{cached=true,limits_marker=true,width=60}),"\n")
-check(cached:find("23%%") and cached:find("61%%"),"mid-run snapshot holds quota windows")
+local cached=snapshot()
+check(cached:find(scope,1,true) and cached:find('"percent":23') and cached:find('"percent":61'),cached)
+local store=env.WASM_AGENT_OPENAI_SUB_STORE
+local first=read(store)
+local other=json.decode(first);other.account_id='other-account'
+assert(host.write_file(store,json.encode(other)))
+local switched=snapshot()
+check(switched:match('limits:openai%-sub:%x+:null') and not switched:find(scope,1,true) and not switched:find('other-account',1,true), switched)
+assert(host.write_file(store,first))
 local requests,round,events={},0,{}
 host.stream=function(raw)events[#events+1]=json.decode(raw)end
 local function wire(item,phase,tool,incomplete)
- return function(method,url,headers,body,line)
+ return function(method,url,headers,body,line,seconds,request_scope)
+  check(request_scope==scope,"native request matches cold snapshot account")
   check(method=='POST'and url:find('/codex/responses',1,true),'native endpoint directly')
   local request=json.decode(body);requests[#requests+1]=request;local h=json.decode(headers)
   check(h['chatgpt-account-id']=='fixture-account'and h.Authorization=='Bearer private-fixture','native credential seam used')
@@ -47,7 +65,7 @@ local function wire(item,phase,tool,incomplete)
   send({type='response.reasoning_summary_text.delta',output_index=0,delta='typed thinking'})
   send({type='response.output_item.done',output_index=0,item={id='reasoning-'..round,type='reasoning',summary={{type='summary_text',text='typed thinking'}},encrypted_content=string.rep('opaque',20000)}})
   send({type='response.output_item.added',output_index=1,item={type='message',id='text-'..round,phase=phase}})
-  send({type='response.output_text.delta',output_index=1,delta=item})
+  send({type='response.output_text.delta',output_index=1,delta=incomplete=='suffix' and 'Final.' or item})
   if incomplete=='truncated'then return json.encode({status=200,termination='eof',lines=8})end
   send({type='response.output_item.done',output_index=1,item={type='message',id='text-'..round,phase=phase or 'commentary',content={{type='output_text',text=item}}}})
   if tool then
@@ -65,8 +83,15 @@ host.http_sse=function(...)
  return wire('Finished natively.','final_answer',false)(...)
 end
 local sid=memory.start_session('','native route fixture',{user_id='master'})
-local bot=agent.new(sid,function(e)events[#events+1]=e end,'master','master','')
+local listener_chunks = 0
+local bot=agent.new(sid,function(e)
+ if e.type=='commentary_delta' or e.type=='delta' or (e.type=='reasoning' and e.chars) then
+  listener_chunks=listener_chunks+1
+ end
+ events[#events+1]=e
+end,'master','master','')
 check(bot:run('Inspect the design')=='Finished natively.','actual two-round native provider/agent runs')
+check(listener_chunks==4,'run listener gets both summaries, commentary and answer directly')
 check(round==2,'one read tool then one final response, no bridge')
 check(requests[1].store==false and requests[1].stream==true and #requests[1].tools>0,'native body contains real tools and stateless stream')
 check(requests[1].prompt_cache_key==sid and requests[2].prompt_cache_key==sid,'stable native session cache key')
@@ -77,7 +102,7 @@ local firstText,commentary,reasoning=0,0,0
 for _,e in ipairs(events)do
  if e.type=='commentary_delta'then commentary=commentary+1;firstText=firstText==0 and 1 or firstText end
  if e.type=='pending_delta'then firstText=firstText==0 and 2 or firstText end
- if e.type=='reasoning'then reasoning=reasoning+1 end
+ if e.type=='reasoning'then check(e.subscription_summary,"summary provenance survives agent"); reasoning=reasoning+1 end
 end
 check(firstText==1 and commentary==1 and reasoning>=2,'known early phase starts directly in commentary; typed thinking direct too')
 local final=memory.session_messages(sid,{limit=1})[1];local counts
@@ -94,6 +119,13 @@ local late=adapter.complete('gpt-6.1-sol',{{role='user',content='fixture'}},nil,
 check(events[2]and #late.commentary==1,'late phase still resolves commentary')
 local pending=false;for _,e in ipairs(events)do if e.type=='pending_delta'then pending=true end end
 check(pending and late.phase_observation.missing_at_added==1,'missing phase measured honestly without inference')
+events={}
+local noted='Final.\n<turn>\n**focus** retained\n</turn>'
+host.http_sse=wire(noted,'final_answer',false,'suffix')
+local closed=adapter.complete('gpt-6.1-sol',{{role='user',content='fixture'}},nil,true,{},'low')
+local visible=''
+for _,e in ipairs(events) do if e.type=='delta' then visible=visible..e.text end end
+check(visible==noted and closed.content==noted,'done-only note reaches live stream once and survives in content')
 host.http_sse=wire('partial','commentary',false,'truncated')
 local ok,errorText=pcall(adapter.complete,'gpt-6.1-sol',{{role='user',content='fixture'}},nil,true,{},'low')
 check(not ok and tostring(errorText):find('subscription_stream_truncated',1,true),'partial stream never returns tools or success')

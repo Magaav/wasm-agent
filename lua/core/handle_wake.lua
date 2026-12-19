@@ -77,12 +77,31 @@ local function scope_memo()
 end
 M.scope_memo = scope_memo
 
+-- The placement thread loads both modules anew. Pass only the latest loud start per session from this
+-- sweep to the following selfloop tick. No second operation poll or walk of pending files. A missing,
+-- failed or stale sweep leaves the stopped-loop watchdog free to recover.
+local RESULT_TICK = "__wa_handle_wake_result_tick"
+local RESULT_TTL_S = 2 -- one placement interval
+function M.expected_result_since(session_id, now)
+  local tick = rawget(_G, RESULT_TICK)
+  if not tick or now < tick.at or now - tick.at > RESULT_TTL_S then return nil end
+  if tick.starts[session_id] then return tick.starts[session_id] end
+  -- Between settlement and the inbox's idle turn another tick (or another process) can see neither
+  -- a running handle nor an armed row. Only bridge the gather window, never wait on a stuck item.
+  local inbox = dep("session_inbox")
+  local ok, rows = pcall(inbox.unread, session_id, { loud = true })
+  local at = ok and type(rows) == "table" and rows[1] and tonumber(rows[1].created_at)
+  if at and now >= at and now - at < inbox.GATHER_S then return at end
+end
+
 -- The sweep: one poll per open handle, one wake per settle. Answers
 -- {scopes, settled, skipped} so a caller (or a test) can see what it did.
 function M.sweep(opts)
   opts = opts or {}
+  rawset(_G, RESULT_TICK, nil)
   local pending, memory, tools = dep("codemode_pending"), dep("memory"), dep("tools")
   local out = { scopes = 0, settled = 0, skipped = 0 }
+  local starts = {}
   local listing = host.list_dir and host.list_dir(pending.dir()) or nil
   if type(listing) == "string" then
     local decoded_ok, decoded = pcall(json.decode, listing)
@@ -122,10 +141,21 @@ function M.sweep(opts)
         local function dispatch(tool_name, args, raw)
           return tools.dispatch(memory, tool_name, args, role, ctx, raw)
         end
+        -- A pending file alone is not evidence. Only a fresh, session-matched supervisor answer
+        -- for this exact handle can stand in for a recovery wake. Quiet results never arm a turn.
+        local function observe_running(record, answer, op)
+          local at = tonumber(record.started_at)
+          if not answer.error and answer.operation_id == op and answer.session == session_id
+            and answer.overdue == false and (tonumber(answer.remaining_ms) or 0) > 0
+            and at and at > 0 and at <= now and record.session == session_id
+            and record.state == "running" and not M.quiet(record) then
+            starts[session_id] = math.max(starts[session_id] or 0, at)
+          end
+        end
         out.scopes = out.scopes + 1
         local woken = pending.wake_settled(dispatch,
           { scope = scope, session = session_id, ctx = ctx, dispatch = dispatch }, scope,
-          function(record) return M.schedule(session_id, scope, record) end)
+          function(record) return M.schedule(session_id, scope, record) end, observe_running)
         out.settled = out.settled + (tonumber(woken) or 0)
       else
         out.skipped = out.skipped + 1
@@ -134,11 +164,9 @@ function M.sweep(opts)
   end
   -- Door (b) of the inbox, on the same tick: an idle session whose loud items have gathered gets its one turn.
   local idle_ok, idle = pcall(function() return dep("session_inbox").idle() end)
-  if idle_ok and type(idle) == "table" then out.inbox_turns = idle.scheduled
-  elseif not idle_ok then pcall(host.log, "inbox idle door failed: " .. tostring(idle)) end
-  -- Door (b) of the inbox, on the same tick: an idle session whose loud items have gathered gets its one turn.
-  local idle_ok, idle = pcall(function() return dep("session_inbox").idle() end)
-  if idle_ok and type(idle) == "table" then out.inbox_turns = idle.scheduled
+  if idle_ok and type(idle) == "table" then
+    out.inbox_turns = idle.scheduled
+    rawset(_G, RESULT_TICK, { at = now, starts = starts })
   elseif not idle_ok then pcall(host.log, "inbox idle door failed: " .. tostring(idle)) end
   return out
 end

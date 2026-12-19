@@ -220,10 +220,19 @@ if type(host) == 'table' and host.sql_exec then
     'the dispatcher says what to send: ' .. tostring(missing.fix))
   check(missing.input == '{}', 'the dispatcher quotes the argument text it refused: ' .. tostring(missing.input))
 
+  -- remote is retired by name (mission peer-is-local P3, lua/core/retired.lua): its old code remote_node_required
+  -- can no longer be reached, so the row pins the retirement's own refusal instead - one line naming the new
+  -- spelling - and that it still carries the four fields. A node call with no node keeps a code of its own
+  -- (at_node_required, lua/core/tools.lua M.dispatch), checked the same way.
   local remote = call('remote', { args = { command = 'ls' } })
-  check(remote.error == 'remote_node_required', 'a refused remote keeps its code: ' .. tostring(remote.error))
+  check(tostring(remote.error):find('^retired: remote') ~= nil and tostring(remote.error):find('tools.at(', 1, true) ~= nil,
+    'a refused remote is refused by name and names tools.at: ' .. tostring(remote.error))
   check(type(remote.message) == 'string' and type(remote.fix) == 'string' and type(remote.input) == 'string',
     'the remote refusal carries the four fields')
+  local nowhere = tools.dispatch(memory, 'bash', { command = 'ls' }, 'master', ctx, nil, nil, { node = '' })
+  check(nowhere.error == 'at_node_required', 'a node call with no node keeps its code: ' .. tostring(nowhere.error))
+  check(type(nowhere.message) == 'string' and type(nowhere.fix) == 'string' and type(nowhere.input) == 'string',
+    'the node-call refusal carries the four fields: ' .. tostring(nowhere.message))
 
   -- An unknown tool: the fix has to point at the way to find the real name.
   local unknown = call('no_such_tool', {})

@@ -10,14 +10,14 @@
 -- `federation` capability - so the rules that decide are the ones that already decide.
 --
 -- Names are verbatim. A local tool is `mcp_<id>_<name>_<hash8>` (`mcp.namespace`), a peer's is
--- `peer_<peer>__<that name>` (`federation.local_name`): the exact strings the model is offered, because a
+-- `tools.at("<peer>").<that name>` (`federation.spelling`): the exact strings the model writes, because a
 -- view that abbreviates them costs the reader a hunt for the real name (session 10/11).
 local json = dofile('lua/vendor/json.lua')
 local M = {}
 
 local function mcp_module() return dofile('lua/core/mcp.lua') end
 -- The federation module, loaded ONCE for the life of this file's copy. It used to be a `dofile` per
--- call, and it is called once per peer tool (`local_name`) while a catalogue is composed: MEASURED on avell
+-- call, and it is called once per peer tool (`spelling`) while a catalogue is composed: MEASURED on avell
 -- 25/11, 34 peer tools cost ~45 ms of file loading for a table that never changed. Live reload swaps this
 -- file (`lua/core/reload.lua`), so the memo is per version of the module, which is the same rule the page
 -- builder above follows.
@@ -209,12 +209,12 @@ function M.local_connectors(ctx)
   return list, { ok = true, revision = inventory.revision }
 end
 
--- One peer connector, in this node's naming: every tool it exports is `peer_<peer>__<name>`, and a tool is
+-- One peer connector, in the one spelling: every tool it exports is `tools.at("<peer>").<name>`, and a tool is
 -- published only when the peer actually exported it in the same answer (the two lists cannot drift).
 local function peer_connector(peer, connector, exported)
   local tools, published = {}, 0
   for _, tool in ipairs(connector.tools or {}) do
-    local name = federation().local_name(peer.name, tool.name)
+    local name = federation().spelling(peer.name, tool.name)
     local is_published = exported[name] == true
     if is_published then published = published + 1 end
     tools[#tools + 1] = {
@@ -267,7 +267,7 @@ function M.peer_connectors(opts)
   table.sort(peers, function(a, b) return tostring(a.name) < tostring(b.name) end)
   for _, peer in ipairs(peers) do
     local exported = {}
-    for _, tool in ipairs(peer.tools or {}) do exported[federation().local_name(peer.name, tool.name)] = true end
+    for _, tool in ipairs(peer.tools or {}) do exported[federation().spelling(peer.name, tool.name)] = true end
     if type(peer.connectors) == 'table' and #peer.connectors > 0 then
       for _, connector in ipairs(peer.connectors) do
         list[#list + 1] = peer_connector(peer, connector, exported)
@@ -305,7 +305,7 @@ function M.peer_connectors(opts)
             id, label, transport = '*', tostring(peer.name) .. ' (other exported tools)', 'unknown'
           end
           local group = bucket(id, label, transport)
-          group.tools[#group.tools + 1] = { name = federation().local_name(peer.name, tool.name), tool = tool.name,
+          group.tools[#group.tools + 1] = { name = federation().spelling(peer.name, tool.name), tool = tool.name,
             description = description, parameters = tool.parameters, approval = tool.effect or 'unknown',
             published = true }
         end

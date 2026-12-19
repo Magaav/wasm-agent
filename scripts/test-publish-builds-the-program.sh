@@ -22,21 +22,27 @@ bad()  { printf '  FAIL %s\n' "$1"; fails=$((fails+1)); }
 # ---- the stub tools -------------------------------------------------------------------------------
 { echo '#!/usr/bin/env bash'; cat <<'STUB'
 printf '%s\n' "$*" >> "$CARGO_LOG"
-target=""; prev=""
+mk() { { printf '\177ELF\002\001\001'; printf '\000\000\000\000\000\000\000\000\000'; printf '\003\000'; printf "\x$machine"; head -c 4096 /dev/zero | tr '\0' ' '; } > "$1"; chmod 0755 "$1"; }
+prev=""
 for arg in "$@"; do
-  [ "$prev" = "--target" ] && target="$arg"
+  if [ "$prev" = "--target" ]; then
+    triple="${arg%%.2.*}"
+    dir="$CARGO_TARGET_DIR/$triple/release"
+    mkdir -p "$dir" || exit 1
+    machine=3e; case "$triple" in aarch64-*) machine=b7 ;; esac
+    case "$*" in
+      *"--manifest-path wa-sentinel/Cargo.toml"*)
+        [ "$triple" != "${FAIL_SENTINEL:-}" ] || exit 1
+        mk "$dir/wa-sentinel" ;;
+      *)
+        mk "$dir/wa"
+        case "$*" in *"-p wa-term"*) mk "$dir/wa-term" ;; esac
+        case "$*" in *"-p wa-operations-supervisor"*) mk "$dir/wa-operations-supervisor" ;; esac
+        ;;
+    esac
+  fi
   prev="$arg"
 done
-[ -n "$target" ] || exit 0
-triple="${target%%.2.*}"
-dir="$STUB_TARGET_DIR/$target/release"
-mkdir -p "$dir" || exit 1
-machine=3e; case "$triple" in aarch64-*) machine=b7 ;; esac
-mk() { { printf '\177ELF\002\001\001'; printf '\000\000\000\000\000\000\000\000\000'; printf '\003\000'; printf "\x$machine"; head -c 4096 /dev/zero | tr '\0' ' '; } > "$1"; chmod 0755 "$1"; }
-mk "$dir/wa"; mk "$dir/wa-sentinel"
-case "$*" in *"-p wa-term"*) mk "$dir/wa-term" ;; esac
-# 103ee98cb (27/11) ships the supervisor in the same cross build: built only when the flag asks for it, like wa-term.
-case "$*" in *"-p wa-operations-supervisor"*) mk "$dir/wa-operations-supervisor" ;; esac
 exit 0
 STUB
 } > "$WORK/bin/cargo"
@@ -46,17 +52,18 @@ chmod 0755 "$WORK/bin/cargo" "$WORK/bin/cargo-zigbuild" "$WORK/bin/zig"
 
 run_build() { # <script> <out dir> <target dir> <log> [extra args...]
   local script="$1" outdir="$2" targetdir="$3" log="$4"; shift 4
-  CARGO_LOG="$log" STUB_TARGET_DIR="$targetdir" PATH="$WORK/bin:$PATH" \
+  # Only exercise local preparation: the fake ELF headers need a stub runner, not a signer or network.
+  CARGO_LOG="$log" PATH="$WORK/bin:$PATH" \
     ALLOW_UNPUSHED_COMMIT=1 \
     ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: stub tools and fixture bytes, installed nowhere" \
-    WA_CODEMODE_ALLOW_EMPTY=1 \
-    bash "$script" --repo "$ROOT" --local --target aarch64-unknown-linux-gnu \
+    WA_RELEASE_SIGN_DEFER=1 \
+    bash "$script" --repo "$ROOT" --local --allow-empty-codemode --runner true \
       --out "$outdir" --target-dir "$targetdir" "$@" 2>&1
 }
 
 # 1. THE PLAN FOR BOTH TRIPLES NAMES THE PROGRAM PER TARGET (a dry run: no build, no publish).
 out="$(ALLOW_UNPUSHED_COMMIT=1 ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: dry run" \
-        WA_CODEMODE_ALLOW_EMPTY=1 bash "$PUBLISH" --local --check \
+        bash "$PUBLISH" --local --check --allow-empty-codemode --target-dir "$WORK/target" \
         --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu 2>&1)"
 for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
   case "$out" in
@@ -64,6 +71,15 @@ for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
     *) bad "the plan does not name wa-term for $triple" ;;
   esac
 done
+
+[[ "$out" == *"--target aarch64-unknown-linux-gnu.2.31 --target x86_64-unknown-linux-gnu.2.31"* ]] \
+  && pass "the plan pins the glibc floor on both targets" || bad "the plan lost a target or glibc pin"
+out="$(run_build "$PUBLISH" "$WORK/out-empty" "$WORK/target" "$WORK/empty.log" --target '')"; rc=$?
+if [ "$rc" = 2 ] && [[ "$out" == *target_value_required* ]] && [ ! -s "$WORK/empty.log" ]; then
+  pass "an empty target list cannot fall through to a native build"
+else
+  bad "an empty target list was not refused before Cargo"
+fi
 
 # 2. THE ONE LINE THE FIRST LANDING MISSED. (103ee98cb, 27/11, put -p wa-operations-supervisor after it on the same
 #    line, so the line is matched up to the program's flag, not to --target.)
@@ -74,14 +90,14 @@ grep -q 'cargo zigbuild --release --offline --locked -p wa-host -p wa-term ' "$P
 # 3. A BUILD WITHOUT THE FLAG IS REFUSED BY NAME - the regression, reproduced on a copy of the script.
 NOFLAG="$WORK/publish-noflag.sh"
 sed 's/-p wa-host -p wa-term/-p wa-host/' "$PUBLISH" > "$NOFLAG"
-out="$(run_build "$NOFLAG" "$WORK/out-none" "$WORK/target-none" "$WORK/noflag.log")"
+out="$(run_build "$NOFLAG" "$WORK/out-none" "$WORK/target-none" "$WORK/noflag.log" --target aarch64-unknown-linux-gnu)"
 case "$out" in
   *"binary_missing: no built wa-term"*) pass "a build without the flag is refused by name, as the real publish was" ;;
   *) bad "a build without -p wa-term did not refuse by name: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')" ;;
 esac
 
 # 4. AND WITH THE FLAG THE PROGRAM IS BUILT AND REACHES THE PAYLOAD.
-out="$(run_build "$PUBLISH" "$WORK/out" "$WORK/target" "$WORK/ok.log")"
+out="$(run_build "$PUBLISH" "$WORK/out" "$WORK/target" "$WORK/ok.log" --target aarch64-unknown-linux-gnu)"
 case "$out" in
   *"binary_missing: no built wa-term"*) bad "the program was built but the script could not find it" ;;
   *) pass "with -p wa-term the build passes its own program check" ;;
@@ -97,13 +113,30 @@ esac
 floor_of() { cat "$1"/*.manifest 2>/dev/null | grep '^glibc_floor=' | head -1; }
 [ "$(floor_of "$WORK/out")" = "glibc_floor=2.31" ] && pass "a gnu release's manifest keeps the glibc pin (2.31)" \
   || bad "the gnu release's manifest says '$(floor_of "$WORK/out")', not glibc_floor=2.31"
-out="$(CARGO_LOG="$WORK/musl.log" STUB_TARGET_DIR="$WORK/target-musl" PATH="$WORK/bin:$PATH" \
-    ALLOW_UNPUSHED_COMMIT=1 ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: stub tools and fixture bytes, installed nowhere" \
-    WA_CODEMODE_ALLOW_EMPTY=1 \
-    bash "$PUBLISH" --repo "$ROOT" --local --target aarch64-unknown-linux-musl \
-      --out "$WORK/out-musl" --target-dir "$WORK/target-musl" 2>&1)"
+# The factory's default pair gets ONE invocation per workspace, not one per triple.
+arm=aarch64-unknown-linux-musl; x64=x86_64-unknown-linux-musl
+out="$(run_build "$PUBLISH" "$WORK/out-musl" "$WORK/target-musl" "$WORK/musl.log")"; rc=$?
+if [ "$rc" = 0 ] && [ "$(wc -l < "$WORK/musl.log")" -eq 2 ] &&
+   [ "$(grep -c -- "--target $arm --target $x64$" "$WORK/musl.log")" -eq 2 ]; then
+  pass "both Cargo workspaces build both targets in one invocation each"
+else
+  bad "expected two multi-target builds (rc=$rc): $(cat "$WORK/musl.log"); ${out: -250}"
+fi
+if [ "$(awk 'NF == 9 && $1 ~ /-unknown-linux-/ {print $1}' "$WORK/out-musl"/*.manifest)" = "$(printf '%s\n' "$arm" "$x64")" ] &&
+   ( cd "$WORK/out-musl" && sha256sum -c SHA256SUMS >/dev/null ); then
+  pass "the manifest pins all four members per target in order and the payload checksums verify"
+else
+  bad "the two-target payload is incomplete"
+fi
+# A failed second architecture must stop the cut even when the target dir holds old binaries.
+out="$(FAIL_SENTINEL="$x64" run_build "$PUBLISH" "$WORK/out-fail" "$WORK/target-musl" "$WORK/fail.log")"; rc=$?
+if [ "$rc" = 8 ] && [[ "$out" == *"build_failed: wa-sentinel"* ]] && [ ! -e "$WORK/out-fail/SHA256SUMS" ]; then
+  pass "a failed workspace stops the whole set before checksumming"
+else
+  bad "failed workspace was not refused (rc=$rc): ${out: -250}"
+fi
 [ "$(floor_of "$WORK/out-musl")" = "glibc_floor=none" ] && pass "a musl-only release's manifest says glibc_floor=none" \
-  || bad "the musl-only release's manifest says '$(floor_of "$WORK/out-musl")', not glibc_floor=none: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"
+  || bad "the musl-only release's manifest says '$(floor_of "$WORK/out-musl")', not glibc_floor=none"
 
 # 6. THE ZIG THE NODE'S BUILD RECORD NAMES (29/11: a landing's publish refused zig_missing on a node whose
 #    <home>/.wasm-agent/build.env named WA_BUILD_ZIG). No zig on PATH, none in the caller's env: the record's.
@@ -115,7 +148,7 @@ for tool in git sha256sum python3 bash sed awk grep cut tr head tail dirname bas
 done
 out="$(env -u WA_ZIG -u WA_BUILD_ZIG HOME="$WORK/rec-home" WASM_AGENT_HOME="$WORK/rec-home/.wasm-agent" PATH="$WORK/nozig-bin:/usr/bin:/bin" \
         ALLOW_UNPUSHED_COMMIT=1 ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: zig from the build record" \
-        WA_CODEMODE_ALLOW_EMPTY=1 bash "$PUBLISH" --local --check --target aarch64-unknown-linux-gnu 2>&1)"
+        bash "$PUBLISH" --local --check --allow-empty-codemode --target-dir "$WORK/target" --target aarch64-unknown-linux-gnu 2>&1)"
 if command -v zig >/dev/null 2>&1 && [ "$(dirname "$(command -v zig)")" = /usr/bin ]; then
   pass "a zig in /usr/bin would be found first; the build record case is not measurable on this host"
 else
@@ -126,5 +159,5 @@ else
 fi
 
 rm -rf "$WORK"
-if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (9 checks)"; exit 0; fi
+if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (14 checks)"; exit 0; fi
 echo "FAIL test-publish-builds-the-program ($fails check(s) failed)"; exit 1

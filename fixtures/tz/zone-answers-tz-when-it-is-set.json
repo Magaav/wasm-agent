@@ -1,22 +1,18 @@
 {
-  "name": "zone names its id and the source that answered",
+  "name": "zone pairs its id with the resolver source that answered",
   "tool": "zone",
   "arguments": {},
   "expect": {
-    "id": {
-      "$type": [
-        "string",
-        "null"
-      ]
-    },
-    "source": {
-      "$one_of": [
-        "TZ",
-        "/etc/localtime",
-        "/etc/timezone",
-        "none"
-      ]
-    }
+    "$one_of": [
+      {
+        "id": { "$type": "string" },
+        "source": { "$one_of": ["tz_env", "localtime", "etc_timezone"] }
+      },
+      {
+        "id": null,
+        "source": { "$one_of": ["tz_env_rule", "tz_env_unknown", "none"] }
+      }
+    ]
   },
-  "why": "the promise is not a constant zone - it is that the answer names one and says which source answered, and answers 'none' with a null rather than inventing one. This node has no zone configured, which is a state the module must survive; the pin tightens to an exact id on a node that has one. The kernel's env grant passes a host variable through by NAME (components.rs run()), so a fixture cannot set TZ itself - that is the loader's guard, not a gap here."
+  "why": "The WASI guest returns wa_local_tz source labels, not the name of the environment variable or a file path. A named zone has a string id; an unresolved name, a POSIX rule or no configuration must not invent one. The guest cannot call the native Windows API."
 }

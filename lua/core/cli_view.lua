@@ -1142,10 +1142,14 @@ function M.wants_live(getenv, istty)
   local explicit = getenv("WASM_AGENT_CLI_VIEW") or ""
   if explicit == "plain" or explicit == "off" or explicit == "0" then return false end
   if explicit == "live" or explicit == "on" or explicit == "1" then return true end
-  if istty() == false then return false end
+  local tty = istty()
+  if tty == false then return false end
   if (getenv("NO_COLOR") or "") ~= "" then return false end
   local term = getenv("TERM") or ""
   if term == "dumb" then return false end
+  -- Classic PowerShell has no TERM or WT_SESSION. Let chat try the native editor;
+  -- it falls back to plain output if Windows cannot enable VT input and output.
+  if tty == true and getenv("OS") == "Windows_NT" then return true end
   return term ~= "" or (getenv("COLORTERM") or "") ~= ""
     or (getenv("WT_SESSION") or "") ~= "" or (getenv("ORCA_TERMINAL_HANDLE") or "") ~= ""
 end
@@ -1520,6 +1524,7 @@ function METHODS:gap(blank)
 end
 
 function METHODS:write(text, mark)
+  if text ~= "" then self.after_thinking = nil end
   local count, only = trailing_newlines(text)
   if count then self.tail_nl = only and ((self.tail_nl or 0) + count) or count end
   -- Output - the transcript, a tool line, an answer - belongs in the region above the status and
@@ -2682,8 +2687,9 @@ local function fence_at(text)
   -- a ```js / ```javascript fence (tagged `run` or not) at the start of a line: the script is drawn by the
   -- run block, so its streamed copy (and anything after it, which the step drops) is held back
   for _, lead in ipairs({ "```js", "```javascript" }) do
-    if text:sub(1, #lead) == lead then return 1 end
-    local at = text:find("\n" .. lead, 1, true)
+    -- Wait for a language boundary: a chunk ending in ```js may still be JSON.
+    if text:find("^" .. lead .. "%s") then return 1 end
+    local at = text:find("\n" .. lead .. "%s")
     if at then return at + 1 end
   end
 end
@@ -2693,6 +2699,14 @@ local function markup_at(text)
   if found and fence then return math.min(found, fence) end
   return found or fence
 end
+-- A paragraph can be many seconds between newlines. Release whole plain
+-- words in small batches; leave Markdown constructs to the line parser.
+local function plain_prefix(text)
+  if #text < 24 then return 0 end
+  local words = text:match("^%a[%w .,;:!?']* ")
+  return words and #words >= 24 and #words or 0
+end
+
 -- The two streams of a step, written as one flow: thinking (`✻ ` then the thought, gray) and saying
 -- (white). A switch between them, or into a code block, is one blank line. Trailing newlines of a piece
 -- are held until text follows, so a stream never ends with a blank line of its own that a boundary then
@@ -2703,31 +2717,12 @@ function METHODS:flow(kind, text)
   if self.flow_kind ~= kind then
     self:flow_flush()
     self.flow_held = 0
-    if self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
+    if (kind == "say" and self.after_thinking) or self.flow_kind ~= nil or (self.tail_nl or 1) ~= 0 then self:gap(1) end
     self.flow_kind = kind
-    text = kind == "think" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
+    text = kind ~= "say" and text:gsub("^%s+", "") or text:gsub("^\n+", "")
     if text == "" then self.flow_kind = nil return end
   end
-  if kind == "think" then
-    -- Thinking: gray, no mark (operator 17/11). Painted LINE BY LINE: the host keeps colour per line, so
-    -- one paint around a chunk that crosses a newline left the next paragraph's first words in the
-    -- terminal's own colour until the next chunk arrived ("first words blue, then gray").
-    local body, tail = text:match("^(.-)(\n*)$")
-    if body ~= "" then
-      if (self.flow_held or 0) > 0 then self:write(string.rep("\n", self.flow_held)) end
-      self.flow_held = 0
-      local parts, first = {}, true
-      for line in (body .. "\n"):gmatch("([^\n]*)\n") do
-        parts[#parts + 1] = (first and "" or "\n") .. (line ~= "" and paint(line, "dim", self.live) or "")
-        first = false
-      end
-      self:write(table.concat(parts))
-    end
-    self.flow_held = (self.flow_held or 0) + #tail
-    return
-  end
-  -- Saying (commentary, the answer): markdown, rendered a complete line at a time (17/11: `**bold**`
-  -- was printed raw). A fence or a table is collected whole first; a partial line waits for its newline.
+  -- All prose uses the same incremental Markdown parser, including summaries.
   self.say_buf = (self.say_buf or "") .. text
   while true do
     local line, rest = self.say_buf:match("^([^\n]*)\n(.*)$")
@@ -2735,45 +2730,110 @@ function METHODS:flow(kind, text)
     self.say_buf = rest
     self:say_line(line)
   end
+  if self.say_md then self:say_progress(false) end
+  local n = not self.say_md and plain_prefix(self.say_buf) or 0
+  if n > 0 then
+    if self.flow_held > 0 then self:write(string.rep("\n", self.flow_held)) end
+    self.flow_held = 0
+    self:write(paint(self.say_buf:sub(1, n), kind == "think" and "dim" or "commentaryText", self.live))
+    self.say_buf = self.say_buf:sub(n + 1)
+  end
 end
 
--- One complete line of what the model is saying, into the markdown block it belongs to.
+-- Commit complete lines only. Keep delimiters out of the body even on cancellation.
 function METHODS:say_line(line)
+  line = line:gsub("\r$", "")
   local md = self.say_md
   if md and md.kind == "fence" then
-    md.lines[#md.lines + 1] = line
-    if line:match("^%s*```") then self:say_emit(table.concat(md.lines, "\n")); self.say_md = nil end
-    return
-  end
-  if line:match("^%s*```") then
-    self:say_table_end()
-    self.say_md = { kind = "fence", lines = { line } }
+    if line:match("^%s*" .. md.mark:rep(3) .. "+%s*$") then self:say_progress(true)
+    else md.lines[#md.lines + 1] = line end
     return
   end
   if line:match("^%s*|") then
-    if not (md and md.kind == "table") then self.say_md = { kind = "table", lines = {} } end
-    self.say_md.lines[#self.say_md.lines + 1] = line
+    if not md then md = { kind = "table", lines = {} }; self.say_md = md end
+    md.lines[#md.lines + 1] = line
     return
   end
-  self:say_table_end()
+  if md then self:say_progress(true) end
+  local _, marks = markdown.fence_of(line)
+  if marks then
+    self.say_md = { kind = "fence", mark = marks:sub(1, 1), lines = { line } }
+    return
+  end
   if line:match("^%s*$") then self.flow_held = (self.flow_held or 0) + 1 return end
   self:say_emit(line)
 end
 
-function METHODS:say_table_end()
+-- Once per incoming piece. The transcript wraps logical rows itself, so offsets
+-- survive resizes. Append-only sinks still get a single complete rendering.
+function METHODS:say_progress(done)
   local md = self.say_md
-  if md and md.kind == "table" then self.say_md = nil; self:say_emit(table.concat(md.lines, "\n")) end
+  if done then self.say_md = nil end
+  local lines = md.lines
+  local fence = md.kind == "fence"
+  local live = self.screen and self:transcript() and
+    ((fence and host.transcript_block and host.transcript_copy_first) or
+     (not fence and host.transcript_rewrite and (md.aligns or markdown.table_at(lines, 1))))
+  if not live then
+    if done then self:say_emit(table.concat(lines, "\n") .. (fence and ("\n" .. md.mark:rep(3)) or "")) end
+    return
+  end
+  if not done and md.sent == #lines then return end
+  local opts = {
+    paint = function(plain, token) return paint(plain, token, self.live) end,
+    width = self.limit - 2, indent = "", reflow = true,
+    style = self.flow_kind == "think" and "dim" or "commentaryText",
+  }
+  if not md.sent then
+    if (self.flow_held or 0) > 0 then self:write(string.rep("\n", self.flow_held)) end
+    self.flow_held = 1
+  end
+  if fence then
+    -- Render just the new lines with replay's language and border. A dedicated
+    -- block lets copy_first update the title without marking preceding prose.
+    local chunk = { lines[1] }
+    for i = (md.sent or 1) + 1, #lines do chunk[#chunk + 1] = lines[i] end
+    chunk[#chunk + 1] = md.mark:rep(3)
+    local card = markdown.render(table.concat(chunk, "\n"), opts)
+    local title, body, foot = card:match("^([^\n]*)(.*)\n([^\n]*)$")
+    if not md.sent then self:topic(false); self:write(title) end
+    if #lines > 1 then pcall(host.transcript_copy_first, table.concat(lines, "\n", 2)) end
+    local tail = body .. (done and ("\n" .. foot) or "")
+    if tail ~= "" then self:write(tail) end
+  elseif md.sent ~= #lines then
+    local batch = {}
+    if not md.sent then
+      md.aligns, md.cache = live, {}
+      batch[1] = markdown.cells_of(lines[1])
+    end
+    for i = (md.sent or 2) + 1, #lines do batch[#batch + 1] = markdown.cells_of(lines[i]) end
+    local rows, changed = markdown.table_content(batch, md.aligns,
+      { paint = opts.paint, base = opts.style }, md.cache)
+    md.bottom = table.remove(rows)
+    -- The two source header lines produce three markers (top, header, rule).
+    local old = changed and md.sent and md.sent + 1 or 0
+    for i = 1, old do pcall(host.transcript_rewrite, i - old - 1, rows[i]) end
+    self:write((md.sent and "\n" or "") .. table.concat(rows, "\n", old + 1))
+  end
+  if done and not fence then self:write("\n" .. md.bottom) end
+  md.sent = #lines
 end
 
 function METHODS:say_emit(text)
+  local style = self.flow_kind == "think" and "dim" or "commentaryText"
   -- The held newlines go out FIRST: `markdown` hands the host a fence's copy marker for the NEXT write
   -- (transcript_copy), and a newline written after it took the marker - no copy icon on fences (17/11).
   if (self.flow_held or 0) > 0 then self:write(string.rep("\n", self.flow_held)); self.flow_held = 0 end
-  local rendered = self:markdown(text, {
-    paint = function(plain, style) return paint(plain, style, self.live) end,
-    width = self.limit - 2, indent = "", reflow = self:transcript(), style = "commentaryText",
-  })
-  if rendered == "" then rendered = paint(text, "commentaryText", self.live) end
+  local rendered
+  if style == "dim" and text:match("^%a[%w .,;:!?]*$") and #text <= self.limit - 2 then
+    rendered = paint(text, style, self.live)
+  else
+    rendered = self:markdown(text, {
+      paint = function(plain, token) return paint(plain, token, self.live) end,
+      width = self.limit - 2, indent = "", reflow = self:transcript(), style = style,
+    })
+  end
+  if rendered == "" then rendered = paint(text, style, self.live) end
   self:write(rendered)
   self.flow_held = 1
 end
@@ -2785,15 +2845,14 @@ function METHODS:flow_flush()
     self.say_buf = ""
     self:say_line(line)
   end
-  local md = self.say_md
-  self.say_md = nil
-  if md then self:say_emit(table.concat(md.lines, "\n")) end
+  if self.say_md then self:say_progress(true) end
 end
 
 -- A boundary (a code block, the answer's end): the flow is over; held newlines are dropped and the next
 -- writer asks for its own gap.
 function METHODS:flow_end()
   self:flow_flush()
+  if self.flow_kind == "think" or self.flow_kind == "summary" then self.after_thinking = true end
   self.flow_kind, self.flow_held = nil, 0
 end
 
@@ -2824,7 +2883,7 @@ function METHODS:delta_piece(text)
   local hold = d.buf:match("<[^>]*$")
   local held = (hold and #hold <= 32) and #hold or 0
   local last = d.buf:match("\n([^\n]*)$") or d.buf
-  if #last <= 13 and last ~= "" and ("```javascript"):sub(1, #last) == last then held = math.max(held, #last) end
+  if last == "```js" or (#last <= 13 and last ~= "" and ("```javascript"):sub(1, #last) == last) then held = math.max(held, #last) end
   local upto = #d.buf - held
   if upto > d.shown then self:flow("say", d.buf:sub(d.shown + 1, upto)); d.shown = upto end
 end
@@ -3349,18 +3408,7 @@ M.bulletize = bulletize
 
 -- The answer, then the numbers for the run that produced it. A reply that already
 -- streamed (a peer or a window run reaching this printer) is not printed twice.
--- THE TURN NOTE IS NOT TRANSCRIPT (Victor 27/11). agent.lua leaves the model's `<turn>` block in the answer
--- on purpose (it is parsed into the run journal, docs/TURNS.md); a reader must not be shown its tags, and a
--- restart must not show them either. Stripping it HERE - in the one path both a live answer and a replay go
--- through - is what makes the two agree instead of giving each its own treatment.
-local function without_turn_note(text)
-  local body = tostring(text or "")
-  local open_at = body:find("<turn>", 1, true)
-  if not open_at then return body end
-  local close_at = body:find("</turn>", open_at + 6, true)
-  if not close_at then return body:sub(1, open_at - 1) end
-  return body:sub(1, open_at - 1) .. body:sub(close_at + 7)
-end
+-- The final note belongs to the answer as well as the journal, live and on replay.
 function METHODS:answered(reply)
   self:answer_close(reply)
   -- The run ended WELL, so the row it leaves behind carries the check and the time it ended (item
@@ -3388,7 +3436,7 @@ function METHODS:answer_close(reply)
     self:flush_call()
     self:topic(false)
     if self.turn and (self.turn.tools or 0) > 0 then self:write("\n") end
-    local text = without_turn_note(reply)
+    local text = tostring(reply)
     -- Markdown, because that is what the model wrote: a heading is a heading, a fence is a
     -- block, and the width is the terminal's rather than the line's.
     local rendered = self:markdown(text, {
@@ -3484,9 +3532,13 @@ end
 -- would be the thing it exists to fix; `WASM_AGENT_CLI_THINKING=off` is how a reader who does
 -- not want it turns it off. Nothing else hides it, and nothing here shortens it.
 -- The heading is grey like commentary's (a label, not content) and italic; the body is blue.
-function METHODS:reasoning_block(text)
+function METHODS:reasoning_piece(text, summary)
   if (host.getenv("WASM_AGENT_CLI_THINKING") or ""):lower() == "off" then return end
-  self:flow("think", text)
+  self:flow(summary and "summary" or "think", text)
+end
+
+function METHODS:reasoning_block(text, summary)
+  self:reasoning_piece(text, summary)
   self:flow_end()
 end
 
@@ -3500,25 +3552,54 @@ function METHODS:commentary_block(text)
   -- over the sentence a turn says between tool calls, and a live turn never showed it: the heading belongs to
   -- the legacy drawing, so it is deleted here - in the ONE renderer - rather than hidden behind a flag. The
   -- sentence itself stays, which is what the reader is reading.
+  if self.after_thinking and tostring(text or ""):match("%S") then self:gap(1) end
   self:topic_block(nil, nil, text, "commentaryText")
 end
 
--- Commentary streamed in chunks (a host that streams) is gathered per item and printed once, when
--- its item closes - a block drawn chunk by chunk would interleave with the status line.
+-- Commit complete lines before settlement. Keep the editable tail per
+-- item: an authoritative close may replace it, or promote it to an answer.
 function METHODS:commentary_piece(event)
+  self:model_spoke()
   local id = tostring(event.pending_id or event.message_id or "")
   self.commentary_open = self.commentary_open or {}
-  self.commentary_open[id] = (self.commentary_open[id] or "") .. tostring(event.text or "")
+  local item = self.commentary_open[id] or { text = "", shown = 0 }
+  self.commentary_open[id] = item
+  item.text = item.text .. tostring(event.text or "")
+  local last = item.text:match("^.*()\n", item.shown + 1)
+  last = last or item.shown
+  last = last + plain_prefix(item.text:sub(last + 1))
+  if last > item.shown then
+    self:flow("say", item.text:sub(item.shown + 1, last))
+    item.shown = last
+  end
+end
+
+function METHODS:close_piece(id, body, answer)
+  local item = self.commentary_open and self.commentary_open[id]
+  if item then
+    self.commentary_open[id] = nil
+    if not body:match("%S") then body = item.text end
+    if item.shown > 0 and body:sub(1, item.shown) == item.text:sub(1, item.shown) then
+      body = body:sub(item.shown + 1)
+    end
+  end
+  if answer then return body end
+  if item and item.shown > 0 then
+    self:flow("say", body)
+    self:flow_end()
+  else
+    self:flow_end()
+    self:commentary_block(body)
+  end
 end
 
 function METHODS:commentary_flush()
-  local open = self.commentary_open
-  self.commentary_open = nil
-  if not open then return end
+  if not self.commentary_open then return end
   local ids = {}
-  for id in pairs(open) do ids[#ids + 1] = id end
+  for id in pairs(self.commentary_open) do ids[#ids + 1] = id end
   table.sort(ids)
-  for _, id in ipairs(ids) do self:commentary_block(open[id]) end
+  for _, id in ipairs(ids) do self:close_piece(id, "") end
+  self.commentary_open = nil
 end
 
 -- One block for thinking and commentary: a heading, the Markdown body, an empty line after.
@@ -3590,6 +3671,7 @@ end
 
 function METHODS:event(event)
   local kind = event.type
+  if kind == "reasoning" and event.chars and not event.complete then kind = "reasoning_delta" end
   -- A TURN'S OWN ROWS ARE DRAWN *AND COUNTED* (D2, 05/12 - the other half of U1). The agent appends a turn's
   -- rows and then emits `checkpoint {seq}` (agent.lua's `record_turn`), and NO view ever read that event: a
   -- live turn drew its rows and advanced no cursor at all. The only cursor moves were `tail` (what is after
@@ -3891,17 +3973,14 @@ function METHODS:event(event)
     -- Settled thinking: already on screen if it streamed; otherwise written now, the same way.
     -- It also closes the step's text: what is still held (a last line with no newline) is written now.
     if self.reasoning_streamed then self.reasoning_streamed = nil
-    else self:reasoning_block(event.text) end
+    else self:reasoning_block(event.text, event.subscription_summary) end
     self:flow_flush()
   elseif kind == "commentary" then
     -- Responses closes a streamed item with the whole text. Consume only that
     -- draft, leaving interleaved items for their own completion or flush.
     local id = tostring(event.pending_id or event.message_id or "")
-    local draft = self.commentary_open and self.commentary_open[id]
-    if draft then self.commentary_open[id] = nil end
-    local body = tostring(event.text or "")
-    self:commentary_block(body:match("%S") and body or draft)
-  elseif kind == "commentary_delta" then
+    self:close_piece(id, tostring(event.text or ""))
+  elseif kind == "commentary_delta" or kind == "pending_delta" then
     self:commentary_piece(event)
   elseif kind == "commentary_end" then
     self:commentary_flush()
@@ -3930,13 +4009,15 @@ function METHODS:event(event)
     -- The provider spoke: the wait for its first byte is over.
     self:model_spoke()
     self.deltas = self.deltas + 1
-    self:delta_piece(event.text or "")
+    local text = event.text or ""
+    if event.pending_id then text = self:close_piece(tostring(event.pending_id), text, true) end
+    self:delta_piece(text)
   elseif kind == "reasoning_delta" then
     -- Thinking, as it arrives: `✻ ` and the thought in gray on the same line, no title (operator 17/11).
     -- A thought is the provider speaking too, which ends the wait for its first byte.
     self:model_spoke()
     self.reasoning_streamed = true
-    if (host.getenv("WASM_AGENT_CLI_THINKING") or ""):lower() ~= "off" then self:flow("think", event.text) end
+    self:reasoning_piece(event.text, event.subscription_summary)
   elseif kind == "error" then
     self:clear()
   end
@@ -4128,7 +4209,18 @@ function METHODS:replay(rows, opts)
       if self.screen then self:accepted(text)
       else self:line(PROMPT .. text); self:line("") end
     elseif role == "assistant" then
-      if (row.reasoning or "") ~= "" then self:event({ type = "reasoning", text = text_of(row.reasoning) }) end
+      if (row.reasoning or "") ~= "" then
+        -- Stored Responses items retain typed summaries even on older turns.
+        local items = type(row.reasoning_items) == "table" and row.reasoning_items or decode(row.reasoning_items)
+        local summary = false
+        for _, item in ipairs(items or {}) do
+          if type(item) == "table" and item.type == "reasoning" and type(item.summary) == "table" and item.summary[1] then
+            summary = true
+            break
+          end
+        end
+        self:event({ type = "reasoning", text = text_of(row.reasoning), subscription_summary = summary })
+      end
       -- THE LEDGER ANSWERS `tool_calls` DECODED (memory.session_messages hands back a table); a fixture or an
       -- older reader hands the JSON text. Both are the same calls. Reading only the text drew NO stored call at
       -- all: every redrawn step lost its script, and its result then settled the block before it (07/12).

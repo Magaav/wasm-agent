@@ -24,6 +24,17 @@ local kinds = run('return [typeof tools.wait, typeof tools.cancel, typeof tools.
 check(kinds.ok == true, 'the script ran: ' .. shown(kinds))
 check(tostring(value(kinds)) == 'function,function,function,function', 'tools.wait/cancel/pending/sleep are functions: ' .. shown(kinds))
 
+local ref = run('const k=tools.vault.key("service_x");return [k.name,k.ref,k.value,Object.isFrozen(k)].join("|")')
+check(ref.ok and value(ref) == 'service_x|vault:service_x|xxxx[...value_masked]|true', 'masked reference: ' .. shown(ref))
+local bad = run('return tools.vault.key("../escape")')
+check(not bad.ok and shown(bad):find('invalid vault key name',1,true), 'invalid name rejected: ' .. shown(bad))
+
+for _, action in ipairs({'add','update','remove'}) do
+  local request = run('const r=tools.vault.' .. action .. '("service_x");return r.state+"|"+r.command')
+  check(request.ok and value(request) == 'operator_required|/vault --' .. action .. ' service_x', action .. ' requires operator')
+end
+check(not run('return tools.vault.add("service_x",42)').ok, 'no second argument')
+
 local listed = run('const a = await tools.pending(); const b = await pending(); return JSON.stringify([a.count, b.count]);')
 check(listed.ok == true and tostring(value(listed)) == '[0,0]', 'tools.pending() answers what pending() answers: ' .. shown(listed))
 
