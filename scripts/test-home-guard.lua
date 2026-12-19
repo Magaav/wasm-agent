@@ -82,4 +82,20 @@ else
   ok(true, "and neither is the caller-named one")
 end
 
+-- A rejected parent tries the next candidate. Execution failures must not
+-- masquerade as a usable path or a successful skip.
+local probes = 0
+local chosen = guard.fleet_scratch(function(command)
+  probes = probes + 1
+  ok(command:find("test ! -e .git", 1, true) and command:find("cd -P ..", 1, true),
+    "the probe checks every physical ancestor for Git metadata")
+  if probes == 1 then return 73, "" end
+  return 0, "/safe/pair-1234567890\n"
+end, "pair", {"", "/marked/child", "/safe"})
+ok(probes == 2 and chosen == "/safe/pair-1234567890", "reserve the next private fleet root")
+ok(not pcall(guard.fleet_scratch, function() return 73, "" end, "pair", {"/marked"}),
+  "no safe fleet root fails closed")
+ok(not pcall(guard.fleet_scratch, function() return 1, "", "unavailable" end, "pair", {"/unknown"}),
+  "a failed probe does not authorize a key path")
+
 print("home guard ok (" .. checks .. " checks): a ledger-writing row is admitted by its own run's root, and a real home is still refused")

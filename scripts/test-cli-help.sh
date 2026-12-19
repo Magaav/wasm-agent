@@ -52,18 +52,37 @@ ok()  { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad() { failed=$((failed+1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | tail -6 | sed 's/^/     /'; }
 
 # THE LIST comes from the tree, in the same run: the verbs, and the lines that answer for each of them.
-verdict=$(WA_SCRIPT="$ROOT/scripts/lib/cli-help-verbs.lua" "$BIN" --db "$T/verbs.db" 2>&1)
-lister_ok=1
-case "$verdict" in *"cli-help-verbs ok ("*) lister_ok=0 ;; esac
-verbs=$(printf '%s\n' "$verdict" | sed -n 's/^### verb //p')
+verdict=$(WA_SCRIPT="$ROOT/scripts/lib/cli-help-verbs.lua" "$BIN" --db "$T/verbs.db" 2>&1); lister_rc=$?
+lister_marked=0
+case "$verdict" in *"cli-help-verbs ok ("*) lister_marked=1 ;; esac
+
+# Index the transcript once. Preserve the emitted verb order and the first text block for a verb.
+# A delegated verb (the binary's release CLI) is held to the SHAPE, not to this tree's text.
+declare -A help_text=() delegated=()
+verbs=""; listed=""
+while IFS= read -r line; do
+  case "$line" in
+    '### delegate '?*) delegated[${line#"### delegate "}]=1 ;;
+  esac
+  if [ "$line" = '### end' ]; then
+    listed=""
+  elif [ -n "$listed" ]; then
+    help_text[$listed]+="$line"$'\n'
+  fi
+  case "$line" in
+    '### verb '?*)
+      verb=${line#"### verb "}
+      verbs+=" $verb"
+      if [ -z "$listed" ] && [ -z "${help_text[$verb]+set}" ]; then
+        listed=$verb
+        help_text[$listed]=""
+      fi ;;
+  esac
+done <<< "$verdict"
 if [ -z "$verbs" ]; then
   # A tree without the module (this row on the base it must fail on) still drives the measured case below.
   verbs="update land release clean session steer mission backup restore setup init remember forget services eval whatsapp approve call"
 fi
-text_of() { printf '%s\n' "$verdict" | awk -v v="$1" '$0 == "### verb " v { f = 1; next } f && $0 == "### end" { exit } f'; }
-# A verb whose own layer already answers --help (the binary's release CLI) is held to the SHAPE, not to this
-# tree's text: its words are older than this guard and it runs nothing either (the exit/usage checks prove it).
-delegated=$(printf '%s\n' "$verdict" | sed -n 's/^### delegate //p')
 
 # THE MEASURED DEFECT FIRST, so a red run names it and not a missing fixture file.
 out=$("$BIN" update --help 2>&1); rc=$?
@@ -76,6 +95,17 @@ out=$("$BIN" update -h 2>&1); rc=$?
 [ "$rc" = 0 ] && printf '%s\n' "$out" | head -1 | grep -q '^usage: wa update' \
   && ok 'wa update -h is the same question' || bad 'wa update -h prints usage and exits 0' "$out"
 
+# A RETIRED SPELLING IS REFUSED BY NAME, WITH THE SPELLING THAT REPLACED IT (docs/EVOLUTION-PLAN.md section 5,
+# 12/12: one path, no zombies). Asked on the real binary, with the flag that used to be a harmless question:
+# `wa release cut --help` was a usage text for a verb that no longer exists, and a usage text is how a dead
+# command stays alive in someone's notes. It answers on stderr, exits 2, and names `wa factory release`.
+for form in "release cut --help" "release cut --dry-run"; do
+  out=$("$BIN" $form 2>&1); rc=$?
+  [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'wa release cut' && printf '%s' "$out" | grep -q 'wa factory release' \
+    && ok "wa $form is refused by name, with the spelling that replaced it" \
+    || bad "wa $form is refused by name (exit 2, naming wa factory release)" "$out"
+done
+
 fleet=" bind unbind accept promote demote revoke network fleet "
 driven=0; skipped=""
 for verb in $verbs; do
@@ -86,19 +116,19 @@ for verb in $verbs; do
   esac
   driven=$((driven+1))
   out=$("$BIN" "$verb" --help 2>&1); rc=$?
-  first=$(printf '%s\n' "$out" | head -1)
-  extra=$(printf '%s\n' "$out" | grep -vE '^usage: wa |^  ' || true)
   if [ "$rc" != 0 ]; then
     bad "wa $verb --help exits 0 (it answered exit $rc)" "$out"; continue
   fi
-  case "$first" in
+  case "${out%%$'\n'*}" in
     "usage: wa $verb"*) ok "wa $verb --help answers with its usage" ;;
     *) bad "wa $verb --help answers with a usage line, not with a report" "$out"; continue ;;
   esac
+  extra=$(printf '%s\n' "$out" | grep -vE '^usage: wa |^  ' || true)
   if [ -n "$extra" ]; then bad "wa $verb --help runs nothing (other output)" "$extra"; continue; fi
-  expected=$(text_of "$verb")
-  case " $(printf '%s' "$delegated" | tr '\n' ' ') " in *" $verb "*) expected="" ;; esac
-  if [ "$lister_ok" = 0 ] && [ -n "$expected" ]; then
+  # Match the original command substitution: trim trailing LFs.
+  expected=${help_text[$verb]-}
+  expected=${expected%"${expected##*[!$'\n']}"}
+  if [ "$lister_marked" = 1 ] && [ -z "${delegated[$verb]-}" ] && [ -n "$expected" ]; then
     if [ "$out" = "$expected" ]; then ok "wa $verb --help is the text this tree declares"
     else bad "wa $verb --help is the text this tree declares" "$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out") | head -8)"; fi
   fi
@@ -119,7 +149,8 @@ for flag in --help -h; do
     && ok "wa $flag is wa help" || bad "wa $flag is wa help" "$out"
 done
 
-if [ "$lister_ok" = 0 ]; then ok "$(printf '%s\n' "$verdict" | tail -1)"
+# A printed marker cannot turn a later lister failure into a pass.
+if [ "$lister_rc" = 0 ] && [ "$lister_marked" = 1 ]; then ok "$(printf '%s\n' "$verdict" | tail -1)"
 else bad 'the acting-verb list of lua/core/cli_help.lua is readable and its own checks pass' "$verdict"; fi
 
 if [ "$failed" = 0 ]; then printf '\ncli-help ok (%d checks)\n' "$pass"; exit 0; fi

@@ -5,8 +5,10 @@
 # components bundle named by the sha256 of its components.lock, so a landing that moved the lock published a
 # binary whose bundle was never made - components-df6f97708c72 answered HTTP 404 - and every node without a
 # toolchain refused the update. scripts/lib/landing-components-publish.sh is that step; this proves it:
-#   * OFF by default (WA_PUBLISH_COMPONENTS unset): nothing is uploaded and the log says this landing is not
+#   * ON by default (WA_PUBLISH_COMPONENTS unset, 14/12): the bundle is published with no flag at all;
+#   * OFF when the operator says WA_PUBLISH_COMPONENTS=0: nothing is uploaded and the log says this landing is not
 #     installable by download on a node without a toolchain;
+#   * the publisher runs the step in a subshell, so a components failure never skips the node release's report;
 #   * ON: the bundle is verified by the REAL scripts/publish-components.sh (--from, so the pinned bytes are
 #     checked against the lock) and uploaded with every pinned asset plus components.lock, --latest=false,
 #     under components-<sha12 of the lock>;
@@ -24,6 +26,7 @@
 #   bash scripts/test-publish-components-at-landing.sh
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+SRC="$ROOT"            # this checkout (ROOT is pointed at the fixture repo below)
 cd "$ROOT" || exit 2
 . "$ROOT/scripts/lib/scratch-home.sh"
 
@@ -102,14 +105,22 @@ export WA_RELEASE_API_BASE="http://127.0.0.1:$PORT/api"
 WA_RELEASE_DOWNLOAD_BASE_LOCAL="http://127.0.0.1:$PORT"
 export WA_RELEASE_DOWNLOAD_BASE_LOCAL
 
-# ---- 1. OFF by default: nothing is uploaded, and the log says what this landing is ------------------
+# ---- 1. OFF when the operator says 0: nothing is uploaded, and the log says what this landing is -------
 unset WA_PUBLISH_COMPONENTS WA_COMPONENTS_BUNDLE
-out="$(components_step 2>&1)"; rc=$?
+out="$(WA_PUBLISH_COMPONENTS=0 components_step 2>&1)"; rc=$?
 ok "$([ "$rc" = 0 ] && echo 1)" "with the flag off the step succeeds and publishes nothing" "rc=$rc $out"
 ok "$(printf '%s' "$out" | grep -q "$LOCK_TAG is NOT published" && echo 1)" "it names the bundle that is missing" "$out"
 ok "$(printf '%s' "$out" | grep -q 'not installable by download' && echo 1)" "and says this landing is not installable by download" "$out"
-ok "$(printf '%s' "$out" | grep -q 'WA_PUBLISH_COMPONENTS=1' && echo 1)" "and names the flag that would publish it" "$out"
+ok "$(printf '%s' "$out" | grep -q 'WA_PUBLISH_COMPONENTS=0' && echo 1)" "and names the flag that keeps it off" "$out"
 ok "$([ ! -s "$GH_LOG" ] && echo 1)" "gh was never called" "$(cat "$GH_LOG")"
+
+# ---- 1b. ON BY DEFAULT (14/12): no flag at all publishes the bundle --------------------------------------
+# v0.1.19 shipped uninstallable by download because this step was off unless an operator said 1.
+out="$(WA_COMPONENTS_BUNDLE="$BUNDLE" components_step 2>&1)"; rc=$?
+ok "$([ "$rc" = 0 ] && echo 1)" "with no flag the step publishes" "rc=$rc $out"
+ok "$(grep -q "^release create $LOCK_TAG " "$GH_LOG" && echo 1)" "it creates components-<sha12 of the lock> with no flag set" "$(cat "$GH_LOG")"
+ok "$(grep -c '( components_step ) ||' "$SRC/scripts/publish-node-binaries.sh" | grep -qx 2 && echo 1)" "both publisher call sites run the step in a subshell (its fail() cannot skip the node release's report)" "$(grep -n components_step "$SRC/scripts/publish-node-binaries.sh")"
+: > "$GH_LOG"; rm -rf "$OUT/components-release"
 
 # ---- 2. the channel cannot answer: UNKNOWN, never "missing, so publish" ------------------------------
 # The prefix goes INSIDE the substitution: on the outside it is a plain assignment list, which bash applies

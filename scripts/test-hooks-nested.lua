@@ -173,9 +173,9 @@ ok(#fired == 1 and fired[1] == 'bash',
   'bash starting its own operation fires one hook, for bash, and none for the plumbing (saw '
   .. table.concat(fired, ',') .. ')')
 if type(started) == 'table' and started.operation_id then
-  tools.dispatch(nil, 'operation', { action = 'await', id = started.operation_id, tool = 'bash' }, 'master',
+  tools.supervise(nil, { action = 'await', id = started.operation_id, tool = 'bash' }, 'master',
     { session_id = sid, user_id = 'master', role = 'master' })
-  tools.dispatch(nil, 'operation', { action = 'cancel', id = started.operation_id }, 'master',
+  tools.supervise(nil, { action = 'cancel', id = started.operation_id }, 'master',
     { session_id = sid, user_id = 'master', role = 'master' })
 end
 

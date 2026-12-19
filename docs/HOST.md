@@ -525,6 +525,16 @@ round-boundary steering, not per-keystroke interruption.
 - `input_stop()` asks the thread to stop and does **not** join it: it is blocked in a read that no
   portable call can interrupt, and making the process exit wait for the reader to type one more
   line is a worse answer than one thread dying with the process.
+- `terminal_run(command, cwd)` is the CLI's `!` mode: the reader's own command runs in the FOREGROUND of
+  the console's terminal, the way a shell runs it, so a password prompt (sudo, ssh, a git credential) is asked
+  and answered there. The reader thread parks, every other screen write is held, the chat's screen is left for
+  the alternate screen in the terminal's own (cooked) mode, and the command is made the terminal's foreground
+  process group with the terminal as its stdin; its stdout and stderr are shown as they arrive and kept
+  (bounded) for the transcript. When it exits, raw mode, the reports and the chat's screen come back and the
+  chat is redrawn from its state. It answers `nil` without a live console, and the caller uses `exec`. Every
+  supervised operation (`exec`, the `bash` tool) leads a session of its own with NO controlling terminal: a
+  prompt there fails at once (`sudo: a terminal is required ...`) instead of being stopped by SIGTTIN/SIGTTOU in
+  a background group of the chat's tty, which froze the chat until the exec timeout (14/12).
 - On a real console with a live frame, `input_start(1)` switches stdin into raw mode and
   returns `editor:true`. The host reader edits and redraws a three-row input area while Lua
   is blocked; `input_editor(row,width,height)` places it after the view sets its scroll region.
@@ -548,6 +558,24 @@ round-boundary steering, not per-keystroke interruption.
   under its heading, replaced in place as its facts change (`""` takes it away);
   `transcript_head(text)` rewrites the current block's first line, which is how a heading printed
   when the call started gets its outcome dot when the result lands.
+  `transcript_adopt(said, rows)` is the turn taking the reader's line that Enter already drew
+  (console-stream phase 2): the input side wrote it as a provisional request block in the frame the
+  keystroke ended with, and `cli_view.accepted` hands its own rows here - when `said` is that line they
+  replace the provisional ones in place and the answer is true (nothing else is written); otherwise the
+  provisional rows are taken away and the answer is false, and the caller writes its rows as before.
+  `wake_changed()` hints that committed wake state changed. It sends no data.
+  `run_journal_arm(session)` arms an optional Linux input wake before reading. Its JSON status is
+  `snapshot`, `changed`, `wakes_changed`, `idle` or `fallback`. Empty session drops it. No journal payload crosses the wake.
+  `run_journal_runs(session)` and `run_journal_events(session, run_id, after, limit[, drawn])` read the
+  node's run journal (`<db>.run-journal.sqlite`) read-only, one read transaction per call, so a console draws a
+  turn the NODE runs for its session while it runs (console-stream end state 7, `lua/core/run_follow.lua`). The
+  first answers `{runs, node}`: the session's queued/running runs and those changed in the last two minutes, and
+  `node` = `alive` | `gone` | `unknown` from the stamp the node leaves in the journal (`journal_owner`), so a run
+  left `running` by a dead node is let go at once. The second answers one page of a run's events after a cursor
+  for that session's own run only (`run_journal_not_this_session` otherwise); with `drawn` (first sight) it
+  starts after the run's last checkpoint at or below that ledger seq and says where (`start_seq`).
+  A nonzero continuation cursor absent from that run is `run_journal_stale_cursor`; the console
+  ends the follow as unknown rather than rewinding and duplicating the answer.
   `transcript_card(ranges)` marks the DIFF BODY of a card in the NEXT write - `[{from, to}]`, inclusive
   line offsets of that write. The block is then a card: one blank row above and below it, never folded
   to three rows, drawn open up to `CARD_ROWS` (40) lines per range with ONE row counting what it hid
@@ -563,6 +591,14 @@ round-boundary steering, not per-keystroke interruption.
   `status_snapshot(spec)` stores the `/status` panel; `/status` submitted while a run is in
   flight is shown from it by the input thread at once (Esc/Left/Enter close it) instead of
   being queued behind the run.
+  `editor_children(json, error, focus)` is the in-window record of THIS session's delegation: one row
+  per agent it spawned, between the self-wake fact and the session-status-content row, `<child id> | <state>
+  | <last commentary>` - at most three slots, the third of them the `...` affordance row once there are more,
+  and Up/Down move the window only while the strip holds the keys (`focus`). `json` is the session read's
+  `children` block (`lua/core/memory.lua` `children_of`), and `error` is what that read answered with
+  INSTEAD when it failed: it keeps a row of its own, so "this session spawned nothing" and "the node could
+  not tell" are never the same picture. A commentary never wraps and never grows the row - it slides right to
+  left inside the cells that are left, one cell per tick, on the same tick the status row is drawn on.
   `editor_wakes(text)` is the self-wake fact (`⏰ 2 wakes · next 14:05`) on a row of its own, directly
   `editor_notice(text)` is the update notice on the editor's own row between the input box and the session status bar ("" takes the row away). The editor is its ONE drawer: the Lua view hands it the text and paints nothing there (14/11, a second writer covered the box's bottom border).
   above the session status bar, or "" to give the row back when no wake is scheduled: it used to be
@@ -851,6 +887,7 @@ component_mcp        runs a process
 components           read-only
 db_ready             read-only
 disk                 writes files
+editor_children      device
 editor_footer        device
 editor_status        device
 editor_wakes         device
@@ -936,6 +973,10 @@ remove_file          writes files
 rename_file          writes files
 resource             writes files
 run_cancelled        read-only
+run_journal_events   read-only
+wake_changed         device
+run_journal_arm      device
+run_journal_runs     read-only
 run_state            read-only
 build_identity       read-only
 runtime_info         read-only
@@ -960,9 +1001,11 @@ stream               device
 subagent             runs a process
 system_resources     read-only
 telemetry            read-only
+terminal_run         runs a process
 terminal_size        device
 terminal_write       device
 ticker               device
+transcript_adopt     device
 transcript_block     device
 transcript_copy      device
 transcript_copy_first device

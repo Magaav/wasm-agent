@@ -199,6 +199,23 @@ ok
 [ "$(requests "releases/${COMMIT_B:0:12}/wa-$X64-$SHORT_B")" -ge 2 ] || fail "the dropped asset was asked for once - no resume happened"
 ok
 
+# Change wa while keeping sentinel identical under its new release name.
+commit_c=cccccccccccccccccccccccccccccccccccccccc
+short_c="${commit_c:0:12}"
+mkrel relC "$commit_c" 810000 >/dev/null || fail "release C"
+out="$(WA_NODE_BINARIES_URL="$(base_for "$commit_c")" wa_node_binary_download "$ROOT" "$commit_c" "$X64" "$cache_b" 2>&1)"; rc=$?
+expect_status 0 "$rc" "mixed delta install: $out"
+expect_status 0 "$(requests "releases/$short_c/wa-sentinel-$X64-$short_c")" "unchanged sentinel needs no download"
+expect_status 1 "$(requests "releases/$short_c/wa-$X64-$short_c")" "changed wa downloads once"
+# A stale complete marker must not suppress repair.
+for old in "$SHORT_B" "$short_c"; do
+  printf bad > "$cache_b/$old/$X64/wa-sentinel-$X64-$old"
+done
+out="$(WA_NODE_BINARIES_URL="$(base_for "$commit_c")" wa_node_binary_download "$ROOT" "$commit_c" "$X64" "$cache_b" 2>&1)"; rc=$?
+expect_status 0 "$rc" "corrupt sentinel repaired: $out"
+expect_status 1 "$(requests "releases/$short_c/wa-sentinel-$X64-$short_c")" "corrupt member fetched again"
+expect_status 1 "$(requests "releases/$short_c/wa-$X64-$short_c")" "repair retains verified wa"
+
 # ---- c. a 404: one request, one refusal naming HTTP 404, and no URL in the line ----------------------
 before="$(requests "releases/${COMMIT_B:0:12}/no-such-asset")"
 out="$(wa_node_fetch_asset "$ROOT" "node-$SHORT_B" "no-such-asset" "$WORK/c404" "$(base_for "$COMMIT_B")" 2>&1)"; rc=$?

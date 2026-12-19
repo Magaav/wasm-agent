@@ -1,0 +1,13 @@
+{
+  "name": "validate refuses a chat that is not an exact JID",
+  "tool": "validate",
+  "arguments": {
+    "chat": "hello world",
+    "text": "hello"
+  },
+  "expect": {
+    "ok": false,
+    "code": "bad_chat"
+  },
+  "why": "the refusal is the contract, and its code is the name callers branch on"
+}

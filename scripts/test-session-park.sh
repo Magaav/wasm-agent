@@ -17,7 +17,8 @@
 #   3. `wa session status` says `parked` and `wakes held`, and a tick (`scripts/lib/session-park-e2e.lua`,
 #      the node's own `selfloop.tick`) dispatches 0 and reports the wake held - with no new message in
 #      the session;
-#   4. `wa chat --resume <id>` is REFUSED by name, exit 2, naming `wa session release <id>`;
+#   4. (moved to the end: since session-control A2 an explicit `wa chat --resume <id>` LIFTS a park and says whose
+#      park it was; `wa chat --continue`, which names no session, is still refused);
 #   5. `wa session release <id>` makes the wake due, the next tick runs it exactly once, and the second
 #      tick runs nothing;
 #   6. releasing what is not parked is a refusal (exit 1), not a claim of an effect.
@@ -53,6 +54,9 @@ export WASM_AGENT_LUA_ROOT="$ROOT"
 export GATE_ROOT="$WORK"
 export MISSION_ROOT="$WORK/missions"
 export WASM_AGENT_RENDEZVOUS="" WASM_AGENT_RELAY="" WASM_AGENT_MANAGED=0
+# A park asks the node to stop the session's run (POST /runs on WASM_AGENT_PORT, session-control A2). No node
+# serves this scratch home, and the row must never reach a live node's port: port 1 refuses at once.
+export WASM_AGENT_PORT=1
 unset WA_SESSION_ID WASM_AGENT_DB
 
 fails=0
@@ -102,12 +106,6 @@ want "1 wake held" "status says the wake is held"
 run session status
 want "$LEADER" "the whole-node listing names the parked session"
 
-step "wa chat --resume <id>: refused by name, exit 2"
-run chat --resume "$LEADER"
-want_code 2 "a parked session is not opened"
-want "is parked" "the refusal says so"
-want "release it with: wa session release $LEADER" "and names the release command"
-
 step "wa session park --mission <name>: the factory's stop recipe, one line"
 run session park --mission hold-mission --reason "HOLD written: mission stopped"
 want_code 0 "the mission form parks"
@@ -144,6 +142,16 @@ step "wa session release --mission <name>"
 run session release --mission hold-mission
 want_code 0 "the mission form releases"
 want "released $NAMED" "the session the mission directory names"
+
+step "wa chat --resume <id>: an explicit resume lifts the park and says whose it was (session-control A2)"
+run session park "$LEADER" --reason "parked again"
+want_code 0 "park succeeds again"
+want "run: idle" "with no node and no process in the session the run is idle"
+last_out="$("$BIN" --db "$DB" chat --resume "$LEADER" </dev/null 2>&1)"; last_code=$?
+want "released park by " "the resume names who had parked it"
+want "(parked again)" "and why"
+run session status "$LEADER"
+want "not parked" "the park is gone"
 
 step "and nothing is parked any more"
 run session status

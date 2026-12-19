@@ -110,7 +110,7 @@ impl Pty {
 
     /// Read whatever the chat has written, until `done` is true of everything so far or `timeout` passes.
     /// Answers whether `done` became true.
-    fn read_until(&mut self, timeout: Duration, done: impl Fn(&[u8]) -> bool) -> bool {
+    fn read_until(&mut self, timeout: Duration, mut done: impl FnMut(&[u8]) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         let mut buffer = [0u8; 8192];
         loop {
@@ -226,12 +226,14 @@ fn pairs(env: &[(String, String)]) -> Vec<(&str, &str)> {
     env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect()
 }
 
+const START_FOOTER: &str = "/ for commands";
+
 /// The prompt on screen: the footer the chat draws under the input box, and the welcome line above it.
 /// Both, because the opening paints the welcome line on the alternate screen too - the footer is what
 /// only the chat's own finished start writes.
 fn started(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
-    text.contains("/ for commands") && text.contains("Warning") == false
+    text.contains(START_FOOTER) && !text.contains("Warning")
 }
 
 /// The welcome line's star on a screen, read from the CELLS the terminal in memory ended up with (never
@@ -673,7 +675,15 @@ fn the_star_lands_in_the_cell_the_chat_prints_it_in() {
         let args = vec!["--db", db.to_str().unwrap(), "chat"];
 
         let mut pty = Pty::spawn_sized(&bin, &dir, &pairs(&env), &args, columns, rows);
-        let played = pty.read_until(Duration::from_secs(30), |bytes| started(bytes));
+        // Rescanning every frame after each PTY read can block the writer long
+        // enough to exhaust the opening budget at 200x60. Look for the footer
+        // incrementally, then apply the original check to the entire capture.
+        let mut scanned = 0;
+        let played = pty.read_until(Duration::from_secs(30), |bytes| {
+            let fresh = &bytes[scanned..];
+            scanned = bytes.len().saturating_sub(START_FOOTER.len() - 1);
+            String::from_utf8_lossy(fresh).contains(START_FOOTER) && started(bytes)
+        });
         pty.read_quiet(Duration::from_millis(700), Duration::from_secs(15));
         let bytes = pty.bytes.clone();
         pty.stop();

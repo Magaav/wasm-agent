@@ -3,6 +3,7 @@
 #
 #   bash scripts/fast.sh [--jobs N] [--all-rust] [--docker] [--binary]
 #   WA_FAST_ROWS=<file> bash scripts/fast.sh   # only the Lua rows a planned round's changes touch
+#   WA_FAST_ROWS=<check name> bash scripts/fast.sh   # that check alone (names or a file; rows and checks mix)
 #                                              # (scripts/lib/fast-rows.sh; the always-on core rows and,
 #                                              # of the checks, the named core and every check the diff
 #                                              # reaches, an unknown row refuses)
@@ -204,6 +205,19 @@ if [ "$binary_only" = 1 ]; then fast_binary_banner; exit 0; fi
 # The banner first, then the build it announces: one line that says which binary this run is about,
 # and only then the minutes of work.
 fast_binary_banner
+# NO CARGO FOR A TREE WHOSE COMPILED INPUTS A BINARY ALREADY HAS (07/12). The plan answered `staged`: nothing the
+# binary COMPILES differs, only Lua it would otherwise embed. So the tree's Lua is staged beside the binary and the
+# binary itself verifies it (scripts/lib/fast-binary.sh, fast_binary_stage_lua); every row inherits WA_LUA_TREE.
+# A staging the binary does not accept is not an error of the branch: the run builds, as it always did.
+if [ "${FAST_BIN_ACTION:-}" = stage ]; then
+  if fast_binary_stage_lua; then
+    FAST_BIN_ACTION=use
+    echo "fast: staged this tree's Lua beside the binary instead of compiling it in: ${FAST_LUA_TREE_FILES} file(s) in ${FAST_LUA_TREE_SECONDS}s at ${FAST_LUA_TREE} (${FAST_LUA_TREE_CHECK}); 0 cargo invocations for the binary"
+  else
+    echo "fast: this tree's Lua could not be staged beside $FAST_BIN (${FAST_BIN_STAGE_WHY:-no reason given}); building the tree's binary instead"
+    FAST_BIN_ACTION=build; FAST_BIN_VERDICT=stale
+  fi
+fi
 if [ "${FAST_BIN_ACTION:-}" = build ]; then
   if ! fast_binary_build; then
     fast_binary_refuse
@@ -238,8 +252,15 @@ if [ -n "$fast_build_target" ]; then
   # prove's cap evicts it the same way it evicted health's (02/12: 511 of 659 rows, and the next victim would have
   # been a door proof, read as 500 reds of a branch). So every run writes its own hold entry (per pid, with its
   # start time) and clears it on exit; the deleters ask wa_build_held before anything goes.
-  fast_build_hold=$(wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" 2>/dev/null) || fast_build_hold=''
-  [ -n "$fast_build_hold" ] && echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
+  # wa-fast-build-hold: begin
+  # Run in this shell: command substitution records an already-exited subshell's BASHPID.
+  if ! wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" >/dev/null; then
+    echo "fast: cannot hold build target $fast_build_target; refusing to run unprotected" >&2
+    exit 3
+  fi
+  fast_build_hold=1
+  echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
+  # wa-fast-build-hold: end
   # NOT exported: a row inherits what it is given, and `CARGO_TARGET_DIR` in a row's environment means
   # "the caller named this directory" to `scripts/lib/fast-binary.sh` - the row would then resolve the
   # fast path against this run's build dir instead of its own fixture (measured on this branch: the
@@ -458,7 +479,7 @@ wa_fast_keep_failed_logs() {
 # the root (tests).
 wa_fast_failed_root() {
   if [ -n "${WA_FAST_FAILED_DIR:-}" ]; then printf '%s' "$WA_FAST_FAILED_DIR"; return 0; fi
-  local cd_; cd_=$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 1
+  local cd_; cd_=$(cd "$ROOT" && cd "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 1
   [ -n "$cd_" ] || return 1
   printf '%s' "$cd_/wa-factory/failed"
 }
@@ -473,8 +494,17 @@ wa_fast_keep_row() { # <row name> <log> [scratch home] -> prints the evidence di
   until mkdir "$root/$slug-$sha12-$seq" 2>/dev/null; do seq=$((seq + 1)); [ "$seq" -le 1000 ] || return 1; done
   dir="$root/$slug-$sha12-$seq"
   [ -f "$log" ] && cp "$log" "$dir/row.log" 2>/dev/null
+  # ONLY THE ROW'S OWN SCRATCH HOME (golden path 12/12): a caller that exports WASM_AGENT_HOME hands every row that
+  # home, and the keeper copied it whole per failing row - the operator's own ~/.wasm-agent with its build targets,
+  # 8 GB a row, 32 GB before the disk ran out. A home outside this run's scratch is named, never copied.
+  case "$home" in "$work"/*) ;; '') ;; *) printf 'home not copied (not this run'"'"'s scratch): %s\n' "$home" > "$dir/home.txt" 2>/dev/null; home='' ;; esac
   if [ -n "$home" ] && [ -d "$home" ]; then
-    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' -cf - . 2>/dev/null ) \
+    # TOOLCHAINS AND CACHES ARE NOT EVIDENCE (golden path 12/12): a check row's scratch home can hold a seeded copy of
+    # the toolchain, and each failing row kept 6.8 GB of it - four reds filled a 68 GB box and every later row failed
+    # on disk_cap, read as the branch's reds.
+    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' \
+        --exclude='./.rustup' --exclude='./.cargo' --exclude='./.cache' --exclude='./.npm' --exclude='./.bun' --exclude='./.gradle' \
+        --exclude='./wa-seed-*' -cf - . 2>/dev/null ) \
       | ( cd "$dir/home" && tar -xf - 2>/dev/null )
   fi
   if [ -f "$log" ]; then
@@ -508,7 +538,7 @@ wa_fast_row_failure_lines() { # <log> [max]
     | tr '\t' ' ' | awk '!seen[$0]++' | head -n "$max" | cut -c1-300
 }
 export -f wa_fast_row_failure_line wa_fast_row_failure_lines wa_fast_row_logs 2>/dev/null || true
-trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
+trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; [ -n "${FAST_LUA_TREE_DIR:-}" ] && chmod -R u+w "$FAST_LUA_TREE_DIR" 2>/dev/null; rm -rf "$work" "${FAST_LUA_TREE_DIR:-$work}"' EXIT
 # THE LIVE HOME GUARD (wa-always-opens item 5, 30/11): beside the whole run, a watch that names any row process
 # opening the operator's live stores; after it, the report fails the run by name for one and reaps what outlived its
 # row. Measured 30/11: Victor could not open wa during a suite, and 12 test workers outlived their runs by hours.
@@ -534,13 +564,9 @@ fails=0; envfails=0; skipped=0; ran=0; failed_rows=''
 # both travel in the JSON result (scripts/fast-result.mjs), so a reader never has to re-run the suite to
 # attribute a failure to a machine.
 version_of() { local out; out=$("$@" 2>&1 | head -1) || true; printf '%s' "${out:-absent}"; }
+component_sdk=$(wa_component_sdk) || exit 3
 wasi_sdk_version() {
-  local sdk="${WASI_SDK_PATH:-}" candidate
-  if [ -z "$sdk" ]; then
-    for candidate in "$HOME"/wasi-sdk* /opt/wasi-sdk*; do
-      [ -d "$candidate/share/wasi-sysroot" ] && sdk="$candidate"
-    done
-  fi
+  local sdk="$component_sdk"
   [ -n "$sdk" ] || { printf 'absent'; return; }
   if [ -f "$sdk/VERSION" ]; then head -1 "$sdk/VERSION" | tr -d '[:space:]'
   else basename "$sdk" | sed 's/^wasi-sdk-//'; fi
@@ -580,12 +606,22 @@ named_skips="$work/named-skips.tsv"; : > "$named_skips" 2>/dev/null || true
 printf 'node\t%s\nnode_sqlite\t%s\ncargo\t%s\nwasi_sdk\t%s\nlua\t%s\nroot\t%s\ncommit\t%s\nbranch\t%s\nbin\t%s\nbin_pinned\t%s\nbin_sha256\t%s\n' \
   "$node_version" "$node_sqlite" "$cargo_version" "$wasi_sdk" "$lua_version" "$ROOT" "$commit" "$branch" "${bin_resolved:-$bin}" "$bin" "${bin_sha:-unknown}" \
   > "$work/env.tsv" 2>/dev/null || true
-record_row() { # <status: pass|fail|skip> <section> <name> <exit> <ms> <environment 0|1> <first error or reason>
+unset WA_REDS WA_RETRY
+record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first error or reason> [started_ms]
+  # THE START, BESIDE THE DURATION (11/12). Without it a run's rows cannot be ordered by time, so "what did the run spend
+  # AFTER the first red" - the number the stop-at-first-red change is worth - cannot be read from the record at all:
+  # measured today, the result file carries every row's ms and none of its start, and its order is alphabetical.
   local file
   # `run_lua` runs in a `bash -c` worker, so the directory travels as an exported variable: a variable
   # that is merely set here is absent there, and every row would be written to `/` and lost.
   file="${RESULT_ROWS:-/nonexistent}/$(printf '%s' "$3" | sed 's#[^A-Za-z0-9._-]#_#g').row"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" \
+  if [ "$1" = fail ] && [ -n "${WA_REDS:-}" ]; then
+    case "$2" in
+      lua) wa_retry_red "lua:$3" ;;
+      checks) wa_retry_red "check:$3" ;;
+    esac || echo "fast: cannot remember failure of $3" >&2
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" "${9:-}" \
     > "$file" 2>/dev/null || true
 }
 # The FIRST line that looks like the failure, not the last line of the log: a suite's last line is often
@@ -620,7 +656,7 @@ export -f record_row first_error_of
 #  * The directory being inside the test's home is not decoration: `scripts/test-features-gate.lua` writes
 #    its own stubs into the component directory and refuses one outside its home, "never a node's component
 #    directory", so a shared directory would either be polluted by that test or wrongly skipped by it.
-#  * When the machine cannot build one (no cargo, no wasi-sdk, the docker fast path) the rows that need it
+#  * When the machine cannot build one (no cargo or the docker fast path) the rows that need it
 #    print `SKIP <test>: <reason>` and the reason names the command that would build it. A skip is counted
 #    as a skip, never as a pass.
 #
@@ -659,15 +695,30 @@ fast_components_prepare() {
     return 0
   fi
   log="$work/components.log"
-  # The sandbox's WASI_SDK, when it has one, travels in the environment; otherwise build-components.sh finds
-  # ~/wasi-sdk*. Cargo writes into the node's ONE build root, this tree's child of it (the same dir the
+  # Cargo writes into the node's ONE build root, this tree's child of it (the same dir the
   # rows' cargo tests use): a second target dir per worktree is what 13/11 left behind 73 of.
   # A timing file beside the build, so the summary can say what each component cost to compile.
   component_times="$work/component-times.tsv"; : > "$component_times" 2>/dev/null || true
-  if WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
+  # ONE BUILD PER COMPILED-INPUT DIGEST (07/12; scripts/lib/build-target.sh, "the store"). The per-worktree cache
+  # above is warm only for a tree that ran before, and every change is a new worktree: 140 s of this step on a branch
+  # that touched no component. A tree whose compiled inputs were already built reads that set; a tree that builds
+  # leaves its set for the next one. No key (an uncommitted compiled input) means: build, exactly as before.
+  local store_key='' store_dir='' from_store=0
+  store_key=$(wa_build_store_key "$ROOT" components "$FAST_COMPONENT_NAMES" "sdk-v2:$component_sdk" 2>/dev/null) || store_key=''
+  if [ -n "$store_key" ] && store_dir=$(wa_build_store_get "$store_key" components); then
+    from_store=1; comp_rc=0
+  elif WASI_SDK="$component_sdk" WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
   if [ "$comp_rc" = 0 ]; then
-    FAST_COMPONENT_SOURCE="$(native "$cache/set")"
+    if [ "$from_store" = 1 ]; then
+      FAST_COMPONENT_SOURCE="$(native "$store_dir/set")"
+      echo "fast: components read from the store, 0 compiled: this tree's compiled inputs (key $store_key) were built before, at $store_dir"
+    else
+      FAST_COMPONENT_SOURCE="$(native "$cache/set")"
+      if [ -n "$store_key" ] && wa_build_store_put "$store_key" components "$cache/set" "built by a fast run in $ROOT at $(git rev-parse --short HEAD 2>/dev/null)"; then
+        echo "fast: components stored under this tree's compiled inputs (key $store_key): the next tree with the same inputs compiles none"
+      fi
+    fi
     # THE COMPONENTS ARE PINNED TOO (mission three-flakies-at-the-source, second commit): a row loads the ones
     # this run built, from a copy in this run's own scratch, so a rebuild or a pruned cache cannot change what a
     # suite that is already running loads.
@@ -676,7 +727,8 @@ fast_components_prepare() {
       FAST_COMPONENT_SOURCE="$pinned_components"
     fi
     export FAST_COMPONENT_SOURCE
-    echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"
+    if [ "$from_store" = 1 ]; then echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") are the set built from these compiled inputs"
+    else echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"; fi
     # What each of those builds cost, from build-components.sh own measurement: the units it
     # compiled say whether the row is a rebuild or a warm cache hit.
     if [ -s "$component_times" ]; then
@@ -687,12 +739,16 @@ fast_components_prepare() {
       done < "$component_times"
     fi
   else
-    reason=$(last_line_of "$log")
-    echo "fast: components SKIPPED ($FAST_COMPONENT_NAMES): ${reason:-build-components.sh failed, see $log}"
-    echo "fast: rows that need one print SKIP with that reason; a skip is counted as a skip, not a pass"
+    # An attempted build failed. Running rows against an empty set turns
+    # one missing prerequisite into unrelated reds and expensive base replays.
+    # The exit trap removes the work directory, so include the diagnostic here.
+    echo "fast: component build failed (exit $comp_rc, $FAST_COMPONENT_NAMES); no rows started" >&2
+    tail -n 12 "$log" >&2
+    [ "$comp_rc" = 3 ] && return 3
+    return 1
   fi
 }
-fast_components_prepare
+fast_components_prepare || exit $?
 
 # ---- 1. Lua -----------------------------------------------------------------------------------------
 # The candidate rows come from the ONE inventory (scripts/lib/fast-rows.sh, wa_fast_row_candidates): the same
@@ -707,7 +763,23 @@ wa_fast_row_candidates > "$work/lua.list"
 # narrowable at all. The count and the reason are printed, so a narrowed run never reads like a full one.
 if [ -n "${WA_FAST_ROWS:-}" ]; then
   lua_before=$(wc -l < "$work/lua.list")
-  request="$WA_FAST_ROWS"
+  # A CHECK NAME IN THE REQUEST RUNS THAT CHECK (factory-boring item 15): the request is split into Lua rows and
+  # checks (scripts/lib/fast-rows.sh, wa_fast_request_split). Checks and no row is a question about those checks
+  # ALONE - no Lua row, no rust crate, no other check - which is what health's row_at spells by hand.
+  wa_fast_request_split "$WA_FAST_ROWS" "$ROOT/scripts/fast.sh" "$work/request.rows" "$work/request.checks" \
+    || { echo "fast: WA_FAST_ROWS=$WA_FAST_ROWS could not be read; nothing ran" >&2; exit 2; }
+  if [ -s "$work/request.checks" ]; then
+    [ -n "${WA_FAST_CHECKS:-}" ] && [ -f "$WA_FAST_CHECKS" ] && cat "$WA_FAST_CHECKS" >> "$work/request.checks"
+    export WA_FAST_CHECKS="$work/request.checks"
+    if ! grep -qvx none "$work/request.rows"; then
+      echo none > "$work/request.rows"
+      export WA_FAST_ALONE=1; fast_checks_alone=1
+      echo "fast: check(s) alone, named by WA_FAST_ROWS: $(tr '\n' ' ' < "$work/request.checks")- no Lua row, no rust crate and no other check runs"
+    else
+      echo "fast: WA_FAST_ROWS names check(s) beside its rows: $(tr '\n' ' ' < "$work/request.checks")- only those checks run"
+    fi
+  fi
+  request="$work/request.rows"
   # THE BRANCH'S OWN CHANGE DECIDES WHAT A NARROWED RUN MAY NOT OMIT. The request above is a FLOOR, not the
   # authority: `scripts/required-rows.sh` reads the changed paths (the merge base with main, committed and
   # uncommitted) and answers with the rows that exercise or render them (scripts/lib/fast-rows.sh, the map).
@@ -837,23 +909,47 @@ export TMPDIR="$work/tmp" GATE_ROOT="$work"
 # they make under it.
 mkdir -p "$work/rows" 2>/dev/null || true
 export WA_TEST_ROOT="$work/rows"
+# ONE STOP FILE PER RUN, exported so a `bash -c` worker sees the same one.
+FAST_STOP_FILE="$work/stop"; export FAST_STOP_FILE WA_FAST_STOP; rm -f "$FAST_STOP_FILE" 2>/dev/null || true
 export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKIPS="$named_skips"
 # THE LEDGER (06/12, WA_LEDGER=1; scripts/lib/fast-ledger.sh): a row that passed is not run again while everything
 # it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
 . "$ROOT/scripts/lib/fast-ledger.sh"
+if retry_gitdir=$(git rev-parse --absolute-git-dir) && wa_retry_prepare "$retry_gitdir" "$work" "$work/lua.list"; then
+  export -f wa_retry_red wa_retry_clear
+else
+  echo "fast: retry history unavailable, running without ledger reuse" >&2
+  unset WA_REDS WA_RETRY
+  WA_LEDGER=0
+fi
 wa_ledger_prepare "$bin" "$work" "$scratch_root"
-export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store
+export -f wa_ledger_flight wa_ledger_release wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store wa_ledger_row_key
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
 # watchdog test can RUN it instead of grepping for it.
+# STOP AT THE FIRST RED (11/12). A red is paid twice: the run that finds it, and the run that proves the fix -
+# measured today that was 3499 s of 9770 s of proof time (plan section 18). A landing proof therefore stops its row
+# batch at the first red instead of paying for the rows behind it. WA_FAST_STOP=first-red arms it and only the prove
+# door sets that: a health run and a full run keep judging everything, because their job is the whole tree.
+wa_fast_stop_armed() { [ "${WA_FAST_STOP:-}" = first-red ]; }
+wa_fast_stopped() { wa_fast_stop_armed && [ -e "${FAST_STOP_FILE:-/nonexistent}" ]; }
+wa_fast_stop() { wa_fast_stop_armed && : > "${FAST_STOP_FILE:-/nonexistent}" 2>/dev/null; return 0; }
+export -f wa_fast_stop_armed wa_fast_stopped wa_fast_stop
 run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict kind
   f=$1; s=$(fast_now_ms); code=0; kind=ok
+  # BEFORE THE WORK: a row that will not run is a named skip, never a pass, so a run that stopped early cannot read
+  # as a complete one.
+  if wa_fast_stopped; then
+    record_row skip lua "$f" 0 0 0 "not run: the run stopped at the first red (${FAST_STOP_ROW:-a row})"
+    printf '0\t0\t%s\tnot run: the run stopped at the first red\tnotrun\n' "$f"
+    return
+  fi
   # THE LEDGER FIRST: a row whose recorded inputs are all unchanged passed already, and is not started.
-  local ledger_trace='' ledger_line=''
+  local ledger_trace='' ledger_line='' flight_fd=''
   if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
-    if ledger_line=$(wa_ledger_check "lua:$f"); then
+    if ledger_line=$(wa_ledger_check "lua:$f") || wa_ledger_flight "lua:$f"; then
       printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
-      record_row pass lua "$f" 0 0 0 ''
+      record_row pass lua "$f" 0 0 0 '' '' hit
       printf '0\t0\t%s\t%s\tok\n' "$f" "$(printf '%s' "$ledger_line" | tr '\t' ' ' | cut -c1-160)"
       return
     fi
@@ -863,6 +959,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   # test's output: `mkdir ... -> nil`), never the tree. Reported as a row so it is counted, retried and
   # named rather than vanishing into a failed redirection.
   if ! h=$(mktemp -d "$FAST_WORK/h.XXXXXX" 2>/dev/null); then
+    if [ -n "$flight_fd" ]; then wa_ledger_release; fi
     printf '1\t0\t%s\t%s\tenvironment\n' "$f" 'a scratch home could not be made (mkdir -> nil)'
     record_row fail lua "$f" 1 0 1 'a scratch home could not be made (mkdir -> nil)'
     return
@@ -906,16 +1003,51 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   fi
   ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
-    record_row pass lua "$f" "$c" "$ms" 0 ''
+    record_row pass lua "$f" "$c" "$ms" 0 '' "$s"
     # Stored only when the row said nothing it could not check: a pass with a named hole runs again.
     if [ -n "$ledger_trace" ] && ! grep -q '^SKIP ' "$out" 2>/dev/null; then wa_ledger_store "lua:$f" "$ledger_trace" "$ms"; fi
   else
-    record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")"
+    record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")" "$s"
+    FAST_STOP_ROW=$f; wa_fast_stop "$f"
   fi
+  if [ -n "$flight_fd" ]; then wa_ledger_release; fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$ms" "$f" "$(printf '%s' "$last" | tr '\t' ' ' | cut -c1-160)" "$kind"
 }
 export -f lua_run run_lua native wa_fast_row_exec wa_fast_row_seconds wa_fast_watchdog
-xargs -P "$jobs" -I{} bash -c 'run_lua "$1"' _ {} < "$work/lua.list" > "$work/lua.tsv"
+# A worktree-local hint, never a source of rows. Stably partition the already ordered list
+# so ties and the no-timings order stay exactly as they were within each group.
+wa_fast_lua_prioritize() { # <hint> <ordered list>
+  local hint=$1 list=$2 tmp
+  [ -f "$hint" ] && [ -s "$hint" ] || return 0
+  # Stage beside the list, but never truncate a fixed staging path left by another writer.
+  tmp=$(mktemp "$list.priority.XXXXXX") || return 1
+  if awk 'FILENAME == ARGV[1] {failed[$0]=1; next}
+       ($0 in failed) {print; next}
+       {rest[++n]=$0}
+       END {for (i=1; i<=n; i++) print rest[i]}' "$hint" "$list" > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$list"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+wa_fast_lua_save_failures() { # <hint> <final Lua TSV>
+  local hint=$1 rows=$2 tmp
+  [ -s "$rows" ] && [ ! -d "$hint" ] || return 0
+  # A same-directory rename lets overlapping readers see either complete snapshot.
+  tmp=$(mktemp "$hint.XXXXXX" 2>/dev/null) || return 0
+  if ! awk -F'\t' '$1 ~ /^[1-9][0-9]*$/ && $5=="code" {print $3}' "$rows" > "$tmp" ||
+     ! mv -f "$tmp" "$hint"; then
+    rm -f "$tmp"
+  fi
+}
+lua_failure_hint=''
+if lua_gitdir=$(git rev-parse --absolute-git-dir 2>/dev/null); then
+  lua_failure_hint="$lua_gitdir/wa-fast-lua-failures"
+  wa_fast_lua_prioritize "$lua_failure_hint" "$work/lua.list" || true
+fi
+lua_batch_complete=0
+xargs -P "$jobs" -I{} bash -c 'run_lua "$1"' _ {} < "$work/lua.list" > "$work/lua.tsv" && lua_batch_complete=1
 # The rows the machine could not run: retried once, one at a time, AFTER the batch, so the retry is
 # genuinely alone on the machine. A row that passes then is a pass (reported as one); a row that still
 # cannot run is marked `, environment` in its FAIL line, which is what the landing queue reads.
@@ -944,7 +1076,19 @@ if [ -n "$envrows" ]; then
     else record_row fail lua "$f" "$c" "$(( $(fast_now_ms) - s ))" "$([ "$kind" = environment ] && echo 1 || echo 0)" "$(first_error_of "$log")"; fi
   done <<< "$envrows"
 fi
+# An interrupted batch or a check-only run must not replace the last Lua snapshot.
+if [ "$lua_batch_complete" = 1 ] && [ -s "$work/lua.list" ] && [ -n "$lua_failure_hint" ]; then
+  wa_fast_lua_save_failures "$lua_failure_hint" "$work/lua.tsv" 2>/dev/null || true
+fi
 lua_total=$(wc -l < "$work/lua.list"); lua_fail=$(awk -F'\t' '$1!=0' "$work/lua.tsv" | wc -l)
+# THE ROWS THE STOP KEPT FROM RUNNING, counted and named: a skip is never a pass.
+lua_notrun=$(awk -F'\t' '$5=="notrun"' "$work/lua.tsv" | wc -l)
+# A SKIP IS NOT A PASS, and the line says so: the reader sees that the run stopped, which row stopped it, and how many
+# rows were never asked. The result file records each of them as a named skip with the reason.
+if [ "${lua_notrun:-0}" -gt 0 ]; then
+  echo "fast: ${lua_notrun} row(s) NOT RUN: the run stopped at the first red (${FAST_STOP_ROW:-unknown}); they are named in the result as not-run"
+  skipped=$((skipped + lua_notrun))
+fi
 envleft=$(awk -F'\t' '$1!=0 && $5=="environment"' "$work/lua.tsv" | wc -l)
 # (gate-stays-fast 1) The per-row cost table needs yesterday's rows too: the git-path file above is
 # OVERWRITTEN by every run, and main-health keeps only the latest record, so the trend over twenty runs
@@ -959,7 +1103,7 @@ if [ -s "$work/lua.tsv" ]; then
     ls -1t "$rows_dir"/*.tsv 2>/dev/null | tail -n +41 | xargs -r rm -f
   }
 fi
-ran=$((ran + lua_total)); fails=$((fails + lua_fail));
+ran=$((ran + lua_total - lua_notrun)); fails=$((fails + lua_fail));
 awk -F'\t' '$1!=0{ if ($5=="hung") printf "FAIL lua %s (hung): %s\n",$3,$4; else if ($5=="environment") printf "FAIL lua %s (exit %s, environment): %s\n",$3,$1,$4; else printf "FAIL lua %s (exit %s): %s\n",$3,$1,$4 }' "$work/lua.tsv"
 # refusals-that-help (e): the one line above names the row and its first error. A mission then re-runs the
 # row by hand to learn the rest, so each failed row also gets: EVERY assertion the row printed (not the
@@ -989,7 +1133,7 @@ done
 # Which tree and which binary produced the verdicts below: a report that cannot say this is not a report
 # (refusals-that-help (e)). The binary is the one every Lua row in this run was given.
 echo "fast: tree $(git rev-parse --short HEAD 2>/dev/null || echo unknown) binary ${FAST_LUA_BIN:-${WA_BIN:-unknown}}"
-echo "fast: lua $((lua_total - lua_fail))/$lua_total passed ($(wa_fast_row_skips | grep -c . ) excluded: scripts/fast-path.exclude)"
+echo "fast: lua $((lua_total - lua_fail - lua_notrun))/$lua_total passed ($(wa_fast_row_skips | grep -c . ) excluded: scripts/fast-path.exclude)"
 [ "$envleft" -gt 0 ] && echo "fast: $envleft of them never ran: the machine ran out of processes (fork/spawn), see scripts/lib/fast-environment.sh"
 # A hung row is neither a pass nor a verdict on the code, and it is counted apart from both: its process
 # group was killed (scripts/lib/fast-watchdog.sh), so the run that follows it is not measuring a tree that
@@ -1021,12 +1165,15 @@ done
 # whether the variables this runner sets arrive in the node (`scripts/test-fast-row-environment.lua`), so a
 # probe that skipped - the table it reads was dropped, which is exactly the incident - would otherwise let
 # the run call itself green by saying nothing. Its own failure is already a FAIL row; this covers the
-# silent case.
+# silent case. A first-red stop is not an execution: its placeholder exit 0 does not require a marker.
 probe_row=scripts/test-fast-row-environment.lua
-probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f{print $1}' "$work/lua.tsv" 2>/dev/null | head -1)
+probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f {print ($5=="notrun" ? $5 : $1); exit}' "$work/lua.tsv" 2>/dev/null)
 if [ "${probe_status:-missing}" = "0" ] && ! grep -q '^fast row environment ok' "$work/logs/$(basename "$probe_row").out" 2>/dev/null; then
   fails=$((fails + 1))
   echo "FAIL fast-row-environment (exit 1): the probe row passed without confirming the table it was given: $(last_line_of "$work/logs/$(basename "$probe_row").out")"
+elif [ -z "${probe_status:-}" ] && [ "${fast_checks_alone:-0}" = 1 ]; then
+  # A request for named checks alone runs no Lua row, so there is no row whose variables the probe could vouch for.
+  :
 elif [ -z "${probe_status:-}" ]; then
   fails=$((fails + 1))
   echo "FAIL fast-row-environment (exit 1): $probe_row never ran, so nothing checked that this runner's variables reach its rows"
@@ -1048,6 +1195,9 @@ fi
 if [ "${WA_FAST_IN_DOCKER:-}" = 1 ]; then
   echo "fast: rust SKIPPED (inside the sandbox image: no toolchain; run on a node with cargo)"; skipped=$((skipped + 1))
   record_row skip rust 'rust (all crates)' 0 0 0 'inside the sandbox image: no toolchain; run on a node with cargo'
+elif [ "${fast_checks_alone:-0}" = 1 ]; then
+  # Not a skip: the request asked about named checks alone, so no crate was asked about (counted nowhere).
+  echo "fast: rust NOT RUN: WA_FAST_ROWS names check(s) alone"
 elif ! command -v cargo >/dev/null 2>&1; then
   echo "fast: rust SKIPPED (cargo not on PATH)"; skipped=$((skipped + 1))
   record_row skip rust 'rust (all crates)' 0 0 0 'cargo is not on PATH'
@@ -1122,6 +1272,22 @@ else
     if [ "$all_rust" = 1 ] || grep -q "^rust/$crate/" <<< "$changed"; then crates="$crates $crate"; fi
   done
   grep -qE '^rust/(Cargo\.(toml|lock))$' <<< "$changed" && [ "$all_rust" = 0 ] && crates=" wa-sqlite wa-host wa-host-support wa-governance wa-term wa-rendezvous wa-kernel-runtime wa-capabilities wa-operation wa-jobs wa-graph wa-mesh wa-tls"
+  # ANY CHANGED WORKSPACE CRATE IS TESTED (10/12). The list above is explicit, and a crate left out of it is a crate
+  # whose tests never run however it changed: measured 10/12, change/clean-guards changed rust/wa-disk and its proof
+  # ran the whole Lua suite (2178 s) but not one wa-disk test. A changed rust/<crate>/ that has a Cargo.toml and is a
+  # workspace member is added here; one that is not a member is left to the members check above (cargo would refuse
+  # `-p` for it). Unknown membership (the members line cannot be read) adds the crate anyway: a red that names it is
+  # better than a test that silently did not run.
+  if [ "$all_rust" = 0 ]; then
+    fast_members=$(sed -n 's/^members *= *\[\(.*\)\]/\1/p' rust/Cargo.toml 2>/dev/null | tr -d ' "' | tr ',' '\n')
+    while IFS= read -r one; do
+      [ -n "$one" ] && [ -f "rust/$one/Cargo.toml" ] || continue
+      case " $crates " in *" $one "*) continue ;; esac
+      if [ -n "$fast_members" ] && ! grep -qx -- "$one" <<< "$fast_members"; then continue; fi
+      crates="$crates $one"
+      echo "fast: rust - $one changed and is a workspace member: its tests run (not in the explicit list)"
+    done <<< "$(sed -n 's#^rust/\([^/]*\)/.*#\1#p' <<< "$changed" | sort -u)"
+  fi
   if [ -z "$crates" ]; then echo "fast: rust - no crate touched"; fi
   # A RUST ROW GETS ITS OWN HOME (review r2, item 3). Two wa-capabilities tests (operations::
   # adoption_survives_the_relay_deadline and operations::await_returns_at_its_own_wait) START REAL
@@ -1152,7 +1318,7 @@ else
   # this tree makes.
   if [ -n "$rust_home" ]; then
     pstart=$(fast_now_ms); program_rc=0
-    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-program.log" 2>&1 || program_rc=$?
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" fast_binary_stamped wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-program.log" 2>&1 || program_rc=$?
     wa_build_time_record crate 'wa-term (program)' "$(( $(fast_now_ms) - pstart ))" "$(wa_build_time_note "$work/build-wa-term-program.log" "$program_rc")"
   fi
   # THE COMPANIONS ARE THIS TREE'S (29/11): a test that starts an operation reaches wa-operations-supervisor,
@@ -1179,6 +1345,17 @@ else
   else
     echo "fast: rust rows get NO components (the component build above was skipped): tests that ask one answer *_component_absent"
   fi
+  # THE CRATE TESTS DRAW THROUGH wa-term TOO (root cause, 12/12). host.rs program_screen() finds the
+  # program BESIDE THE TEST BINARY - the cargo target dir - and not the run's scratch bin dir where the
+  # early build above puts it. A tree whose target dir has no release/wa-term therefore panicked seven
+  # mouse and terminal tests with "no wa-term program beside the test binary" (wa-capabilities charged,
+  # three proof rounds spent). Built here, in the tests' own target dir, before any crate runs; a build
+  # that fails is named by its exit code, never swallowed.
+  if [ -n "$rust_home" ]; then
+    t_rc=0
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" WA_CODEMODE_ALLOW_EMPTY=1 fast_binary_stamped wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-tests.log" 2>&1 || t_rc=$?
+    [ "$t_rc" = 0 ] || echo "fast: the terminal program the crate tests draw through did not build (exit $t_rc): $work/build-wa-term-tests.log"
+  fi
   for crate in $( [ -n "$rust_home" ] && printf '%s' "$crates" ); do
     # THE BUILD, measured as the build the tests themselves need - never a second one. 'cargo test
     # --no-run' in the tests' own profile compiles exactly what the row below runs, and the row then
@@ -1190,11 +1367,11 @@ else
     bstart=$(fast_now_ms); build_rc=0
     # The exit code is KEPT, not discarded: a build that failed compiled nothing, and the note must say
     # so rather than print the warm row's sentence under a red one (scripts/lib/build-times.sh).
-    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" wa_build_host_lock cargo test --no-run --offline $test_args > "$work/build-$crate.log" 2>&1 || build_rc=$?
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" fast_binary_stamped wa_build_host_lock cargo test --no-run --offline $test_args > "$work/build-$crate.log" 2>&1 || build_rc=$?
     wa_build_time_record crate "$crate" "$(( $(fast_now_ms) - bstart ))" "$(wa_build_time_note "$work/build-$crate.log" "$build_rc")"
     s=$(date +%s)
     if [ "$crate" = wa-sentinel ]; then
-      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --offline --manifest-path rust/wa-sentinel/Cargo.toml -- --test-threads=1 > "$work/rust-$crate.log" 2>&1
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --offline --manifest-path rust/wa-sentinel/Cargo.toml -- --test-threads=1 > "$work/rust-$crate.log" 2>&1
     elif [ "$crate" = wa-capabilities ]; then
       # wa-capabilities holds the streaming timeout tests (http_transport's phase budgets: 250 ms for
       # response headers, 500 ms of body silence) next to the agent-core pool's heavy ones. Those
@@ -1202,12 +1379,12 @@ else
       # of the crate first (the pool's engines, compiles and wasm instances cannot starve them), then
       # the streaming tests alone. Neither run skips anything - the split is the isolation, not a
       # filter on what is proved (docs/KERNEL.md, "A2.3").
-      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
         -- --skip http_transport::streaming_timeout_tests > "$work/rust-$crate.log" 2>&1 \
-      && PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
+      && PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
         -- http_transport::streaming_timeout_tests >> "$work/rust-$crate.log" 2>&1
     else
-      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p "$crate" > "$work/rust-$crate.log" 2>&1
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --release --offline --manifest-path rust/Cargo.toml -p "$crate" > "$work/rust-$crate.log" 2>&1
     fi
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust $crate ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust $crate" "$c" "$ms" 0 ''
@@ -1318,12 +1495,12 @@ check_now() { name=$1; shift
   fi
   # THE LEDGER FIRST (06/12): a check whose recorded inputs are all unchanged passed already, and is not started.
   # Never for a row that measures the machine (check_alone sets WA_LEDGER_NEVER): its input is not the tree.
-  local ledger_trace='' ledger_line=''
+  local ledger_trace='' ledger_line='' flight_fd=''
   if wa_ledger_on && [ -z "${WA_LEDGER_NEVER:-}" ]; then
-    if ledger_line=$(wa_ledger_check "check:$name"); then
+    if ledger_line=$(wa_ledger_check "check:$name") || wa_ledger_flight "check:$name"; then
       ran=$((ran + 1))
       echo "fast: $name ok (0ms)"; echo "fast:   $ledger_line"
-      record_row pass checks "$name" 0 0 0 ''
+      record_row pass checks "$name" 0 0 0 '' '' hit
       return 0
     fi
     ledger_trace=$(wa_ledger_trace_file "check:$name")
@@ -1382,10 +1559,10 @@ check_now() { name=$1; shift
   else
     if [ -n "$ledger_trace" ]; then
       WA_TRACE_FILE="$ledger_trace" LD_PRELOAD="$WA_LEDGER_TRACER" \
-      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" WA_LOADED_SOURCES_OUT="$row_rows/loaded-sources.txt" \
         wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
     else
-      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" WA_LOADED_SOURCES_OUT="$row_rows/loaded-sources.txt" \
         wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
     fi
   fi
@@ -1400,6 +1577,7 @@ check_now() { name=$1; shift
     stray="$(wa_fast_stray_command_line "$work/check-$name.log" "$ROOT")"
     if [ -n "$stray" ]; then
       fails=$((fails + 1)); failed_rows="$failed_rows $name"
+      if [ -n "$flight_fd" ]; then wa_ledger_release; fi
       echo "FAIL $name (exit 0, a stray command): $stray: command not found"
       echo "fast:   $name ran a line it cannot execute, so it is red; its whole log: $work/check-$name.log"
       record_row fail checks "$name" 0 "$ms" 0 "$stray: command not found (exit 0: a line of this row's own script ran a command it does not have)"
@@ -1409,6 +1587,15 @@ check_now() { name=$1; shift
     # alone, and it has no reason to wait for the run's cleanup. A FAILING row's root is kept as evidence instead -
     # named in its log where the keeper below reads it, which is how this runner already keeps a row's
     # kept-for-diagnosis directory.
+    # WHAT THE NODE REALLY LOADED (factory-steps-1-3 item C2, 09/12): a row that drives a node through tmux runs it
+    # under the tmux server, out of the ledger tracer's reach, so its record named 0 lua/core files. The node itself
+    # appends each Lua file it loads to WA_LOADED_SOURCES_OUT (the dofile bootstrap); a passing check keeps that list,
+    # with the tree it was measured on, for scripts/records-from-ledger.mjs.
+    if [ -s "$row_rows/loaded-sources.txt" ]; then
+      local loaded_dir
+      loaded_dir="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory/loaded"
+      mkdir -p "$loaded_dir" 2>/dev/null && { printf '# tree %s\n' "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; sort -u "$row_rows/loaded-sources.txt"; } > "$loaded_dir/$name.txt" 2>/dev/null || true
+    fi
     rm -rf "$row_rows" 2>/dev/null || true
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
     # 52 test files print "SKIP <test>: <reason>" and exit 0 - a component this machine cannot build, a
@@ -1425,13 +1612,16 @@ check_now() { name=$1; shift
     skip_reason="$(grep -h '^SKIP ' "$work/check-$name.log" 2>/dev/null | sed 's/^SKIP //' | head -1)"
     if [ -n "$skip_reason" ]; then
       skipped=$((skipped + 1))
+      if [ -n "$flight_fd" ]; then wa_ledger_release; fi
       echo "fast: $name SKIPPED (${ms}ms): $skip_reason"
       record_row skip checks "$name" "$c" "$ms" 0 "$skip_reason"
       return 0
     fi
     wa_ledger_store "check:$name" "$ledger_trace" "$ms"
+    if [ -n "$flight_fd" ]; then wa_ledger_release; fi
     echo "fast: $name ok (${ms}ms)"; record_row pass checks "$name" "$c" "$ms" 0 ''; return 0
   fi
+  if [ -n "$flight_fd" ]; then wa_ledger_release; fi
   fails=$((fails + 1))
   failed_rows="$failed_rows $name"
   # WHAT FAILED, IN THE ROW'S OWN WORDS (23/11). This reported `tail -3`, and a row whose failing
@@ -1481,6 +1671,9 @@ check health-judges bash scripts/test-health-judges-a-finished-run.sh
 check embedded-key bash scripts/test-embedded-key-is-one-set.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
 WA_BIN="$bin" check outbox-component bash scripts/test-outbox-component.sh
+# The console's hold on its session's wakes, through the selfloop COMPONENT too (console-stream, second reader 13/12):
+# the Lua row alone SKIPs that half here, because no row sets WA_SELFLOOP_COMPONENT_WASM; its wrapper does.
+WA_BIN="$bin" check wake-console-holds-component bash scripts/test-wake-console-holds-component.sh
 if command -v node >/dev/null 2>&1; then
   # Which binary the rows run (11/11): the tree's own and named in the first line, or a named refusal.
   # A lane whose rows graded the canonical checkout's node instead of its own tree was green and wrong.
@@ -1496,6 +1689,9 @@ if command -v node >/dev/null 2>&1; then
   check prove-tolerates-others bash scripts/test-prove-tolerates-others.sh
   check prove-environment-broken bash scripts/test-prove-environment-broken.sh
   check instructions node scripts/check-instructions.mjs
+  # Windows is a shipped platform (the paste-once guest installer): a change that stops main compiling for it is red
+  # here, not at a customer's install (15/12: two such changes reached main unseen). SKIP where Docker is absent.
+  check windows-compile bash scripts/test-windows-compile.sh
   check direct-workflow node scripts/test-direct-workflow-instructions.mjs
   # The mail wrapper's repairs of mail-mcp's API (cursor, account_id, limit range), through the real wrapper.
   check mcp-mail-repairs node scripts/test-mcp-mail-repairs.mjs
@@ -1521,6 +1717,23 @@ if command -v node >/dev/null 2>&1; then
   # the id. Neither row pushes anything - the steps are injected - so both are shelf rows.
   check queue-resume node scripts/test-queue-resume.mjs
   check lane-owner node scripts/test-lane-owner.mjs
+  # LAND-FREE (15/12): two top-level sessions land in parallel, no lease, no operator verb (a stub remote).
+  check land-free-parallel node scripts/test-land-free-parallel.mjs
+  # LAND-FREE (15/12): an admitted request is the lane's to the end - an ended owner still lands, and is told.
+  check land-free-owner-ended node scripts/test-land-free-owner-ended.mjs
+  # LAND-FREE (15/12): a rejection has a class; an environment one re-queues the same sha with backoff.
+  check land-free-requeue node scripts/test-land-free-requeue.mjs
+  # LAND-FREE-FLEET (15/12): ordinary branches ride one train (a check-selection change too); only the lane's runner, admission, deploy.sh and the sentinel ride alone.
+  check land-free-fleet-train node scripts/test-land-free-fleet-train.mjs
+  # LAND-FREE-FLEET (15/12): a peer proves the exact tip and signs it with its node key; the lane admits it only on the
+  # signature against the SIGNED mesh roster (wa vault fleet verify-proof) and lands by compare-and-swap on main.
+  WA_BIN="$bin" check land-free-fleet-remote node scripts/test-land-free-fleet-remote.mjs
+  # LAND-FREE-FLEET (15/12): the land cap comes from the ledger (p90 of the plan x a margin), a fallback by name, never a repeated cap.
+  check land-free-fleet-cap node scripts/test-land-free-fleet-cap.mjs
+  # LAND-FREE (15/12): a size-gated diff lands on an independent machine APPROVE; the lane-policy guard needs the operator or a top-level self-review.
+  check land-free-machine-review node scripts/test-land-free-machine-review.mjs
+  # LAND-FREE (15/12): a flaky-listed row red in a proof is re-run alone and forgiven by name when the branch does not touch its module.
+  check land-free-flaky node scripts/test-land-free-flaky.mjs
   check queue-order node scripts/test-queue-order.mjs
   check queue-status node scripts/test-queue-status-says-state.mjs
   # THE DOOR IN THE FILE EVERY CALLER ALREADY KNOWS (hunk 4): submit queues and lands nothing, the policy
@@ -1538,13 +1751,37 @@ if command -v node >/dev/null 2>&1; then
   # dropped, weakened or merged away - 202 before, 202 after - and each row builds its OWN fixture repository and ledger
   # (scripts/lib/landing-queue-fixture.mjs), so the pool above runs them in parallel and they share nothing: the slowest
   # row is landing-queue-ship at 18 s and the eight together are ~25 s of wall clock at load < 8.
-  check landing-queue node scripts/test-landing-queue.mjs
-  check landing-queue-delta node scripts/test-landing-queue-delta.mjs
-  check landing-queue-recovery node scripts/test-landing-queue-recovery.mjs
-  check landing-queue-deploy node scripts/test-landing-queue-deploy.mjs
-  check landing-queue-ship node scripts/test-landing-queue-ship.mjs
-  check landing-queue-train node scripts/test-landing-queue-train.mjs
+  # Start the long independent fixtures early so narrow four-worker plans can overlap
+  # lane with recovery and ship. Preserve the same rows, isolation and final drain.
   check landing-queue-lane node scripts/test-landing-queue-lane.mjs
+  check landing-queue-recovery node scripts/test-landing-queue-recovery.mjs
+  check landing-queue-ship node scripts/test-landing-queue-ship.mjs
+  check landing-queue node scripts/test-landing-queue.mjs
+  check landing-queue-train node scripts/test-landing-queue-train.mjs
+  check landing-queue-delta node scripts/test-landing-queue-delta.mjs
+  check landing-queue-deploy node scripts/test-landing-queue-deploy.mjs
+  # THE QUEUE'S RE-EXEC SNAPSHOT CAN START (15/12): every local import the queue reaches is in `landing-paths --code`.
+  # Unwired until 15/12, so three missed imports (02/12, 11/12, 15/12) were each found by a 45-minute proof instead.
+  check prove-budget node scripts/test-prove-budget.mjs
+  # THE SNAPSHOT'S FILE SET IS DERIVED (law 22, 15/12): every file the queue imports or reads from its own location
+  # is in the set its re-exec snapshot carries, and a new import joins it with no list edit. Ruled on the queue's own
+  # paths (fast-rows.sh): a new import or read is a change to a file of that set, so the change that adds one runs it.
+  check queue-code-closure node scripts/test-queue-code-closure.mjs
+  # EVERY CHECK THE MODULE MAP NAMES IS ONE THIS FILE RUNS (15/12): a name with no line here is skipped in silence.
+  check module-map-check-names node scripts/test-module-map-check-names.mjs
+  # THE PARTITION HOLDS (15/12): every tracked path belongs to exactly one module. Only scripts/test.sh ran it, so 22
+  # unmapped paths reached main and every later branch's narrowing missed them; it is a core check now (fast-rows.sh).
+  # Law 13 (15/12 door-proof-6a9f389fb9d8): the proof charges a branch only for paths IT adds with no module; main's
+  # own unmapped paths are reported (the check below). The whole partition runs in scripts/test.sh.
+  # NO SCRIPT PATH IN A COMMENT HERE (health 15/12, revert of e22c1d764): required-rows reads a path this file names
+  # as one the runner USES, and a helper reached that way demanded the whole suite.
+  check module-map node scripts/test-module-map-own.mjs
+  check module-map-own bash scripts/test-module-map-own-fixture.sh
+  # NO LOCAL HIDES AN IMPORT (factory-root 15/12): `const held` over an imported held() crashed lane-owner status on
+  # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
+  check import-shadow node scripts/test-import-shadow.mjs
+  check trap-guards node scripts/test-trap-guards.mjs
+  check module-map-merge bash scripts/test-module-map-merge.sh
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
@@ -1576,6 +1813,11 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 # a second release path, so its row stays. The release-lane row is gone with the lane itself.
 check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
+check factory-speed python3 -B scripts/test-factory-speed.py
+check speed-journal python3 -B scripts/test-speed-journal.py
+# The record equals the last logged verdict (factory-boring item 5): a flaky-only tip turns the record green in
+# the step health.log says green; a broken tip stays red; a verdict about another commit is refused.
+check health-record-final bash scripts/test-health-record-final.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
 # ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
 # the run beside a landing writes the shared main-health.json; a confirmation whose alone run selected 0 rows is
@@ -1587,6 +1829,9 @@ check health-environment-broken bash scripts/test-health-environment-broken.sh
 check health-mass-red bash scripts/test-health-mass-red.sh
 check health-stopped-says-so bash scripts/test-health-stopped-says-so.sh
 check health-line bash scripts/test-health-line.sh
+# A CONFIRM RUNS THE ROW AND SAYS SO IN COUNTS (mission health-confirm-runs-rows, 14/12): green alone only when fast's
+# own verdict is ok, "green alone g/r" in the log, a 0-row confirm blocks, and only main-health.sh turns the record green.
+check health-confirm-runs-rows bash scripts/test-health-confirm-runs-rows.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
@@ -1603,6 +1848,7 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # kind resolves through, one child per tree inside it, a sweep that deletes what older layouts left,
   # the build cap that evicts the oldest, and the measurement that keeps the per-tree child honest.
   check onebuild node scripts/test-onebuild.mjs
+  check build-store bash scripts/test-build-store.sh
   # ONE OWNER OF DELETION: the sweep, the cap and the hand`s --path all skip a dir a live process holds.
   check onebuild-hold bash scripts/test-onebuild-hold.sh
   # The cap and the sweep never evict a PROTECTED build dir (03/12: main's tree and a live worktree's tree, both
@@ -1623,6 +1869,7 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # they build two tiny two-member workspaces in their own scratch home.
   check build-heat node scripts/test-build-heat.mjs
   check build-seed node scripts/test-build-seed.mjs
+  check build-seed-deps bash scripts/test-build-seed-deps.sh
   # Session liveness comes from the running process, never from a ledger row another process can
   # close: the 10/11 `owner_ended` refusal of a live session, pinned against a real ledger and a
   # real pid.
@@ -1691,6 +1938,8 @@ check deploy-finds-release bash scripts/test-deploy-finds-release-without-cargo.
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
 check mission-clean-ends-sessions bash scripts/test-mission-clean-ends-sessions.sh
+# "DONE" MEANS ON MAIN (law 21b, factory-boring item 1): a queue row that reads done names commits on main.
+check mission-queue-done bash scripts/test-mission-queue-done.sh
 WA_BIN="$bin" check deploy-bound bash scripts/test-deploy-bound.sh
 # A REAL SCRATCH NODE RELEASES A PAUSE THAT NEVER HAPPENED (r8c 1): its own HOME, port and ledger; a live
 # marker mid-turn pauses the turn; the marker then goes with nothing installed and the node's own tick runs
@@ -1728,7 +1977,7 @@ check fast-counters bash scripts/test-fast-counters.sh
 # there; this row judges the shipping pin by deleting the build root and running the pinned copy.
 check fast-pin bash scripts/test-fast-pin.sh
 check install-front-door bash scripts/test-install.sh
-# THE PUBLIC LINUX CHANNEL (Fable 22/11): `wa release cut` publishes `releases/index-linux.json` too, and the
+# THE PUBLIC LINUX CHANNEL (Fable 22/11): `wa factory release` publishes `releases/index-linux.json` too, and the
 # publisher, its refusals and the freshness verdict are judged here against a fake GitHub - no build, no
 # upload, no vault. 2 s.
 check linux-channel bash scripts/test-linux-channel.sh
@@ -1742,7 +1991,8 @@ check fresh-install bash scripts/test-fresh-install.sh
 # `wa <verb> --help` IS A QUESTION AND RUNS NOTHING (Fable 23/11): every acting verb the tree declares, held to a
 # usage line, exit 0 and no other output - measured 09:30Z, `wa update --help` ran a local update. Hermetic, ~10 s.
 check cli-help bash scripts/test-cli-help.sh
-# THE CHANNEL STEP END TO END (Fable 23/11): the real `wa release cut` linux step over the real
+WA_BIN="$bin" check call-exit bash scripts/test-call-exit.sh
+# THE CHANNEL STEP END TO END (Fable 23/11): the real `wa factory release` linux step over the real
 # scripts/publish-linux-channel.sh AND the real scripts/release-linux.sh - the join no row had ever run, which is
 # why release F published nothing on its first real cut ("no built binary at .../rust/target/...", while the
 # build's receipt named the binary it had made). The build itself and gh stand in (scripts/test-release-channel-e2e.sh
@@ -1832,6 +2082,17 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # which path ran - plus the two named refusals (`term_switch_invalid`, `term_program_missing`) on
   # screen instead of a silent fall back. It SKIPs by name when the program is not beside `$bin`.
   WA_BIN="$bin" check term-remote-pty node scripts/test-term-remote-pty.mjs
+  # A NODE BESIDE A TERMINAL PROGRAM OF ANOTHER PROTOCOL (console-stream-2, phase A): the real binary in a pty,
+  # beside a stand-in wa-term of protocol 999. The refusal is named exactly once with both numbers, one line says
+  # what to do (install the pair from one build), the plain console still draws its prompt, and the binary's
+  # `term_protocol=` (--build-info) equals what the real wa-term beside it answers. On the base: printed twice,
+  # no advice, no term_protocol= (3 of 6 failed).
+  WA_BIN="$bin" check term-pair-mismatch python3 scripts/test-term-pair-mismatch.py "$bin"
+  # ONE TERMINAL PROGRAM PER CONSOLE (console-stream-2, phase B): `wa:terminal` started a second wa-term through its
+  # own client (`screen::document`) and was removed. The row counts the wa-term processes under a real console
+  # (1, before and after keys and a resize) and holds the tree to two builds of the wire client and no terminal
+  # world. On the base the tree half fails (5 of 8).
+  WA_BIN="$bin" check one-wa-term python3 scripts/test-one-wa-term.py "$bin"
   # ESC ENDS A RUN AT ONCE (change/esc-stops-now, items 1-4): the real binary in a private tmux pty against
   # a fixture that is both the rendezvous and the provider, pressing Esc in each of the five ways a run can
   # wait - before response headers (30 s hold), mid-stream after a 10 s silence, during a local shell, during
@@ -1868,6 +2129,15 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # ONCE, one muted line saying it was cut off, the real answer after it - and the code block of the step that
   # already ran, untouched. A Lua double cannot read a wrapped mark off a screen; this row does.
   WA_BIN="$bin" check body-stall-replay-pty node scripts/test-body-stall-replay-pty.mjs
+  # A FOLLOWED NODE RUN'S ANSWER IS ON THE CONSOLE, LIVE AND ONCE (mission console-follow-answer): `wa serve` and `wa chat`
+  # on one scratch ledger, the console in a private tmux pty, a local SSE fixture, then `POST /chat` with the console's
+  # session as thread. The answer's first line must be on the pane before the last delta, its last line (no newline)
+  # exactly once after the run and after a later catch_up. On the base the last line is never drawn (4 of 10 failed).
+  WA_BIN="$bin" check follow-answer-pty node scripts/test-follow-answer-pty.mjs
+  if [[ $(uname -s) == Linux ]]; then
+    WA_BIN="$bin" check journal-push-pty node scripts/test-follow-answer-pty.mjs --push
+  fi
+  WA_BIN="$bin" check table-submit-pty node scripts/test-table-submit-pty.mjs
   # A RUN BLOCK'S RESULT IS ONE ROW THE READER OPENS (chat-view-round-2, item 4, Victor 23/11: "script
   # output should show 'script output · <n> chars' so we can expand"): the real binary in a private tmux
   # pty against a local SSE fixture - one row with the count, Ctrl+O opens it in place and folds it back,
@@ -1936,6 +2206,10 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # emitted nothing for a script's command (the watcher sat after the managed-operation return) and
   # `git status -uno` hid every created file even on the direct path.
   WA_BIN="$bin" check bash-changes-pty node scripts/test-bash-changes-pty.mjs
+  # `!` MODE HANDS THE TERMINAL OVER (14/12: `!sudo ...` froze the TUI): the real binary in a private tmux pty,
+  # a `!` command that reads a password from /dev/tty the way sudo does, answered, and the chat usable after.
+  # The base stopped the command (SIGTTIN, a background group of the same tty) and the chat with it.
+  WA_BIN="$bin" check bang-terminal-pty node scripts/test-bang-terminal-pty.mjs
   # /sessions SWITCHES THREADS IN ONE PROCESS (sessions-is-a-balloon, Victor + Fable 26/11): the real
   # binary in a private tmux pty, two seeded sessions and a fixture provider, and the ledger read by a
   # SECOND process - the turn after the switch lands in the new session and not the old one, going back
@@ -2007,6 +2281,9 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # echo; a failed store write leaves the old token serving; the token is in no answer, log or vault.json.
   # No binary, no node; ~1.5 s.
   check vault-mcp-route python3 scripts/test-vault-mcp-route.py
+  # THE VAULT ITSELF (15/12): scripts/test-vault.py ran only in the full gate, so a vault change was proven by
+  # nothing a proof runs - the 8 MiB refusal that left session 3378fedb retrying 36 times shipped that way. ~5 s.
+  check vault-proxy python3 scripts/test-vault.py
   # THE RUN BLOCK AS THE OPERATOR READS IT (change/tui-run-block): the script streams while the
   # fixture sends the code argument in paced deltas, the output is shown once (one compact result
   # row that a click opens and folds, one row per call), and the scrollbar is one bar while a call
@@ -2083,6 +2360,10 @@ check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 # commit's release published: expected status 0, got 8") with nobody's fast path seeing it - the avell case for
 # its first update. Stub channel, fixture repository, no network, no cargo: 235 checks, ~10 s measured (03/12).
 check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
+# Local Git and file assets: release bookkeeping resolves without hiding drift, and clean installs verify component pins.
+check linux-release-index-gate bash scripts/test-linux-release-index-gate.sh
+# Stub Docker and transport; exercise the actual Windows publisher and its remote transaction offline.
+check publish-windows bash scripts/test-publish-windows.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.
@@ -2208,10 +2489,21 @@ check worker-gate bash scripts/test-worker-gate.sh
 # not invalidate the signature - the 13/11 failure that needed a hand-frozen build (the lua-tree record is
 # covered by the same row).
 check fast-rows bash scripts/test-fast-rows.sh
+# THE MODULE MAP STAYS A PARTITION (14/12): every tracked path in exactly one module, every kind one the check knows.
+# It ran only in the nightly gate (scripts/test.sh), and main drifted to 19 unassigned paths and an unknown kind
+# between 11/12 and 14/12 - each one a path that silently made every proof a whole-suite run. Seconds; a core check.
+check module-map node scripts/test-module-map.mjs
+# THE STOP AT THE FIRST RED (plan step 5): the switch's three helpers, read out of this file, plus the wiring that puts
+# them in run_lua's path and arms them only at the prove door. It does not run a batch - that needs a binary.
+check fast-stop-first bash scripts/test-fast-stop-first.sh
 # THE MAP FROM A CHANGED FILE TO THE ROWS THAT RENDER IT (scripts/lib/fast-rows.sh), the command a narrowed
 # run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
 # three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
 check required-rows bash scripts/test-required-rows.sh
+# THE ROW RECORD STAYS FRESH AND A LISTING CHANGES ONLY BY NAME (fresh-records 15/12): a docs-only change selected
+# 90 rows, 80 of them through a 6-day-old record or a directory listing an edit does not change; now 14.
+check recorded-listing bash scripts/test-recorded-listing.sh
+check whole-node-rows bash scripts/test-whole-node-rows.sh
 # The runner own line about the suite-lock queue (scripts/lib/lock-wait.sh, item 1 of 23/11): a real flock(2)
 # holder, a real file, no suite lock and no node.
 check lock-wait bash scripts/test-lock-wait.sh
@@ -2280,6 +2572,16 @@ check turn-note-shapes env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/te
 # then rewrote (release_signature_invalid ... signature_stale). It is wired here, and green, so the next drift is a
 # red row instead of a surprise at a release.
 check release-sign env WASM_AGENT_LUA_ROOT="$PWD" WA_FAST_BIN="$bin" WA_SCRIPT="$PWD/scripts/test-release-sign.lua" "$bin" --db "$work/release-sign.db"
+# factory-boring 22: the cut warns when the installed wa is older than main's lua/core it would run.
+mkdir -p "$work/release-runner-home"
+check release-runner-stale env HOME="$work/release-runner-home" WASM_AGENT_HOME="$work/release-runner-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-release-runner-stale.lua" "$bin" --db "$work/release-runner-stale.db"
+# factory-boring 24: deploy never removes a tree another process holds.
+check held-dir bash scripts/test-held-dir.sh
+# factory-boring 23b: upgrade.sh refuses a release candidate whose manifest member is not beside it.
+check upgrade-manifest-members bash scripts/test-upgrade-manifest-members.sh
+# factory-boring 20: after a restart, a paused child nothing watches is resumed, or settled "resume lost" by name.
+mkdir -p "$work/paused-child-home"
+check paused-child-restart env -u WASM_AGENT_PROVENANCE HOME="$work/paused-child-home" WASM_AGENT_HOME="$work/paused-child-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-paused-child-restart.lua" "$bin" --db "$work/paused-child-restart.db"
 # A SESSION OWNS ITS SELECTION (06/12): /provider or /model in one session moved every session on the node,
 # because the selection was one row per node. This fixture ran only in the full gate (its Lua half is in
 # fast-path.exclude: it needs real separate processes), so a landing could bring the shared row back unseen.
@@ -2375,7 +2677,7 @@ if [ "$suite_s" -gt "$BUDGET_S" ]; then
   # `wa factory status`, never a verdict on the branch that happened to run on a busy machine. Measured 30/11:
   # three landings of batch-d refused on this line alone (645-1537 s), with every check green.
   echo "REPORT suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite (a report, not a failure)"
-  factory_items="$(git rev-parse --git-common-dir 2>/dev/null)/wa-factory"
+  factory_items="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory"
   mkdir -p "$factory_items" 2>/dev/null && printf '%s\tsuite-budget\t%ss of checks (budget %ss)\t%s\n' "$(date -u +%s)" "$suite_s" "$BUDGET_S" "$(git rev-parse --short HEAD 2>/dev/null)" >> "$factory_items/items.tsv"
   : "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'
@@ -2395,7 +2697,11 @@ if [ "${WA_LIVE_GUARD:-1}" != 0 ] && [ -f "$ROOT/scripts/live-home-guard.sh" ]; 
   else ran=$((ran + 1)); record_row pass checks live-home-guard 0 0 0 ''; fi
 fi
 
-if [ "$fails" = 0 ]; then
+if [ "$fails" = 0 ] && [ "$lua_notrun" -gt 0 ]; then
+  # A stopped batch normally has a recorded red. Without one it still cannot certify the selected rows.
+  exit_code=1
+  verdict_line="fast path FAILED (Lua rows not run, but no failure recorded, ${elapsed}s)"
+elif [ "$fails" = 0 ]; then
   exit_code=0
   verdict_line="fast path ok ($ran checks, $skipped skipped, ${elapsed}s)"
 elif [ "${envfails:-0}" -gt 0 ] && [ "${envfails:-0}" = "$fails" ]; then
@@ -2423,17 +2729,9 @@ else
   echo "fast: result SKIPPED (node is not on PATH, so scripts/fast-result.mjs cannot write the JSON)"
   skipped=$((skipped + 1))
 fi
-wa_ledger_summary() {
-  local start j answered ran
-  start=$(cat "${FAST_WORK:-}/ledger.start" 2>/dev/null) || return 0
-  j="${WA_LEDGER_STORE:-}/journal.tsv"
-  [ -f "$j" ] || return 0
-  { read -r answered; read -r ran; } < <(tail -n "+$(( ${start:-0} + 1 ))" "$j" 2>/dev/null | awk -F'\t' '
-    $2=="hit" {h++} $2=="miss"||$2=="why"||$2=="red" {r++} END {printf "%d\n%d\n", h+0, r+0}')
-  [ $(( ${answered:-0} + ${ran:-0} )) -gt 0 ] || return 0
-  printf 'fast: ledger: %s row(s) answered from the store, %s run
-' "${answered:-0}" "${ran:-0}"
-}
-wa_ledger_summary
+# Only this run's final row records count. A lookup and its store are one execution.
+awk -F'\t' '$2=="lua" || $2=="checks" {
+  if ($9=="hit") hits++; else if ($1=="skip") skips++; else fresh++
+} END {printf "fast: ledger: %d reused, %d fresh verdicts, %d skipped (Lua and checks)\n",hits,fresh,skips}' "$work/results.tsv"
 echo "$verdict_line"
 exit "$exit_code"

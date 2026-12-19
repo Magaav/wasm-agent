@@ -32,6 +32,13 @@ pub(crate) enum Outcome {
 }
 
 /// The lines a run of `scripts/deploy.sh` ends with (its own words, not this module's).
+///
+/// A FAILURE IS ANY `deploy: … failed` LINE (factory-boring item 21, 13/12): `fail()` prints `deploy: <its
+/// sentence>`, so a failure reads `deploy: upgrade.sh failed (exit 2); …` or `deploy: native code-mode shipping
+/// build/readiness failed; nothing installed` - neither starts with `deploy: failed`, and the failed record said
+/// only "nothing was installed" while the cause sat in deploy.out. Two progress lines also carry the word and are
+/// not endings: `deploy: binary: …` (a download attempt the deploy recovers from) and `deploy: post-swap problem:`
+/// (followed by `deploy: installed, with N problem(s)`).
 fn is_terminal(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with("deploy: refused(")
@@ -39,6 +46,33 @@ fn is_terminal(line: &str) -> bool {
         || line.starts_with("deploy: installed")
         || line.starts_with("deploy: rolled back")
         || line.starts_with("deploy: nothing installed")
+        || (line.starts_with("deploy: ")
+            && line.contains("failed")
+            && !line.starts_with("deploy: binary:")
+            && !line.starts_with("deploy: post-swap problem"))
+}
+
+/// The installer's own capture (`sentinel/deploy.out`): every spawn writes its `--- deploy unit …` header and the
+/// deploy's output there. MEASURED 13-14/12: the verdict read `sentinel.log`, which never holds a deploy block, so
+/// every request failed as "no installer block for this request in sentinel.log" - including one whose block in
+/// deploy.out ended `deploy: installed`.
+fn installer_log() -> PathBuf {
+    deploy_capture_path()
+}
+
+/// The deploy's last terminal line that is not a success, for request `id` - what `failed/<id>.json` carries as
+/// `deploy_line`. None when the request has no block or its block ended in an install.
+pub(crate) fn failure_line(id: &str) -> Option<String> {
+    let record = std::fs::read(sentinel_dir().join("done").join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())?;
+    let reason = record["request"]["reason"].as_str().unwrap_or("").to_string();
+    if reason.is_empty() { return None; }
+    let log = std::fs::read_to_string(installer_log()).unwrap_or_default();
+    match block(&log, &reason) {
+        Some((_, Some(line))) if !line.starts_with("deploy: installed") => Some(line),
+        _ => None,
+    }
 }
 
 /// The installer's block for one request: from the last `--- deploy unit … reason <reason>` line to the end of the
@@ -99,7 +133,7 @@ pub(crate) fn verdict_of(target: &str, installed: &str, log: &str, reason: &str)
         // no claim about why.
         None => Outcome::Uninstalled(format!(
             "no installer block for this request in {}: the install record names {}",
-            log_path().display(),
+            installer_log().display(),
             if installed.trim().is_empty() { "no commit" } else { installed.trim() }
         )),
         Some((_, None)) => Outcome::Running,
@@ -126,7 +160,7 @@ pub(crate) fn verdict(id: &str) -> Option<Outcome> {
         .to_string();
     let reason = request.get("reason").and_then(Value::as_str).unwrap_or("");
     let installed = deploy_outcome::installed_commit();
-    let log = std::fs::read_to_string(log_path()).unwrap_or_default();
+    let log = std::fs::read_to_string(installer_log()).unwrap_or_default();
     Some(verdict_of(&target, &installed, &log, reason))
 }
 
@@ -206,6 +240,12 @@ pub(crate) fn fail_unobserved(id: &str, why: &str) -> Result<bool> {
     // row is what triggers an install of a proven sha. Every other ending is an answer too (R7 ruling 1, above):
     // neither is re-queued, and the ordinary one carries the command that asks again.
     let not_proven = answered_not_proven(id);
+    // THE DEPLOY'S OWN LAST WORD, copied (item 21): the reader of failed/ never has to search deploy.out.
+    let deploy_line = failure_line(id);
+    let why = match &deploy_line {
+        Some(line) if !why.contains(line.as_str()) => format!("{why}; the deploy said: {line}"),
+        _ => why.to_string(),
+    };
     let retry = retry_hint(&request);
     let detail = if not_proven {
         format!("the installer answered and nothing was installed: {why}; not re-queued - a commit with no published artifact is installed when its artifact row triggers the deploy, not by asking again")
@@ -213,7 +253,8 @@ pub(crate) fn fail_unobserved(id: &str, why: &str) -> Result<bool> {
         format!("the installer ended and nothing was installed: {why}; not re-queued - the installer answered this request, and an answered request is asked again only by the operator: {retry}")
     };
     wa_operation::atomic_json(&failed_path, &json!({
-        "request": request, "ok": false, "phase": "unobserved", "detail": detail, "at": now_epoch()
+        "request": request, "ok": false, "phase": "unobserved", "detail": detail, "at": now_epoch(),
+        "deploy_line": deploy_line
     }))?;
     queue::observe(&request, id, "failed", "unobserved", &detail);
     // ONE NOTICE, when the request named a session: the deploy-outcome record is the exactly-once path to it.

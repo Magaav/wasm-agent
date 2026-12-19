@@ -9,12 +9,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 import {parseChanged, NOT_SOURCE} from './parse-check.mjs';
 
 await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'prove'});
-const {CLI, WORK, CANONICAL, SIDE, ENV, SESSION, check, git, q, qJson, rowIdOf, lander, fixture, branch} = fx;
+const {CLI, WORK, CANONICAL, SIDE, ENV, SESSION, OTHER, LEDGER, check, git, q, qJson, rowIdOf, lander, fixture, branch} = fx;
 
   // THE WORKER IS THE PROVER (lease-is-seconds, Fable 01/12). Measured on this node (landing-queue log #280-#296): 10
 // of 12 landings held the lease 223-1522 s, median 325 s, because the merged tree's checks ran ON the lease. So the
@@ -38,7 +39,7 @@ async function proveLane() {
     // acquire refuses a canonical tree that is behind it (recoverUnpushed, 'diverged').
     git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
   };
-  const STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan ${STUB_PLAN:-narrow 1 row(s)}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\necho "${WA_SHIP_BASE_NAME:-}" >> "${STUB_SHIP_BASES:-/dev/null}"\nif [ "${STUB_PROVE_RED:-0}" = 1 ]; then printf "lua\\tscripts/test-prove-red.lua\\n" >> "${WA_SHIP_FAILED:-/dev/null}"; echo "FAIL scripts/test-prove-red.lua"; exit 1; fi\necho "stub ship-check green"; exit 0\n';
+  const STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "$PWD" >> "${STUB_SHIP_PLANS:-/dev/null}"; echo "plan ${STUB_PLAN:-narrow 1 row(s)}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\necho "${WA_SHIP_BASE_NAME:-}" >> "${STUB_SHIP_BASES:-/dev/null}"\nif [ "${STUB_PROVE_RED:-0}" = 1 ]; then printf "lua\\tscripts/test-prove-red.lua\\n" >> "${WA_SHIP_FAILED:-/dev/null}"; echo "FAIL scripts/test-prove-red.lua"; exit 1; fi\necho "stub ship-check green"; exit 0\n';
   const prove = (name, tree, env = {}) => spawnSync(process.execPath, [CLI, 'prove', '--branch', name, '--worktree', tree, '--owner', SESSION, '--repo', CANONICAL],
     {encoding: 'utf8', env: {...ENV, ...env}, timeout: 180000});
   const runsOf = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
@@ -84,6 +85,29 @@ async function proveLane() {
     check('...and nothing was merged, queued or proven for ' + name,
       git(CANONICAL, 'rev-parse', name).trim() === tip && runsOf(shipped).length === 0 && !recorded(name), said);
   }
+
+  // The branch's structural rows report BEFORE a slot is occupied, even though none can
+  // settle the verdict: both findings and checker errors must leave the ship check in charge.
+  const early = 'change/structural';
+  withStub(early, 'scripts/new-file.sh', 'true\n', 'fixture: new script');
+  const earlyTree = path.join(WORK, 'worker-tree-structural');
+  git(CANONICAL, 'worktree', 'add', '-q', earlyTree, early);
+  const slots = path.join(CANONICAL, '.git', 'wa-factory', 'prove-slots');
+  for (const [file, status] of [['test-factory-locks', 1], ['check-module-map', 1], ['test-orphan-tests', 2]]) {
+    fs.writeFileSync(path.join(earlyTree, 'scripts', file + '.mjs'), `import fs from 'node:fs';
+      const slots = ${JSON.stringify(slots)};
+      const taken = fs.existsSync(slots) && fs.readdirSync(slots).some(f => f.startsWith('slot-'));
+      console.error(taken ? 'too late' : 'FAIL before slot: ${file}');
+      process.exitCode = ${status};\n`);
+  }
+  git(earlyTree, 'add', '-A');
+  git(earlyTree, 'commit', '-q', '-m', 'fixture: structural findings');
+  const earlyRuns = path.join(WORK, 'structural-runs');
+  const advised = prove(early, earlyTree, {STUB_SHIP_RUNS: earlyRuns});
+  check('structural feedback before taking a prove slot is advisory, including checker errors',
+    advised.status === 0 && runsOf(earlyRuns).length === 1 && /advisory/.test(advised.stderr)
+    && ['factory-locks', 'module-map', 'orphan-tests'].every(name => advised.stderr.includes(`FAIL before slot: ${name === 'module-map' ? 'check' : 'test'}-${name}`)),
+    advised.stdout + advised.stderr);
 
   // A BRANCH THAT PARSES IS PROVEN AS TODAY: the gate says what it judged, with which parsers, in what time.
   withStub('change/parse-green', 'lua/core/parse-green.lua', 'return 7\n', 'change/parse-green: a file that parses');
@@ -141,7 +165,8 @@ async function proveLane() {
   moveMain('docs/prove-main.md', '# main moved before the proof\n', 'fixture: main moves before the worker proves');
   const beforeProve = git(CANONICAL, 'rev-parse', 'change/prove').trim();
   const bases = path.join(WORK, 'prove-bases');
-  const proved = prove('change/prove', TREE, {STUB_SHIP_RUNS: runs, STUB_SHIP_BASES: bases});
+  const plans = path.join(WORK, 'prove-plans');
+  const proved = prove('change/prove', TREE, {STUB_SHIP_RUNS: runs, STUB_SHIP_BASES: bases, STUB_SHIP_PLANS: plans});
   const provedOut = proved.stdout + proved.stderr;
   check('prove merges the main the branch would land on into the branch (job 1a)',
     proved.status === 0 && /merged origin\/main [0-9a-f]{12} into the branch at [0-9a-f]{12}[^\n]*\(job 1a\)/.test(provedOut)
@@ -161,7 +186,7 @@ async function proveLane() {
   check('...and records the proof for the merged tree (job 1d: the tree sha, written by the run)',
     /green in \d+s on origin\/main [0-9a-f]{12} \+ the branch/.test(provedOut)
     && qJson(['history', '--limit', '40']).some(e => { try { const f = JSON.parse(e.detail); return e.action === 'worker-proven' && f.branch === 'change/prove' && f.merged && f.base && f.digest; } catch { return false; } }), provedOut);
-  const landed = q(['land', '--branch', 'change/prove', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs}});
+  const landed = q(['land', '--branch', 'change/prove', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs, STUB_SHIP_PLANS: plans}});
   const landedOut = landed.stdout + landed.stderr;
   const landedId = rowIdOf(landedOut);
   const phases = qJson(['history', '--limit', '40']).filter(e => e.action === 'phases' && e.queue_id === landedId).map(e => { try { return JSON.parse(e.detail); } catch { return {}; } });
@@ -169,6 +194,57 @@ async function proveLane() {
     landed.status === 0 && /the worker proved [0-9a-f]{12} in its own tree/.test(landedOut) && /merges and pushes only/.test(landedOut)
     && !/retest required/.test(landedOut) && runsOf(runs).length === 1, landedOut);
   check('...and its phases row spends nothing on checks', phases.length > 0 && phases.every(p => !Number(p.checks)), JSON.stringify(phases));
+  check('...and an already proven merge does not plan again in the shared static tree',
+    runsOf(plans).length === 1 && fs.realpathSync(runsOf(plans)[0]) === fs.realpathSync(TREE), JSON.stringify(runsOf(plans)));
+
+  // (1e) DERIVED FILES FOLLOW THE MERGE (factory-root 15/12): 8 proofs that day went red on a generated file
+  // (lua/core/refusal_codes.lua, the module map) that was right on each side and stale only on the merged tree. The
+  // prove merge runs scripts/regenerate.sh and puts what it wrote into the merge commit.
+  {
+    const REGEN = [
+      '#!/usr/bin/env bash',
+      'mkdir -p gen; ls docs | sort > gen/derived.txt',
+      "if git status --porcelain -uall -- gen | grep -q .; then echo 'regenerate: changed gen/derived.txt'; echo 'regenerate: changed_count 1'; else echo 'regenerate: changed_count 0'; fi",
+      ''].join('\n');
+    // main already carries the stub ship check (an earlier case landed it); the branch adds only its generator.
+    branch('change/prove-regen', 'scripts/regenerate.sh', REGEN);
+    const RTREE = path.join(WORK, 'worker-tree-prove-regen');
+    git(CANONICAL, 'worktree', 'add', '-q', RTREE, 'change/prove-regen');
+    moveMain('docs/prove-regen-main.md', '# main moves under a branch with a generator\n', 'fixture: main moves before the regen proof');
+    const rp = prove('change/prove-regen', RTREE, {STUB_SHIP_RUNS: path.join(WORK, 'prove-regen-runs')});
+    const rpOut = rp.stdout + rp.stderr;
+    const files = git(CANONICAL, 'show', '--name-only', '--format=%s', 'change/prove-regen').trim().split('\n');
+    check('prove regenerates derived files on the merged tree and puts them in the merge commit (factory-root 15/12)',
+      rp.status === 0 && /regenerated after the merge: gen\/derived\.txt \(in the merge commit\)/.test(rpOut)
+      && /^merge origin\/main/.test(files[0]) && files.includes('gen/derived.txt')
+      && git(CANONICAL, 'show', 'change/prove-regen:gen/derived.txt').includes('prove-regen-main.md'), rpOut + '\n' + files.join(' '));
+    // ...AND WITHOUT A MERGE (law 22, 15/12): a branch that already contains main - its worker merged it by hand, or
+    // its own change made the derived file stale (the item-29 codes, 5fbd70d1b; bash-fails-loudly, 03759fa20) - had
+    // no merge here, so regenerate never ran and test-refusal-contract went red after a full proof. Every proof
+    // regenerates; with no merge commit to amend, what it wrote is one commit of its own on the branch.
+    branch('change/prove-regen-own', 'scripts/regenerate.sh', REGEN);
+    const OTREE = path.join(WORK, 'worker-tree-prove-regen-own');
+    git(CANONICAL, 'worktree', 'add', '-q', OTREE, 'change/prove-regen-own');
+    const op = prove('change/prove-regen-own', OTREE, {STUB_SHIP_RUNS: path.join(WORK, 'prove-regen-own-runs')});
+    const opOut = op.stdout + op.stderr;
+    const ownFiles = git(CANONICAL, 'show', '--name-only', '--format=%s', 'change/prove-regen-own').trim().split('\n');
+    check('prove regenerates derived files when no merge was needed, in a commit of its own (law 22, 15/12)',
+      op.status === 0 && /regenerated: gen\/derived\.txt \(in a commit of its own\)/.test(opOut)
+      && /^regenerate derived files: gen\/derived\.txt/.test(ownFiles[0]) && ownFiles.includes('gen/derived.txt')
+      && git(OTREE, 'status', '--porcelain').trim() === '', opOut + '\n' + ownFiles.join(' '));
+  }
+  // EVERY AUTOMATED MERGE IGNORES rerere (factory-root 15/12): rerere.enabled is on in the operator's own git config,
+  // and twice that day a merge the queue made replayed an old, wrong resolution with no conflict shown.
+  {
+    const src = fs.readFileSync(path.join(path.dirname(CLI), 'landing-queue.mjs'), 'utf8');
+    const merges = src.split('\n').filter(l => /'merge', '(--no-ff|-q)'/.test(l));
+    check('every merge landing-queue makes passes -c rerere.enabled=false',
+      merges.length >= 6 && merges.every(l => l.includes("'rerere.enabled=false', ...MERGE_DRIVERS, 'merge'")), merges.filter(l => !l.includes('rerere.enabled=false')).join('\n'));
+    // ...and every one merges the module map by id (scripts/lib/module-map-merge.mjs): a text merge of that file is
+    // what refused #612 after a full proof.
+    check('every merge landing-queue makes turns on the module-map merge driver',
+      merges.every(l => l.includes('...MERGE_DRIVERS')), merges.filter(l => !l.includes('MERGE_DRIVERS')).join('\n'));
+  }
 
   // (4) A COMMIT AFTER THE PROOF VOIDS IT. The branch tip is another tree, so the proof does not cover what would be
   // pushed; the door proves it again, off the lease, and the landing is still a merge and a push.
@@ -197,12 +273,15 @@ async function proveLane() {
   check('(the fixture proves a third branch)', prove('change/prove-upstream', TREE3, {STUB_SHIP_RUNS: runs3}).status === 0);
   const provenTree = git(CANONICAL, 'rev-parse', 'change/prove-upstream').trim();
   moveMain('lua/core/prove-upstream-main.lua', 'return 4\n', 'fixture: main moves after the proof');
-  const upLand = q(['land', '--branch', 'change/prove-upstream', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs3}});
+  const plans3 = path.join(WORK, 'door-plans-3');
+  const upLand = q(['land', '--branch', 'change/prove-upstream', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs3, STUB_SHIP_PLANS: plans3}});
   const upOut = upLand.stdout + upLand.stderr;
   check('main moving under a proof re-proves it, in a proof tree, for what moved (job 3)',
     upLand.status === 0 && /was proven, and main moved since/.test(upOut)
     && new RegExp('the diff is from ' + provenTree.slice(0, 12) + ', where it was last proven').test(upOut)
     && runsOf(runs3).length === 2 && /door-proof-tree$/.test(runsOf(runs3)[1]), upOut + JSON.stringify(runsOf(runs3)));
+  check('...a changed input on main forces a fresh plan despite a green for this exact branch tip',
+    runsOf(plans3).length === 1 && path.basename(runsOf(plans3)[0]) === 'static-tree', JSON.stringify(runsOf(plans3)));
   check('...and that landing spends the lease on the merge and the push only', !/retest required/.test(upOut), upOut);
 
   // (amendment 01/12 16:00Z) The off-lease line's red-row re-run is in the SLOT's base tree: measured 16:00Z, an
@@ -233,6 +312,78 @@ async function proveLane() {
   check('(the fixture proves it green after the rounds)', prove('change/prove-red', TREE4).status === 0);
   const greenStatus = q(['status']).stdout;
   check('...and a green proof takes the branch off the needs-a-human line', /needs a human: 0/.test(greenStatus), greenStatus);
+
+  // WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"). Measured 16/12: session
+  // 19fbb350 approved and landed (#638) a proof session 7b270076 had started, and 7b270076 learned it only from a
+  // transcript. The queue's log names every prover; a door's act is one row more; the starter is told once per act by
+  // another session, best-effort; and a session's rounds are its own, so another session's prove after "NEEDS A HUMAN"
+  // is the fresh review the label asked for. The note binary is a stub that writes its argv, one call per line.
+  {
+    const t0 = Math.floor(Date.now() / 1000);
+    const ledger = new DatabaseSync(LEDGER);
+    ledger.prepare('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)').run(OTHER, t0 - 60, null, t0);
+    ledger.close();
+    const NOTES = path.join(WORK, 'who-notes');
+    const NOTE_BIN = path.join(WORK, 'wa-note-stub');
+    fs.writeFileSync(NOTE_BIN, '#!/usr/bin/env bash\n(IFS="|"; printf "%s\\n" "$*") >> ' + JSON.stringify(NOTES) + '\nexit "${STUB_NOTE_EXIT:-0}"\n');
+    fs.chmodSync(NOTE_BIN, 0o755);
+    const notes = () => runsOf(NOTES);
+    const noteOf = (to, text, by) => ['session', 'note', to, text, '--by', by, '--label', 'Factory'].join('|');
+    const proveAs = (owner, name, tree, env = {}) => spawnSync(process.execPath, [CLI, 'prove', '--branch', name, '--worktree', tree, '--owner', owner, '--repo', CANONICAL],
+      {encoding: 'utf8', env: {...ENV, WA_FACTORY_NOTE_BIN: NOTE_BIN, ...env}, timeout: 180000});
+    const act = (args, env = {}) => q(['act', ...args], {env: {WA_FACTORY_NOTE_BIN: NOTE_BIN, ...env}});
+    const S1 = SESSION.slice(0, 8), S2 = OTHER.slice(0, 8);
+    // `landing-queue: ` is the prefix of every line the queue says.
+    const whoRe = (started, approved, last, verb) => new RegExp('^(landing-queue: )?proof started by ' + started + ' \u00b7 approved by ' + approved
+      + ' \u00b7 last ' + last + ' ' + verb + ' \\d+ s ago$', 'm');
+
+    branch('change/who', 'docs/who.md', '# who\n');
+    const WTREE = path.join(WORK, 'worker-tree-who');
+    git(CANONICAL, 'worktree', 'add', '-q', WTREE, 'change/who');
+    check('(the fixture proves change/who as the first session)', proveAs(SESSION, 'change/who', WTREE).status === 0);
+    const who1 = q(['who', '--branch', 'change/who']);
+    check('who prints ONE line per branch: who started its proof, who approved it, and the last act with its age',
+      who1.status === 0 && who1.stdout.trim().split('\n').length === 1 && whoRe(S1, '-', S1, 'proved \\(green\\)').test(who1.stdout.trim()), who1.stdout + who1.stderr);
+    const own = act(['--branch', 'change/who', '--action', 'approved', '--by', SESSION, '--id', '41']);
+    check('an act by the session that started the proof is recorded and tells nobody',
+      own.status === 0 && notes().length === 0 && whoRe(S1, S1, S1, 'approved').test(own.stdout), own.stdout + own.stderr);
+    const other = act(['--branch', 'change/who', '--action', 'approved', '--by', OTHER, '--id', '42']);
+    check('an approval by ANOTHER session makes exactly one note call, to the starter, naming the actor, the branch and the request',
+      other.status === 0 && notes().length === 1 && notes()[0] === noteOf(SESSION, OTHER + ' approved change/who (#42)', OTHER), other.stdout + other.stderr + JSON.stringify(notes()));
+    check('...and the who line says who approved it and who acted last, and the answer names the note',
+      whoRe(S1, S2, S2, 'approved').test(other.stdout)
+      && /note to 11111111: 22222222-3333-4444-5555-666666666666 approved change\/who \(#42\)/.test(other.stdout), other.stdout);
+    const failed = act(['--branch', 'change/who', '--action', 'queued', '--by', OTHER, '--id', '43'], {STUB_NOTE_EXIT: '3'});
+    check('a note that cannot be posted never fails the step: exit 0, the act recorded, and the answer says it was not posted',
+      failed.status === 0 && notes().length === 2 && /note to 11111111 NOT posted \(exit 3\): best-effort, nothing else changed/.test(failed.stdout)
+      && whoRe(S1, S2, S2, 'queued').test(failed.stdout), failed.stdout + failed.stderr);
+    const listed = qJson(['status']).who || [];
+    const entry = listed.find(w => w.branch === 'change/who');
+    check('status --json carries the same who for the branch',
+      Boolean(entry) && entry.started_by === SESSION && entry.approved_by === OTHER && entry.last.verb === 'queued' && entry.line.startsWith('proof started by ' + S1), JSON.stringify(listed));
+
+    branch('change/who-red', 'docs/who-red.md', '# who red\n');
+    const RTREE = path.join(WORK, 'worker-tree-who-red');
+    git(CANONICAL, 'worktree', 'add', '-q', RTREE, 'change/who-red');
+    const spent = [];
+    for (let round = 1; round <= 3; round++) spent.push(proveAs(SESSION, 'change/who-red', RTREE, {STUB_PROVE_RED: '1'}));
+    const spentOut = spent.map(r => r.stdout + r.stderr).join('\n---\n');
+    check('the round that spends a session\'s rounds names whose they were: another session or a human may prove it again',
+      spent.every(r => r.status === 1) && /\(round 3 of 3\) - NEEDS A HUMAN: this branch has spent its rounds; rounds spent by 11111111: another session or a human may prove it again/.test(spentOut), spentOut);
+    const before = notes().length;
+    const freshRuns = path.join(WORK, 'who-red-runs');
+    const fresh = proveAs(OTHER, 'change/who-red', RTREE, {STUB_PROVE_RED: '1', STUB_SHIP_RUNS: freshRuns});
+    const freshOut = fresh.stdout + fresh.stderr;
+    check('another session\'s prove after the rounds are spent runs, as its own round 1 - the fresh review, not NEEDS A HUMAN',
+      fresh.status === 1 && runsOf(freshRuns).length === 1 && !/NEEDS A HUMAN/.test(freshOut)
+      && /RED in \d+s \(round 1 of 3\) - fix the rows below and prove again \(a fresh review: 3 round\(s\) before it were spent by 11111111\)/.test(freshOut), freshOut);
+    check('...and that re-prove tells the starter of the proof it replaced, once',
+      notes().length === before + 1 && notes()[before] === noteOf(SESSION, OTHER + ' re-proved change/who-red', OTHER) && /note to 11111111: /.test(freshOut), freshOut + JSON.stringify(notes()));
+    const again = proveAs(SESSION, 'change/who-red', RTREE, {STUB_PROVE_RED: '1'});
+    const againOut = again.stdout + again.stderr;
+    check('the session that spent the rounds, asking again, keeps today\'s answer: NEEDS A HUMAN',
+      again.status === 1 && /\(round 4 of 3\) - NEEDS A HUMAN: this branch has spent its rounds; rounds spent by 11111111, 22222222: another session or a human may prove it again/.test(againOut), againOut);
+  }
 
   // (1a, conflict) A CONFLICT GOES BACK TO THE SAME WORKER, NAMED, AND NOTHING IS PROVEN.
   branch('change/prove-conflict', 'docs/a.md', '# branch side\n');
@@ -319,6 +470,46 @@ async function proveLane() {
       proves.every(p => p.code === 0) && runsOf(slotRuns).length === 3
         && slotNames.length === 3 && new Set(slotNames).size === 2 && slotNames.every(n => /^ship-base-work-[12]$/.test(n)),
       proves.map(p => p.code).join(',') + ' ' + JSON.stringify(slotNames) + proves.map(p => p.out).join('\n'));
+
+    // ONE PROOF PER BRANCH (factory-unjam, 15/12): two sessions proved change/land-free together, each in a slot, for
+    // one answer. A second prove of a branch whose prove is alive is refused by name, and the first one still ends.
+    const dupHold = path.join(WORK, 'prove-dup-hold');
+    const dupRuns = path.join(WORK, 'prove-dup-runs');
+    branch('change/dup', 'scripts/ship-check.sh', HOLD_STUB);
+    const dupTree = path.join(WORK, 'worker-tree-dup');
+    git(CANONICAL, 'worktree', 'add', '-q', dupTree, 'change/dup');
+    const dupEnv = {STUB_PROVE_HOLD: dupHold, STUB_SHIP_RUNS: dupRuns};
+    const first = lander(['prove', '--branch', 'change/dup', '--worktree', dupTree, '--owner', SESSION], dupEnv);
+    for (let i = 0; i < 200 && runsOf(dupRuns).length < 1; i++) await new Promise(r => setTimeout(r, 100));
+    const second = prove('change/dup', dupTree, dupEnv);
+    check('a second prove of a branch being proven is refused by name, naming the first',
+      second.status === 75 && /prove_running: change\/dup is already being proven by pid \d+/.test(second.stdout + second.stderr), second.stdout + second.stderr);
+    fs.writeFileSync(dupHold, 'go');
+    await first.ended;
+    check('...and the first prove still ends green, the only ship check that ran', first.code === 0 && runsOf(dupRuns).length === 1, first.out + JSON.stringify(runsOf(dupRuns)));
+    const after = prove('change/dup', dupTree, {STUB_PROVE_HOLD: dupHold, STUB_SHIP_RUNS: dupRuns});
+    check('...and once it has ended the branch can be proven again', after.status === 0, after.stdout + after.stderr);
+  }
+
+  // A PROOF IS JUDGED OUTSIDE ANY wa PROCESS TREE (factory-unjam 15/12): a prove started from a wa turn ran its ship
+  // check under `wa serve` with WASM_AGENT_IN_TURN=1, and the update rows refused there while main-health had them
+  // green. Under a wa ancestor (the WA_PROVE_UNDER_WA seam) the stub must see no turn marker and no prove above it.
+  {
+    const TRACE_STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan narrow 1 row(s)"; exit 0; fi\n{ echo "turn=${WASM_AGENT_IN_TURN:-unset} session=${WASM_AGENT_SESSION_ID:-unset}"; p=$PPID; while [ "$p" -gt 1 ] 2>/dev/null; do echo "up: $(tr \'\\0\' \' \' < /proc/$p/cmdline 2>/dev/null)"; p=$(awk \'/^PPid:/{print $2}\' /proc/$p/status 2>/dev/null); done; } >> "${STUB_TRACE:-/dev/null}"\necho "stub ship-check green"; exit 0\n';
+    branch('change/under-wa', 'scripts/ship-check.sh', TRACE_STUB);
+    const tree = path.join(WORK, 'worker-tree-under-wa');
+    git(CANONICAL, 'worktree', 'add', '-q', tree, 'change/under-wa');
+    const trace = path.join(WORK, 'under-wa-trace');
+    const ran = prove('change/under-wa', tree, {WA_PROVE_UNDER_WA: '1', WASM_AGENT_IN_TURN: '1', WASM_AGENT_SESSION_ID: SESSION, STUB_TRACE: trace});
+    const said = ran.stdout + ran.stderr;
+    const seen = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8') : '';
+    check('a prove under a wa ancestor is green and says where its ship check ran', ran.status === 0 && /this run is under wa/.test(said), said);
+    check('...and the ship check saw no turn or session marker', /turn=unset session=unset/.test(seen), seen);
+    if (/runs outside it \(systemd-run --user\)/.test(said)) {
+      check('...and no prove process above it: it ran outside the tree that started it', !/landing-queue\.mjs prove/.test(seen), seen);
+    } else {
+      console.log('note: systemd-run --user is not available to this row, so only the markers were judged: ' + said.split('\n').find(l => /systemd-run/.test(l)));
+    }
   }
 
   // A DIRTY TREE HAS NO SHA TO PROVE: the proof names the tree, so uncommitted work is refused by name.

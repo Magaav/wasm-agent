@@ -92,7 +92,16 @@ fn git_env_withheld(name: &str) -> bool {
     if !name.starts_with("GIT_") {
         return false;
     }
-    !GIT_ENV_KEEP.iter().any(|kept| *kept == name)
+    !GIT_ENV_KEEP.iter().any(|kept| *kept == name) && !git_config_entry(name)
+}
+/// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`: the entries `GIT_CONFIG_COUNT` indexes. Kept with the count
+/// (measured 14/12: the count was kept and its entries withheld, so every git command a child ran on a node
+/// whose environment configures git this way failed with "missing config key GIT_CONFIG_KEY_0" - 19 land
+/// and release rows red at their fixture's `git init`).
+fn git_config_entry(name: &str) -> bool {
+    ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"].iter().any(|family| {
+        name.strip_prefix(family).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 /// Say it once per (name, serving pid): the node's own environment carries a git name that could choose the
 /// repository every child of it commits in (see `GIT_ENV_KEEP`). Naming the serving pid and its command line
@@ -237,7 +246,23 @@ fn serving_cmdline() -> String {
 
 /// Remove the denied names from a child's inherited environment. Called by both platform spawns before
 /// `spec.env` is applied, so a granted name can still be handed over explicitly.
+/// The same scrub for a command this crate does not spawn: the CLI's `!` mode runs the reader's command in the
+/// foreground of the terminal (`host.terminal_run`), and the node's secrets stay out of it all the same.
+pub fn scrub_env(command: &mut std::process::Command) { scrub_inherited_env(command) }
+
 #[allow(dead_code)]
+/// The variable a session's operation carries its session id in (factory-boring item 10). Read by
+/// `scripts/lib/lane-guard.mjs` callerSession and `lua/core/factory_door.lua`; not a lane marker
+/// (`LANE_MARKERS`): it says which session asked, not that the caller was spawned.
+pub const OPERATION_SESSION_ENV: &str = "WA_OPERATION_SESSION";
+
+/// The session id an operation's process carries, or None for a sessionless one (then the name is
+/// removed, so no process inherits a stale id from the node that started it).
+pub(crate) fn operation_session_env(spec: &Spec) -> Option<&str> {
+    let session = spec.session.trim();
+    if session.is_empty() || session.contains('\0') { None } else { Some(session) }
+}
+
 pub(crate) fn scrub_inherited_env(command: &mut std::process::Command) {
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().to_string();
@@ -1205,10 +1230,10 @@ impl Manager {
                         + state["stderr_bytes"].as_u64().unwrap_or(0));
                 state["output_readable"] = json!(true);
                 // The texts are SPELLED (Fable, 23/11): a reader must be able to copy the call out of the
-                // sentence, so the read is named as `tools.operation({action:"read", id})` and not as the
-                // prose "operation read".
+                // sentence, so the read is named as the script's one stream call, `read("<id>", {offset})`
+                // (bash contract step 5: a model is given one command tool and one handle), not as prose.
                 state["owner_gone_note"] = json!(
-                    "the process that started this operation is gone and the operation never reported an outcome: its state above is the last one that process recorded. The output it wrote is on disk at stdout_path/stderr_path and is readable by id: tools.operation({action:\"read\", id}). The exit code is only known if the record carries one. Nothing was replayed and no success is claimed.");
+                    "the process that started this operation is gone and the operation never reported an outcome: its state above is the last one that process recorded. The output it wrote is on disk at stdout_path/stderr_path and is readable by id: read(\"<id>\", {offset}). The exit code is only known if the record carries one. Nothing was replayed and no success is claimed.");
             }
         }
         Ok(state)

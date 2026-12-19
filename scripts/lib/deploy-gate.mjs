@@ -33,12 +33,13 @@
 //   compiled      the compiled-inputs classification the release manifest's `compiled_inputs=` digest is
 //                 built from, from the deploy's own function (`scripts/lib/node-binaries.sh`,
 //                 `wa_compiled_input`) over the tree's real paths, against the queue's classifier
-//                 (`compiledInput`). They are two implementations of one rule, and a disagreement would
-//                 let a release cover a commit that is not its build - exactly the install this
-//                 repository refuses everywhere else. The two digests are NOT compared: they carry
-//                 different schemas on purpose (`wasm-agent-compiled-inputs/1` for a release,
-//                 `wasm-agent-retest-inputs/1` for a retest proof), so equal values were never the
-//                 question; equal classification is.
+//                 (`compiledInput`). Since 14/12 both read ONE rule string (WA_COMPILED_INPUT_RULES in
+//                 node-binaries.sh), so in a whole tree they agree by construction; the check stays as
+//                 the proof of it, and it still refuses a tree whose node-binaries.sh lost the string or
+//                 redefined the function. A disagreement would let a release cover a commit that is
+//                 not its build. The two digests are NOT compared: they carry different schemas on
+//                 purpose (`wasm-agent-compiled-inputs/N` for a release, `wasm-agent-retest-inputs/N`
+//                 for a retest proof), so equal values were never the question; equal classification is.
 //
 // WHAT IT IS NOT. It does not install, build a binary, fetch a release, or decide whether a release
 // exists: publishing stays the queue's post-push step (`publishNodeRelease`), and a machine without a
@@ -52,6 +53,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {pathToFileURL} from 'node:url';
 import {git, gitOk, compiledInput} from './landing-queue.mjs';
 
 // One row per manifest `scripts/deploy.sh` (or the publisher it calls) builds with `--locked`. The
@@ -166,15 +168,17 @@ function checkPin({root, commit, dir}) {
   }
 }
 
-// The compiled-inputs classification, from the deploy's own function. `wa_compiled_input` is the ONE
-// definition of "a change to this path changes the compiled binary" (scripts/lib/node-binaries.sh says
-// why), and the queue's `compiledInput` is the second implementation of it; the release manifest's
-// `compiled_inputs=` digest is built out of the first, so a disagreement would let a release cover a
-// commit that is not its build. The comparison is over the SET of compiled paths in the tree, not over
+// The compiled-inputs classification, from the deploy's own function. WA_COMPILED_INPUT_RULES in
+// scripts/lib/node-binaries.sh is the ONE definition of "a change to this path changes the compiled
+// binary" (it says why); `wa_compiled_input` interprets it for the deploy and the queue's `compiledInput`
+// reads the same string (until 14/12 the queue kept a hand copy, and an edit of one copy was refused here
+// as "queue-only rust/wa-engine/..."). The release manifest's `compiled_inputs=` digest is built from
+// the shell reader, so a disagreement would let a release cover a commit that is not its build.
+// Exported for scripts/test-landing-queue-deploy.mjs, which asks it about the repository's own tree. The comparison is over the SET of compiled paths in the tree, not over
 // the digest value: the two digests deliberately use different schemas
 // (`wasm-agent-compiled-inputs/1` for a release, `wasm-agent-retest-inputs/1` for the retest proof), so
 // equal digests were never the question - equal classification is.
-function checkCompiledInputs({root, commit}) {
+export function checkCompiledInputs({root, commit}) {
   const lib = path.join(root, 'scripts', 'lib', 'node-binaries.sh');
   if (!fs.existsSync(lib)) {
     return {state: 'skip', detail: 'scripts/lib/node-binaries.sh is not in this tree, so the deploy\'s compiled-inputs classification cannot be asked here'};
@@ -194,7 +198,26 @@ function checkCompiledInputs({root, commit}) {
     return {state: 'skip', detail: `the deploy's classifier could not be run here (${lastLines(shell.stderr) || `exit ${shell.status}`})`};
   }
   const theirs = new Set(shell.stdout.split('\n').filter(Boolean));
-  const mine = new Set(paths.filter(file => compiledInput(file)));
+  // THE TREE'S OWN QUEUE RULE, NOT THE LANE'S (10/12). The shell classifier above is read from the tree being
+  // landed; the queue's must be too. Comparing the tree's shell rule with the compiledInput THIS PROCESS imported -
+  // the lane's running copy, i.e. main's - refused every change to the classification itself: #133 and #137
+  // (change/compiled-inputs-data, both copies changed together, 0 differences in the tree) were rejected with
+  // "queue-only factory/..." because the lane still ran main's rule. Changing one copy first would instead make
+  // every later landing disagree. So the tree's scripts/lib/landing-queue.mjs classifies here, in a child process;
+  // a tree without it, or one whose module cannot be loaded, falls back to the lane's copy (the rule before 10/12).
+  let mine = null;
+  let source = 'the lane';
+  const treeQueue = path.join(root, 'scripts', 'lib', 'landing-queue.mjs');
+  if (fs.existsSync(treeQueue)) {
+    const program = `import {compiledInput} from ${JSON.stringify(pathToFileURL(treeQueue).href)};
+      import fs from 'node:fs';
+      const out = fs.readFileSync(0, 'utf8').split('\\n').filter(Boolean).filter(file => compiledInput(file));
+      process.stdout.write(out.join('\\n') + '\\n');`;
+    const treeRun = run(process.execPath, ['--input-type=module', '-e', program],
+      {cwd: root, timeout: 120000, input: `${paths.join('\n')}\n`});
+    if (treeRun.ok) { mine = new Set(treeRun.stdout.split('\n').filter(Boolean)); source = 'the tree'; }
+  }
+  if (!mine) mine = new Set(paths.filter(file => compiledInput(file)));
   const onlyShell = [...theirs].filter(file => !mine.has(file));
   const onlyQueue = [...mine].filter(file => !theirs.has(file));
   if (onlyShell.length || onlyQueue.length) {
@@ -206,7 +229,7 @@ function checkCompiledInputs({root, commit}) {
   const digestOf = run('bash', ['-c', '. "$1" && wa_compiled_inputs_digest "$2" "$3"', '_', lib, root, commit], {cwd: root, timeout: 240000});
   const digest = digestOf.stdout.trim().split('\n').pop() || '';
   return {state: 'ok', digest,
-    detail: `${mine.size} of ${paths.length} path(s) are compiled inputs and both classifiers agree${digest ? ` (release digest ${digest.slice(0, 12)})` : ''}`};
+    detail: `${mine.size} of ${paths.length} path(s) are compiled inputs and both classifiers agree (the queue's rule from ${source})${digest ? ` (release digest ${digest.slice(0, 12)})` : ''}`};
 }
 
 // The whole gate. `dir` is the queue's state directory (the pinned worktree is made under it, never

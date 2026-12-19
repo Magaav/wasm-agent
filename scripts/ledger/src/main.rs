@@ -5,10 +5,11 @@
 //! main after the merge, at the health run, at the release. One store, so a verdict made at proof time is a
 //! HIT everywhere the same inputs are.
 //!
-//!   wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>
+//!   wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... [--alias <copy>=<original>]... -- <command...>
 //!   wa-ledger why  --tree <dir> --name <row> [--input k=v]...
 //!   wa-ledger check --tree <dir> --name <row> [--input k=v]... [--embedded k=v]... (exit 0 = need not run)
 //!   wa-ledger store --tree <dir> --name <row> [--input k=v]... [--ignore p]... --trace <file> --seconds <n>
+//!   wa-ledger compare-lua <prior.rec> <current.rec> (report only)
 //!   wa-ledger stats
 //!
 //! `check` and `store` are `run` in two halves, for a runner whose rows are shell functions it must start itself.
@@ -132,9 +133,21 @@ fn digest_tree(path: &Path, listed: bool) -> String {
             }
         }
         Ok(meta) if meta.is_dir() => if listed { listing(path) } else { "D".into() },
+        // A WORKTREE'S `.git` IS A POINTER (15/12): one line naming where its git directory is, different in every
+        // worktree, so a row proven in one missed in all others on ".git changed" (2313 misses that day). Where
+        // the directory is says nothing about the tree; what the row read THROUGH it is recorded as W: below.
+        Ok(meta) if meta.is_file() && path.file_name().map(|n| n == ".git").unwrap_or(false) && gitdir_pointer(path).is_some() => "w".into(),
         Ok(meta) if meta.is_file() => format!("f:{}", sha_file(path).unwrap_or_else(|| "?".into())),
         Ok(_) => "o".into(),
     }
+}
+
+/// The git directory a worktree's `.git` file points at, canonical; None for a real `.git` directory or anything else.
+fn gitdir_pointer(dot_git: &Path) -> Option<String> {
+    let text = fs::read_to_string(dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir: ")?.trim();
+    let target = if Path::new(target).is_absolute() { PathBuf::from(target) } else { dot_git.parent()?.join(target) };
+    fs::canonicalize(target).ok().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn listing(path: &Path) -> String {
@@ -148,6 +161,16 @@ fn listing(path: &Path) -> String {
     names.retain(|n| !(n == "target" || n == "node_modules" || n == "__pycache__" || n.ends_with(".tmp") || n.starts_with(".tmp")));
     names.sort();
     format!("d:{}", sha_bytes(names.join("\n").as_bytes()))
+}
+
+/// A file in a worktree's own git directory, by CONTENT: two worktrees' HEADs naming the same branch are the same
+/// input although each was written at its own time (size and mtime, digest_outside's rule, said they differ).
+fn digest_own_git(path: &Path) -> String {
+    match fs::metadata(path) {
+        Err(_) => "-".into(),
+        Ok(meta) if meta.is_dir() => "D".into(),
+        Ok(_) => format!("f:{}", sha_file(path).unwrap_or_else(|| "?".into())),
+    }
 }
 
 fn digest_outside(path: &Path) -> String {
@@ -288,6 +311,10 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
     if let Some(rest) = key.strip_prefix("T1:") { return digest_tree(&tree.join(rest), true); }
     if let Some(rest) = key.strip_prefix("T0:") { return digest_tree(&tree.join(rest), false); }
     if let Some(rest) = key.strip_prefix("A:") { return digest_outside(Path::new(rest)); }
+    // W: a file in THIS tree's own git directory (a worktree's HEAD, index, ...), read again in the tree asked about.
+    if let Some(rest) = key.strip_prefix("W:") {
+        return match gitdir_pointer(&tree.join(".git")) { Some(dir) => digest_own_git(&Path::new(&dir).join(rest)), None => "-".into() };
+    }
     if let Some(rest) = key.strip_prefix("X:") { return extra.get(rest).cloned().unwrap_or_else(|| "-".into()); }
     if key == "G:rust" { return rust_sources(tree); }
     if let Some(rest) = key.strip_prefix("Q:") { return git_answer(rest, tree); }
@@ -295,17 +322,12 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
 }
 
 /// None when every input still has its recorded digest; otherwise the first one that moved, said plainly.
-fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, maybe: &BTreeMap<String, String>) -> Option<String> {
-    for name in extra.keys() {
-        if !record.inputs.contains_key(&format!("X:{}", name)) { return Some(format!("input {} was not part of that record", name)); }
-    }
-    // `--embedded` values are looked up when a record names them and are never required of one.
-    let mut merged = maybe.clone();
-    for (k, v) in extra { merged.insert(k.clone(), v.clone()); }
-    let extra = &merged;
+fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>,
+               rejected: &mut Vec<(String, String)>) -> Option<String> {
     for (key, was) in &record.inputs {
         let now = current(key, tree, extra);
         if &now != was {
+            rejected.push((key.clone(), was.clone()));
             let what = if was == "-" { "appeared" } else if now == "-" { "is gone" } else { "changed" };
             if let Some(question) = key.strip_prefix("Q:") {
                 let mut parts = question.split('\x1f');
@@ -319,10 +341,10 @@ fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, m
     None
 }
 
-struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, maybe: BTreeMap<String, String>, ignore: Vec<String>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
+struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, maybe: BTreeMap<String, String>, ignore: Vec<String>, alias: Vec<(String, String)>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
 
 fn parse(mut argv: Vec<String>) -> Args {
-    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), maybe: BTreeMap::new(), ignore: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
+    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), maybe: BTreeMap::new(), ignore: Vec::new(), alias: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize, argv: &Vec<String>| -> String { *i += 1; argv.get(*i).cloned().unwrap_or_else(|| usage("a flag is missing its value")) };
@@ -330,6 +352,13 @@ fn parse(mut argv: Vec<String>) -> Args {
             "--tree" => args.tree = PathBuf::from(take(&mut i, &argv)),
             "--name" => args.name = take(&mut i, &argv),
             "--ignore" => args.ignore.push(normal(&take(&mut i, &argv))),
+            "--alias" => {
+                let pair = take(&mut i, &argv);
+                let (from, to) = pair.split_once('=').unwrap_or_else(|| usage("--alias takes <copy>=<original>"));
+                // The original is matched against --tree, which is canonical; so is a copy the tracer saw by its real path.
+                let canon = |p: &str| fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| normal(p));
+                args.alias.push((canon(from), canon(to)));
+            }
             "--trace" => args.trace = Some(PathBuf::from(take(&mut i, &argv))),
             "--seconds" => args.seconds = take(&mut i, &argv).parse().unwrap_or(0.0),
             "--input" => {
@@ -353,7 +382,7 @@ fn parse(mut argv: Vec<String>) -> Args {
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("wa-ledger: {}\n  wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>\n  wa-ledger why  --tree <dir> --name <row> [--input k=v]...\n  wa-ledger stats", why);
+    eprintln!("wa-ledger: {}\n  wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>\n  wa-ledger why  --tree <dir> --name <row> [--input k=v]...\n  wa-ledger compare-lua <prior.rec> <current.rec>\n  wa-ledger stats", why);
     exit(2)
 }
 
@@ -376,7 +405,7 @@ fn journal(event: &str, name: &str, seconds: f64, why: &str) {
 }
 
 /// Newest first. Returns the record that is valid now, or why none is.
-fn lookup(args: &Args) -> Result<Record, String> {
+fn lookup(args: &Args, promote: bool) -> Result<Record, String> {
     let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
     let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
         Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map(|x| x == "rec").unwrap_or(false)).collect(),
@@ -385,16 +414,47 @@ fn lookup(args: &Args) -> Result<Record, String> {
     if files.is_empty() { return Err("no record of this row yet".into()); }
     files.sort();
     files.reverse();
-    let mut why = String::new();
+    let mut why = None;
+    let mut identity = None;
+    let mut merged = args.maybe.clone();
+    merged.extend(args.extra.clone());
+    // Up to 24 historical versions often fail on exactly the same input. A mismatch
+    // can only reject another candidate during this lookup. Never cache a pass:
+    // every hit must still read and validate all inputs, including Git answers.
+    let mut rejected = Vec::new();
     for file in &files {
         if let Some(record) = read_record(file) {
-            match first_moved(&record, &args.tree, &args.extra, &args.maybe) {
-                None => return Ok(record),
-                Some(moved) => if why.is_empty() { why = moved; },
+            // Reject incompatible branches before hashing files or replaying Git. Required
+            // inputs must be present; embedded inputs still bind only records naming them.
+            if let Some(name) = args.extra.keys().find(|k| !record.inputs.contains_key(&format!("X:{}", k))) {
+                identity.get_or_insert_with(|| format!("input {} was not part of that record", name));
+                continue;
+            }
+            if let Some((key, _)) = record.inputs.range("X:".to_owned()..)
+                .take_while(|(k, _)| k.starts_with("X:"))
+                .find(|(k, v)| merged.get(&k[2..]) != Some(*v)) {
+                identity.get_or_insert_with(|| format!("{} changed", &key[2..]));
+                continue;
+            }
+            if rejected.iter().any(|(key, value)| record.inputs.get(key) == Some(value)) { continue; }
+            match first_moved(&record, &args.tree, &merged, &mut rejected) {
+                None => {
+                    // Keep a proven hot variant through churn on other branches. Never
+                    // refresh on `why`, a failed validation or a mere identity match.
+                    if promote && file != &files[0] {
+                        let _ = fs::File::open(file).and_then(|f| f.set_modified(SystemTime::now()));
+                    }
+                    return Ok(record);
+                }
+                Some(moved) => { why.get_or_insert(moved); }
             }
         }
     }
-    Err(format!("{} (newest of {} record(s))", why, files.len()))
+    let reason = match why {
+        Some(moved) => format!("{} (newest matching declared inputs", moved),
+        None => format!("{} (no matching declared inputs", identity.unwrap_or_else(|| "no readable record".into())),
+    };
+    Err(format!("{} of {} record(s))", reason, files.len()))
 }
 
 fn ignored(path: &str, ignore: &[String]) -> bool {
@@ -405,7 +465,7 @@ fn ignored(path: &str, ignore: &[String]) -> bool {
 
 fn run(args: Args) -> ! {
     if args.command.is_empty() { usage("run needs -- <command...>"); }
-    let why = match lookup(&args) {
+    let why = match lookup(&args, true) {
         Ok(record) => {
             println!("ledger: HIT {} - passed with these {} input(s) unchanged, {:.1} s not spent", args.name, record.inputs.len(), record.seconds);
             journal("hit", &args.name, record.seconds, "");
@@ -455,7 +515,7 @@ fn keep(trace: &Path, args: &Args, seconds: f64) -> Result<usize, String> {
 
 /// `check`: the runner asks before it runs a row. Exit 0 and one line when the row need not run.
 fn check(args: Args) -> ! {
-    match lookup(&args) {
+    match lookup(&args, true) {
         Ok(record) => {
             println!("ledger: HIT {} - passed with these {} input(s) unchanged, {:.1} s not spent", args.name, record.inputs.len(), record.seconds);
             journal("hit", &args.name, record.seconds, "");
@@ -474,10 +534,11 @@ fn store_verb(args: Args) -> ! {
     }
 }
 
-/// Keep the newest 24 records of a row: enough for the branches in flight, bounded for ever.
+/// Keep the 24 most recently used records of a row: enough for the branches in flight, bounded for ever.
 fn prune(dir: &Path) {
     let mut files: Vec<PathBuf> = fs::read_dir(dir).map(|e| e.filter_map(|x| x.ok()).map(|x| x.path()).filter(|p| p.extension().map(|x| x == "rec").unwrap_or(false)).collect()).unwrap_or_default();
-    files.sort();
+    // Recency is only an eviction hint. Lookup still uses creation order and full validation.
+    files.sort_by_cached_key(|p| (p.metadata().and_then(|m| m.modified()).ok(), p.clone()));
     while files.len() > 24 { let _ = fs::remove_file(files.remove(0)); }
 }
 
@@ -526,6 +587,20 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             Some(at) => { let rest = &path[at + 6..]; normal(rest.split('?').next().unwrap_or(rest)) }
             None => normal(path),
         };
+        // A COPY IS ITS ORIGINAL (15/12). fast.sh stages the tree's Lua into a per-run scratch directory and every
+        // `wa` reads it there, so the record named a path the next run never has ("wa-fast-lua-XXXX/... is gone",
+        // 2100 misses that day) and no process "opened the tree's own Lua" - the binary's bytes became every row's
+        // input, and one Lua edit re-ran every row on "bin changed" (8845). `--alias <copy>=<original>` names a
+        // read of the copy by the tracked file it was copied from; a path only the copy has (its manifest.txt,
+        // derived from the files and the commit) is not an input.
+        let path = match args.alias.iter().find(|(from, _)| path == *from || path.starts_with(&format!("{}/", from))) {
+            Some((from, to)) => {
+                let original = format!("{}{}", to, &path[from.len()..]);
+                if !Path::new(&original).exists() { continue; }
+                original
+            }
+            None => path,
+        };
         if kind == "o" && path.starts_with(&tree_lua) { read_tree_lua.insert(pid.to_string()); }
         if kind == "x" {
             if path.rsplit('/').next().unwrap_or("") == "wa" { product_pids.insert(pid.to_string()); }
@@ -543,6 +618,7 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let store_prefix = format!("{}/", store_root);
     // Git's own reading of a repository is replaced by its questions when every question could be asked again.
     let git_asked = git_refused.is_none();
+    let own_gitdir = gitdir_pointer(&args.tree.join(".git"));
     let in_git_dir = |path: &str| path.contains("/.git/") || path.ends_with("/.git");
     for (path, listed) in &asked {
         if written.contains(path) { continue; }
@@ -574,6 +650,10 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             // journal line its neighbour just wrote.
             if path.starts_with(&store_prefix) || path == store_root.as_str() { continue; }
             if builds && (path.contains("/target/") || path.ends_with("/.rustc_info.json")) { continue; }
+            if let Some(relative) = own_gitdir.as_ref().and_then(|d| path.strip_prefix(&format!("{}/", d))) {
+                inputs.insert(format!("W:{}", relative), digest_own_git(Path::new(path)));
+                continue;
+            }
             inputs.insert(format!("A:{}", path), digest_outside(Path::new(path)));
         }
     }
@@ -591,8 +671,60 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     Ok(inputs)
 }
 
+// Compare explicit snapshots, not cache candidates. In particular this must not
+// call lookup/current: the report neither searches for a hit nor replays Git questions.
+fn comparison_record(path: &str) -> Result<(String, BTreeMap<String, String>), String> {
+    let body = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut name = None;
+    let mut inputs = BTreeMap::new();
+    for line in body.lines() {
+        match line.splitn(3, '\t').collect::<Vec<_>>().as_slice() {
+            ["name", value] if name.is_none() => name = Some(*value),
+            ["secs" | "at", _] => (),
+            ["i", key, value] if !key.is_empty() => {
+                if inputs.insert((*key).to_owned(), (*value).to_owned()).is_some() {
+                    return Err("duplicate input key".into());
+                }
+            }
+            _ => return Err("malformed record line".into()),
+        }
+    }
+    let name = name.filter(|n| n.starts_with("lua:scripts/") && n.ends_with(".lua"))
+        .ok_or("expected a Lua row name (lua:scripts/….lua)")?;
+    Ok((name.to_owned(), inputs))
+}
+
+fn comparison_status(key: &str, prior: Option<&String>, current: Option<&String>) -> &'static str {
+    let known = |value: &str| {
+        if value.is_empty() || matches!(value, "?" | "-" | "unknown") { return false; }
+        if key.starts_with("X:") { return true; }
+        if key.starts_with("T0:") || key.starts_with("T1:") || key.starts_with("W:") {
+            return value != "f:?" && !(value.starts_with("l:") && (value.ends_with(":?") || value.ends_with(":-")));
+        }
+        key.starts_with("A:") || key.starts_with("Q:") || key == "G:rust"
+    };
+    match (prior, current) {
+        (Some(a), Some(b)) if known(a) && known(b) => if a == b { "same" } else { "changed" },
+        _ => "unknown",
+    }
+}
+
+fn compare_lua(argv: &[String]) {
+    let [prior, current] = argv else { usage("compare-lua needs prior and current record paths"); };
+    let (row, prior) = comparison_record(prior).unwrap_or_else(|e| usage(&format!("prior: {e}")));
+    let (current_row, current) = comparison_record(current).unwrap_or_else(|e| usage(&format!("current: {e}")));
+    if row != current_row { usage("compare-lua requires two records for the same row"); }
+    println!("ledger: input comparison for {row:?} (report only; not a reuse verdict)");
+    let keys: BTreeSet<&str> = prior.keys().chain(current.keys()).map(String::as_str)
+        .chain(["X:bin", "X:runner", "X:row", "X:env"]).collect();
+    for key in keys {
+        // Values may contain environment data. Report only the key and classification.
+        println!("{}\t{key:?}", comparison_status(key, prior.get(key), current.get(key)));
+    }
+}
+
 fn why(args: Args) -> ! {
-    match lookup(&args) {
+    match lookup(&args, false) {
         Ok(record) => { println!("ledger: {} would be a HIT ({} input(s) unchanged, {:.1} s)", args.name, record.inputs.len(), record.seconds); exit(0) }
         Err(why) => { println!("ledger: {} would RUN - {}", args.name, why); exit(1) }
     }
@@ -618,6 +750,7 @@ fn main() {
     match verb.as_str() {
         "run" => run(parse(argv)),
         "why" => why(parse(argv)),
+        "compare-lua" => compare_lua(&argv),
         "check" => check(parse(argv)),
         "store" => store_verb(parse(argv)),
         "stats" => stats(),

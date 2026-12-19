@@ -816,17 +816,31 @@ impl ChatCard {
         // is in the saved name and whose second is in the profile name matched no single name above, so it
         // answered nothing. When every word of the query is found among all the names, that is a match - ranked
         // as `partial` (1), below a whole-name match, so a chat whose ONE name is the whole query still wins.
-        if best.is_none() && record::name_words(folded).len() > 1 {
-            let mut names: Vec<&str> = self.names.iter().map(|entry| entry.name.as_str()).collect();
-            if !self.subject.is_empty() {
-                names.push(self.subject.as_str());
-            }
-            let (found, wanted) = record::words_found(folded, &names);
-            if wanted > 0 && found == wanted {
+        //
+        // A GROUP's names are its MEMBERS' names, so for a group the words must all be in ONE of them (or in its
+        // subject): two members called "Fernanda Lima" and "Carlos Menezes" are not a group named "Fernanda
+        // Menezes" (15/12: that answered three groups and hid the person "Fernanda").
+        if best.is_none() {
+            let words = record::name_words(folded).len();
+            if words > 1 && self.words_carried(folded) == words {
                 best = Some((1, best_shown.to_string(), "words"));
             }
         }
         best
+    }
+
+    /// How many of the query's words this chat carries: across all of a person's names, and within any ONE
+    /// name or the subject of a group (whose names belong to different members).
+    pub fn words_carried(&self, query: &str) -> usize {
+        let mut names: Vec<&str> = self.names.iter().map(|entry| entry.name.as_str()).collect();
+        if !self.subject.is_empty() {
+            names.push(self.subject.as_str());
+        }
+        if self.group {
+            names.iter().map(|name| record::words_found(query, &[name]).0).max().unwrap_or(0)
+        } else {
+            record::words_found(query, &names).0
+        }
     }
 }
 
@@ -2182,14 +2196,14 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
         // are never the answer: `chat` stays empty and `ambiguous` true, because a surname the index has never seen
         // is not proof the first name is the same person.
         if words.len() > 1 {
+            // Most words first; between equals a PERSON before a group (15/12: a person named "Fernanda" is a
+            // better reading of "fernanda menezes" than a group one member of which is a Menezes), then the newest.
             let mut partial: Vec<(usize, &ChatCard)> = Vec::new();
             for card in &all {
-                let mut names: Vec<&str> = card.names.iter().map(|entry| entry.name.as_str()).collect();
-                if !card.subject.is_empty() { names.push(card.subject.as_str()); }
-                let found = words.iter().filter(|word| record::words_found(word, &names).0 > 0).count();
+                let found = card.words_carried(&query);
                 if found > 0 { partial.push((found, card)); }
             }
-            partial.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.last.cmp(&a.1.last)).then_with(|| a.1.chat.cmp(&b.1.chat)));
+            partial.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.group.cmp(&b.1.group)).then_with(|| b.1.last.cmp(&a.1.last)).then_with(|| a.1.chat.cmp(&b.1.chat)));
             if !partial.is_empty() {
                 let shown: Vec<serde_json::Value> = partial.iter().take(request.limit as usize).map(|(found, card)| {
                     let (name, source) = card.best_name();
@@ -2227,7 +2241,9 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
                 answer["others"] = serde_json::Value::from(total - 1);
             }
         }
-    } else if top_count > 1 && !query.trim().is_empty() {
+    } else if top_count > 1 && top >= 2 && !query.trim().is_empty() {
+        // Only WHOLE names are picked from (exact or prefix): candidates that carry the words spread over
+        // several names are never answered as the chat (whatsapp-finds-a-chat-by-name).
         // Several chats carry the name equally well: the one talked to most recently is the likely one
         // (operator 14/11: "if 10 Fernandas, I am probably referring to the last talked Fernanda"). The
         // candidates are already ordered by the last message, so the first is that chat; `ambiguous`
@@ -2859,6 +2875,24 @@ pub async fn search_paced<S: Store>(store: &S, request: &seam::Verified, pace: &
             }
         }
     }
+    // A sender NAMED (`from: "Fernanda"`): every person chat whose name is the best match, with every address
+    // that person is known by - a group message carries the member's own JID as its sender - and, inside one
+    // chat, the name a member writes on their own messages for one who has no chat of their own.
+    let mut senders: Option<(Vec<String>, String)> = None;
+    let mut from_resolved: Vec<serde_json::Value> = Vec::new();
+    if let Some(name) = request.from_name.clone() {
+        let people: Vec<(u8, ChatCard, String, &'static str)> =
+            ranked(store, &name).await?.into_iter().filter(|(_, card, _, _)| !card.group).collect();
+        let top = people.first().map(|(score, _, _, _)| *score).unwrap_or(0);
+        let mut addresses: Vec<String> = Vec::new();
+        for (_, card, matched, _) in people.iter().filter(|(score, _, _, _)| *score == top).take(seam::CONTACTS_MAX as usize) {
+            for address in addresses_of(store, &card.chat).await? {
+                if !addresses.contains(&address) { addresses.push(address); }
+            }
+            from_resolved.push(serde_json::json!({"chat": card.chat, "name": matched}));
+        }
+        senders = Some((addresses, name));
+    }
     let tokens = request.q.as_deref().map(record::tokenize).unwrap_or_default();
     let mut narrowed_list: Option<Vec<Candidate>> = None;
     if !tokens.is_empty() {
@@ -2904,10 +2938,18 @@ pub async fn search_paced<S: Store>(store: &S, request: &seam::Verified, pace: &
         (None, None, None, Some(chat)) => Some(format!("{PREFIX}m/{}/", chat)),
         (None, None, None, None) => None,
     };
-    let mut list = match (narrowed_list, source) {
-        (Some(list), _) => list,
-        (None, Some(prefix)) => collect(store, prefix, CANDIDATE_BUDGET).await?,
-        (None, None) => Vec::new(),
+    let mut list = match (narrowed_list, source, &senders) {
+        (Some(list), _, _) => list,
+        (None, Some(prefix), _) => collect(store, prefix, CANDIDATE_BUDGET).await?,
+        // A named sender and nothing else: their messages, through the by-sender keys of each address.
+        (None, None, Some((addresses, _))) => {
+            let mut out = Vec::new();
+            for address in addresses {
+                out.extend(collect(store, format!("{PREFIX}s/{address}/"), CANDIDATE_BUDGET).await?);
+            }
+            out
+        }
+        (None, None, None) => Vec::new(),
     };
     // Newest first, and never more than the load budget: an answer ranks at most that many records,
     // and `candidates` says how many the narrowing offered before that cap.
@@ -2927,6 +2969,14 @@ pub async fn search_paced<S: Store>(store: &S, request: &seam::Verified, pace: &
         }
         if let Some(addresses) = &narrowed_to {
             if !addresses.contains(&record.chat) {
+                continue;
+            }
+        }
+        if let Some((addresses, name)) = &senders {
+            let by_address = addresses.iter().any(|address| same_user(&record.sender, address) || same_user(&record.sender_alt, address));
+            let words = record::name_words(name).len();
+            let by_name = !record.own && words > 0 && record::words_found(name, &[record.push_name.as_str()]).0 == words;
+            if !by_address && !by_name {
                 continue;
             }
         }
@@ -2988,6 +3038,15 @@ pub async fn search_paced<S: Store>(store: &S, request: &seam::Verified, pace: &
             "index": index_state(pace, as_of),
         }),
     );
+    if let Some((_, name)) = &senders {
+        // Which people `from` was read as, so a hit list is never a silent guess about who "Fernanda" is.
+        answer["from_resolved"] = serde_json::Value::Array(from_resolved.clone());
+        if from_resolved.is_empty() && request.chat.is_none() && narrowed_to.is_none() {
+            answer["note"] = serde_json::Value::String(format!(
+                "no person chat carries the name {name:?}; pass chat to match the name a member writes in a group, or from as an exact JID"
+            ));
+        }
+    }
     seam::say_limit(&mut answer, request);
     Ok(answer)
 }

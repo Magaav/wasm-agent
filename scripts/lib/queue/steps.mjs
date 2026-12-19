@@ -11,11 +11,21 @@
 import {execFile} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import {landCap, capDetail, lastCapSeconds, proofRecordsOf} from './land-cap.mjs';
+import {lastRequeueOf} from './journal.mjs';
 
-// The caps. They are the v0 queue's own measured bounds (a compiled landing today is 279-492 s end to end),
-// and every one of them turns into `rejected` with the cap named - a wait with no end is the failure law 15
-// describes, and the one this file exists not to reproduce.
-export const CAPS = {merge: 120_000, rows: 1_800_000, push: 120_000};
+// The caps. Every one of them turns into `rejected` with the cap named - a wait with no end is the failure law 15
+// describes, and the one this file exists not to reproduce. merge and push are git calls (seconds); the LANDING's cap
+// is measured from the ledger per plan, not fixed here (./land-cap.mjs, land-free-fleet item 1).
+export const CAPS = {merge: 120_000, push: 120_000};
+
+/// The cap of one landing of `request` and how it was reached: the plan's measured time in `repo`'s proof records, a
+/// train's two runs, and - after a re-queue that hit a cap - never that same cap again.
+export function capFor({repo, request, db = null, train = false}) {
+  let lastCapS = 0;
+  try { lastCapS = db && request && request.id ? lastCapSeconds(lastRequeueOf(db, request.id)) : 0; } catch { lastCapS = 0; }
+  return landCap({records: proofRecordsOf(repo), branch: request.branch, train, lastCapS});
+}
 
 // A CHILD GETS A GIT WITHOUT A WORKSPACE. `land-quick.sh` exports GIT_DIR/GIT_WORK_TREE for its own tree,
 // and `git -C <dir>` does NOT override them: a runner started from such a shell would answer every
@@ -75,7 +85,7 @@ export async function pinRequest({repo, request}) {
 export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}) {
   const pinRepo = landerRepo || path.join(process.env.HOME || "", "wasm-agent", "checkout");
   const script = path.join(missionsDir, 'land-quick.sh');
-  return async ({request}) => {
+  return async ({request, db = null}) => {
     if (!fs.existsSync(script)) return {ok: false, cause: 'other', detail: `no ${script}`};
     // THE SHA THAT WAS READ IS THE SHA THAT LANDS. The lander is given a ref pinned at the request's sha,
     // never the branch name: a branch that moved after submit makes the lander refuse (stale_sha), and a
@@ -91,10 +101,11 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
     // be told not to install (this is what made the queue-pin row red inside the queue and green by hand,
     // q#48 and q#50). Empty means allowed for the lander, which tests `${LQ_NO_INSTALL:-}` = 1.
     const env = asksInstall ? { LQ_NO_INSTALL: '' } : { LQ_NO_INSTALL: '1' };
-    const out = await run('bash', [script, pin.ref, ...(dryRun ? ['--dry-run'] : [])], {timeoutMs: CAPS.rows, env});
+    const cap = capFor({repo: pinRepo, request, db});
+    const out = await run('bash', [script, pin.ref, ...(dryRun ? ['--dry-run'] : [])], {timeoutMs: cap.seconds * 1000, env});
     const text = `${out.stdout}${out.stderr}`;
-    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n')};
-    if (out.timedOut) return {ok: false, cause: 'other', detail: `land-quick.sh hit its ${CAPS.rows / 60000} min cap`, ...base};
+    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n'), cap};
+    if (out.timedOut) return {ok: false, cause: 'other', detail: capDetail('land-quick.sh', cap), ...base};
     if (out.code === 0) return {ok: true, cause: null, detail: 'landed', installPending: false, ...base};
     // PUSHED, THEN SOMETHING FAILED AFTER IT. The landing HAPPENED (main moved) and what is left is an
     // install that did not run; calling that "rejected" would send a worker back to redo a landing that is
@@ -103,10 +114,13 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
     // install.
     const landedAnyway = await mainContains(pinRepo, pin.sha);
     if (landedAnyway) return {ok: true, cause: null, detail: 'landed; install pending', installPending: true, installError: text.trim().split("\n").slice(-3).join(" "), installAsked: asksInstall, ...base};
+    // A STALE PROOF IS NOT A POLICY REFUSAL. Measured 08/12: #88 landed, main moved, and #89 was rejected in the
+    // SAME SECOND with 'policy_refused' - because the generic /refused/ pattern ran before any stale pattern. The
+    // order below is the fix: what the request needs (a fresh proof) is decided before what the sender did wrong.
     const cause = /CONFLICT \(/.test(text) ? 'conflict'
+      : /TIP MOVED|proof is for|proven on|stale/i.test(text) ? 'stale_sha'
       : /own tests are red|own rows are red|FAIL /.test(text) ? 'own_rows_red'
       : /REFUSED|refused/.test(text) ? 'policy_refused'
-      : /TIP MOVED/.test(text) ? 'stale_sha'
       : 'other';
     const files = (text.match(/CONFLICT \([^)]*\): [^\n]* in (\S+)/g) || []).map((m) => m.split(' in ').pop());
     const rows = (text.match(/own tests are red:\s*([^\n]+)/) || [])[1] || '';
@@ -121,8 +135,13 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
 /// The branch NAME is landed (the proof is keyed by branch and tip), so the tip is checked against the request sha
 /// right before, and main is asked afterwards whether THIS sha arrived - a branch that moved in between is a
 /// rejection, never a landing of bytes nobody proved.
-export function landingQueueLand({canonical}) {
-  return async ({request}) => {
+// `script`, `env` and `args` exist for the row (scripts/test-landing-queue-train.mjs) that drives the lane runner against a
+// fixture repository; production passes only `canonical`.
+// A TRAIN IS HANDED OVER AT ONCE (13/12): `train.with` names the branches started beside this one, so whichever of them
+// holds the lease waits for the others (--train-with) and takes them onto its train. A request started with others waits
+// for the train before its own turn, so its cap covers two runs: the train's, and its own if it is ejected (land-cap.mjs).
+export function landingQueueLand({canonical, script = null, env = {}, args = []}) {
+  return async ({request, train = null, db = null}) => {
     const owner = (/(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(request.note || '')) || [])[1] || '';
     if (!owner) return {ok: false, cause: 'policy_refused', detail: 'the request names no owner: the lane lands only for a leased owner', files: [], rows: ''};
     const tip = await run('git', ['-C', canonical, 'rev-parse', `refs/heads/${request.branch}^{commit}`], {timeoutMs: CAPS.merge});
@@ -132,11 +151,19 @@ export function landingQueueLand({canonical}) {
     // THE LANE LANDS ON BEHALF OF THE OWNER (04/12): the request note names the leased session (owner:<id>). landing-queue
     // refuses a land with no owner (owner_required), and the lane unit has no session in its environment, so the owner is
     // passed explicitly. The queue still checks that the owner is a live session before it lands anything.
-    const out = await run(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'land', '--branch', request.branch, '--repo', canonical, '--owner', owner],
-      {timeoutMs: CAPS.rows, cwd: canonical});
+    const others = train && Array.isArray(train.with) ? train.with.filter((b) => b && b !== request.branch) : [];
+    const cap = capFor({repo: canonical, request, db, train: others.length > 0});
+    const land = ['land', '--branch', request.branch, '--repo', canonical, '--owner', owner];
+    // ADMITTED IS OWNED TO THE END (land-free 15/12): the lane admitted this request, so landing-queue does not ask
+    // whether its owner is still alive - #205 was approved, then rejected owner_stale after 3631 s of a quiet owner.
+    land.push('--lane-admitted', String(request.id));
+    const out = await run(process.execPath, [script || path.join(canonical, 'scripts', 'landing-queue.mjs'), ...land,
+      ...args, ...(others.length ? ['--train-with', others.join(',')] : []),
+      ...(others.length && train.handoffAt ? ['--train-handoff-at', String(train.handoffAt)] : [])],
+      {timeoutMs: cap.seconds * 1000, cwd: canonical, env});
     const text = `${out.stdout}${out.stderr}`;
-    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n')};
-    if (out.timedOut) return {ok: false, cause: 'other', detail: `landing-queue land hit its ${CAPS.rows / 60000} min cap`, ...base};
+    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n'), train: trainDecision(text), cap};
+    if (out.timedOut) return {ok: false, cause: 'other', detail: capDetail('landing-queue land', cap), ...base};
     const landed = await mainContains(canonical, request.sha);
     if (landed) return {ok: true, cause: null, detail: 'landed', installPending: false, ...base};
     const cause = /owner_required|owner_stale|owner_ended|owner_unknown|owner_unverifiable|owner_not_a_session_id/.test(text) ? 'policy_refused'
@@ -146,6 +173,16 @@ export function landingQueueLand({canonical}) {
       : 'other';
     return {ok: false, cause, detail: text.trim().split('\n').slice(-8).join('\n'), files: [], rows: '', ...base};
   };
+}
+
+/// THE TRAIN DECISION OF ONE LANDING, read from what landing-queue land printed: `riding #N` when another landing's train
+/// carried it, else its own last `train-decision:` line (holding ..., alone: why, off: why), else null (it never reached
+/// the decision: refused at the door, say).
+export function trainDecision(text) {
+  const rode = /landed on train #(\d+)/.exec(String(text || ''));
+  if (rode) return `riding #${rode[1]}`;
+  const lines = [...String(text || '').matchAll(/train-decision: ([^\n]+)/g)];
+  return lines.length ? lines[lines.length - 1][1].trim() : null;
 }
 
 /// A step that does nothing but say it ran. It exists for the rows (which must not push to a real

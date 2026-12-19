@@ -293,7 +293,7 @@ M.FONT_REPO = "Magaav/wasm-agent"
 -- label is not a release. THREE SHAPES, and each exists in this tree's own words:
 --   * `node-<sha12>` - every node release (`scripts/lib/node-binaries.sh`, wa_node_release_tag); `installed.txt`
 --     records it as binary_release, so an installed node's label IS its release tag;
---   * `vX.Y.Z[-pre]` - a product release tag (`wa release cut`). A TAGGED RELEASE'S ASSETS LIVE UNDER ITS OWN
+--   * `vX.Y.Z[-pre]` - a product release tag (`wa factory release`). A TAGGED RELEASE'S ASSETS LIVE UNDER ITS OWN
 --     TAG, NOT under `node-<sha>`: the link must name the tag the release was published with, which is why this
 --     reads the label instead of re-deriving it;
 --   * `<sha>` / `<sha> (pinned)` - a dev build, or a commit an operator pinned. Neither was published, so

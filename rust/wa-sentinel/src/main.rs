@@ -3298,7 +3298,22 @@ fn process_requests(background: bool, held: &mut Held) -> Result<u32> {
         }
         // Maintenance stays queued; observing it never monopolizes the recovery/control loop. The hold is
         // announced with its reason instead of being silent, and the request is still retried next tick.
-        if let Some(why)=hold_for(verb,node_activity(),node_is_up) {
+        // THE IDLE CHECK OF THIS REQUEST (factory-boring item 19): the requesting session's own operations are not
+        // counted (holders::without_requester), and a busy node names who holds it in the hold line itself.
+        let requester = preview.get("session").and_then(Value::as_str).unwrap_or("").to_string();
+        let seen = health().map(|body| holders::without_requester(&body, &requester));
+        let activity = seen.as_ref().and_then(|(body, _)| activity_of(body));
+        // Said once it made the difference (the request is about to run), never on every held tick.
+        if let Some((_, discounted)) = &seen {
+            if !discounted.is_empty() && activity == Some(true) {
+                audit("hold-requester-operations-discounted", &format!("{verb} {key}"),
+                    &format!("not counted: operation(s) {} of the requesting session {requester}", discounted.join(", ")));
+            }
+        }
+        let holders_now = seen.as_ref().map(|(body, _)| holders::holders_from(body)).unwrap_or_default();
+        if let Some(why)=hold_for(verb,activity,node_is_up) {
+            let why_named = if activity == Some(false) { format!("{why}; held by: {}", holders::named(&holders_now)) } else { why.to_string() };
+            let why = why_named.as_str();
             // THE BOUND (22/11, sharpened 23/11). Held is not the same as stuck: the request may proceed once
             // it has waited its bound AND every holder of the node is one the install cannot hurt - a session
             // that recorded a pause for this request (lua/core/deploy_pause.lua writes that record at the moment
@@ -3312,7 +3327,7 @@ fn process_requests(background: bool, held: &mut Held) -> Result<u32> {
             // `WA_DEPLOY_HOLD_BOUND=0` is the documented operator choice of an unbounded wait; it is bounded by
             // nothing and now really is, rather than reading as "past the 0s bound" on every tick.
             if bound > 0 && waited >= bound {
-                let holders = health().map(|body| holders::holders_from(&body)).unwrap_or_default();
+                let holders = holders_now.clone();
                 match holders::bound_verdict(waited, bound, &holders, |session| paused_since(session, asked_at).is_some()) {
                     holders::Verdict::Proceed => {
                         // A CHILD COMPLETION IS PASSED OVER WITH THE PAUSED SESSIONS (23/11): it is the
@@ -4027,8 +4042,9 @@ fn refusal(unit: &str) -> String {
 }
 
 fn require_external_watcher_lifecycle() -> Result<()> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref() == Ok("1") {
-        bail!("watcher_lifecycle_requires_external_executor: use the installed supervisor/task outside the node turn");
+    // By role (Victor, 07/12): a top-level session controls the watcher; only a child (a subagent task) is refused.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref() == Ok("child") {
+        bail!("watcher_lifecycle_requires_external_executor: sentinel_coordinator_only, a subagent task cannot change the watcher");
     }
     Ok(())
 }
@@ -4996,11 +5012,12 @@ mod self_update_tests {
     #[test]
     fn watcher_lifecycle_refuses_node_turn_before_mutation() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old = std::env::var_os("WASM_AGENT_IN_TURN");
-        std::env::set_var("WASM_AGENT_IN_TURN", "1");
+        // The door is the ROLE (07/12): a child is refused before anything is touched; a top-level turn is not a child.
+        let old = std::env::var_os("WASM_AGENT_PROVENANCE");
+        std::env::set_var("WASM_AGENT_PROVENANCE", "child");
         assert!(start_self().unwrap_err().to_string().contains("requires_external_executor"));
         assert!(restart_self().unwrap_err().to_string().contains("requires_external_executor"));
-        match old {Some(value)=>std::env::set_var("WASM_AGENT_IN_TURN",value),None=>std::env::remove_var("WASM_AGENT_IN_TURN")}
+        match old {Some(value)=>std::env::set_var("WASM_AGENT_PROVENANCE",value),None=>std::env::remove_var("WASM_AGENT_PROVENANCE")}
     }
 
     #[test]

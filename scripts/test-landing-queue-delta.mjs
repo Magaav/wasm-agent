@@ -175,6 +175,15 @@ function classifierParity() {
     unchecked.length === 0, `missing from CHECK_INPUTS: ${unchecked.join(', ')}`);
   check('the checked-document list is itself test-relevant', [...CHECK_INPUTS].every(file => testRelevant(file)), '');
 
+  // A root tree can resolve even when ls-tree cannot walk a missing dependency.
+  const missing = spawnSync('git', ['-C', CANONICAL, 'mktree', '--missing'], {
+    input: `040000 tree ${'1'.repeat(40)}\tmissing\n`, encoding: 'utf8',
+  });
+  let failure;
+  try { treeDigest(CANONICAL, missing.stdout.trim()); } catch (error) { failure = error; }
+  check('an unreadable subtree cannot yield a reusable (partial) digest',
+    missing.status === 0 && failure?.code === 'git_failed' && failure.message.includes('ls-tree'), String(failure || missing.stderr));
+
   const docsOnly = {before: treeDigest(REPO, 'HEAD~5'), after: treeDigest(REPO, 'HEAD')};
   check('the digest is a fact about the tree, not about the diff (stable across re-reads)',
     treeDigest(REPO, 'HEAD').retest === treeDigest(REPO, 'HEAD').retest, '');

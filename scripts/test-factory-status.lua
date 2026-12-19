@@ -23,13 +23,36 @@ local history = {
   { queue_id = 4, action = 'enqueued', at = NOW - 2 * h, branch = 'c' },
   { queue_id = 4, action = 'landed', at = NOW - 2 * h + 180, branch = 'c' },
 }
-local status = { holder = { branch = 'd', id = 5, granted_at = NOW - 45 * 60 }, waiting = { {}, {} },
+local status = { holder = { branch = 'd', id = 5, started_at = NOW - 45 * 60, lease_held = true, owner = 'land-worker' }, waiting = { {}, {} },
   previous_release = { id = 4, landed_at = NOW - 2 * h, release = { state = 'failed',
     targets = { x = { state = 'failed', detail = 'publish-node-binaries: signature_stale: the sums changed' } } } } }
-local files = {}
+do
+  local original = host.exec
+  for _, case in ipairs({
+    {function() error('supervisor unavailable') end, 'supervisor unavailable'},
+    {function() return '{"error":"exec refused","code":1}' end, 'exec refused'},
+    {function() return '{"stderr":"bind denied"}' end, 'bind denied'},
+    {function() return '{}' end, 'missing exit code'},
+    {function() return 'garbage' end, 'invalid execution response'},
+  }) do
+    host.exec = case[1]
+    local result = factory.run("unused")
+    check(result.code == 125 and result.stderr:find(case[2],1,true), 'host failure: ' .. case[2])
+  end
+  host.exec = function() return '{"code":1,"stderr":""}' end
+  check(factory.run("unused").code == 1, 'ordinary process failure retains its exit code')
+  host.exec = original
+end
+local files, serial, used = {}, 0, {}
 factory.run = function(command)
+  if command:find('&& mktemp ',1,true) then
+    serial = serial + 1
+    return { code=0, stdout='/scratch/tmp/factory-' .. serial .. '\n' }
+  end
+  local removed = command:match("^rm %-f '([^']+)'$")
+  if removed then files[removed] = nil end
   local out = command:match("> '([^']+)'$")
-  if out then files[out] = json.encode(command:find(' status ', 1, true) and status or history) end
+  if out then check(not used[out], 'same-second readers have separate files'); used[out]=true; files[out] = json.encode(command:find(' status ', 1, true) and status or history) end
   return { code = 0, stdout = '', stderr = '' }
 end
 factory.read = function(path)
@@ -40,10 +63,16 @@ factory.read = function(path)
   end
   return nil
 end
-factory.list = function() return { 'land-1', 'release-1', 'release-2', 'ring.json' } end
+factory.list = function() return { 'land-1', 'release-1', 'release-2', 'release-lane', 'release-cut-v013.db', 'ring.json' } end
 factory.data_dir = function() return '/scratch' end
+-- The health record has its own reader; factory.read does not intercept it.
+-- Exercise the populated health line without depending on the caller's main-health.json.
+factory.health_record = function()
+  return { sha = ('b'):rep(40), verdict = 'green', ok = true, at = '2026-11-30T14:00:00Z' }
+end
 
 local report = factory.collect({ repo = '/repo', data = '/scratch' })
+check(serial == 2 and next(files) == nil, 'private scratch files are cleaned up')
 local ship = report.lanes.ship
 check(ship.attempts == 3, 'only attempts inside the 24 h window count: ' .. tostring(ship.attempts))
 check(ship.landed == 2 and ship.refused == 1, 'two landed, one refused: ' .. json.encode(ship))
@@ -58,6 +87,31 @@ check(report.lanes.release.gate_s == 630 and report.lanes.release.run == 'releas
 check(report.lanes.deploy.seconds == 42 and report.lanes.deploy.node == 'peer', 'deploy is the journal deploy step')
 check(report.lanes.update.measured == false and report.lanes.install.measured == false and not factory.render(report):find('update   [%d]'),
   'update and install keep no record yet, and say so')
+do
+  local runner, clipped = factory.run, false
+  factory.run = function(command)
+    if command:find('delivery.mjs', 1, true) then
+      return { code = 0, stdout_truncated = clipped, stdout = json.encode({ active = 1, queued = 2, review = 4, unknown = 0,
+        matched = 8, landed = 9, median_s = 777, p90_s = 1900, running_id = 55 }) }
+    end
+    return runner(command)
+  end
+  local measured = factory.collect({ repo = '/repo', data = '/scratch' })
+  clipped = true
+  local partial = factory.collect({ repo = '/repo', data = '/scratch' })
+  check(partial.delivery.unavailable, 'must not trust a clipped stdout view even if it looks like valid JSON')
+  factory.run = runner
+  check(measured.delivery and measured.delivery.matched == 8, 'JSON includes the actual request lane')
+  local line = factory.render(measured)
+  check(line:find('1 active (#55), 2 queued, 4 need review', 1, true), 'request backlog, not just the final queue')
+  check(line:find('8/9 matched', 1, true) and line:find('median 777s, p90 1900s', 1, true), 'exact revision coverage')
+  check(not line:find('stage medians', 1, true), 'no fabricated stage timings on older journals')
+  measured.delivery.stage_median_s = { samples=7, proof=90, handoff=1, admission=241, integration=87 }
+  check(factory.render(measured):find('stage medians (7): proof 90s, handoff 1s, admission incl. review 241s, integration 87s; admission alone exceeds attempt target', 1, true), 'admission warning')
+  measured.delivery.stage_median_s.admission = 240
+  check(not factory.render(measured):find('admission alone exceeds', 1, true), 'at budget is not over budget')
+  check(factory.render(report):find('requests unavailable', 1, true), 'no journal must not look like no requests')
+end
 local screen = factory.render(report)
 for _, lane in ipairs({ 'ship', 'deploy', 'release', 'update', 'install' }) do
   check(screen:find('\n' .. lane .. ' ', 1, true) ~= nil, 'the screen has the ' .. lane .. ' lane:\n' .. screen)
@@ -65,7 +119,55 @@ end
 check(screen:find('median landed attempt: merge 2s, checks 200s, deploy_gate 5s', 1, true), 'the screen shows where a landing\'s seconds go:\n' .. screen)
 check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true), 'ship shows its targets')
 check(screen:find('STUCK: #5', 1, true) and not screen:find('per-landing publish', 1, true), 'a stuck holder is on the screen, a per-landing publish never')
+check(screen:find('verdict bbbbbbbbbbbb green', 1, true), 'a populated health record is visible within the budget')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')
+
+check(screen:find('phase unknown; owner land-worker; granted ', 1, true), 'a real holder has an owner and grant time, not an inferred inner phase')
+local function current(snapshot)
+  local lane = factory.ship({}, snapshot, NOW)
+  return lane, factory.render({ at = NOW, lanes = { ship = lane } })
+end
+local lane, rendered = current({ holder = { id = 7, phase = 'checking', owner = 'worker', blocker = 'waiting for proof' } })
+check(lane.running.since == nil and not rendered:find('; granted ', 1, true), 'no grant time is invented')
+check(rendered:find('phase checking; owner worker', 1, true) and rendered:find('blocker: waiting for proof', 1, true), 'explicit current details reach the screen')
+lane, rendered = current(nil)
+check(lane.waiting == nil and rendered:find('queue state unknown, ? waiting', 1, true), 'unreadable status is not idle')
+lane, rendered = current({ verdict = 'free', waiting = {}, recovery = { action = 'refused', reason = 'diverged' } })
+check(rendered:find('queue free, 0 waiting; blocker: diverged', 1, true), 'a free lease does not hide a recovery blocker')
+lane, rendered = current({ holder = { id = 8, lease_held = false, reason = 'orphaned' } })
+check(lane.running.lease_held == false and rendered:find('blocker: orphaned', 1, true), 'an orphaned grant retains the queue reason')
+local incomplete = factory.ship({
+  { queue_id = 1, action = 'granted', at = NOW - 60 },
+  { queue_id = 1, action = 'phases', detail = '{"checks":null,"merge":0}' },
+  { queue_id = 1, action = 'landed', at = NOW },
+}, nil, NOW)
+check(incomplete.landed == 1 and not incomplete.median_minutes and not incomplete.per_hour, 'a grant does not stand in for a missing enqueue timestamp')
+check(incomplete.phases.merge == 0 and incomplete.phases.checks == nil, 'recorded zero is distinct from a missing phase sample')
+
+do
+  local read = factory.read
+  factory.read = function() return '{"gate":[{"seconds":5},{}]}' end
+  local cut = factory.release('/scratch', NOW)
+  factory.read = read
+  check(cut.measured and cut.gate_s == nil, 'a partial gate has no measured total')
+end
+
+-- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"): the queue's status carries
+-- one entry per branch acted on (scripts/landing-queue.mjs recentWho), --json keeps every one, and the screen prints
+-- the two newest - one line each - and names how many more there are.
+status.who = {
+  { branch = 'change/x', line = 'proof started by 7b270076 \u{b7} approved by 19fbb350 \u{b7} last 19fbb350 approved 3 min ago' },
+  { branch = 'change/y', line = 'proof started by 19fbb350 \u{b7} approved by - \u{b7} last 19fbb350 proved (green) 1.0 h ago' },
+  { branch = 'change/z', line = 'proof started by 7b270076 \u{b7} approved by - \u{b7} last 7b270076 proved (red) 2.0 h ago' },
+}
+local withWho = factory.collect({ repo = '/repo', data = '/scratch' })
+check(type(withWho.who) == 'table' and #withWho.who == 3 and withWho.who[1].branch == 'change/x', 'the report (--json) carries every branch the queue named: ' .. json.encode(withWho.who))
+local whoScreen = factory.render(withWho)
+check(whoScreen:find('\nwho      change/x: proof started by 7b270076 \u{b7} approved by 19fbb350 \u{b7} last 19fbb350 approved 3 min ago\n', 1, true),
+  'the screen prints one who line per branch:\n' .. whoScreen)
+check(whoScreen:find('\nwho      change/y: proof started by 19fbb350 \u{b7} approved by - \u{b7} last 19fbb350 proved (green) 1.0 h ago (+1 more: wa factory status --json)\n', 1, true)
+  and not whoScreen:find('change/z', 1, true), 'the two newest, and the rest named by count:\n' .. whoScreen)
+status.who = nil
 
 -- The factory's items: what a ship did not charge, inside the window only.
 local items = factory.items(table.concat({
@@ -81,30 +183,31 @@ check(factory.render(report):find('flaky esc-stops-pty x2', 1, true), 'and the s
 check(factory.render(report):find('health   never run', 1, true), 'no health log says how to start one')
 report.health = '2026-11-30T14:00:00Z factory-health: x: reverted abc123 (factory/revert-abc123 landed)'
 check(factory.render(report):find('health   x: reverted abc123', 1, true), 'the last health line is on the screen')
--- THE LAST GREEN (Fable 30/11): sha, landings behind, verdict age, and where the verdict's time went.
+-- THE VERDICT IS THE RECORD'S (factory-boring item 4): sha, its judgement, landings behind, age, and where the
+-- verdict's time went - read from main-health.json (factory.health_record), never from health.log's words.
 do
-  local log = table.concat({
-    '2026-11-30T20:00:00Z factory-health: measuring aaaaaaaaaaaa (previous 999999999999)',
-    '2026-11-30T20:30:00Z factory-health: aaaaaaaaaaaa green: artifact requested for the release lane',
-    '2026-11-30T21:00:00Z factory-health: bbbbbbbbbbbb green: 1 flaky row(s) not counted: artifact requested',
-    '2026-11-30T21:10:00Z factory-health: measuring cccccccccccc (previous bbbbbbbbbbbb)' }, '\n')
-  local g = factory.last_green(log)
-  check(g and g.sha == 'bbbbbbbbbbbb', 'the newest green verdict is the last green: ' .. tostring(g and g.sha))
-  check(g and g.at == 1796072400, 'its time is read as UTC: ' .. tostring(g and g.at))
-  check(factory.last_green('2026-11-30T21:10:00Z factory-health: measuring cccccccccccc') == nil, 'no green verdict, no last green')
-  local saved_read, saved_run = factory.read, factory.run
+  local B = ('b'):rep(40)
+  local saved_read, saved_run, saved_record = factory.read, factory.run, factory.health_record
   factory.read = function(p)
-    if p:find('health.log', 1, true) then return log end
+    if p:find('health.log', 1, true) then return '2026-11-30T21:00:00Z factory-health: ' .. B:sub(1, 12) .. ' green: 1 flaky row(s) not counted' end
     if p:find('health.phases', 1, true) then return '1796072400\tbbbbbbbbbbbb\twaited 0s, suite 600s, confirm 60s (1 alone run(s)), bisect 0s\n' end
   end
   local asked
   factory.run = function(c) asked = c; return { code = 0, stdout = '3\n' } end
-  local hg = factory.health_green('/repo', 1796072400 + 1800)
-  check(hg and hg.behind == 3 and asked:find('rev-list --count --first-parent bbbbbbbbbbbb..origin/main', 1, true), 'landings behind are counted on main: ' .. tostring(asked))
-  report.green = hg
+  factory.health_record = function() return { sha = B, verdict = 'green', ok = true, at = '2026-11-30T21:00:00Z' } end
+  local v = factory.health_verdict('/repo', 1796072400 + 1800)
+  check(v and v.state == 'green' and v.behind == 3 and asked:find('rev-list --count --first-parent ' .. B .. '..origin/main', 1, true), 'landings behind are counted on main: ' .. tostring(asked))
+  report.verdict = v
   local screen = factory.render(report)
-  check(screen:find('last green bbbbbbbbbbbb, 3 landing(s) behind, verdict 30 min ago; waited 0s, suite 600s, confirm 60s', 1, true), 'the status line says it:\n' .. screen)
-  report.green = nil; factory.read, factory.run = saved_read, saved_run
+  check(screen:find('verdict bbbbbbbbbbbb green, 3 landing(s) behind, 30 min ago; waited 0s, suite 600s, confirm 60s', 1, true), 'the status line says it:\n' .. screen)
+  -- 14/12: health.log said green, the record said red - the screen says what the record says.
+  factory.health_record = function() return { sha = B, verdict = 'red', ok = false, at = '2026-11-30T21:00:00Z', failed = { { row = 'x' } } } end
+  report.verdict = factory.health_verdict('/repo', 1796072400 + 1800)
+  screen = factory.render(report)
+  check(screen:find('verdict bbbbbbbbbbbb RED', 1, true) and not screen:find('last green', 1, true), 'a red record is red on the screen, whatever health.log says:\n' .. screen)
+  factory.health_record = function() return nil end
+  check(factory.health_verdict('/repo', NOW) == nil, 'no record, no verdict line')
+  report.verdict = nil; factory.read, factory.run, factory.health_record = saved_read, saved_run, saved_record
 end
 -- STUCK (30/11): health said so itself, or the tip sat without a verdict while nothing measured it.
 do
@@ -113,7 +216,9 @@ do
     return (NOW - 600) .. '\t' .. ('a'):rep(40) .. '\tREFUSED(no_result): the fast path wrote no result file (exit 143)\n' end end
   local s = factory.health_stuck('/repo', NOW)
   check(s and s:find('no verdict for aaaaaaaaaaaa', 1, true) and s:find('(exit 143)', 1, true), 'health.stuck is read with its cause: ' .. tostring(s))
-  factory.read = function(p) if p:find('health.json', 1, true) then return '{"sha":"bbbb"}' end end
+  local saved_record = factory.health_record
+  factory.read = function() return nil end
+  factory.health_record = function() return { sha = 'bbbb' } end
   local age = 3600
   factory.run = function(c) if c:find('log -1', 1, true) then return { code = 0, stdout = ('c'):rep(40) .. ' ' .. (NOW - age) .. '\n' } end return { code = 1 } end
   s = factory.health_stuck('/repo', NOW)
@@ -126,18 +231,18 @@ do
   age = 3600
   local record = factory.health_record_path()
   check(record:sub(-17) == '/main-health.json' and not record:find('wa-factory', 1, true), 'the record is the one health writes: ' .. record)
+  factory.health_record = function() return { sha = ('c'):rep(40), verdict = 'green' } end
   factory.read = function(p)
-    if p == record then return '{"sha": "' .. ('c'):rep(40) .. '", "verdict": "green"}' end
     if p:find('wa-factory/health.json', 1, true) then return '{"sha":"bbbb"}' end
   end
   check(factory.health_stuck('/repo', NOW) == nil, 'a tip the record judged is not STUCK, whatever a stale file in the git dir says')
+  factory.health_record = function() return { sha = 'bbbb' } end
   factory.read = function(p)
-    if p == record then return '{"sha": "bbbb"}' end
     if p:find('wa-factory/health.json', 1, true) then return '{"sha":"' .. ('c'):rep(40) .. '"}' end
   end
   s = factory.health_stuck('/repo', NOW)
   check(s and s:find('no verdict for cccccccccccc', 1, true), 'and a stale git-dir file never hides a tip the record has not judged: ' .. tostring(s))
-  factory.read, factory.run = read, run
+  factory.read, factory.run, factory.health_record = read, run, saved_record
   local before = report.health
   report.stuck = 'no verdict for cccccccccccc, landed 1 h ago, and no health run is alive (wa factory health)'
   check(factory.render(report):find('health   STUCK: no verdict for cccccccccccc', 1, true), 'STUCK leads the health line:\n' .. factory.render(report))
@@ -172,7 +277,9 @@ check(art.published.sha == 'aaaaaaaaaaaaaaaa' and art.waiting.sha == 'dddddddddd
 art.published.behind = 3
 report.artifacts = art
 local s3 = factory.render(report)
-check(s3:find('artifact newest published aaaaaaaaaaaa, 3 commit(s) behind main', 1, true) and s3:find('waiting dddddddddddd', 1, true)
+check(s3:find('wa factory next', 1, true) and not s3:find('wa factory release --commit', 1, true),
+  'artifact ledger requests cannot prescribe release when next may prescribe deploy')
+check(s3:find('artifact ledger: newest recorded publication aaaaaaaaaaaa, 3 commit(s) behind main', 1, true) and s3:find('request recorded for dddddddddddd', 1, true)
   and s3:find('FAILED cccccccccccc: exit 8: release_not_signed', 1, true), 'the artifact line:\n' .. s3)
 -- A published node that is NOT installable by download is not published (Fable 30/11).
 local art2 = factory.artifacts(table.concat({
@@ -181,7 +288,7 @@ local art2 = factory.artifacts(table.concat({
 check(art2.published.sha == 'aaaaaaaaaaaaaaaa' and art2.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'an uninstallable build is not the newest published')
 report.artifacts = art2
 local s4 = factory.render(report)
-check(s4:find('newest published aaaaaaaaaaaa', 1, true) and s4:find('NOT installable eeeeeeeeeeee: components-910b/agent-core.wasm missing', 1, true), 'the artifact line names it:\n' .. s4)
+check(s4:find('newest recorded publication aaaaaaaaaaaa', 1, true) and s4:find('NOT installable eeeeeeeeeeee: components-910b/agent-core.wasm missing', 1, true), 'the artifact line names it:\n' .. s4)
 local art3 = factory.artifacts((NOW - 60) .. '\tbuilt\teeeeeeeeeeeeeeee\tnode-eeee in 310s')
 check(art3.published == nil and art3.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'a row that says nothing about installability (before 30/11) is not published')
 report.artifacts = art
@@ -189,7 +296,7 @@ local art_cmd
 factory.run = function(command) art_cmd = command; return { code = 0, stdout = 'started', stderr = '' } end
 -- ONE RELEASE PATH (04/12): the verb used to start a second builder; it starts nothing and refuses by name.
 check(factory.artifact == nil and factory.cli({ 'factory', 'artifact' }) == 2 and art_cmd == nil,
-  'wa factory artifact starts nothing: a release is cut on command, by wa release cut')
+  'wa factory artifact starts nothing: a release is cut on command, by wa factory release')
 
 -- The live store's longest write hold in 24 h (wa-always-opens): an old row is ignored, the longest wins.
 local longest = factory.store_locks(table.concat({

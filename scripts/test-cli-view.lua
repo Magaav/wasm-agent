@@ -131,6 +131,11 @@ ok(view_lib.wants_live(env_of({ TERM = "xterm-256color" }), tty) == true, "a ter
 ok(view_lib.wants_live(env_of({ TERM = "xterm-256color" }), function() return false end) == false,
   "a pipe gets plain output even when TERM is set (wa chat | tee log)")
 ok(view_lib.wants_live(env_of({ ORCA_TERMINAL_HANDLE = "term_x" }), tty) == true, "Orca's terminal counts as one")
+local win_env = env_of({ OS = "Windows_NT" })
+ok(view_lib.wants_live(win_env, tty), "classic Windows console tries the shared editor without WT_SESSION")
+ok(not view_lib.wants_live(win_env, function() return false end), "Windows pipe stays plain")
+ok(not view_lib.wants_live(win_env, function() return nil end), "OS alone does not prove a console")
+ok(not view_lib.wants_live(env_of({ OS = "Windows_NT", WASM_AGENT_CLI_VIEW = "plain" }), tty), "Windows respects plain mode")
 ok(view_lib.wants_live(env_of({}), tty) == false, "no terminal means no escape sequences")
 ok(view_lib.wants_live(env_of({ TERM = "dumb" }), tty) == false, "a dumb terminal is not a terminal to paint")
 ok(view_lib.wants_live(env_of({ TERM = "xterm", NO_COLOR = "1" }), tty) == false, "NO_COLOR wins over everything")
@@ -511,6 +516,20 @@ local tint = view_lib.style("thinkingText")
 ok(not has(blue.text(), "\226\156\187") and not has(blue.text(), "Thinking\226\128\166"), "live: no mark, no title")
 ok(has(blue.text(), view_lib.style("dim") .. "plain words to read"), "and the thought in gray")
 
+for _, summary in ipairs({false, true}) do
+  for _, streamed in ipairs({false, true}) do
+    local sink = recorder()
+    local v = view_lib.new({out=sink.out, live=false, now=function() return 7 end, limit=80})
+    v:event({type="reasoning", text="Considering", subscription_summary=summary})
+    if streamed then
+      v:event({type="commentary_delta", pending_id="gap", text="Checking "})
+      v:event({type="commentary_delta", pending_id="gap", text="now"})
+    end
+    v:event({type="commentary", pending_id="gap", text="Checking now"})
+    ok(has(sink.text(), "Considering\n\nChecking now"), "one blank line before commentary: " .. string.format("%q", sink.text()))
+  end
+end
+
 -- ---- the commentary, as its own block, like the UI's ✦ commentary topic ----------------
 
 local said = recorder()
@@ -540,6 +559,31 @@ ok(has(streamed.text(), "checking the logs"), "and is printed once, whole")
 streamed_view:event({ type = "commentary_end", message_id = "c2" })
 local _, count = streamed.text():gsub("checking the logs", "")
 ok(count == 1, "never twice")
+do
+-- Responses emits both the incremental draft and the authoritative whole item.
+local function piece(id, text)
+  streamed_view:event({type='commentary_delta', pending_id=id, text=text})
+end
+local function settle(id, text)
+  streamed_view:event({type='commentary', pending_id=id, message_id='m'..id, text=text})
+end
+piece('a', 'checking ')
+piece('a', 'the worker')
+piece('b', 'unfinished draft')
+settle('a', 'checking the worker')
+local _, copies = streamed.text():gsub('checking the worker', '')
+ok(copies == 1, 'Responses commentary prints once when the full item follows its deltas')
+ok(not has(streamed.text(), 'unfinished draft'), 'closing one item leaves a different draft open')
+settle('b', 'corrected result')
+ok(has(streamed.text(), 'corrected result') and not has(streamed.text(), 'unfinished draft'),
+  'the settled item replaces its draft')
+settle('c', 'checking the worker')
+local _, repeated = streamed.text():gsub('checking the worker', '')
+ok(repeated == 2, 'identical words from distinct items remain visible')
+piece('d', 'fallback text')
+settle('d', '')
+ok(has(streamed.text(), 'fallback text'), 'an empty completion preserves the streamed text')
+end
 -- A chat-completions provider's commentary is the step's `content` beside its tool calls, and it
 -- arrives as `step_phase` (agent.lua); a DeepSeek run printed none of it before this.
 local chat = recorder()
@@ -606,6 +650,74 @@ tag_view:event({ type = "delta", text = "a <b" })
 tag_view:event({ type = "delta", text = ">bold</b> end <" })
 tag_view:answered("a <b>bold</b> end <")
 ok(has(tag.text(), "a <b>bold</b> end <"), "ordinary angle brackets still stream, and a held tail is flushed: " .. tag.text())
+end
+
+do
+  local sink = recorder()
+  local v = view_lib.new({out=sink.out, live=true, now=function() return 7 end, limit=80})
+  v:run_started()
+  for _, text in ipairs({"**Locat", "ing** words\n", "Visible before completion "}) do
+    v:event({type="reasoning", chars=1, subscription_summary=true, text=text})
+  end
+  local white = view_lib.style("commentaryText")
+  ok(has(sink.text(), white .. "Visible") and not has(sink.text(), "**"), "split summary streams white Markdown")
+  v:event({type="reasoning", complete=true, text="duplicate"})
+  v:replay({{role="assistant", reasoning="Stored **summary**", content="",
+    reasoning_items='[{"type":"reasoning","summary":[{"type":"summary_text","text":"Stored **summary**"}]}]'},
+    {role="assistant", reasoning="Ordinary", content="", reasoning_items={{type="thinking"}}}})
+  ok(has(sink.text(), white .. "Stored") and not has(sink.text(), "duplicate"), "summary replay white, live shown once")
+  ok(has(sink.text(), view_lib.style("dim") .. "Ordinary"), "signed thinking remains dim")
+  local getenv = host.getenv
+  host.getenv = function(k) if k == "WASM_AGENT_CLI_THINKING" then return "off" end return getenv(k) end
+  v:event({type="reasoning_delta", subscription_summary=true, text="HiddenStream\n"})
+  v:event({type="reasoning", complete=true, text="HiddenStream"})
+  v:event({type="reasoning", subscription_summary=true, text="HiddenBlock"})
+  host.getenv = getenv
+  ok(not has(sink.text(), "Hidden"), "thinking off hides streamed and settled summaries")
+end
+
+-- Same split Markdown, different provider event contracts. Sample output
+-- before completion, not just the final transcript.
+for _, path in ipairs({ "summary", "reasoning_delta", "commentary_delta", "pending_delta", "late_final", "delta" }) do
+  local sink = recorder()
+  local v = view_lib.new({out=sink.out, live=false, now=function() return 7 end, limit=80})
+  v:run_started()
+  local kind = ({summary="reasoning", late_final="pending_delta"})[path] or path
+  local function piece(text)
+    v:event({type=kind, pending_id=kind ~= "delta" and "s" or nil, text=text, chars=#text})
+  end
+  piece("**Locat")
+  piece("ing binary**\n")
+  ok(has(sink.text(), "Locating binary") and not has(sink.text(), "**"), path .. " Markdown before close")
+  piece("Some ordinary prose arrives before ")
+  ok(has(sink.text(), "prose arrives before"), path .. " streams before newline")
+  piece("tail")
+  local full = "**Locating binary**\nSome ordinary prose arrives before tail"
+  if path == "summary" or path == "reasoning_delta" then
+    v:event({type="reasoning", complete=true, text=full})
+  elseif path == "late_final" or path == "delta" then
+    if path == "late_final" then v:event({type="delta", pending_id="s", text=full}) end
+    local note = "\n<turn>\n**focus** kept\n</turn>"
+    v:event({type="delta", text=note:sub(1,4)})
+    v:event({type="delta", text=note:sub(5)})
+    v:answered(full .. note)
+    ok(has(sink.text(), "<turn>") and has(sink.text(), "focus kept") and has(sink.text(), "</turn>"), path .. " final note")
+  else v:event({type="commentary", pending_id="s", text=full}) end
+  local _, copies = sink.text():gsub("Locating binary", "")
+  ok(copies == 1 and has(sink.text(), "tail"), path .. " settles once")
+end
+
+-- Splitting a paragraph cannot promote its suffix to a heading, list, or quote.
+for _, tail in ipairs({'# literal', '- literal', '> literal', '**bold** text'}) do
+  local function shown(split)
+    local sink = recorder()
+    local v = view_lib.new({out=sink.out, live=false, limit=80})
+    if split then v:flow('say', 'Hello ') end
+    v:flow('say', (split and '' or 'Hello ') .. tail .. '\n# Heading\n')
+    v:flow_end()
+    return sink.text()
+  end
+  eq(shown(true), shown(false), 'inline continuation and real next heading: ' .. tail)
 end
 
 -- ---- the console -------------------------------------------------------------------
@@ -1835,6 +1947,66 @@ do
   eq(#select(1, blocks.script_rows({ code = "" }, 3)), 0, "an empty script adds no row at all")
   eq(#select(1, blocks.script_rows({ code = "a\n\n\n" }, 3)), 1,
     "trailing blank lines are not rows: a script's last newline is not a line")
+end
+
+-- Logical transcript rows between provider chunks, before either closing delimiter.
+do
+  local saved, rows, copied = {}, {}, nil
+  local function stub(name, fn) saved[name] = { host[name] }; host[name] = fn end
+  stub("transcript_write", function(text)
+    local body = ((rows[#rows] or "") .. text)
+    rows[#rows] = nil
+    for row in (body .. "\n"):gmatch("([^\n]*)\n") do rows[#rows + 1] = row end
+  end)
+  stub("transcript_rewrite", function(offset, row) rows[#rows + offset + 1] = row end)
+  stub("transcript_block", function() end)
+  stub("transcript_copy_first", function(text) copied = text end)
+  local view = view_lib.new({ live = true, stdout = true, limit = 100, out = function() end })
+  view.editor, view.editor_ready = true, true
+  view.screen = view_lib.screen_rows(24, true)
+  local function shown() return visible(table.concat(rows, "\n")) end
+  view:delta_piece("``")
+  view:delta_piece("`lua\r\nlocal x = 1\nret")
+  ok(has(shown(), "local x = 1") and not has(shown(), "ret"), "complete code before closing fence")
+  ok(has(table.concat(rows), "38;2;86;156;214"), "Lua keyword highlighted before close")
+  eq(copied, "local x = 1", "live copy excludes unfinished line")
+  view:delta_piece("urn x\n``")
+  view:delta_piece("`\n")
+  eq(copied, "local x = 1\nreturn x", "split fence updates copy once per body")
+  local markdown = dofile("lua/core/markdown.lua")
+  local replay = markdown.render("```lua\n" .. copied .. "\n```", { reflow = true, indent = "",
+    paint = function(text) return text end })
+  eq(shown(), replay, "streamed card matches replay without duplicate lines")
+  rows = {}
+  view:flow_end()
+  local stream = view_lib.new({ live = true, stdout = true, limit = 100, out = function() end })
+  stream.editor, stream.editor_ready, stream.screen = true, true, view_lib.screen_rows(24, true)
+  stream:flow("say", "| A | B |\n|:--:|--")
+  stream:flow("say", ":|\n| a | b |\n| c")
+  stream:flow("say", " | d |\n")
+  eq(shown(), markdown.render("| A | B |\n|:--:|--:|\n| a | b |\n| c | d |", { reflow = true }):match("^(.*)\n"),
+    "fixed-width split rows match aligned replay without the foot")
+  stream:flow("say", "| wider | z |")
+  stream:failed("run_cancelled")
+  local aligned = markdown.render("| A | B |\n|:--:|--:|\n| a | b |\n| c | d |\n| wider | z |", { reflow = true })
+  ok(has(shown(), aligned), "cancel reflows the partial final row with replay alignment")
+  rows = {}
+  view:flow("say", "| A | B |\n|---|--")
+  view:flow("say", "-|\n| x | y |\n| wid")
+  ok(has(shown(), "x") and not has(shown(), "wid"), "first row before table end")
+  view:flow("say", "er | z |\n| last | q |")
+  eq(#rows, 5, "only one logical row appended on growth")
+  for _, row in ipairs(rows) do ok(has(row, "5,1"), "earlier rows grow too") end
+  view:failed("run_cancelled")
+  ok(has(shown(), "last") and has(shown(), "\1tc"), "cancel flushes partial row and closes table")
+  rows = {}
+  view:delta_piece("```js")
+  view:delta_piece("on\n{\n  \"a\": 1")
+  eq(copied, "{", "split JSON is not a JS run block")
+  view:failed("run_cancelled")
+  eq(copied, "{\n  \"a\": 1", "cancel updates copy with partial final line")
+  ok(has(shown(), "└─"), "cancel closes the card")
+  for name, value in pairs(saved) do host[name] = value[1] end
 end
 
 -- ---- #114: a fenced block gets a copy affordance, and a click copies it ---------------------------

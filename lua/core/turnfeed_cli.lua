@@ -87,7 +87,7 @@ local function collect(args)
     for name in tostring(picked):gmatch("[^,]+") do nodes_wanted[(name:gsub("^%s+", ""):gsub("%s+$", ""))] = true end
   end
   local limit = tonumber(flag(args, "--limit") or "") or core.MAX_NOTES
-  local notes = core.notes({ since = since, limit = limit })
+  local notes, capped = core.notes({ since = since, limit = limit })
   local failures = {}
   if not has(args, "--no-peers") then
     local peer_notes, peer_failures = core.peer_notes({ since = since, since_text = since_text,
@@ -100,7 +100,7 @@ local function collect(args)
     if a.session ~= b.session then return a.session < b.session end
     return a.seq < b.seq
   end)
-  return notes, failures, since_text, nil
+  return notes, failures, since_text, nil, capped
 end
 
 local function node_names(notes)
@@ -113,12 +113,14 @@ local function node_names(notes)
 end
 
 local function ranked(args)
-  local notes, failures, since_text, problem = collect(args)
+  local notes, failures, since_text, problem, capped = collect(args)
   if problem then return nil, problem end
   local markers = core.fixed()
-  local clusters = core.rank(core.clusters_of(notes), {})
+  -- Quiet notes ("nothing hurt") are counted and named in the report, never ranked: core.split_quiet.
+  local loud, quiet = core.split_quiet(notes)
+  local clusters = core.rank(core.clusters_of(loud), {})
   return { notes = notes, failures = failures, since_text = since_text, markers = markers,
-    clusters = clusters, nodes = node_names(notes) }, nil
+    clusters = clusters, nodes = node_names(notes), quiet = quiet, capped = capped }, nil
 end
 
 local function report(args)
@@ -128,8 +130,11 @@ local function report(args)
   local lines = core.report({
     clusters = bundle.clusters, markers = bundle.markers, note_count = #bundle.notes,
     nodes = bundle.nodes, failures = bundle.failures, since_text = bundle.since_text, top = top,
+    quiet_count = bundle.quiet, capped = bundle.capped,
   })
-  if flag(args, "--json") then
+  -- `has`, not `flag`: `flag` answers the word AFTER the option, so `wa turns --since 24h --json` (the
+  -- option last, nothing after it) read as "no --json" and printed text (measured 08/12).
+  if has(args, "--json") then
     local records = {}
     for index, cluster in ipairs(bundle.clusters) do
       if index <= top then
@@ -145,7 +150,8 @@ local function report(args)
       end
     end
     print(json.encode({ schema = core.SCHEMA, node = core.node_name(), notes = #bundle.notes,
-      nodes_seen = bundle.nodes, clusters = records, failures = bundle.failures }))
+      nodes_seen = bundle.nodes, clusters = records, failures = bundle.failures,
+      quiet = bundle.quiet, capped = bundle.capped }))
   else
     for _, line in ipairs(lines) do print(line) end
   end

@@ -37,7 +37,9 @@ export function sessionContext(opts = {}) {
 
 /// Is an ancestor of this process a `wa` CLI? The rule is scripts/lib/turn-guard.sh's: the first token that is not an
 /// option is the subcommand, and `serve` is the node - everything else is a session (chat, run, call, ...).
-export function waAncestor(startPid = process.pid) {
+/// `opts.node` (factory-unjam 15/12): also answer `wa serve` - a prove judged inside the node's own process tree is
+/// judged where the update rows refuse (landing-queue.mjs outsideWa), so that caller needs the node too.
+export function waAncestor(startPid = process.pid, opts = {}) {
   let pid = startPid;
   for (let hops = 0; hops < 40 && pid > 1; hops++) {
     let status;
@@ -54,7 +56,8 @@ export function waAncestor(startPid = process.pid) {
       // A DOOR IS NOT A SESSION (07/12): `wa factory ...` runs no model and holds no turn - it is a command a session
       // (or a person) runs. It is looked THROUGH: what is above it decides, so a session's door is still a session's.
       if (WA_DOORS.has(subcommand)) { pid = ppid; continue; }
-      return subcommand === 'serve' ? null : `wa ${subcommand}`.trim();
+      if (subcommand === 'serve') return opts.node ? 'wa serve' : null;
+      return `wa ${subcommand}`.trim();
     }
     pid = ppid;
   }
@@ -68,6 +71,13 @@ export function waAncestor(startPid = process.pid) {
 // SPAWNED for work may not: a subagent task, a factory worker, a wa started by another wa or by a script, a turn the
 // node runs. Before this, lane-owner refused under ANY wa and queue.mjs approve asked nobody at all - so the session
 // he was talking to could not clear a lane it had stopped, and a subagent could approve its own diff.
+//
+// AMENDED 08/12 by Victor: a TOP-LEVEL session may approve its own work - "top session should not need me for
+// anything". The turn marker (WASM_AGENT_IN_TURN) is not the test it used to be: every tool call inside a session's
+// turn carries it, top-level or not. What makes a caller spawned is its POSITION (a second wa, a worker, a script,
+// no terminal: the lineage below) and WASM_AGENT_PROVENANCE=child (a subagent task). An approval by a top-level
+// session is still recorded as a SELF-REVIEW, with the evidence in the audit line, and it still names one sha and
+// one policy hash.
 //
 // WHAT IT READS. The host stamps the shells of spawned work (rust/wa-operations-runner: a subagent task carries
 // WASM_AGENT_PROVENANCE=child and WASM_AGENT_IN_TURN=1, a node-run turn WASM_AGENT_IN_TURN=1), the factory stamps its
@@ -116,11 +126,17 @@ export function operatorVerdict(opts = {}) {
     const value = env[marker];
     if (typeof value === 'string' && value.trim() !== '') return spawned(`${marker} is set`);
   }
-  if (String(env.WASM_AGENT_IN_TURN || '') === '1') return spawned('WASM_AGENT_IN_TURN=1: a turn the node or a parent session runs');
+  // A TURN IS NOT A SPAWN (Victor, 08/12: "top level session should be able to aprove its own work ... top session
+  // should not need me for anything", and a top-level session carries a frontier model). WASM_AGENT_IN_TURN=1 says a
+  // turn is running, and EVERY tool call a session makes carries it - so on its own it cannot decide who is asking.
+  // The lineage below decides, and it is the part that knows: a turn inside the session a human typed is that
+  // session's own judgement, recorded as a self-review; a turn inside a worker, under a second wa, or with
+  // WASM_AGENT_PROVENANCE=child (refused just above) is still spawned work and still refused.
+  const inTurn = String(env.WASM_AGENT_IN_TURN || '') === '1';
   if (String(env.WASM_AGENT_PROVENANCE || '') === 'child') return spawned('WASM_AGENT_PROVENANCE=child: a subagent task');
   const above = (opts.lineage || lineage)();
   const sessions = above.filter(isWaSession);
-  if (sessions.length === 0) return {allowed: true, who: 'operator', why: 'no wa session is above this process'};
+  if (sessions.length === 0) return {allowed: true, who: 'operator', in_turn: inTurn, why: 'no wa session is above this process'};
   if (sessions.length > 1) return spawned(`wa (pid ${sessions[0].pid}) was started under another wa session (pid ${sessions[1].pid})`);
   const session = sessions[0];
   const parent = above[above.indexOf(session) + 1];
@@ -128,7 +144,8 @@ export function operatorVerdict(opts = {}) {
   if (!parent) return spawned(`what started wa (pid ${session.pid}) cannot be read`);
   if (!PROMPT_SHELLS.has(parent.base)) return spawned(`wa (pid ${session.pid}) was started by ${parent.base || 'an unnamed program'}, not by a shell`);
   if (parent.argv.slice(1).some(arg => !arg.startsWith('-') || arg === '-c')) return spawned(`wa (pid ${session.pid}) was started by a script (${parent.argv.slice(0, 3).join(' ')}), not typed at a prompt`);
-  return {allowed: true, who: 'top-level session', why: `wa (pid ${session.pid}) was typed at a ${parent.base} prompt on a terminal`};
+  return {allowed: true, who: 'top-level session', in_turn: inTurn,
+    why: `wa (pid ${session.pid}) was typed at a ${parent.base} prompt on a terminal${inTurn ? ', and this call runs in that session\'s own turn' : ''}`};
 }
 
 // ---------------------------------------------------------------- which session is asking
@@ -143,6 +160,12 @@ export function operatorVerdict(opts = {}) {
 // supervisor writes <home>/.wasm-agent/operations/op-<micros>-<supervisor pid>-<n>/state.json with "session" before
 // it starts the shell. So: the process just under a wa-operations-supervisor above us is that shell; its operation
 // is the one this supervisor accepted last before the shell started. One read, no environment, no second record.
+//
+// THE EXPORTED ID FIRST (factory-boring item 10, measured 14/12): `wa factory land` run from a managed operation
+// answered "session unknown" - the lineage reader found no operation record within 5 s of the shell's start. Since
+// then the operations supervisor exports the id of the session that asked for an operation into its process
+// (WA_OPERATION_SESSION, rust/wa-operation OPERATION_SESSION_ENV) and removes it from a sessionless one, so the
+// variable, when set, is that answer; the lineage below remains the answer for a process started before it existed.
 //
 // UNKNOWN IS NULL. Two candidates that name different sessions, a supervisor with no record, a /proc that cannot be
 // read: {session: null, why}. A caller that needs the id says so and names --session.
@@ -180,7 +203,29 @@ function sessionOfOperation(file) {
 /// a door's script is the door's, and the proof it started had no owner. Every supervisor above is asked, nearest
 /// first; one whose operation names no session is a door's and is looked through, as the guard looks through the
 /// door itself. A tie between two sessions is still nobody's to break.
+// THE LINEAGE IS THE AUTHORITY; THE EXPORTED ID ONLY FILLS ITS GAP (14/12 review of item 10). Any process may set an
+// environment variable, so trusting WA_OPERATION_SESSION first would let a worker name its top-level parent's session
+// and land as that parent - the very thing the lane refuses a worker. So: the lineage answers when it can, and an
+// exported id that disagrees with it is refused; when the lineage cannot answer, the exported id is used only by a
+// caller that is not spawned work (WASM_AGENT_PROVENANCE=child is never believed about its own session).
 export function callerSession(opts = {}) {
+  const env = opts.env || process.env;
+  const exported = String(env.WA_OPERATION_SESSION || '').trim();
+  const found = sessionFromLineage(opts);
+  if (!exported) return found;
+  if (found.session) {
+    if (found.session === exported) return found;
+    return {session: null, operation: null,
+      why: `WA_OPERATION_SESSION names ${exported} but the process lineage says ${found.session}: refused`};
+  }
+  if (String(env.WASM_AGENT_PROVENANCE || '') === 'child') {
+    return {session: null, operation: null,
+      why: `a subagent task's WA_OPERATION_SESSION is not believed (${found.why})`};
+  }
+  return {session: exported, operation: null, why: null};
+}
+
+function sessionFromLineage(opts = {}) {
   const home = opts.home || os.homedir();
   const above = (opts.lineage || lineage)();
   const read = opts.sessionOf || sessionOfOperation;

@@ -7,6 +7,14 @@ local users=dofile('lua/core/users.lua')
 local nodes=dofile('lua/core/nodes.lua')
 local command_output=dofile('lua/core/command_output.lua')
 local git_repository=dofile('lua/core/git_repository.lua')
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
+-- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
+-- end.
+local subagent_module
+local function subagent()
+  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
+end
 local M={}
 local terminal={completed=true,failed=true,refused=true,cancelled=true,unknown=true}
 local function q(s) return "'"..tostring(s):gsub("'","'\\''").."'" end
@@ -152,7 +160,9 @@ function M.settlement(result,owner,parent)
 end
 -- Native list is unpaginated and owner-scoped. Never infer activity from our owed rows.
 local function native_children(ctx)
-  local view=assert(decode(host.subagent('list',json.encode({owner_user=ctx.user_id}))),'wave_native_list_unreadable')
+  -- A BULK, OWNER-SCOPED SNAPSHOT, through the capability's one door (lua/core/subagent.lua, M.runtime): the
+  -- wave never reaches the runtime seam itself, and this read stays the unpaginated owner-scoped list it was.
+  local view=assert(subagent().runtime('list',{owner_user=ctx.user_id}),'wave_native_list_unreadable')
   assert(not view.error and type(view.subagents)=='table','wave_native_list_unavailable')
   return view.subagents
 end
@@ -313,7 +323,7 @@ function M.admitted(id,ctx)
   local s=load(ctx);if not s.enabled then return end
   local scope=authority(ctx);if not scope then return end
   local repo=repository(ctx);if not repo then return end
-  local v=decode(host.subagent('status',json.encode({owner_user=ctx.user_id,id=id})))
+  local v=subagent().runtime('status',{owner_user=ctx.user_id,id=id})
   if not v or not relevant(v,ctx,repo) then return end
   memory.transaction(function()
     s=load(ctx)

@@ -1,0 +1,18 @@
+{
+  "name": "zone pairs its id with the resolver source that answered",
+  "tool": "zone",
+  "arguments": {},
+  "expect": {
+    "$one_of": [
+      {
+        "id": { "$type": "string" },
+        "source": { "$one_of": ["tz_env", "localtime", "etc_timezone"] }
+      },
+      {
+        "id": null,
+        "source": { "$one_of": ["tz_env_rule", "tz_env_unknown", "none"] }
+      }
+    ]
+  },
+  "why": "The WASI guest returns wa_local_tz source labels, not the name of the environment variable or a file path. A named zone has a string id; an unresolved name, a POSIX rule or no configuration must not invent one. The guest cannot call the native Windows API."
+}

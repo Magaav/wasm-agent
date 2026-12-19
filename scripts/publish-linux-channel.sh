@@ -2,7 +2,7 @@
 # Publish the PUBLIC Linux bundle channel for one commit: build the bundles, sign them, upload them, and write
 # the index entry `scripts/install.sh` -> `scripts/linux/bootstrap.sh` install from.
 #
-# WHY (Fable, 22/11). The public installer reads `releases/index-linux.json`, and `wa release cut` published
+# WHY (Fable, 22/11). The public installer reads `releases/index-linux.json`, and `wa factory release` published
 # only `node-<sha12>` releases. Measured 22/11: six node releases cut that day, the channel's newest x86_64
 # entry 23 days old (`v0.1.0-alpha.13` at `d80d86bd`, 30/10), and the fresh-install proof died with
 # `core_lib_unreachable` (404 on `scripts/lib/release-signing.sh` at that commit). A machine with no node
@@ -10,7 +10,7 @@
 # of them was being published.
 #
 # THE TAG: `v<version>` - `v0.1.0`, then `v0.1.1`, one release per cut, from the tree's ONE version owner (the
-# `VERSION` file, which `wa release cut` writes). It used to be `wa-linux-<sha12>`, one tag per commit, and the
+# `VERSION` file, which `wa factory release` writes). It used to be `wa-linux-<sha12>`, one tag per commit, and the
 # channel was a third numbering beside the product's (Victor, 22/11: "make v0.1.0 be reflected into the entrance
 # ... each release we add v0.1.0 then v0.1.1"). Deliberately NOT the `node-<sha12>` release: that one's
 # SHA256SUMS + SHA256SUMS.sig are the node binaries' own trust root (scripts/publish-node-binaries.sh), and a
@@ -23,7 +23,7 @@
 # is made by wa-vault's `release-signing` key and verified here against the keys this tree trusts.
 #
 # WHAT IT DOES NOT DO: commit or push `releases/index-linux.json`. The index is the trust root and it is a
-# commit on `main`; the caller that owns a checkout and a credential (`wa release cut`'s linux step) commits
+# commit on `main`; the caller that owns a checkout and a credential (`wa factory release`'s linux step) commits
 # exactly that one path and reads it back. A script that also pushed main would be a second, unreviewed way to
 # move the source of truth.
 #
@@ -41,15 +41,17 @@
 #   --check          print what would be built and published; build nothing, upload nothing
 #   --no-publish     build and sign the bundles, then stop: no gh, no index write, no upload (a proof run)
 #   --build-only     build the bundles and write SHA256SUMS, then stop UNSIGNED - for a run whose signer is
-#                    another node (`wa release cut --signer <node>`): that node signs, then --upload-only finishes
+#                    another node (`wa factory release --signer <node>`): that node signs, then --upload-only finishes
 #   --upload-only    do not build: verify the signed sums this directory already holds, upload, write the entry
 #                    (the second half of a deferred signature; it refuses an unsigned directory)
+#   --latest-client  include the Windows x64 client and verify the complete cut before promoting Latest
+#   --verify-components-only  check the released component set without building or publishing (factory reuse)
 #
 # Exit codes: 0 published (or built, with --no-publish); 1 a named refusal, printed as `linux-channel: <name>`.
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 REPO="Magaav/wasm-agent"
-commit=; tree="$ROOT"; tag=; targets=; out=; index=; reason=; check=0; publish=1; build_only=0; upload_only=0; binaries=
+commit=; tree="$ROOT"; tag=; targets=; out=; index=; reason=; check=0; publish=1; build_only=0; upload_only=0; components_only=0; latest_client=0; binaries=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --commit)  [ "$#" -ge 2 ] || { echo 'linux-channel: commit_value_required' >&2; exit 1; }; commit=$2; shift 2 ;;
@@ -64,11 +66,14 @@ while [ "$#" -gt 0 ]; do
     --no-publish) publish=0; shift ;;
     --build-only) build_only=1; shift ;;
     --upload-only) upload_only=1; shift ;;
-    -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --latest-client) latest_client=1; shift ;;
+    --verify-components-only) components_only=1; shift ;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "linux-channel: unknown_option: $1" >&2; exit 1 ;;
   esac
 done
 
+[ "$upload_only" = 1 ] && [ "$publish" = 0 ] && { echo 'linux-channel: modes_conflict: --upload-only requires publication' >&2; exit 1; }
 [ "$build_only" = 1 ] && [ "$upload_only" = 1 ] && { echo 'linux-channel: modes_conflict: --build-only and --upload-only are two halves of one run; pick the half that is missing' >&2; exit 1; }
 
 say()  { printf 'linux-channel: %s\n' "$*" >&2; }
@@ -86,10 +91,28 @@ commit=$(git -C "$tree" rev-parse --verify -q "$commit^{commit}") || fail "commi
 [ -z "$(git -C "$tree" status --porcelain --untracked-files=no)" ] || fail 'source_dirty: commit before publishing a channel entry: the entry is the trust root for the bytes this tree would build'
 short=$(printf '%.12s' "$commit")
 
+verify_components() {
+  command -v gh >/dev/null 2>&1 || fail 'gh_missing: component verification requires the GitHub CLI'
+  . "$ROOT/scripts/lib/release-completeness.sh" || fail 'release_completeness_lib_missing'
+  wa_release_verify_components "$tree" "$commit" "$REPO" \
+    || fail 'component_release_incomplete: released components could not be verified'
+}
+
+if [ "$components_only" = 1 ]; then
+  if [ "$check" = 1 ]; then
+    say "would verify released components for $commit"
+    exit 0
+  fi
+  [ "$publish" = 1 ] && [ "$build_only" = 0 ] && [ "$upload_only" = 0 ] \
+    || fail 'modes_conflict: --verify-components-only is a separate online check'
+  verify_components
+  exit 0
+fi
+
 # THE VERSION IS THE TREE'S, not a second number decided here: the tag is `v` + the first line of `VERSION`.
 if [ -z "$tag" ]; then
   version_source="$tree/lua/core/build_identity.lua"
-  [ -f "$version_source" ] || fail "version_missing: $version_source (the one owner of the product version, M.PRODUCT_VERSION; wa release cut writes it)"
+  [ -f "$version_source" ] || fail "version_missing: $version_source (the one owner of the product version, M.PRODUCT_VERSION; wa factory release writes it)"
   product=$(grep -m1 'M[.]PRODUCT_VERSION' "$version_source" | sed 's/.*= *//' | tr -d '"' | tr -d ' \r')
   [ -n "$product" ] || fail "version_missing: $version_source has no M.PRODUCT_VERSION line"
   tag="v$product"
@@ -146,9 +169,8 @@ fi
 
 mkdir -p "$out" || fail "out_unwritable: $out"
 out=$(CDPATH= cd -- "$out" && pwd) || fail "out_unwritable: $out (cannot resolve it to an absolute path)"
-paths=
-for asset in $assets; do paths="$paths $out/$asset"; done
-paths=${paths# }
+paths=()
+for asset in $assets; do paths+=("$out/$asset"); done
 sums="$out/SHA256SUMS"
 rows=; installer_sha=
 
@@ -226,9 +248,38 @@ sign_sums() {
   verify_sums
 }
 
-upload_and_index() {
+upload_and_index() (
   command -v gh >/dev/null 2>&1 || fail 'gh_missing: install the GitHub CLI (asked before the build; gh disappeared since)'
-  local notes asset size listing
+  command -v node >/dev/null 2>&1 || fail 'node_missing: asset validation and index writing require node'
+  # The builder never receives --publish. Gate here, including clobber/resume
+  # and the upload half of a deferred signature, before any remote mutation.
+  verify_components
+  local stage notes listing expected file current_latest= resolved= latest_err= decision= receipt= kind= version= hash= candidate=
+  local -a client=()
+  if [ "$latest_client" = 1 ]; then
+    . "$ROOT/scripts/lib/release-latest.sh" || fail 'release_latest_lib_missing'
+    wa_release_full_tag "$tag" || fail "tag_invalid: Latest client requires a full version ($tag)"
+    # Same commit/version cache key as the managed Windows step; this invocation never touches rendezvous.
+    version="${tag#v}-$short"
+    receipt=$(bash "$tree/scripts/publish-windows.sh" --tree "$tree" --commit "$commit" --version "$version" --build-only) \
+      || fail 'windows_client_build_failed: could not obtain the Windows package'
+    IFS=$'\t' read -r kind resolved version hash candidate <<< "$receipt"
+    [ "$kind" = windows-channel ] && [ "$resolved" = built ] && [ "$version" = "${tag#v}-$short" ] && [ -f "$candidate" ] \
+      || fail 'windows_client_build_failed: missing build receipt or archive'
+    stage=$(mktemp -d "$out/.latest-client.XXXXXXXX") || fail 'windows_client_stage_failed: cannot create scratch directory'
+    trap 'rm -rf -- "$stage"' EXIT
+    python3 "$tree/scripts/stage-windows-client.py" "$candidate" "$commit" "$stage/assets" \
+      || fail 'windows_client_stage_failed: candidate did not verify'
+    client=("$stage/assets/install-windows.ps1" "$stage/assets/wa-windows-x64.zip" "$stage/assets/wa-windows-x64.zip.sha256")
+    latest_err="$stage/latest.err"
+    if current_latest=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name' 2>"$latest_err"); then
+      [ -n "$current_latest" ] || fail 'latest_unknown: GitHub returned no Latest tag'
+    elif grep -Eq 'HTTP 404|\(404\)' "$latest_err"; then
+      current_latest=none
+    else
+      fail "latest_unknown: $(cat "$latest_err")"
+    fi
+  fi
   notes="Linux prebuilt node bundle(s) for the public installer channel, source commit $commit.
 Install a node on a fresh Linux machine - one command, no checkout and no toolchain:
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | sh
@@ -236,31 +287,56 @@ The same command updates it. Verification: the signed SHA256SUMS beside these as
 bundle.manifest -> files.sha256 -> every member, which the installer checks before it installs anything.
 reason: ${reason:-none stated}"
   if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-    # shellcheck disable=SC2086
-    gh release upload "$tag" $paths "$sums" "$sums.sig" --repo "$REPO" --clobber || fail "publish_failed: gh release upload $tag"
+    if [ "$latest_client" = 1 ]; then
+      resolved=$(gh api "repos/$REPO/commits/$tag" --jq '.sha') && [ "$resolved" = "$commit" ] \
+        || fail "release_commit_mismatch: $tag does not resolve to $commit"
+    fi
+    # Never clobber the assets clients already see on Latest; verify them on a retry instead.
+    if [ "$current_latest" != "$tag" ]; then
+      gh release upload "$tag" "${paths[@]}" "$sums" "$sums.sig" "${client[@]}" --repo "$REPO" --clobber || fail "publish_failed: gh release upload $tag"
+    fi
   else
-    # shellcheck disable=SC2086
-    gh release create "$tag" $paths "$sums" "$sums.sig" --repo "$REPO" --target "$commit" --title "$tag" --notes "$notes" --prerelease \
+    gh release create "$tag" "${paths[@]}" "$sums" "$sums.sig" "${client[@]}" --repo "$REPO" --target "$commit" --title "$tag" --notes "$notes" --prerelease \
       || fail "publish_failed: gh release create $tag"
   fi
   # THE EFFECT, NOT THE COMMAND: ask the release what it carries and hold it to the bytes measured here.
   listing=$(gh release view "$tag" --repo "$REPO" --json assets 2>/dev/null) || fail "publish_not_readback: gh release view $tag answered nothing after the upload"
-  for asset in $assets; do
-    size=$(printf '%s\n' "$rows" | awk -F'\t' -v a="$asset" '$4 == a { print $5; exit }')
-    case "$listing" in
-      *"\"name\":\"$asset\""*) ;;
-      *) fail "publish_not_readback: $tag does not list $asset after the upload: $(printf '%s' "$listing" | head -c 300)" ;;
-    esac
-    case "$listing" in
-      *"\"size\":$size"*) ;;
-      *) say "note: $asset is on $tag but its listed size did not match $size (gh reports the asset size; check it by hand)" ;;
-    esac
-  done
+  expected=$(printf '%s' "$rows" | cut -f4,5; for file in "$sums" "$sums.sig" "${client[@]}"; do
+    printf '%s\t%s\n' "${file##*/}" "$(wc -c < "$file")"
+  done)
+  printf '%s' "$listing" | node -e '
+const fs = require("fs");
+const {assets} = JSON.parse(fs.readFileSync(0, "utf8"));
+if (!Array.isArray(assets)) throw new Error("missing assets array");
+for (const row of process.argv[1].split("\n")) {
+  const [name, bytes] = row.split("\t");
+  const matches = assets.filter(asset => asset?.name === name);
+  if (matches.length !== 1 || !Number.isSafeInteger(matches[0].size) || matches[0].size !== Number(bytes)) {
+    console.error(`${name}: expected one asset of ${bytes} bytes; found sizes ${JSON.stringify(matches.map(a => a.size))}`);
+    process.exitCode = 1;
+  }
+}
+' "$expected" || fail "publish_not_readback: $tag assets do not match the local files; index unchanged"
+  if [ "$latest_client" = 1 ]; then
+    # The release asset API exposes the digest (unlike gh release view's asset fields).
+    resolved=$(gh api "repos/$REPO/commits/$tag" --jq '.sha') && [ "$resolved" = "$commit" ] \
+      || fail "release_commit_mismatch: $tag does not resolve to $commit"
+    listing=$(gh api "repos/$REPO/releases/tags/$tag") || fail "publish_not_readback: cannot read asset digests for $tag"
+    for file in "${paths[@]}" "$sums" "$sums.sig" "${client[@]}"; do
+      hash=$(sha256sum "$file") || fail "checksums_failed: $file"
+      printf '%s' "$listing" | node -e '
+const {assets} = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const [name, digest] = process.argv.slice(1);
+const matches = assets.filter(asset => asset.name === name);
+if (matches.length !== 1 || matches[0].digest !== `sha256:${digest}`) process.exit(1);
+' "${file##*/}" "${hash%% *}" || fail "publish_not_readback: digest mismatch or missing asset ${file##*/}"
+    done
+
+  fi
   say "published https://github.com/$REPO/releases/download/$tag"
 
   # ---- the index entry: one write for the whole cut --------------------------------------------------------
   local index_file="$index"
-  command -v node >/dev/null 2>&1 || fail 'node_missing: the index is written with node (as scripts/release-linux.sh does, so the Windows tree can write it too)'
   node - "$index_file" "$commit" "$short" "$tag" "$REPO" "${installer_sha:-}" "$rows" <<'JS' || fail "index_update_failed: $index_file"
 const fs = require('fs');
 const [file, commit, short, tag, repo, installer, rows] = process.argv.slice(2);
@@ -297,14 +373,24 @@ JS
     1) fail "index_stale: $(printf '%s' "$fresh_out" | head -1)" ;;
     *) fail "index_freshness_unknown: the channel could not be judged: $(printf '%s' "$fresh_out" | head -1)" ;;
   esac
+  if [ "$latest_client" = 1 ]; then
+    # Exact names and digests for all requested assets are proven above. Keep the shared version policy.
+    decision=$(wa_release_latest_decision "$tag" "$current_latest" "$targets" "$(printf '%s\n' "$expected" | cut -f1)")
+    case "$decision" in
+      take*) gh release edit "$tag" --repo "$REPO" --prerelease=false --latest || fail "latest_failed: $tag" ;;
+      skip:not_newer*) ;;
+      *) fail "latest_refused: $decision" ;;
+    esac
+    say "latest: $decision"
+  fi
   say "tag      $tag"
   say "index    $index_file (not committed here: the index is the trust root and a commit on main)"
-}
+)
 
 if [ "$upload_only" = 1 ]; then
   collect_rows
   verify_sums
-  upload_and_index
+  upload_and_index || exit 1
   say 'done'
   exit 0
 fi
@@ -322,5 +408,5 @@ if [ "$publish" = 0 ]; then
   say "channel  $targets"
   exit 0
 fi
-upload_and_index
+upload_and_index || exit 1
 say 'done'

@@ -151,6 +151,54 @@ node (`§7`), which is the act that is reviewable and verifiable. The old key is
 `wa vault delete <old>` **after** every node confirms the new one - the destroy is the last step, not the
 first.
 
+**Local first enrollment (fresh installations only).** Use a dedicated new OS account
+with no existing WA home, before starting the service. Never delete a node's home
+or move its pins to pass this check. Keep the roster outside the new state directory.
+The local administrator runs `wa fleet first-enroll init` interactively and shares
+only the returned node ID and public key with the authorized signer. Verify both
+independently. The signer reviews membership and levels, signs an expiring first
+revision with no predecessor, then obtains its signed chain hash with:
+
+```
+wa fleet recovery-check signed.json --expected-key "$PUBLIC" --unpinned
+```
+
+Authenticate the full public key and chain hash separately from the file transfer.
+On the new installation, in the same account as init:
+
+```
+wa fleet first-enroll install signed.json --expected-key "$PUBLIC" --chain-hash "$HASH"
+```
+
+Check the displayed signer, hash, local identity, fleet and level before typing
+`ENROLL`. This creates the roster and policy without overwriting files. On partial
+failure keep the directory for inspection; do not start the service. Verify via
+`wa fleet show` on the installed roster. This is local trust initialization only:
+normal operator binding, transport setup and an end-to-end mesh status check are
+still required. Existing installations must use the existing authenticated path.
+
+**Read-only recovery check.** Use signed snapshots and independently authenticated
+64-digit hex public keys, not key files or vault references. For example, if revision 2
+is pinned and its signer is lost:
+
+```bash
+wa fleet recovery-check rev3.signed.json --expected-key "$NEW_PUBLIC" --current rev2.signed.json --pinned-key "$OLD_PUBLIC" --lost-signer
+```
+
+Both signatures and time windows must verify. The staged document must be the next
+revision of the same fleet and name the current chain hash. That link does **not**
+authorize a key change. `local_recovery_required` means stop: arrange authenticated
+local recovery with each node administrator and compare node identity, new public key
+and reported chain hash over an independent authenticated channel. No remote rotation
+without the old signer's anchor. Omit `--lost-signer` for ordinary rotation (the old
+signer must authorize the replacement with `wa fleet anchor`); an unchanged pin is a
+`same_key` update. Only for a confirmed first enrollment on a never-pinned node, use
+`--unpinned` instead of the entire `--current ...` suffix; no predecessor is checked.
+
+Exit 1 means invalid input or required local recovery. Exit 0 classifies supplied
+snapshots only. The command neither discovers pins nor checks signer availability,
+target membership, permissions or remote readiness. It changes nothing.
+
 **How levels are assigned.** By hand, in the roster, by the operator. There is no self-declaration
 anywhere in this design: a node cannot register its own level at the rendezvous, and the rendezvous is
 never asked. A machine Victor uses directly is 0; the always-on node it commands is 1; a guest or a

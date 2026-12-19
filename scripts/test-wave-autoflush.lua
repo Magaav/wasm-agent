@@ -89,7 +89,7 @@ local function normal_build(ctx)
  if not builds[id] then
   local command='node '..q(root..'/scripts/codemode-build.mjs')..' build '..q(root)..' --assets '..q(host.getenv('WA_WAVE_ASSETS'))
   local built=json.decode(host.exec(command,root,1800));assert(built.code==0,json.encode(built))
-  local proof=json.decode(built.stdout);assert(proof.ok and proof.wave_generation==nil,'usual real build without a wave flag')
+  local proof=json.decode(assert(dofile('lua/core/exec_stdout.lua').full(built)));assert(proof.ok and proof.wave_generation==nil,'usual real build without a wave flag')
   builds[id]=proof.evidence..'/receipt.json'
  end
  return builds[id]

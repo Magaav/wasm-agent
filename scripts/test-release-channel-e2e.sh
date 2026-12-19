@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# THE CHANNEL STEP, END TO END: `wa release cut`'s `linux` step over the scripts and the build it really runs.
+# THE CHANNEL STEP, END TO END: `wa factory release`'s `linux` step over the scripts and the build it really runs.
 #
 # WHY (Fable, 23/11). Every earlier row replaced one half of this step with a stand-in: scripts/test-land-linux.lua
 # ran the REAL step against a fixture publisher, and scripts/test-linux-channel.sh ran the REAL publisher against a

@@ -289,8 +289,24 @@ try:
                  "/opencode-go/v1//models", "/opencode-go/v1/./models"):
         status, _ = request(PROXY, "GET", path)
         ok(status == 404 and len(seen) == before, "allowlist refuses " + path)
-    status, payload = request(PROXY, "POST", "/opencode-go/v1/chat/completions", b"", {"Content-Length": str(8 * 1024 * 1024 + 1)})
+    status, payload = request(PROXY, "POST", "/opencode-go/v1/chat/completions", b"", {"Content-Length": str(32 * 1024 * 1024 + 1)})
     ok(status == 413 and b"vault_body_too_large" in payload and len(seen) == before, "oversized body refused before credential use")
+    # A MODEL REQUEST UP TO 32 MB IS FORWARDED (15/12: a thread with seven screenshots was ~8.5 MB and was refused at
+    # 8 MiB on every turn), and one over it is REFUSED READABLY: the client sends the whole body and still gets the
+    # 413 - the vault used to close with the body unread, so the client's write died with "Broken pipe" and wa
+    # retried as if the network were down (session 3378fedb, 36 attempts).
+    try:
+        status, _ = request(PROXY, "POST", "/opencode-go/v1/chat/completions", b'{"p": "' + b"x" * (9 * 1024 * 1024) + b'"}')
+    except OSError as error:
+        status = "%s" % error
+    ok(status != 413 and len(seen) == before + 1, "a 9 MB model request is forwarded (status %s)" % status)
+    before = len(seen)
+    try:
+        status, payload = request(PROXY, "POST", "/opencode-go/v1/chat/completions", b"x" * (33 * 1024 * 1024))
+        readable = status == 413 and b"vault_body_too_large" in payload
+    except OSError as error:
+        readable, payload = False, str(error).encode()
+    ok(readable and len(seen) == before, "a 33 MB request is read and refused with a 413 the client can read, never a broken pipe (%r)" % payload[:80])
 
     # --- the CLI's door (/login on the proxy side): no token, write-only, never a value
     status, payload = request(PROXY, "POST", "/login/opencode-go", {"key": "sk-opencode-SECRET-cli-9999"},

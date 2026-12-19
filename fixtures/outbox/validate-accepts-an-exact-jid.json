@@ -1,0 +1,14 @@
+{
+  "name": "validate accepts an exact JID",
+  "tool": "validate",
+  "arguments": {
+    "chat": "5511999999999@s.whatsapp.net",
+    "text": "hello"
+  },
+  "expect": {
+    "ok": true,
+    "chat": "5511999999999@s.whatsapp.net",
+    "text": "hello"
+  },
+  "why": "the exact-JID rule is the contract: a verified request comes back with the chat it was verified for"
+}

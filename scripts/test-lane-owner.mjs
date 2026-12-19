@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {grant, revoke, leaseActive, stopped, stop, clearStop, admit, greenProof, ownerOf, leasePath, auditPath, MAX_HOURS} from './lib/lane-lease.mjs';
+import {grant, revoke, leaseActive, stopped, stop, clearStop, hold, releaseHold, admit, greenProof, ownerOf, leasePath, auditPath, MAX_HOURS} from './lib/lane-lease.mjs';
 import {sessionContext, LANE_MARKERS, operatorVerdict, callerSession, waSubcommand} from './lib/lane-guard.mjs';
 import {authority} from './lib/lane-lease.mjs';
 import {openJournal, submit, lastState, show, verdict} from './lib/queue/journal.mjs';
@@ -45,6 +45,23 @@ ok(/import \{sessionContext\} from '\.\/lib\/lane-guard\.mjs'/.test(lq), 'landin
 ok(/const worker = sessionContext\(extra\)/.test(lq), 'and still refuses land/reconcile with it');
 ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), 'and holds no second copy of it (no zombies)');
 
+// ---- 1a. status answers (factory-unjam 15/12): a local named `held` shadowed the imported held() and every
+// `status` died "TypeError: held is not a function" on main 050dbd6f3, with every other row green.
+{
+  const statusHome = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-lane-status-'));
+  const run = (args) => spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'status', ...args],
+    {encoding: 'utf8', env: {...process.env, HOME: statusHome}});
+  const plain = run([]);
+  eq(plain.status, 0, `status exits 0 (stderr: ${String(plain.stderr).trim().slice(0, 300)})`);
+  ok(/who lands: any top-level session/.test(plain.stdout) && /admitting: not held/.test(plain.stdout), `status says who lands and whether the lane is held: ${plain.stdout}`);
+  hold(statusHome, {why: 'fixture hold'});
+  const asJson = run(['--json']);
+  eq(asJson.status, 0, `status --json exits 0 (stderr: ${String(asJson.stderr).trim().slice(0, 300)})`);
+  let parsed = null; try { parsed = JSON.parse(asJson.stdout); } catch { parsed = null; }
+  ok(parsed && parsed.held && parsed.held.why === 'fixture hold' && parsed.lease === null, `status --json carries the hold and no lease: ${asJson.stdout}`);
+  fs.rmSync(statusHome, {recursive: true, force: true});
+}
+
 // ---- 1b. who may use an operator's verb (Victor, 04/12) -------------------------------------------------
 // A wa he typed at his own prompt may; anything spawned may not. The lineage is injected: a row cannot manufacture a
 // terminal, a second wa or a subagent, and a rule nobody can test is a rule that rots.
@@ -66,7 +83,11 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(verdictOf({WASM_AGENT_PROVENANCE: 'orchestrator'}, top).allowed, 'provenance orchestrator alone does not make a session spawned');
 
   for (const marker of LANE_MARKERS) ok(!verdictOf({[marker]: 'x'}, top).allowed, `${marker} makes it a spawned session, whatever is above it`);
-  ok(!verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 (a turn the node or a parent runs) is spawned');
+  // AMENDED 08/12 (Victor: 'top session should not need me for anything'): the turn marker says a turn is running,
+  // not who is asking - every tool call inside a session carries it. The lineage above decides.
+  const inTurnTyped = verdictOf({WASM_AGENT_IN_TURN: '1'}, top);
+  ok(inTurnTyped.allowed && inTurnTyped.who === 'top-level session' && inTurnTyped.in_turn === true,
+    `a top-level session's own turn may use the operator's verb, and is named a session (${inTurnTyped.why})`);
   const child = verdictOf({WASM_AGENT_PROVENANCE: 'child'}, top);
   ok(!child.allowed && /subagent/.test(child.why), `WASM_AGENT_PROVENANCE=child - a subagent task - is spawned (${child.why})`);
   const nested = verdictOf({}, () => [tool, sup, wa(40, ['wa', 'chat', '--once', 'do it']), tool, sup, wa(20), shell(), term]);
@@ -90,13 +111,20 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(!/Environment="?\$PATH/.test(owner), 'and not the caller PATH: a unit that inherits one cannot say what it ran with');
 }
 
-// ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
+// ---- 2. the operator verbs refuse SPAWNED work, by the CLI itself ---------------------------------------
+// AMENDED 08/12 (Victor): a top-level session own turn may use these verbs, so the caller that must still be
+// refused is the one that is spawned, and WASM_AGENT_PROVENANCE=child is how the host stamps that (a subagent
+// task). The turn marker alone no longer refuses anything - see operatorVerdict.
 const cli = path.join(ROOT, 'scripts', 'lane-owner.mjs');
 for (const verb of [['grant', '--session', 'sess-1'], ['clear'], ['install-unit']]) {
-  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
-  eq(out.status, 3, `${verb[0]} inside a session exits 3`);
+  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_PROVENANCE: 'child', WASM_AGENT_IN_TURN: '1'}});
+  eq(out.status, 3, `${verb[0]} in a subagent task exits 3`);
   ok(/refused inside a wa session/.test(out.stderr), `${verb[0]} says why: ${out.stderr.trim()}`);
 }
+// ...and the same verbs are NOT refused for a turn in a top-level session: that is the ruling, and the audit
+// line is what says a session used them (lane-owner.mjs audits who !== operator).
+const allowedTurn = spawnSync(process.execPath, [cli, 'clear'], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
+eq(allowedTurn.status, 0, `clear from a top-level session turn is allowed (stderr: ${allowedTurn.stderr.trim()})`);
 ok(!fs.existsSync(leasePath(home)), 'and no lease was written by the refused grant');
 
 // ---- 3. the lease ---------------------------------------------------------------------------------------
@@ -129,8 +157,10 @@ a = admit({home, request: request(), proofs: greenOf(OTHER), tip: SHA, now});
 eq(a.ok, false, 'a green proof of another commit is refused');
 a = admit({home, request: request(), proofs: greenOf(SHA), tip: OTHER, now});
 eq(a.cause, 'stale_sha', 'a moved tip is stale_sha');
+// LAND-FREE (15/12): an expired lease admits nobody by itself - and sess-1 is no ledger session, so it is refused by
+// name instead of waiting for a lease nobody needs (a top-level session lands by its role: section 10).
 a = admit({home, request: request(), proofs: greenOf(SHA), tip: SHA, now: now + 7200});
-eq(a.wait, true, 'an expired lease WAITS (the request stays queued)');
+eq(a.cause, 'not_top_level', 'an expired lease is no admission: a non-session owner is refused by name');
 eq(greenProof([{verdict: 'red', sha: SHA}, {verdict: 'green', sha: SHA, seconds: 9}], SHA).seconds, 9, 'the green proof is found past a red one');
 
 // ---- 5. the runner: waits, rejects, stops, lands --------------------------------------------------------
@@ -140,10 +170,12 @@ const steps = {merge: async () => { calls.push('merge'); return {ok: true}; }, r
 const gateFor = (proofs, tip) => async (row) => admit({home, request: row, proofs, tip, now});
 const onRejected = (row, payload) => stop(home, {why: `#${row.id} rejected (${payload.cause})`, request: row.id});
 const one = submit(db, {branch: 'change/x', sha: SHA, mission: 'x', note: 'owner:sess-1'});
-revoke({home, why: 'row'});
+// THE WAIT IS THE OPERATOR'S HOLD now (land-free 15/12), not a missing lease: a held lane takes nothing and rejects nothing.
+hold(home, {why: 'row: pause', by: 'row'});
 let done = await runOnce(db, {repo: home, steps, gate: gateFor(greenOf(SHA), SHA), onRejected});
-eq(done.outcome, 'waiting', 'no owner: the runner waits'); eq(calls.length, 0, 'and the lander never ran');
+eq(done.outcome, 'waiting', 'HELD: the runner waits'); eq(calls.length, 0, 'and the lander never ran');
 eq(lastState(db, one.id), 'queued', 'and the request is still queued');
+releaseHold(home, {by: 'row'});
 grant({home, session: 'sess-1', hours: 1, now, by: 'row'});
 stop(home, {why: 'row'});
 done = await runOnce(db, {repo: home, steps, gate: gateFor(greenOf(SHA), SHA), onRejected});
@@ -207,7 +239,8 @@ const {rejectionStopsTheLane} = await import('./lib/lane-lease.mjs');
 const ownerEnded = {cause: 'policy_refused', detail: 'landing-queue: owner_ended: owner_ended: session s ended at 2026-12-06T15:27:54.139Z and its last heartbeat was 953s ago from pid 238875'};
 eq(rejectionStopsTheLane(ownerEnded).stop, false, 'a rejection for the lane\'s own owner check does not stop the lane');
 eq(rejectionStopsTheLane(ownerEnded).lane_bug, 'owner_ended', 'and it is named');
-eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, true, 'a red landing stops the lane');
+// A RED BEFORE THE PUSH IS THE BRANCH'S (factory-root 15/12): nothing reached main, so the lane serves the next request.
+eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, false, 'a branch red before the push does not stop the lane');
 // A CONFLICT MERGES NOTHING (06/12): #37 was rejected because the branch did not apply to main; main was untouched
 // and the only work left was a rebase by its owner - and the lane stopped and waited for the operator.
 const conflict = rejectionStopsTheLane({cause: 'conflict', detail: '#37 change/x rejected (conflict)'});
@@ -225,6 +258,7 @@ fs.mkdirSync(path.join(ledgerHome, '.wasm-agent'), {recursive: true});
 const ledger = new DatabaseSync(path.join(ledgerHome, '.wasm-agent', 'memory.db'));
 ledger.exec('CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, objective TEXT)');
 ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('top-1', null, null);
+ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('top-2', null, null);
 ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('child-1', 'top-1', null);
 ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('sub-1', null, 'subagent');
 ledger.close();
@@ -243,10 +277,14 @@ eq(roleAdmit.basis, 'role', 'and the lane says which authority it used');
 eq(roleAdmit.ok, true, 'admitted by role (' + String(roleAdmit.why) + ')');
 const childAdmit = admit({home, request: request({note: 'owner:child-1'}), proofs: greenOf(SHA), tip: SHA, now});
 eq(childAdmit.ok, false, 'a child session is not admitted by role');
-eq(childAdmit.cause, 'no_lease', 'and the refusal is the missing lease, by name');
+eq(childAdmit.cause, 'not_top_level', 'and the refusal names the role, never a lease');
 const leased = grant({home, session: 'top-1', hours: 1, now});
+// LAND-FREE (15/12): a lease excludes nobody - another top-level session is admitted while it stands.
+const other = admit({home, request: request({note: 'owner:top-2'}), proofs: greenOf(SHA), tip: SHA, now});
+eq(other.ok, true, 'a lease held by top-1 does not refuse top-2');
+eq(other.basis, 'role', 'top-2 is admitted by its role');
 const foreign = admit({home, request: request({note: 'owner:other-9'}), proofs: greenOf(SHA), tip: SHA, now});
-eq(foreign.cause, 'policy_refused', 'a lease still names ONE session: another owner is refused while it stands');
+eq(foreign.cause, 'not_top_level', 'an owner the ledger does not know is refused by name');
 revoke({home, why: 'test over'});
 
 eq(rejectionStopsTheLane({cause: 'policy_refused', detail: 'no green proof of abc'}).stop, true, 'a policy refusal that is not a lane bug stops it too');
@@ -277,8 +315,16 @@ odb.close();
   const worker = {pid: 25, base: 'wa', argv: ['wa', 'chat', '--once', 'x'], tty: 0};
   v = operatorVerdict({env: {}, lineage: () => [inner, doorProc, worker, chat, shell]});
   eq(v.allowed, false, 'a door under a spawned session is still a spawned session asking');
+  // AMENDED 08/12 (Victor): a top-level session's own turn may approve its own work; a spawned worker's turn may not.
   v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1'}, lineage: () => [inner, doorProc, chat, shell]});
-  eq(v.allowed, false, 'and a marker still decides before the lineage does');
+  eq(v.allowed, true, "a top-level session's own turn may use the operator's verb");
+  eq(v.who, 'top-level session', 'and it is still named a session, never the operator');
+  eq(v.in_turn, true, 'and the record says the call ran inside that session turn, so the audit line can be read as a self-review');
+  eq(String(v.why).includes('own turn'), true, 'the evidence line says why it is allowed: ' + v.why);
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1'}, lineage: () => [inner, doorProc, worker, chat, shell]});
+  eq(v.allowed, false, "but a worker's turn is still spawned work: the lineage decides, not the marker");
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, lineage: () => [inner, doorProc, chat, shell]});
+  eq(v.allowed, false, 'and a subagent task is refused even inside a top-level session');
   eq(waSubcommand(['wa', '--db', '/scratch/t.db', 'factory', 'land']), 'factory', 'an option value is not the subcommand');
   eq(waSubcommand(['wa', '--db', '/scratch/t.db', 'serve']), 'serve', 'so the node on a named ledger is still the node');
   eq(waSubcommand(['wa']), '', 'and a bare wa has none');
@@ -291,7 +337,7 @@ odb.close();
   const ops = [{name: 'op-1000000000-77-1', at: 1000.0, file: 'a'}, {name: 'op-1003000000-77-2', at: 1003.0, file: 'b'}, {name: 'op-1009000000-77-3', at: 1009.0, file: 'c'}];
   const sessionOf = (file) => ({a: 'sess-a', b: 'sess-b', c: 'sess-c'})[file] || null;
   const lin = [{pid: 500, base: 'bash', argv: ['bash', '-c', 'x'], tty: 0}, {pid: 77, base: 'wa-operations-supervisor', argv: [], tty: 0}, {pid: 70, base: 'wa', argv: ['wa'], tty: 1}];
-  const ask = (extra = {}) => callerSession({home, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
+  const ask = (extra = {}) => callerSession({home, env: {}, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
   eq(ask().session, 'sess-b', 'the session is the one whose operation was accepted just before this shell started');
   eq(ask().operation, 'op-1003000000-77-2', 'and the answer names that operation');
   eq(ask({start: () => 2000}).session, null, 'no operation near the start of the shell: unknown, not a guess');
@@ -305,10 +351,15 @@ odb.close();
   const doorLin = [{pid: 900, base: 'bash', argv: ['bash', '-c', 'node x'], tty: 0}, {pid: 88, base: 'wa-operations-supervisor', argv: [], tty: 0},
     {pid: 87, base: 'wa', argv: ['wa', 'factory', 'land', 'change/x'], tty: 0}, ...lin];
   const doorOps = (h, pid) => (pid === 88 ? [{name: 'op-5000000000-88-1', at: 5000.0, file: 'door'}] : ops);
-  const viaDoor = callerSession({home, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
+  const viaDoor = callerSession({home, env: {}, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
   eq(viaDoor.session, 'sess-b', 'a script a door runs is asked by the session that ran the door');
-  eq(callerSession({home, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
-  eq(callerSession({home, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
+  eq(callerSession({home, env: {}, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
+  // THE EXPORTED ID IS THE ANSWER (factory-boring item 10, 14/12: a managed operation's `wa factory land` was
+  // "session unknown"): with WA_OPERATION_SESSION set, no lineage is needed at all.
+  const exported = callerSession({home, env: {WA_OPERATION_SESSION: 'sess-op'}, lineage: () => [], start: () => null, operations: () => [], sessionOf});
+  eq(exported.session, 'sess-op', 'the session the supervisor exported is the asking session, with no lineage to read');
+  eq(callerSession({home, env: {WA_OPERATION_SESSION: '  '}, lineage: () => [lin[0], lin[2]], sessionOf}).session, null, 'a blank export is no answer');
+  eq(callerSession({home, env: {}, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
 }
 
 // ---- WHO MAY ASK has one owner: the door and the runner answer alike (07/12, law 17) ----------------------------
@@ -321,17 +372,17 @@ odb.close();
   try {
     let who = authority({home: home3, owner: 'sess-1', now});
     eq(who.ok, false, 'no lease and no ledger to read a role from: not allowed');
-    eq(who.wait, true, 'and that is a wait, not a rejection');
-    eq(who.cause, 'no_lease', 'named no_lease');
-    eq(admit({home: home3, request: request(), proofs: greenOf(SHA), tip: SHA, now}).cause, 'no_lease', 'the runner gives the same answer');
+    eq(who.wait, undefined, 'and that is a refusal by name, not a wait for a lease (land-free 15/12)');
+    eq(who.cause, 'not_top_level', 'named not_top_level');
+    eq(admit({home: home3, request: request(), proofs: greenOf(SHA), tip: SHA, now}).cause, 'not_top_level', 'the runner gives the same answer');
     grant({home: home3, session: 'sess-1', hours: 1, now, by: 'row'});
     who = authority({home: home3, owner: 'sess-1', now});
     eq(who.ok, true, 'the lease holder may ask');
     eq(who.basis, 'lease', 'by its lease');
     who = authority({home: home3, owner: 'sess-2', now});
-    eq(who.ok, false, 'another session may not while a lease is held');
-    eq(who.cause, 'policy_refused', 'and that is a refusal');
-    eq(admit({home: home3, request: request({note: 'owner:sess-2'}), proofs: greenOf(SHA), tip: SHA, now}).cause, 'policy_refused', 'the runner gives the same answer');
+    eq(who.ok, false, 'a non-session owner may not, lease or none');
+    eq(who.cause, 'not_top_level', 'and the refusal is its role, never "leased to" somebody else');
+    eq(admit({home: home3, request: request({note: 'owner:sess-2'}), proofs: greenOf(SHA), tip: SHA, now}).cause, 'not_top_level', 'the runner gives the same answer');
     const owner = fs.readFileSync(path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'utf8');
     ok(/const who = authority\(\{home, owner: session\}\)/.test(owner), 'lane-owner request asks authority(), not a copy of the rule');
     ok(!/held\.lease\.session !== session/.test(owner), 'and the stricter copy is gone');

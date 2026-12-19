@@ -8,7 +8,7 @@
 --     loads json, memory, users and the 1,969-line nodes.lua - on every dispatch (9 ms).
 --
 -- This row pins both, and pins that the catalogue is still SERVED where it is read:
---   * the first two dispatches of this process load orchestration_mode ONCE between them;
+--   * the first two dispatches of this process load orchestration_mode at most ONCE between them;
 --   * an `operation` dispatch asks for no catalogue at all;
 --   * `capabilities` still gets a full one (laziness, not removal).
 --
@@ -46,14 +46,16 @@ _G.dofile = function(path, ...)
   if tostring(path) == "lua/core/orchestration_mode.lua" then orchestration_loads = orchestration_loads + 1 end
   return real_dofile(path, ...)
 end
-local started = tools.dispatch(memory, "operation", { action = "start", command = "printf dc-ok",
+local started = tools.supervise(memory, { action = "start", command = "printf dc-ok",
   background = true, timeout_seconds = 30 }, "master", ctx) or {}
 local id = tostring(started.operation_id or "")
 check(id ~= "", "the operation started, so the dispatch really ran: " .. json.encode(started):sub(0, 200))
-tools.dispatch(memory, "operation", { action = "await", id = id, wait_ms = 5000 }, "master", ctx)
+tools.supervise(memory, { action = "await", id = id, wait_ms = 5000 }, "master", ctx)
 _G.dofile = real_dofile
-check(orchestration_loads == 1,
-  "two dispatches load orchestration_mode once, loaded " .. orchestration_loads)
+-- Phase 6: the routing floor is gone, so an ordinary dispatch no longer needs orchestration_mode at all
+-- (only the subagent start asks it). At most once, and zero is the expected answer now.
+check(orchestration_loads <= 1,
+  "two dispatches load orchestration_mode at most once, loaded " .. orchestration_loads)
 
 -- 2. THE CATALOGUE IS NOT BUILT FOR A DISPATCH THAT NEVER READS IT. `M.all` is looked up on the module
 --    table at the moment it is needed, so counting the field counts the fetch.
@@ -63,12 +65,12 @@ tools.all = function(...)
   all_calls = all_calls + 1
   return real_all(...)
 end
-local second = tools.dispatch(memory, "operation", { action = "start", command = "printf dc-ok2",
+local second = tools.supervise(memory, { action = "start", command = "printf dc-ok2",
   background = true, timeout_seconds = 30 }, "master", ctx) or {}
 local id2 = tostring(second.operation_id or "")
 check(id2 ~= "", "a second operation started: " .. json.encode(second):sub(0, 200))
 check(all_calls == 0, "an operation dispatch built no tool catalogue, built " .. all_calls)
-tools.dispatch(memory, "operation", { action = "await", id = id2, wait_ms = 5000 }, "master", ctx)
+tools.supervise(memory, { action = "await", id = id2, wait_ms = 5000 }, "master", ctx)
 check(all_calls == 0, "and neither did the await, built " .. all_calls)
 tools.dispatch(memory, "bash", { command = "printf dc-ok" }, "master", ctx)
 check(all_calls == 0, "and neither did a bash call, built " .. all_calls)
@@ -84,5 +86,5 @@ local found = false
 for _, name in ipairs(caps.capabilities or {}) do if name == "bash" then found = true end end
 check(found, "with the real names in it (bash among them)")
 tools.all = real_all
-tools.dispatch(memory, "operation", { action = "cancel", id = id2 }, "master", ctx)
+tools.supervise(memory, { action = "cancel", id = id2 }, "master", ctx)
 print("tool dispatch cost ok (" .. checks .. " checks)")

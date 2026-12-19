@@ -11,7 +11,7 @@
 --   * through EVERY replay path: the restart / --continue ({}), a node-run wake ({answer=true, rule=false}),
 --     and a /sessions switch ({skipped=N}).
 -- The screens must agree on the three things the bug was about, in all of them: no Commentary heading, no
--- reasoning as bare grey text, and never the literal note tags.
+-- reasoning as bare grey text, and the complete final note.
 --
 -- IT MUST FAIL ON THE LEGACY DRAWING: before this change the replay produced all three, which is why the
 -- assertions name them rather than only comparing the screens.
@@ -74,7 +74,7 @@ for _, path in ipairs(paths) do
   ok(has(drawn, "fix the config"), path.name .. " draws the reader's own line")
   ok(has(drawn, "read"), path.name .. " draws the tool call")
   ok(not has(drawn, "Commentary"), path.name .. " shows no Commentary heading a live turn never shows")
-  ok(not has(drawn, "<turn>") and not has(drawn, "</turn>"), path.name .. " never prints the note's literal tags")
+  ok(has(drawn, "<turn>") and has(drawn, "</turn>") and has(drawn, "the note"), path.name .. " preserves the final note")
   ok(not has(drawn, "theme is probably stale"), path.name .. " draws no reasoning the live turn would not")
 end
 

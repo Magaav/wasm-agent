@@ -65,9 +65,16 @@ local sid=memory.start_session('','rel-native-poll',{user_id=user,node_id='',tit
 local shell=tostring(platform.shell() or ''):lower()
 local command=shell:find('cmd',1,true) and 'ping -n 45 127.0.0.1 >NUL' or 'sleep 45 >/dev/null 2>&1'
 local ctx={session_id=sid,user_id=user,run_id=host.uuid()}
-local started=tools.dispatch(memory,'operation',{action='start',command=command,timeout_seconds=120},'master',ctx)
-ok(type(started)=='table' and type(started.operation_id)=='string','a real supervised operation started')
-local op=type(started)=='table' and started.operation_id or nil
+-- The build is a script's own handle (bash with wait_s:0) in the scope this session's scripts run in, so the polls
+-- below are wait(op) on a handle the session holds (mission peer-is-local P2: the `operation` tool is retired).
+local pending=dofile('lua/core/codemode_pending.lua')
+local scope=host.sha256(json.encode({session=sid,user=user,role='master',
+  workspace=memory.session_workspace and memory.session_workspace(sid) or nil,profile=nil}))
+local function dispatch(name,args,raw) return tools.dispatch(memory,name,args,'master',ctx,raw) end
+local params={command=command,timeout_seconds=120}
+local started=pending.invoke(dispatch,{ctx=ctx,scope=scope,session=sid,dispatch=dispatch},'bash',params,json.encode(params),0,nil)
+ok(type(started)=='table' and type(started.op)=='string','a real supervised operation started as a handle')
+local op=type(started)=='table' and started.op or nil
 if not op then
   print(string.format('ok rel-native-poll: %d checks, %d failed',checks,failed))
   os.exit(1)
@@ -81,7 +88,7 @@ end
 -- assertion below deterministic instead of load-dependent.
 local running_seen, running_waited_ms = false, 0
 while running_waited_ms < 20000 do
-  local state = tools.dispatch(memory, 'operation', { action = 'status', id = op, wait_ms = 0 }, 'master', ctx)
+  local state = tools.supervise(memory, { action = 'status', id = op, wait_ms = 0 }, 'master', ctx)
   if type(state) == 'table' and tostring(state.state) == 'running' then running_seen = true; break end
   if host.sleep then host.sleep(100) end
   running_waited_ms = running_waited_ms + 100
@@ -91,10 +98,11 @@ ok(running_seen, 'the supervised operation is observably running before the loop
 
 local FENCE='```'
 local function script_block()
-  local a='const a = await tools.operation({action:"await", id:"'..op..'", wait_s:0});'
-  local b='const l = await tools.operation({action:"status", id:"'..op..'"});'
-  local c='return {state:a.state, log:l.output_bytes};'
-  return a..'\n'..b..'\n'..c
+  -- The measured shape (an operation await with wait_s:0 plus a status) in the one spelling a wait has now (mission
+  -- peer-is-local P2): wait(op) asking for no time, returning the handle.
+  local a='const a = await wait("'..op..'", {wait_s:0});'
+  local c='return {state:a.state, op:a.op, log:a.output_bytes};'
+  return a..'\n'..c
 end
 
 -- ONE path (Victor 21/11): the action is the run TOOL CALL, not a fenced block. The prose before it
@@ -135,7 +143,7 @@ end
 local handle=agent.new(sid,function() end,'master',user,'')
 local ran,result=pcall(handle.run,handle,'wait for that build')
 local stopped_by_guard=tostring(result):find('guard_repeated_calls',1,true)~=nil
-pcall(tools.dispatch,memory,'operation',{action='cancel',id=op},'master',ctx)
+pcall(tools.supervise, memory, {action='cancel',id=op},'master',ctx)
 
 ok(rounds==3,'the hot loop was stopped at the repeat limit, round 3 (ran '..rounds..')')
 ok(stopped_by_guard,

@@ -47,6 +47,9 @@
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+-- ALL of an exec's stdout (a clipped view is never parsed as the document) is read through the one owner,
+-- lua/core/exec_stdout.lua (factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 local paths = dofile("lua/core/paths.lua")
 
 local function trim(value) return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -144,7 +147,14 @@ function M.exec(command, cwd, timeout, opts)
       stderr = "host_error: " .. tostring(decoded.error)
       return slice({ code = 1, stdout = stdout, stderr = stderr, raw = raw })
     end
-    return slice({ code = code or 1, stdout = stdout, stderr = stderr })
+    -- THE VIEW IS BOUNDED (docs/HOST.md): past ~24 KiB the host keeps the head and the tail of stdout and says so
+    -- with `stdout_truncated`; the whole stream is on disk at `stdout_path`. Both are carried, so a caller that
+    -- needs ALL of stdout (a document it parses) can read it with `exec_stdout.full` instead of parsing the view.
+    local stdout_truncated = decoded.stdout_truncated
+    if stdout_truncated == nil then stdout_truncated = decoded.output_truncated end
+    return slice({ code = code or 1, stdout = stdout, stderr = stderr,
+      stdout_truncated = stdout_truncated == true or nil,
+      stdout_path = type(decoded.stdout_path) == "string" and decoded.stdout_path ~= "" and decoded.stdout_path or nil })
   end
   return { code = 1, stdout = "", stderr = "unreadable operation wrapper: " .. tostring(raw):sub(1, 200),
            raw = tostring(raw) }
@@ -452,13 +462,13 @@ end
 -- hosts differ: the build needs a toolchain, the signature needs the vault's admin listener, and the ship
 -- needs a git remote. Keeping them apart is what makes a rerun of one of them cheap - and a signature that
 -- arrives after a stopped run is not thrown away with the build.
-M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "deploy", "canaries", "linux", "fresh", "report" }
+M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "engine", "deploy", "canaries", "linux", "fresh", "windows", "report" }
 
 -- ---------------------------------------------------------------- the LANDING (FACTORY.md rule 10)
 --
 -- A landing is not a release: merge onto main, regenerate the derived files, run the tests the branch ITSELF
 -- added or changed, push, install THIS node and read the install record back, then measure main's health in
--- the background. No artifacts, no signature, no publish, no ring - `wa release cut` is that command and it is
+-- the background. No artifacts, no signature, no publish, no ring - `wa factory release` is that command and it is
 -- where the whole gate runs.
 --
 -- WHAT IT REPLACES, one part to one script of the night of 21-22/11 (re-measured 22/11):
@@ -655,6 +665,37 @@ end
 -- <category> -> step name -> {action = "run"|"skip", why = <reason>, kind = <what the artifacts step writes>}.
 -- Data, so a reader can check the table above against the code and the report can print the reason of every
 -- skip.
+-- <run> <repo> -> the decision line when this release is Lua-only over a published host program, or nil (the
+-- compiled set). Asked of scripts/release-lua-only.sh in the release's own checkout; a missing script, an exit
+-- other than 0, or a `covered` answer (a release already holds these bytes: the compiled path knows that case)
+-- is nil, never a guess.
+function M.release_lua_only(run, repo)
+  local journal = (run and run.journal) or {}
+  local commit = tostring(journal.tree_commit or journal.main_sha or journal.base or "")
+  if commit == "" or not repo then return nil end
+  local script = slashes(repo) .. "/scripts/release-lua-only.sh"
+  if not read(script) then return nil end
+  local result = M.exec("bash " .. quote(script) .. " --repo " .. quote(slashes(repo)) .. " --commit " .. quote(commit), repo, 90) or {}
+  if (result.code or 1) ~= 0 then return nil end
+  local line = tostring(result.stdout or ""):match("release%-lua%-only: (lua_only: [^\r\n]+)")
+  return line
+end
+
+-- <plan> <lua_only line|nil> -> the plan, with the step set a RELEASE takes: lua-scripts-only when the change set is
+-- Lua-only AND the decision says a published release holds the host program; compiled otherwise. Pure, so the
+-- choice is tested without a cut.
+function M.release_steps(plan, lua_only)
+  if lua_only and plan.category == "lua-scripts-only" then
+    plan.steps = M.plan_steps("lua-scripts-only")
+    plan.lua_only = lua_only
+    plan.why = tostring(plan.why or "") .. "; " .. lua_only
+  else
+    plan.steps = M.plan_steps("compiled")
+    plan.lua_only = nil
+  end
+  return plan
+end
+
 function M.plan_steps(category)
   local function run(why) return { action = "run", why = why } end
   local function skip(why) return { action = "skip", why = why } end
@@ -667,6 +708,7 @@ function M.plan_steps(category)
     steps.publish = skip("docs-only: no release to publish")
     steps.linux = skip("docs-only: nothing is compiled, so there is no bundle for the public channel either")
     steps.fresh = skip("docs-only: no bundle was published, so there is nothing for a fresh machine to install")
+    steps.windows = skip("docs-only: nothing is compiled, so there is no Windows package to publish")
     steps.deploy = skip("docs-only: no node needs these bytes (a document is not loaded at runtime)")
     steps.canaries = skip("docs-only: nothing was installed, so no node runs new bytes to prove")
   elseif category == "lua-scripts-only" then
@@ -677,6 +719,7 @@ function M.plan_steps(category)
     steps.publish = skip("a Lua-only round publishes no node release; the signed record is the round's evidence and the deploy is the transport")
     steps.linux = skip("a Lua-only round builds no bundle, and the public channel publishes prebuilt bundles: it moves with the next compiled release")
     steps.fresh = skip("a Lua-only round published no bundle, so the install proof has nothing to install (it is proved by the next compiled release)")
+    steps.windows = skip("a Lua-only round builds no binary, so the Windows package moves with the next compiled release")
     steps.deploy = run("the ring, in order: the nodes take the Lua tree and keep their binary (the deploy's Lua fast path)")
     steps.canaries = run("every feature this node runs proves itself, after the deploy read-back; a failed canary makes the release red by name")
   elseif category == "components" then
@@ -688,6 +731,7 @@ function M.plan_steps(category)
     steps.publish = skip("publishing the bundle needs a credential host: the exact gh line is in the artifacts evidence and the report")
     steps.linux = skip("a components bundle is not a node bundle: the public Linux channel publishes wa/wa-sentinel with their runtime, not wasm components")
     steps.fresh = skip("a components bundle is not a node bundle, so the public channel published nothing for a fresh machine to install")
+    steps.windows = skip("a components bundle is not a node release: the Windows package carries wa.exe and its runtime, not wasm components")
     steps.deploy = run("the ring installs the repinned components (and their binary, if the pins moved one)")
   end
   return steps
@@ -787,8 +831,9 @@ end
 -- for an internal name, and a step this run does not have writes nothing at all.
 M.EVENT_STEP = { collect = "collected", plan = "planned", review = "reviewed", merge = "merged", gate = "gate",
   tests = "tests", push = "pushed", main = "main", install = "installed", health = "main-health",
-  artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", linux = "linux-channel",
-  fresh = "fresh-install", deploy = "deployed", report = "reported" }
+  artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", engine = "engine-release",
+  linux = "linux-channel",
+  fresh = "fresh-install", windows = "windows-channel", deploy = "deployed", report = "reported" }
 -- A step whose fact has two halves: `installed` says the record named the landing, `install-verified` says the
 -- node runs THIS landing's Lua. Two rows, in that order, written only when the step answered green (a failed
 -- install writes `installed` red and `install-failed` from the step itself, never a verified row).
@@ -1019,7 +1064,7 @@ end
 
 local impl = {}
 
--- ---------------------------------------------------------------- the release loop (`wa release cut`)
+-- ---------------------------------------------------------------- the release loop (`wa factory release`)
 --
 -- FACTORY.md rule 1: a landing ends at main; a RELEASE is cut from main's tip when the owner says. It is the
 -- same state machine, the same journal and the same steps from the gate on - with nothing to land: collect
@@ -1045,7 +1090,7 @@ function M.release_tree(run, repo, base, evidence)
       return false, { error = "release_tree_failed",
         observed = "git worktree add --detach " .. tree .. " " .. tostring(base):sub(1, 12) .. " exited " ..
           tostring(added.code) .. ": " .. last_line(tostring(added.stderr or "") .. "\n" .. tostring(added.stdout or "")),
-        next = "git -C " .. tostring(repo) .. " worktree prune, then wa release cut --run " .. run.id .. " --resume" }
+        next = "git -C " .. tostring(repo) .. " worktree prune, then wa factory release --run " .. run.id .. "" }
     end
   end
   run.tree = tree
@@ -1062,22 +1107,22 @@ end
 -- { ready = bool, why = <text>, next = <the one command that fixes it> } and is a field of this table so a
 -- test (or an operator's wrapper) replaces it without a vault or GitHub.
 M.release_checks = {}
-M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity" }
+M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity", "runner" }
 -- which step a check protects: a resume whose step is already settled does not ask again.
 M.RELEASE_CHECK_STEP = { version = "linux", signing = "sign", publishing = "publish", channel = "linux", ancestry = "artifacts",
-  incoming = "collect", assets = "gate", identity = "ship" }
+  incoming = "collect", assets = "gate", identity = "ship", runner = "collect" }
 
 function M.release_checks.signing(options)
   local signer, problem = M.signer(options)
   if not signer then
     return { ready = false, error = "release_signing_not_ready", why = tostring(problem.detail) .. " (" .. tostring(problem.observed) .. ")",
-      next = "wa release cut --signer <the node that runs wa-vault>   (or --signer local on that node)" }
+      next = "wa factory release --signer <the node that runs wa-vault>   (or --signer local on that node)" }
   end
   if signer.kind == "node" then
     if M.probes_vault(signer.node) then return { ready = true, why = "signer " .. signer.node .. " names a vault URL (" .. signer.why .. ")" } end
     return { ready = false, error = "release_signing_not_ready",
       why = "the signer " .. signer.node .. " (" .. signer.why .. ") did not answer with a vault URL",
-      next = "wa nodes   (is " .. signer.node .. " reachable?), or name another: wa release cut --signer <node>" }
+      next = "wa nodes   (is " .. signer.node .. " reachable?), or name another: wa factory release --signer <node>" }
   end
   -- This node signs: the same URL and token rule scripts/lib/release-signing.sh applies, asked without
   -- printing either value.
@@ -1089,11 +1134,11 @@ function M.release_checks.signing(options)
   if answer == "no-token" then
     return { ready = false, error = "release_signing_not_ready",
       why = "this node would sign (" .. signer.why .. ") and has no vault admin token: neither WA_VAULT_ADMIN_TOKEN nor a readable WA_VAULT_ADMIN_TOKEN_FILE",
-      next = "export WA_VAULT_ADMIN_TOKEN_FILE=<the 0600 token file> in this shell, or sign where the vault runs: wa release cut --signer <node>" }
+      next = "export WA_VAULT_ADMIN_TOKEN_FILE=<the 0600 token file> in this shell, or sign where the vault runs: wa factory release --signer <node>" }
   end
   return { ready = false, error = "release_signing_not_ready",
     why = "this node would sign (" .. signer.why .. ") and the vault's admin listener does not answer",
-    next = "start the vault (or set WA_VAULT_ADMIN_URL to its admin listener), or sign where it runs: wa release cut --signer <node>" }
+    next = "start the vault (or set WA_VAULT_ADMIN_URL to its admin listener), or sign where it runs: wa factory release --signer <node>" }
 end
 
 function M.release_checks.publishing(options)
@@ -1106,13 +1151,13 @@ function M.release_checks.publishing(options)
     return { ready = false, error = "release_publishing_not_ready",
       why = reply and ("gh on " .. account .. " is missing or signed out")
         or (account .. " did not answer: " .. tostring(problem and (problem.observed or problem.detail) or "")),
-      next = "gh auth login   (on " .. account .. "), or publish from here: wa release cut --account local" }
+      next = "gh auth login   (on " .. account .. "), or publish from here: wa factory release --account local" }
   end
   local here = M.exec(gh_command, "", 60) or {}
   if trim(here.stdout) == "yes" then return { ready = true, why = "gh here is signed in" } end
   return { ready = false, error = "release_publishing_not_ready",
     why = "gh here is missing or signed out (gh reads its token from the desktop keyring; a systemd unit or an ssh shell has no session bus to unlock it)",
-    next = "gh auth login   (in a desktop terminal; or export GH_TOKEN there), then run wa release cut from that same shell" }
+    next = "gh auth login   (in a desktop terminal; or export GH_TOKEN there), then run wa factory release from that same shell" }
 end
 
 -- THE VERSION, asked in the FIRST SECOND (Fable, 23/11): the number on main is the release this tree WILL be cut
@@ -1128,7 +1173,7 @@ function M.release_checks.version(options, journal)
   if (shown.code or 1) ~= 0 then
     return { ready = false, error = "release_version_not_ready",
       why = "cannot read " .. M.VERSION_FILE .. " on origin/main in " .. slashes(repo),
-      next = "git -C " .. slashes(repo) .. " fetch " .. M.origin() .. " main   (then wa release cut)" }
+      next = "git -C " .. slashes(repo) .. " fetch " .. M.origin() .. " main   (then wa factory release)" }
   end
   local line = M.product_version_line(tostring(shown.stdout or ""))
   local current = line and M.parse_product_version(line)
@@ -1158,7 +1203,7 @@ function M.release_checks.version(options, journal)
       return { ready = false, error = "release_bump_not_authorised",
         why = tostring(why_bump),
         next = "quote Victor's instruction naming " .. M.version_tag(M.format_product_version(bumped)) .. " in " ..
-          M.VERSION_NOTES .. " and commit it, then wa release cut" }
+          M.VERSION_NOTES .. " and commit it, then wa factory release" }
     end
     return { ready = true, why = "main's number is " .. release .. " (not yet released) and the " .. kind ..
       " bump to " .. M.format_product_version(bumped) .. " is quoted in " .. M.VERSION_NOTES }
@@ -1184,7 +1229,7 @@ function M.release_checks.channel(options)
     if trim(tostring(have.stdout or "")) ~= "yes" then
       return { ready = false, error = "release_channel_not_ready",
         why = "the rust target " .. target .. " is not installed in this toolchain, so its bundle cannot be built here",
-        next = "rustup target add " .. target .. "   (then wa release cut --run <id> --resume)" }
+        next = "rustup target add " .. target .. "   (then wa factory release --run <id>)" }
     end
   end
   return { ready = true, why = "cargo-zigbuild and the rust targets are here (" .. table.concat(targets, " ") .. ")" }
@@ -1212,7 +1257,7 @@ function M.release_checks.ancestry(options)
         return { ready = false, error = "release_ancestry_not_ready",
           why = "origin/main (" .. main:sub(1, 12) .. ") does not contain the previous release " .. tostring(journal.publish.tag) ..
             " (run " .. tostring(journal.run) .. "): every node on it would refuse this one",
-          next = "git -C " .. repo .. " log --oneline origin/main.." .. previous:sub(1, 12) .. "   (land those commits, then wa release cut)" }
+          next = "git -C " .. repo .. " log --oneline origin/main.." .. previous:sub(1, 12) .. "   (land those commits, then wa factory release)" }
       end
       return { ready = true, why = "main contains the previous release " .. tostring(journal.publish.tag) }
     end
@@ -1222,7 +1267,7 @@ end
 
 -- THE RELEASE TREE ITSELF (04/12): the checks above ask about the vault, GitHub and the toolchain, never about the
 -- repository the run works in - `M.repo()`, the node's runtime tree from runtime-worktree.txt, NOT the directory
--- `wa release cut` was started from. Measured 04/12: one cut stopped THREE times on facts true before it began, each
+-- `wa factory release` was started from. Measured 04/12: one cut stopped THREE times on facts true before it began, each
 -- after paying for the steps before it: collect (`git fetch oc-in`: the runtime tree had no such remote), gate
 -- (cargo-codemode: no code-mode assets under its common git dir) and ship (`Author identity unknown`: no
 -- user.name/email there). Each fix was a hand edit. Each is now a check that names the tree it read, and one
@@ -1287,6 +1332,51 @@ function M.release_checks.identity(options)
     next = release_tree_fix(repo) }
 end
 
+-- THE CUT RUNS THE INSTALLED BINARY'S LUA (factory-boring item 22, 13/12). `wa factory release` executes the Lua
+-- embedded in (or installed beside) the running `wa`, not the tree it cuts: a fix to the cut in lua/core landed on
+-- main does nothing until a release carrying it is INSTALLED. Measured 13/12: a fix to the cut was landed, the cut
+-- was run, and it behaved exactly as before. A warning, never a refusal (the cut is how the fix ships): it names
+-- the commits the runner lacks and the order - release, install (wa factory deploy), then cut again.
+M.RELEASE_RUNNER_PATHS = "lua/core"
+
+-- -> the commit the running binary names, or nil. A field so a row replaces it without a second binary.
+function M.release_runner_commit()
+  local loaded, module = pcall(dofile, "lua/core/build_identity.lua")
+  if not loaded or type(module) ~= "table" then return nil end
+  local called, identity = pcall(module.identity)
+  local commit = called and type(identity) == "table" and tostring(identity.commit or "") or ""
+  return commit:match("^%x%x%x%x%x%x%x+$") and commit or nil
+end
+
+function M.release_checks.runner(options)
+  local repo = M.repo()
+  if not repo then return { ready = true, why = "no checkout to ask (collect refuses that by name)" } end
+  local main = rev(repo, "origin/main")
+  if not main then return { ready = true, why = "no origin/main in " .. slashes(repo) .. " to compare the runner with" } end
+  local runner = M.release_runner_commit()
+  if not runner then
+    return { ready = true, warning = "the running wa names no build commit, so whether this cut runs main's " ..
+        M.RELEASE_RUNNER_PATHS .. " is unknown",
+      why = "runner commit unknown" }
+  end
+  local known = rev(repo, runner)
+  if not known then
+    return { ready = true, warning = "the running wa was built from " .. runner:sub(1, 12) .. ", which " .. slashes(repo) ..
+        " does not have, so whether this cut runs main's " .. M.RELEASE_RUNNER_PATHS .. " is unknown",
+      why = "runner commit " .. runner:sub(1, 12) .. " not in the release tree" }
+  end
+  local log = git(nil, repo, "log --format=%h " .. known .. ".." .. main .. " -- " .. M.RELEASE_RUNNER_PATHS, 60)
+  local commits = {}
+  for sha in tostring(log.stdout or ""):gmatch("%x+") do commits[#commits + 1] = sha end
+  if #commits == 0 then
+    return { ready = true, why = "the running wa (" .. runner:sub(1, 12) .. ") carries main's " .. M.RELEASE_RUNNER_PATHS }
+  end
+  return { ready = true, why = "the running wa (" .. runner:sub(1, 12) .. ") is older than main's " .. M.RELEASE_RUNNER_PATHS,
+    warning = "this cut runs the INSTALLED wa (" .. runner:sub(1, 12) .. "), and main's " .. M.RELEASE_RUNNER_PATHS ..
+      " changed since in " .. #commits .. " commit(s) (newest " .. commits[1] .. "): those changes do not apply to THIS cut." ..
+      " Order for a fix to the cut: wa factory release, then wa factory deploy, then cut again" }
+end
+
 -- <options> [journal] -> rows { name, ready, why, next, error }, all_ready. Read-only.
 function M.release_preflight(options, journal)
   local rows, all = {}, true
@@ -1299,7 +1389,7 @@ function M.release_preflight(options, journal)
       local called, answer = pcall(M.release_checks[name], options, journal)
       row = (called and type(answer) == "table") and answer
         or { ready = false, error = "release_" .. name .. "_not_ready", why = "the check itself failed: " .. tostring(answer),
-             next = "wa release cut --dry-run" }
+             next = "wa factory release --dry-run" }
     end
     row.name = name
     if row.ready ~= true then all = false end
@@ -1312,6 +1402,7 @@ function M.release_preflight_lines(rows)
   local lines = {}
   for _, row in ipairs(rows) do
     lines[#lines + 1] = string.format("release: %s: %s (%s)", row.name, row.ready == true and "ready" or "not ready", tostring(row.why))
+    if row.warning then lines[#lines + 1] = "release: warning: " .. tostring(row.warning) end
     if row.ready ~= true then lines[#lines + 1] = "release:   fix: " .. tostring(row.next) end
   end
   return lines
@@ -1349,7 +1440,7 @@ function M.release_origin(run, repo)
     return nil, nil, { error = "release_origin_stale",
       observed = "a release takes main's tip from the remote and it could not be asked: " .. tostring(why) ..
         (held and (" (this checkout holds " .. tostring(held):sub(1, 12) .. ")") or " (this checkout holds no origin/main)"),
-      next = "git -C " .. slashes(repo) .. " fetch origin main   (read the error it prints, then wa release cut --run " .. tostring(run.id) .. " --resume)" }
+      next = "git -C " .. slashes(repo) .. " fetch origin main   (read the error it prints, then wa factory release --run " .. tostring(run.id) .. ")" }
   end
   if held ~= sha then
     evidence("collect: origin/main on the remote is " .. tostring(sha):sub(1, 12) .. "; this checkout holds " ..
@@ -1363,7 +1454,7 @@ function M.release_origin(run, repo)
       return nil, nil, { error = "release_origin_stale",
         observed = string.format("origin/main is %s on the remote and %s in this checkout after git fetch origin main",
           tostring(sha):sub(1, 12), tostring(after and tostring(after):sub(1, 12) or "unresolved")),
-        next = "git -C " .. slashes(repo) .. " fetch origin main   (it moved while this run read, or the fetch was refused), then wa release cut --run " .. tostring(run.id) .. " --resume" }
+        next = "git -C " .. slashes(repo) .. " fetch origin main   (it moved while this run read, or the fetch was refused), then wa factory release --run " .. tostring(run.id) .. "" }
     end
   end
   local source = "origin/main read live from origin (ls-remote, asked by this run): " .. tostring(sha):sub(1, 12)
@@ -1555,7 +1646,7 @@ impl.collect = function(run, options)
       return false, { error = "release_main_not_on_origin",
         observed = string.format("%s/main is %s and origin/main is %s: a landing pushed and has not moved main",
           incoming, base:sub(1, 12), origin_main:sub(1, 12)),
-        next = "finish that landing first (wa land --resume), then wa release cut" }
+        next = "finish that landing first (wa land --resume), then wa factory release" }
     end
     local made, problem = M.release_tree(run, repo, base, evidence)
     if not made then return false, problem end
@@ -2184,8 +2275,12 @@ impl.plan = function(run, options)
       plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
       plan.why = "a release cut from main: the whole gate (" .. tostring(derived_why) .. "), then the node release"
     end
-    -- The release always publishes a version: its steps are the compiled set whatever the diff looks like.
-    plan.steps = M.plan_steps("compiled")
+    -- A RELEASE TAKES THE COMPILED STEP SET UNLESS IT IS LUA-ONLY OVER A PUBLISHED HOST PROGRAM (factory-steps-1-3
+    -- item A, measured 08/12: three cuts paid 320-359 s of cross-build and a node release for commits whose host
+    -- program was already published). scripts/release-lua-only.sh decides it - it publishes nothing, the cut stays
+    -- the one release path - and a Lua-only release is the cut's own lua-scripts-only set: the signed Lua-tree
+    -- record, no node release. Anything it cannot answer keeps the compiled set.
+    M.release_steps(plan, M.release_lua_only(run, repo))
     for _, name in ipairs({ "review", "merge", "push", "main" }) do
       plan.steps[name] = { action = "skip", why = "nothing to land: a release is cut from main's tip" }
     end
@@ -2268,7 +2363,7 @@ function M.plan_text(journal)
   if journal.landing then
     -- A LANDING RUNS NO GATE (FACTORY.md rule 10): printing the checks the plan narrowed would say it does.
     add(journal.gate_landing and "land:   gate: the whole fast path on the merged tree (--gate asked for it)"
-      or "land:   gate: none - a landing runs no gate (the gate belongs to `wa release cut`; --gate asks anyway)")
+      or "land:   gate: none - a landing runs no gate (the gate belongs to `wa factory release`; --gate asks anyway)")
   else
     add(string.format("land:   gate: %s%s", table.concat(plan.checks or {}, " "),
       plan.full and " (the whole suite)" or (" over " .. tostring(#rows) .. " Lua row(s) of the suite")))
@@ -3164,13 +3259,82 @@ function M.main_red(base)
   return nil
 end
 
+-- THE PRECHECK (10/12): the cheap consistency rows - a pin, a generated file, a list that must match its source -
+-- run FIRST, and a red one stops the gate at once. MEASURED: a landing failed after 1487 s at gate 'fast' on
+-- component-pins, test-codemode-seam-bytes and test-components-lock-follows-source, each a seconds-long answer.
+-- The list is one file (scripts/precheck-rows.txt) and the runner is scripts/precheck.sh, which runs it through
+-- scripts/fast.sh with WA_FAST_ALONE/WA_FAST_ROWS/WA_FAST_CHECKS, so the ledger is the gate's own. A worker runs
+-- the same command on its worktree before handing a branch back. A tree without the script (an older tree, a
+-- fixture) runs no precheck and says so; a green precheck changes nothing about the gate that follows (its rows
+-- still run there, and the ledger keeps them), including the retry of only the failed rows.
+M.PRECHECK_SCRIPT = "scripts/precheck.sh"
+M.PRECHECK_LIST = "scripts/precheck-rows.txt"
+M.PRECHECK_TIMEOUT = 900
+
+-- <run> -> the command the precheck runs with: the failed rows' logs kept beside the gate's own, and its work
+-- directory (the runner's full log) inside the run, so a red precheck can be read after the fact.
+function M.precheck_command(run)
+  local env = ""
+  if run and run.id then
+    env = "WA_PRECHECK_KEEP_LOGS=" .. quote(M.run_dir(run.id) .. "/evidence/precheck-logs") ..
+      " WA_PRECHECK_WORK=" .. quote(M.run_dir(run.id) .. "/precheck") .. " "
+  end
+  return env .. "bash " .. M.PRECHECK_SCRIPT
+end
+
+-- <run> <options> <tree> <evidence> <prefix> <decorator> -> true | false, failure. Runs the precheck in the
+-- merged tree and writes run.journal.precheck. A precheck that passed on this tree_commit is kept on a resume.
+function M.precheck(run, options, tree, evidence, prefix, decorator)
+  if options and options.no_precheck then
+    evidence("precheck: not run (--no-precheck asked for the gate alone)\n")
+    return true
+  end
+  if not read(slashes(tree) .. "/" .. M.PRECHECK_SCRIPT) then
+    evidence("precheck: none in this tree (no " .. M.PRECHECK_SCRIPT .. "); the gate runs without one\n")
+    return true
+  end
+  local tree_commit = tostring(run.journal and run.journal.tree_commit or "")
+  local prior = run.journal and run.journal.precheck
+  if type(prior) == "table" and prior.ok == true and tree_commit ~= "" and prior.tree_commit == tree_commit then
+    evidence(string.format("precheck: kept - passed on %s in an earlier attempt (%ss)\n", tree_commit:sub(1, 12),
+      tostring(prior.seconds or "?")))
+    return true
+  end
+  local line = (prefix or "") .. M.precheck_command(run)
+  local command = (decorator and decorator ~= "") and (decorator .. " " .. quote(line)) or line
+  evidence(command_line("precheck", command))
+  local started = now()
+  local result = M.exec_streamed(command, slashes(tree), M.PRECHECK_TIMEOUT, M.evidence_path(run.id, "gate"))
+  local seconds = now() - started
+  local output = tostring(result.stdout or "") .. tostring(result.stderr or "")
+  local ok = (result.code or 1) == 0
+  local headline = output:match("precheck: FAILED at precheck: ([^\r\n]*)") or last_line(output)
+  if run.journal then
+    run.journal.precheck = { ok = ok, code = result.code, seconds = seconds, tree_commit = tree_commit,
+      failed = (not ok) and headline or nil }
+    save(run)
+  end
+  if ok then
+    evidence(string.format("-> precheck ok in %ss; the gate follows\n", tostring(seconds)))
+    return true
+  end
+  evidence(string.format("-> precheck FAILED in %ss (exit %s); the gate did not run\n", tostring(seconds), tostring(result.code)))
+  return false, { error = "precheck_failed", name = "precheck",
+    detail = "failed at precheck: " .. headline .. " (" .. tostring(seconds) .. "s; the gate did not run)",
+    observed = headline,
+    next = "fix the row on the branch and run `bash " .. M.PRECHECK_SCRIPT .. "` there (the same list, about a minute); " ..
+      "the row's own words are in " .. M.evidence_path(run.id, "gate") }
+end
+
 impl.gate = function(run, options)
   local evidence = sink(run, "gate")
   if options.landing then
     -- The whole fast path on the merged tree, asked for by name (`--gate`): the command is the runner this tree
     -- already has, its output is the step's evidence as it is written (the tee), and its exit code is the
-    -- verdict. Minutes, not the release's set: `wa release cut` is the release's gate.
+    -- verdict. Minutes, not the release's set: `wa factory release` is the release's gate.
     local tree = run.tree
+    local pre_ok, pre_failure = M.precheck(run, options, tree, evidence, "", "")
+    if not pre_ok then return false, pre_failure end
     local command = trim(options.gate_command or "") ~= "" and options.gate_command or "bash scripts/fast.sh"
     evidence(command_line("gate", command))
     local started = now()
@@ -3291,6 +3455,12 @@ impl.gate = function(run, options)
       record_prefix = ". " .. quote(reader) .. " >/dev/null 2>&1; wa_build_env_audit >/dev/null 2>&1 || { wa_build_env_audit >&2; echo " .. quote("refused(build_env_key_unknown): the build record names a setting no build reads") .. " >&2; exit 2; }; "
         .. "wa_build_env >/dev/null 2>&1 || { echo " .. quote("refused(build_env_incomplete): the build record names a directory that is not there") .. " >&2; exit 2; }; "
     end
+  end
+  -- THE PRECHECK FIRST (M.precheck): the cheap consistency rows, in about a minute, with the same build record
+  -- and weight as the checks below. A red one stops the gate here, before the 20-25 minute fast path starts.
+  do
+    local pre_ok, pre_failure = M.precheck(run, options, tree, evidence, record_prefix, decorator)
+    if not pre_ok then return false, pre_failure end
   end
   -- A resume keeps a check that already PASSED (first run, not a retry) on this exact tree with this exact
   -- command and row list: the same bytes judged by the same command answer the same thing, and re-running a
@@ -3928,6 +4098,74 @@ impl.sign = function(run, options)
     signer.kind == "local" and "this node" or tostring(signer.node), tostring(key_id)) }
 end
 
+-- engine: THE MODULE RELEASE BESIDE THE NODE RELEASE (factory-ground-up item 1, 10/12) - ADVISORY.
+-- scripts/engine-release.sh writes the engine's lock for this tree, publishes only the artifacts the engine channel
+-- lacks, stages the release folder and verifies it with the modules' own fixtures; this step then signs that lock's
+-- SHA256SUMS with the SAME signer and key as the node release (`sign` above) and verifies it with the same verifier.
+-- Measured 10/12 on main aa4efb5c0 in a scratch home: lock 123 ms, publish 92 ms (a second publish of the same lock
+-- uploaded nothing, 9 ms), stage 72 ms, verify 673 ms, activate 7 ms; the builds dominate (engine 159 s, components
+-- 305 s, both cold). It is ADVISORY until it has agreed with the node path (law 13): every failure is recorded here
+-- and in the journal, and the step still answers done, so the node release - already published - is never
+-- held back by it. A tree without rust/wa-engine has nothing to release beside the node.
+impl.engine = function(run, options)
+  local evidence = sink(run, "engine")
+  local tree, sha = run.tree, tostring(run.journal.tree_commit or "")
+  local record = { commit = sha, at = now() }
+  run.journal.engine = record
+  local function advisory(why)
+    record.ok, record.why = false, why
+    evidence("ADVISORY (the node release is not affected): " .. tostring(why) .. "\n")
+    save(run)
+    return true, { detail = "advisory, not proved: " .. tostring(why) }
+  end
+  if not read(slashes(tree) .. "/rust/wa-engine/Cargo.toml") or not read(slashes(tree) .. "/scripts/engine-release.sh") then
+    record.ok, record.why = nil, "no module engine in this tree"
+    return true, { detail = "no module engine in this tree (rust/wa-engine, scripts/engine-release.sh): nothing to release beside the node" }
+  end
+  local out = M.run_dir(run.id) .. "/engine"
+  local command = "bash scripts/engine-release.sh " .. quote(out)
+  evidence(command_line("engine release", command))
+  local started = host.now()
+  local result = M.exec(command, slashes(tree), 2400)
+  evidence((result.stdout or "") .. (result.stderr or ""))
+  for key, value in tostring(result.stdout or ""):gmatch("engine%-release (%S+) ([^\r\n]*)") do record[key] = value end
+  record.seconds = math.floor((host.now() - started) * 10 + 0.5) / 10
+  if (result.code or 1) ~= 0 then
+    return advisory(first_line(tostring(result.stderr or "") ~= "" and result.stderr or result.stdout))
+  end
+  local sums = out .. "/SHA256SUMS"
+  local signer, problem = M.signer(options)
+  if not signer then return advisory("no signer: " .. tostring(problem and (problem.error or problem.detail) or "unknown")) end
+  local signed
+  if signer.kind == "local" then
+    signed = M.exec("bash scripts/sign-release.sh " .. quote(sums) .. " " .. quote(sums .. ".sig"), slashes(tree), 900)
+  else
+    signed, problem = M.sign_on_node(signer.node, sums, sums .. ".sig", evidence)
+    if not signed then return advisory("not signed on " .. tostring(signer.node) .. ": " .. tostring(problem and (problem.error or problem.detail))) end
+  end
+  evidence((signed.stdout or "") .. (signed.stderr or ""))
+  if (signed.code or 1) ~= 0 then return advisory("the lock was not signed: " .. first_line(tostring(signed.stderr or "") .. tostring(signed.stdout or ""))) end
+  local verify = M.exec(". scripts/lib/release-signing.sh && wa_release_verify_sums " .. quote(out), slashes(tree), 300)
+  evidence((verify.stdout or "") .. (verify.stderr or ""))
+  if (verify.code or 1) ~= 0 then return advisory("the lock's signature does not verify against this tree's keys: " .. first_line(verify.stderr ~= "" and verify.stderr or verify.stdout)) end
+  record.ok, record.signed = true, true
+  record.key_id = tostring(read(sums .. ".sig") or ""):match("key%s+(%S+)")
+  -- KEPT FOR THE DEPLOY (item 1 (b)): the signed set beside the staged folder, by the folder's name (the lock digest),
+  -- so scripts/engine-deploy.sh can verify exactly what it is about to install.
+  local digest = tostring(record.folder or ""):match("([^/]+)$")
+  if digest and digest ~= "" then
+    local keep = M.exec("d=\"${WA_ENGINE_HOME:-$HOME/.wasm-agent/engine}/signed/" .. digest .. "\" && mkdir -p \"$d\" && cp "
+      .. quote(out .. "/lock.json") .. " " .. quote(sums) .. " " .. quote(sums .. ".sig") .. " \"$d/\"", slashes(tree), 60)
+    if (keep.code or 1) ~= 0 then return advisory("the signed lock could not be kept for the deploy: " .. first_line(keep.stderr)) end
+    record.signed_dir = digest
+  end
+  save(run)
+  return true, { detail = string.format("engine lock %s signed (key %s), %s; staged %s; verify %s; %.1f s (advisory)",
+    tostring(record.lock_digest or "?"), tostring(record.key_id or "?"), tostring(record.publish or "publish ?"),
+    tostring(record.folder or "?"):match("([^/]+)$") or "?", tostring(record.verify or "?"):match("^(%S+)") or "?",
+    record.seconds or 0) }
+end
+
 -- ship: the release set becomes the orphan commit `artifacts/node-<sha12>` on the incoming repository - and a
 -- ref that already carries this source commit is recorded and reused rather than pushed twice. Then the ref
 -- is read back and held to every file its own PUBLISH.sh names: the check that was missing on 13/11, when a
@@ -3993,7 +4231,12 @@ impl.ship = function(run, options)
   if (script.code or 1) ~= 0 then
     return false, { error = "ship_no_publish_script", observed = ref .. " carries no PUBLISH.sh" }
   end
-  local line = tostring(script.stdout or ""):match("gh release create[^\r\n]*")
+  -- the whole script, never the host's clipped view (a line in the elided middle would read as "names none")
+  local script_text, script_why = exec_stdout.full(script, "FETCH_HEAD:PUBLISH.sh")
+  if not script_text then
+    return false, { error = "ship_publish_script_truncated", observed = tostring(script_why) }
+  end
+  local line = script_text:match("gh release create[^\r\n]*")
   if not line then
     return false, { error = "ship_no_publish_line", observed = "the shipped PUBLISH.sh names no `gh release create`" }
   end
@@ -4358,19 +4601,24 @@ local function linux_targets(options)
   return list
 end
 
--- <tree> -> the index `origin/main` carries, or nil + why. The fetch is what makes the answer the one a fresh
--- machine would read; a fetch that fails is "could not tell", never "not published".
-local function origin_main_index(tree)
+
+-- <tree> -> the index `origin/main` carries (and its whole text), or nil + why. The fetch is what makes the answer
+-- the one a fresh machine would read; a fetch that fails is "could not tell", never "not published". A clipped
+-- read is "truncated", never "not JSON" (see lua/core/exec_stdout.lua).
+function M.origin_main_index(tree)
   local fetched = M.exec("git -C " .. quote(slashes(tree)) .. " fetch --quiet " .. quote(M.origin()) .. " main", tree, 600)
   if (fetched.code or 1) ~= 0 then
     return nil, "cannot fetch " .. M.origin() .. " main: " .. first_line(tostring(fetched.stderr or "") .. tostring(fetched.stdout or ""))
   end
   local shown = M.exec("git -C " .. quote(slashes(tree)) .. " show " .. quote("origin/main:" .. M.LINUX_INDEX), tree, 120)
   if (shown.code or 1) ~= 0 then return nil, "origin/main carries no " .. M.LINUX_INDEX end
-  local decoded, doc = pcall(json.decode, tostring(shown.stdout or ""))
+  local text, why_text = exec_stdout.full(shown, "origin/main:" .. M.LINUX_INDEX)
+  if not text then return nil, why_text end
+  local decoded, doc = pcall(json.decode, text)
   if not decoded or type(doc) ~= "table" then return nil, "origin/main:" .. M.LINUX_INDEX .. " is not JSON" end
-  return doc
+  return doc, nil, text
 end
+local function origin_main_index(tree) return M.origin_main_index(tree) end
 
 -- <doc> <sha> <targets> -> the entries this commit has, and the targets it does not.
 local function index_covers(doc, sha, targets)
@@ -4397,11 +4645,11 @@ impl.linux = function(run, options)
   local tree, sha = run.tree, run.journal.tree_commit
   if not tree or rev(tree, "HEAD") == nil then
     return false, { error = "linux_without_tree", observed = "this run has no checkout to build the bundle from",
-      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
   end
   if not sha or #tostring(sha) < 12 then
     return false, { error = "linux_without_commit", observed = "the run records no landed commit (tree_commit)",
-      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
   end
   local short = tostring(sha):sub(1, 12)
   -- THE VERSION IS THE TREE'S OWN NUMBER (`M.tree_version`): main's constant always names the release this tree
@@ -4443,7 +4691,7 @@ impl.linux = function(run, options)
         detail = "the " .. kind .. " bump was refused, so nothing was published",
         observed = tostring(why_bump),
         next = "quote Victor's instruction naming " .. M.version_tag(M.format_product_version(bumped)) .. " in " .. M.VERSION_NOTES ..
-          ", commit it, then wa release cut --run " .. tostring(run.id) .. " --resume" }
+          ", commit it, then wa factory release --run " .. tostring(run.id) .. "" }
     end
   end
   local next_version, version_why = M.bump_version(current, options)
@@ -4468,7 +4716,7 @@ impl.linux = function(run, options)
     return false, { error = "linux_unsigned_release",
       detail = "the public channel was not published for " .. short,
       observed = "the node release for this commit is not signed (the sign step is before this one)",
-      next = "wa release cut --run " .. tostring(run.id) .. " --resume   (sign, ship, publish, then the channel)" }
+      next = "wa factory release --run " .. tostring(run.id) .. "   (sign, ship, publish, then the channel)" }
   end
   -- THE SIGNER, and the same two hosts the `sign` step already has: the bundle is built where the toolchain is
   -- (here) and the sums are signed where the vault answers (here, or the node this run named). The publisher
@@ -4494,10 +4742,10 @@ impl.linux = function(run, options)
   -- <none> -> verify what a FRESH MACHINE reads: the copy origin/main carries, naming this commit for every
   -- target, and no older than the newest node release. Two facts, both read from the remote.
   local function verify_live()
-    local doc, why_not = origin_main_index(tree)
+    local doc, why_not, live_text = origin_main_index(tree)
     if not doc then
       return false, { error = "linux_index_unreadable", detail = "the channel could not be read back",
-        observed = tostring(why_not), next = "git -C " .. slashes(tree) .. " fetch " .. M.origin() .. " main, then wa release cut --run " .. tostring(run.id) .. " --resume" }
+        observed = tostring(why_not), next = "git -C " .. slashes(tree) .. " fetch " .. M.origin() .. " main, then wa factory release --run " .. tostring(run.id) .. "" }
     end
     local found, missing = index_covers(doc, sha, targets)
     local names_count = 0
@@ -4508,8 +4756,8 @@ impl.linux = function(run, options)
         observed = "missing " .. table.concat(missing, ", ") .. " (the live index names " .. tostring(names_count) .. " target(s) for this commit)",
         next = "the live channel is read with: git -C " .. slashes(tree) .. " show origin/main:" .. M.LINUX_INDEX .. "; nothing was removed" }
     end
-    local shown = M.exec("git -C " .. quote(slashes(tree)) .. " show " .. quote("origin/main:" .. M.LINUX_INDEX), tree, 120)
-    if (shown.code or 1) ~= 0 or not write(live_copy, tostring(shown.stdout or "")) then
+    -- The live copy is the WHOLE text the decode above accepted (read once, never the host's clipped view).
+    if not write(live_copy, tostring(live_text or "")) then
       return false, { error = "linux_index_unreadable", observed = "cannot write the live copy to " .. live_copy }
     end
     local fresh = M.exec("bash scripts/check-linux-channel-fresh.sh --index " .. quote(live_copy) .. " --repo " .. quote(slashes(tree)), slashes(tree), 300)
@@ -4518,7 +4766,7 @@ impl.linux = function(run, options)
     local verdict = first_line(tostring(fresh.stdout or ""))
     if (fresh.code or 1) == 1 then
       return false, { error = "linux_index_stale", detail = "the published channel is older than the newest node release, so a fresh machine would install an older commit",
-        observed = verdict, next = "the channel index on main names an entry older than the newest node release: re-run the step after the release it is missing (wa release cut --run " .. tostring(run.id) .. " --resume), or publish that release's channel entry" }
+        observed = verdict, next = "the channel index on main names an entry older than the newest node release: re-run the step after the release it is missing (wa factory release --run " .. tostring(run.id) .. "), or publish that release's channel entry" }
     end
     if (fresh.code or 1) ~= 0 then
       return false, { error = "linux_index_freshness_unknown", detail = "the channel could not be judged",
@@ -4529,6 +4777,19 @@ impl.linux = function(run, options)
   end
 
   if already then
+    -- Reusing the index must not bless a release with missing or changed components.
+    local command = "bash scripts/publish-linux-channel.sh --verify-components-only --tree " .. quote(slashes(tree)) ..
+      " --commit " .. quote(sha)
+    local checked = M.exec(command, slashes(tree), 300)
+    evidence(command_line("verify released components for channel reuse", command))
+    evidence((checked.stdout or "") .. (checked.stderr or ""))
+    if (checked.code or 1) ~= 0 then
+      local name, line = channel_refusal(tostring(checked.stderr or "") .. "\n" .. tostring(checked.stdout or ""))
+      return false, { error = "linux_channel_" .. tostring(name or "component_verification_failed"),
+        detail = "the existing channel for " .. short .. " cannot be reused without verified components",
+        observed = tostring(line or "the publisher answered nothing"),
+        next = "the verification evidence is in " .. M.evidence_path(run.id, "linux") }
+    end
     local passed, verdict = verify_live()
     if not passed then return false, verdict end
     run.journal.linux = { tag = tag, version = version_text, next_version = next_text, targets = targets,
@@ -4542,7 +4803,7 @@ impl.linux = function(run, options)
   local base = rev(tree, "origin/main")
   if not base then
     return false, { error = "linux_without_main", observed = "origin/main does not resolve in " .. slashes(tree) .. " after the fetch",
-      next = "git -C " .. slashes(tree) .. " fetch " .. M.origin() .. " main, then wa release cut --run " .. tostring(run.id) .. " --resume" }
+      next = "git -C " .. slashes(tree) .. " fetch " .. M.origin() .. " main, then wa factory release --run " .. tostring(run.id) .. "" }
   end
   if rev(index_tree, "HEAD") ~= base then
     git(run, tree, "worktree prune", 120)
@@ -4553,7 +4814,7 @@ impl.linux = function(run, options)
     if (added.code or 1) ~= 0 or rev(index_tree, "HEAD") ~= base then
       return false, { error = "linux_index_worktree_failed",
         observed = "git worktree add --detach " .. index_tree .. " " .. base:sub(1, 12) .. " exited " .. tostring(added.code) .. ": " .. last_line(tostring(added.stderr or "") .. tostring(added.stdout or "")),
-        next = "git -C " .. slashes(tree) .. " worktree prune, then wa release cut --run " .. tostring(run.id) .. " --resume" }
+        next = "git -C " .. slashes(tree) .. " worktree prune, then wa factory release --run " .. tostring(run.id) .. "" }
     end
   end
   local index = slashes(index_tree) .. "/" .. M.LINUX_INDEX
@@ -4577,8 +4838,8 @@ impl.linux = function(run, options)
   -- THE PUBLISH: build, sign, verify, upload, write the entry. One command, so the standalone operator path and
   -- the release path are the same code (scripts/publish-linux-channel.sh).
   local command = "bash scripts/publish-linux-channel.sh --tree " .. quote(slashes(tree)) .. " --commit " .. quote(sha) ..
-    " --tag " .. quote(tag) .. " --targets " .. quote(table.concat(targets, " ")) .. " --out " .. quote(dir .. "/out") ..
-    " --index " .. quote(index) .. " --reason " .. quote("wa release cut " .. tostring(run.id)) ..
+    " --tag " .. quote(tag) .. " --latest-client --targets " .. quote(table.concat(targets, " ")) .. " --out " .. quote(dir .. "/out") ..
+    " --index " .. quote(index) .. " --reason " .. quote("wa factory release " .. tostring(run.id)) ..
     -- ONE BUILD PER ARCHITECTURE (04/12): the channel packages the node release's own musl files (checked against its
     -- manifest by scripts/release-linux.sh --binaries) instead of compiling every binary a second time.
     " --binaries " .. quote(run.journal.release_dir or (M.run_dir(run.id) .. "/release"))
@@ -4600,7 +4861,7 @@ impl.linux = function(run, options)
         return false, { error = "linux_channel_not_signed",
           detail = "the public channel for " .. short .. " was not published: its sums are not signed",
           observed = tostring((sign_problem or {}).error or "signer_unavailable") .. ": " .. tostring((sign_problem or {}).observed or ""),
-          next = "the signer is the node the sign step used: check it is reachable (wa nodes), then wa release cut --run " .. tostring(run.id) .. " --resume" }
+          next = "the signer is the node the sign step used: check it is reachable (wa nodes), then wa factory release --run " .. tostring(run.id) .. "" }
       end
       evidence("signed the channel's sums on " .. tostring(signer.node) .. "\n")
       evidence(command_line("upload the channel", command .. " --upload-only"))
@@ -4613,7 +4874,7 @@ impl.linux = function(run, options)
     return false, { error = "linux_channel_" .. tostring(name or "failed"),
       detail = "the public channel for " .. short .. " was not published; the node release for it is published and unaffected",
       observed = tostring(line or "the publisher answered nothing"),
-      next = "the publisher's own words are in " .. M.evidence_path(run.id, "linux") .. "; fix what it names, then wa release cut --run " .. tostring(run.id) .. " --resume" }
+      next = "the publisher's own words are in " .. M.evidence_path(run.id, "linux") .. "; fix what it names, then wa factory release --run " .. tostring(run.id) .. "" }
   end
 
   -- THE ENTRY IS CHECKED BEFORE IT IS COMMITTED: the publisher says it published, and this reads the file it
@@ -4674,7 +4935,7 @@ impl.linux = function(run, options)
   if current and not is_ancestor(index_tree, current, index_commit) then
     return false, { error = "linux_index_not_fast_forward",
       observed = origin .. "/main is " .. current:sub(1, 12) .. " and the index commit " .. index_commit:sub(1, 12) .. " does not contain it",
-      next = "main moved while this cut ran: git -C " .. slashes(tree) .. " fetch " .. origin .. " main, then wa release cut --run " .. tostring(run.id) .. " --resume (this step never force-pushes)" }
+      next = "main moved while this cut ran: git -C " .. slashes(tree) .. " fetch " .. origin .. " main, then wa factory release --run " .. tostring(run.id) .. " (this step never force-pushes)" }
   end
   local pushed = git(run, index_tree, "push " .. quote(origin) .. " " .. quote(index_commit .. ":refs/heads/main"), 900)
   evidence(command_line("push the index", "git push " .. origin .. " " .. index_commit .. ":refs/heads/main"))
@@ -4742,11 +5003,11 @@ impl.fresh = function(run, options)
   local tree, sha = run.tree, run.journal.tree_commit
   if not tree or rev(tree, "HEAD") == nil then
     return false, { error = "fresh_without_tree", observed = "this run has no checkout to prove the install from",
-      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
   end
   if not sha or #tostring(sha) < 12 then
     return false, { error = "fresh_without_commit", observed = "the run records no landed commit (tree_commit)",
-      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
   end
   local short = tostring(sha):sub(1, 12)
   -- THERE MUST BE A CHANNEL ENTRY TO INSTALL. A run whose `linux` step was skipped published nothing, so a fresh
@@ -4825,6 +5086,87 @@ impl.fresh = function(run, options)
   local missing = names("not_proved")
   return true, { detail = string.format("proved %d: %s%s", proved, table.concat(proved_names, ", "),
     (#missing > 0 and ("; not proved " .. #missing .. ": " .. table.concat(missing, ", ")) or "")) }
+end
+
+-- THE WINDOWS PACKAGE (15/12). The paste-once Windows installer (scripts/bootstrap-windows.ps1, served as
+-- <service>/releases/install.ps1) installs whatever <service>/releases/windows-service.json names. Before this step
+-- nothing in a release rebuilt it: the published package stayed on a September build that signed the old
+-- announcement, and every new Windows guest was refused by the rendezvous (register -> 401). This step builds the
+-- package from this release's commit on Linux and publishes it with ONE command (scripts/publish-windows.sh),
+-- which reads the descriptor and the package back over HTTPS before it answers. The installer's pattern needs a
+-- pre-release suffix, so the Windows version is the release's number plus the commit: 0.1.21-<sha12>.
+M.WINDOWS_SCRIPT = "scripts/publish-windows.sh"
+local function windows_refusal(text)
+  for line in tostring(text):gmatch("[^\r\n]+") do
+    local name = line:match("^windows%-channel: ([%a][%w_]*):")
+    if name then return name, line end
+  end
+  return nil, first_line(text)
+end
+
+function M.windows_version(version, sha)
+  local base = tostring(version or ""):gsub("^v", "")
+  local short = tostring(sha or ""):sub(1, 12)
+  if base == "" or #short < 12 then return nil end
+  return base .. (base:find("-", 1, true) and "." or "-") .. short
+end
+
+impl.windows = function(run, options)
+  local evidence = sink(run, "windows")
+  local tree, sha = run.tree, run.journal.tree_commit
+  if not tree or rev(tree, "HEAD") == nil then
+    return false, { error = "windows_without_tree", observed = "this run has no checkout to build the Windows package from",
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
+  end
+  if not sha or #tostring(sha) < 12 then
+    return false, { error = "windows_without_commit", observed = "the run records no landed commit (tree_commit)",
+      next = "wa factory release --run " .. tostring(run.id) .. "" }
+  end
+  local short = tostring(sha):sub(1, 12)
+  -- THE NUMBER THE LINUX CHANNEL PUBLISHED, when this run published one; else the tree's own (M.tree_version).
+  local version = type(run.journal.linux) == "table" and run.journal.linux.version or nil
+  if not version or version == "" then
+    local current, why_version = M.tree_version(tree)
+    if not current then
+      return false, { error = "windows_version_unreadable", observed = tostring(why_version),
+        next = "set M.PRODUCT_VERSION in " .. M.VERSION_FILE .. " and cut again" }
+    end
+    version = M.format_product_version(current)
+  end
+  local windows_version = M.windows_version(version, sha)
+  local command = "bash " .. M.WINDOWS_SCRIPT .. " --tree " .. quote(slashes(tree)) .. " --commit " .. quote(sha) ..
+    " --version " .. quote(windows_version)
+  evidence(command_line("build and publish the Windows package", command))
+  local published = M.exec(command, slashes(tree), 7200)
+  local text = tostring(published.stdout or "") .. "\n" .. tostring(published.stderr or "")
+  evidence(text)
+  if (tonumber(published.code) or 1) ~= 0 then
+    local name, line = windows_refusal(text)
+    return false, { error = "windows_" .. tostring(name or "failed"),
+      detail = "Windows publication for " .. short .. " could not be verified. Check the live descriptor before retrying.",
+      observed = tostring(line or "the publisher answered nothing"),
+      evidence = M.evidence_path(run.id, "windows"),
+      next = "the publisher's own words are in " .. M.evidence_path(run.id, "windows") ..
+        "; fix what it names, then wa factory release --run " .. tostring(run.id) .. "" }
+  end
+  local got_version, hash, url
+  local receipts = 0
+  for line in tostring(published.stdout or ""):gmatch("[^\r\n]+") do
+    local v, h, u = line:match("^windows%-channel\tpublished\t([^\t]+)\t(%x+)\t(%S+)$")
+    if line:match("^windows%-channel\tpublished\t") then
+      receipts = receipts + 1
+      got_version, hash, url = v, h, u
+    end
+  end
+  if receipts ~= 1 or got_version ~= windows_version or not hash or #hash ~= 64 or
+      not url:match("^https://[^/]+/.+") then
+    return false, { error = "windows_no_verdict", detail = "the Windows publisher did not provide one receipt with the requested version, a valid SHA-256 digest and an HTTPS URL",
+      observed = first_line(text), evidence = M.evidence_path(run.id, "windows"),
+      next = "run it by hand: " .. command }
+  end
+  run.journal.windows = { version = got_version, sha256 = hash, url = url, commit = tostring(sha),
+    state = "published", at = now() }
+  return true, { detail = "published " .. got_version .. " (" .. hash:sub(1, 12) .. ") at " .. url }
 end
 
 -- the ring, as configured: `--ring name:mode,...`, else `<config>/land/ring.json`, else M.RING.
@@ -4950,7 +5292,7 @@ impl.canaries = function(run, options)
   -- itself as each node settles, so what is asked here is exactly what was installed.
   local deploy_row = run.journal and run.journal.steps and run.journal.steps.deploy or nil
   local ring, fleet_recorded = {}, false
-  -- ASKED ON A RELEASE (`wa release cut` sets `fleet_canaries`), never on a plain landing: this step is part
+  -- ASKED ON A RELEASE (`wa factory release` sets `fleet_canaries`), never on a plain landing: this step is part
   -- of the release loop, and a caller that runs the loop in a fixture (the land rows) has no fleet to ask -
   -- its ring names invented nodes, and a row must never call a live peer.
   if options.fleet_canaries and deploy_row and deploy_row.state == "done" and type(deploy_row.nodes) == "table" then
@@ -6195,7 +6537,7 @@ local function newest_unfinished(release)
   for _, path in ipairs(journals_by_newest(20)) do
     local journal = json_file(path)
     -- TWO LOOPS, TWO QUEUES: a bare `wa land --resume` never continues a release run and a bare
-    -- `wa release cut --resume` never continues a landing. Either is resumable by name (--run <id>).
+    -- A cut names its run with --run <id> (--resume is retired on the factory surface).
     local is_release = journal and (journal.release == true or (type(journal.start) == "table" and journal.start.release == true))
     if journal and (is_release and true or false) ~= (release and true or false) then journal = nil end
     -- A PREFLIGHT IS NOT AN UNFINISHED LANDING. A run that stopped after --until <step> answered the
@@ -6318,7 +6660,7 @@ end
 function M.run(options)
   options = type(options) == "table" and options or {}
   if options.release and not options.run then options.run_prefix = options.run_prefix or "release" end
-  -- THE FLEET IS ASKED BY A RELEASE, NOT BY A LANDING (Fable's review, item 1): `wa release cut` is the path
+  -- THE FLEET IS ASKED BY A RELEASE, NOT BY A LANDING (Fable's review, item 1): `wa factory release` is the path
   -- whose bytes reach other machines, so its canaries step asks every node the deploy installed on. A plain
   -- landing, and every fixture that runs this loop, leaves it off - their rings name no node that exists.
   if options.release then options.fleet_canaries = true end
@@ -6349,13 +6691,13 @@ function M.run(options)
   -- journal entry would change the thing it says it does not touch.
   if options.release and (options.branches or options.ready or options.rollback) then
     print("release: refused(release_takes_no_branch): a release is cut from main's tip and lands nothing")
-    print("release: next: wa land --branches <branch> --until main   (land it), then wa release cut")
+    print("release: next: wa land --branches <branch> --until main   (land it), then wa factory release")
     return 2
   end
   if not run.fresh and options.release and type(run.journal.start) == "table" and run.journal.start.release ~= true
      and run.journal.release ~= true then
     print("release: refused(release_resume_of_landing): run " .. run.id .. " is a landing, not a release")
-    print("release: next: wa land --run " .. run.id .. " --resume   (or a fresh release: wa release cut)")
+    print("release: next: wa land --run " .. run.id .. " --resume   (or a fresh release: wa factory release)")
     return 2
   end
   if options.waive or options.waive_reason then
@@ -6469,6 +6811,17 @@ function M.run(options)
         if run.journal.landing then
           M.emit(run, M.EVENT_STEP[name] or name, "skipped", "skipped: --no-deploy")
         end
+      -- NOTHING WAS INSTALLED, SO NOTHING NEW IS PROVED (factory-steps-1-3 item A, measured 08/12): with the deploy skipped,
+      -- this node's canaries prove the install that was already running - 63 of a Lua-only release's 72 s, about bytes
+      -- the release did not ship. They run where the bytes are installed: the deploy that takes this release.
+      elseif name == "canaries" and options.no_deploy then
+        local why = "skipped: --no-deploy - nothing was installed, so this node's canaries would prove the install that was already running, not this release"
+        step.state, step.detail = "skipped", why
+        save(run)
+        print("land: canaries: skipped (--no-deploy: nothing installed to prove)")
+        if run.journal.landing then
+          M.emit(run, M.EVENT_STEP[name] or name, "skipped", why)
+        end
       else
         local ok = M.run_step(run, name, options)
         if not ok then stopped = name break end
@@ -6505,8 +6858,8 @@ function M.run(options)
       #remaining > 0 and (" (" .. table.concat(remaining, " ") .. ")") or ""))
     if reached_until == "main" and run.journal.main_sha then
       -- THE LOCAL LOOP'S RESULT (FACTORY.md rule 1): main moved and that is the whole landing. No release
-      -- was made and none is owed by this run; `wa release cut` starts its own run from main's tip.
-      print(string.format("land: landed %s on main - the landing is complete (local loop: no release, no node). A release is its own command: wa release cut",
+      -- was made and none is owed by this run; `wa factory release` starts its own run from main's tip.
+      print(string.format("land: landed %s on main - the landing is complete (local loop: no release, no node). A release is its own command: wa factory release",
         tostring(run.journal.main_sha):sub(1, 12)))
     end
     print("land: evidence: " .. tostring((step_of(run.journal, "gate") or {}).evidence or "-"))
@@ -6532,7 +6885,7 @@ function M.run(options)
     print(string.format("land: STOPPED at %s: %s", stopped, tostring(step.detail or step.error or "")))
     print("land: evidence: " .. tostring(step.evidence or "-"))
     print("land: report: " .. M.report_path(run.id))
-    print(options.release and ("land: continue with: wa release cut --run " .. run.id .. " --resume   (main and every landing are untouched)")
+    print(options.release and ("land: continue with: wa factory release --run " .. run.id .. "   (main and every landing are untouched)")
       or "land: continue with: wa land --resume")
     return 1
   end
@@ -6553,6 +6906,48 @@ function M.run(options)
   return 0
 end
 
+-- The precheck's line in a dry run (M.precheck): the command and the rows it runs, read from this checkout's list.
+function M.print_precheck_plan(options)
+  if options and options.no_precheck then
+    print("  precheck     not run (--no-precheck)")
+    return
+  end
+  local text = read(slashes(M.repo()) .. "/" .. M.PRECHECK_LIST)
+  if not text then
+    print("  precheck     none: this checkout has no " .. M.PRECHECK_LIST .. "; the gate runs without one")
+    return
+  end
+  local names = {}
+  for line in text:gmatch("[^\r\n]+") do
+    local name = line:gsub("#.*$", ""):match("^%s*%a+%s+(%S+)")
+    if name then names[#names + 1] = (name:gsub("^scripts/", "")) end
+  end
+  print("  precheck     bash " .. M.PRECHECK_SCRIPT .. "   (first, before the gate: a red row stops it - 'failed at precheck')")
+  print("               " .. #names .. " consistency row(s) from " .. M.PRECHECK_LIST .. ": " .. table.concat(names, " "))
+end
+
+-- BUG D: `--no-deploy` skips deploy and canaries in the real round (the step loop above), but the dry run's
+-- plan still printed both as `run`. The dry run applies the same two skips to its preview, with the reasons the
+-- round records, so the plan reads as what would happen. Only the dry run calls this: the real round keeps its
+-- own `skipped: --no-deploy` records.
+M.NO_DEPLOY_SKIPS = {
+  deploy = "--no-deploy: nothing is installed",
+  canaries = "--no-deploy: nothing installed to prove, so this node's canaries would prove the install already running",
+}
+function M.no_deploy_plan(plan, options)
+  if not (options and options.no_deploy) or type(plan) ~= "table" or type(plan.steps) ~= "table" then return plan end
+  for name, why in pairs(M.NO_DEPLOY_SKIPS) do
+    local step = plan.steps[name]
+    if type(step) == "table" and step.action ~= "skip" then
+      local copy = {}
+      for key, value in pairs(step) do copy[key] = value end
+      copy.action, copy.why = "skip", why
+      plan.steps[name] = copy
+    end
+  end
+  return plan
+end
+
 -- `--dry-run`: the plan and every command, and nothing else. No journal, no fetch, no worktree, no push.
 function M.dry_run(run, options)
   local repo = M.repo()
@@ -6571,6 +6966,7 @@ function M.dry_run(run, options)
   -- THE PLAN, before the command list, because it is what decides which of those commands run at all. Built
   -- from this checkout's own refs (a dry run fetches nothing), by the same code the round itself uses.
   local plan, notes = M.plan_preview(options, run)
+  M.no_deploy_plan(plan, options)
   if plan then
     -- The plan names the round's OWN steps: a landing prints the landing's table, never the pipeline's.
     print(M.plan_text({ plan = plan, landing = run.journal.landing, gate_landing = run.journal.gate_landing }))
@@ -6586,7 +6982,10 @@ function M.dry_run(run, options)
     print("               regenerate the declared generated files into the merge commit")
     print("  tests        each scripts/test-*.lua the branch added or changed, alone, with its own home and ledger")
     print("               (skipped, by name, when the branch changes Rust: main-health judges that after the install)")
-    if run.journal.gate_landing then print("  gate         bash scripts/fast.sh   (--gate: the whole fast path on the merged tree)") end
+    if run.journal.gate_landing then
+      M.print_precheck_plan(options)
+      print("  gate         bash scripts/fast.sh   (--gate: the whole fast path on the merged tree)")
+    end
     print("  push         git push " .. M.incoming() .. " HEAD:refs/heads/<land N>/final")
     print("  main         git push " .. M.origin() .. " <landed>:refs/heads/main")
     print("  install      git -C " .. tostring(M.repo()) .. " merge --ff-only <landed>")
@@ -6597,6 +6996,7 @@ function M.dry_run(run, options)
     return 0
   end
 
+  M.print_precheck_plan(options)
   -- The checks the plan will actually run, not every check the machine knows: the list has to match the plan
   -- line above it, or the dry run reads as "everything" while the round would run a subset.
   for _, check in ipairs(options.checks or M.DEFAULT_CHECKS) do
@@ -6619,6 +7019,7 @@ function M.dry_run(run, options)
   -- not as a list of everything the pipeline can do. A step the plan skips still prints its command, prefixed
   -- `skip`, because "what would this have done" is a question an operator asks before trusting a plan.
   local function action_of(name)
+    if options.no_deploy and M.NO_DEPLOY_SKIPS[name] then return "skip" end
     local steps = plan and plan.steps or nil
     if steps and steps[name] and steps[name].action == "skip" then return "skip" end
     return "run "
@@ -6664,11 +7065,11 @@ function M.dry_run(run, options)
   return 0
 end
 
--- ---------------------------------------------------------------- `wa release cut --commit <sha>`
+-- ---------------------------------------------------------------- `wa factory release --commit <sha>`
 --
 -- A RELEASE OF WHAT HEALTH JUDGED (Fable 01/12, Victor's "take ownership of the deploy lane and release"). A cut that
 -- can only take main's moving tip can never cut the commit factory health proved green while landings go on:
--- measured 01/12 15:15Z, health judged 644df553 green and main was already at e36aa170, so `wa release cut` would have
+-- measured 01/12 15:15Z, health judged 644df553 green and main was already at e36aa170, so `wa factory release` would have
 -- cut a commit with no verdict. `--commit` names the commit, and two facts are checked before anything is built:
 --   1. it is on main: an ancestor of (or equal to) origin/main - a release never ships a commit main does not have;
 --   2. factory health judged it green - "the release lane runs only health-green code" is a check now, not a
@@ -6683,7 +7084,7 @@ function M.release_commit_check(repo, wanted, health_text)
   wanted = trim(wanted)
   if wanted == "" or not wanted:match("^%x+$") or #wanted < 7 then
     return false, { error = "release_commit_invalid", observed = "--commit '" .. wanted .. "' is not a commit sha (7+ hex)",
-      next = "wa release cut --commit <sha from a green factory-health verdict>" }
+      next = "wa factory release --commit <sha from a green factory-health verdict>" }
   end
   local sha = rev(repo, wanted)
   if not sha then
@@ -6728,7 +7129,7 @@ end
 -- <repo> -> the text of factory health's log (<git common dir>/wa-factory/health.log), or "" when there is none.
 -- WHAT DID FACTORY HEALTH JUDGE THIS COMMIT? One question, one reader (Victor 07/12, law 17).
 --
--- MEASURED 07/12 15:38Z, with a release waiting: `wa release cut --commit a376cbd97` refused with
+-- MEASURED 07/12 15:38Z, with a release waiting: `wa factory release --commit a376cbd97` refused with
 -- `release_commit_not_judged: factory health has no verdict for a376cbd97d8f` while the record factory health had
 -- just written said `a376cbd97d8f1cc7ad965213e9eed24ef874747a green`. Two places answered one question:
 --   * scripts/main-health.sh writes <missions>/main-health.json at the end of the SUITE (sha, verdict, seconds, failed);
@@ -6780,7 +7181,47 @@ function M.health_record_green(record)
   if tostring(record.verdict or "") ~= "green" then return false end
   if record.ok == false or record.ok == "false" then return false end
   local counts = type(record.counts) == "table" and record.counts or {}
-  return (tonumber(counts.failed or record.failed_count or 0) or 0) == 0
+  if (tonumber(counts.failed or record.failed_count or 0) or 0) == 0 then return true end
+  -- RED IN THE FULL RUN, EACH RED ROW GREEN ALONE (mission health-confirm-runs-rows, 14/12): green only when the
+  -- record itself carries a confirmation that RAN for every red row - the same rule its writer applied.
+  return M.health_record_confirmed(record) ~= nil
+end
+
+-- <record> -> the confirmed-flaky rows {{row, green, ran}} when EVERY row in record.failed has an alone confirmation
+-- that really ran (ran > 0, 0 < green <= ran) and the record is no mass red; nil otherwise. scripts/main-health.sh
+-- --confirmed-alone writes .confirmed_alone; a 0-row confirm is never in it, and if one were it would answer nil.
+function M.health_record_confirmed(record)
+  record = record or {}
+  if record.mass_red then return nil end
+  local confirmed = type(record.confirmed_alone) == "table" and record.confirmed_alone.rows or nil
+  if type(confirmed) ~= "table" then return nil end
+  local by = {}
+  for _, row in ipairs(confirmed) do
+    if type(row) == "table" then
+      local green, ran = tonumber(row.green) or 0, tonumber(row.ran) or 0
+      if ran > 0 and green > 0 and green <= ran then by[tostring(row.row)] = { row = tostring(row.row), green = green, ran = ran } end
+    end
+  end
+  local rows, seen = {}, {}
+  for _, failed in ipairs(type(record.failed) == "table" and record.failed or {}) do
+    local name = tostring(type(failed) == "table" and (failed.row or failed.name) or failed)
+    if not by[name] then return nil end
+    if not seen[name] then seen[name] = true; rows[#rows + 1] = by[name] end
+  end
+  if #rows == 0 then return nil end
+  return rows
+end
+
+-- <record, commit> -> "green" | "red" | "not judged", or nil when the record is about another commit (or there is
+-- none). THE ONE ANSWER TO "WHAT DID HEALTH SAY ABOUT THIS COMMIT" (factory-boring item 4, law 17; measured 14/12:
+-- `wa factory status` said "last green 0557bf149" from health.log while main-health.json said red and the release
+-- door refused). `wa factory status`, `wa factory next` and `wa factory release` all ask this function about the
+-- record M.health_record reads, so the three can never disagree.
+function M.health_judgement(record, commit)
+  if type(record) ~= "table" or not M.health_record_names(record, commit) then return nil end
+  if M.health_record_green(record) then return "green" end
+  if tostring(record.verdict or "") == "not judged" then return "not judged" end
+  return "red"
 end
 
 -- <commit, record|nil> -> a VERDICT LINE in the shape <git dir>/wa-factory/health.log uses, so every reader that
@@ -6792,7 +7233,19 @@ function M.health_record_line(commit, record)
   local short = tostring(record.sha or ""):sub(1, 12)
   local where = " (the record " .. M.health_record_path() .. ")"
   if M.health_record_green(record) then
-    return tostring(record.at or "?") .. " factory-health: " .. short .. " judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green" .. where
+    -- THE CONFIRMED ROWS COME WITH THE VERDICT, in the log's own shape, so M.health_run_reds reads the record the way
+    -- it reads the log: "<row>: flaky (green alone g/r)" lines, then the judged line.
+    local confirmed = M.health_record_confirmed(record) or {}
+    local stamp = tostring((type(record.confirmed_alone) == "table" and record.confirmed_alone.at) or record.at or "?")
+    if #confirmed == 0 then stamp = tostring(record.at or "?") end
+    local lines = {}
+    for _, row in ipairs(confirmed) do
+      lines[#lines + 1] = stamp .. " factory-health: " .. row.row .. ": flaky (green alone " .. row.green .. "/" .. row.ran ..
+        "), not acted on and not blocking green" .. where
+    end
+    lines[#lines + 1] = stamp .. " factory-health: " .. short .. " judged: 0 reverted, 0 not reverted, " .. #confirmed ..
+      " flaky, 0 blocking green" .. where
+    return table.concat(lines, "\n")
   end
   local reds = 0
   for _, _ in ipairs(type(record.failed) == "table" and record.failed or {}) do reds = reds + 1 end
@@ -6946,16 +7399,29 @@ function M.health_run_reds(text, verdict)
   for index = at - 1, from, -1 do
     if lines[index]:find("factory-health: measuring ", 1, true) then from = index + 1 break end
   end
+  -- TWO SHAPES (mission health-confirm-runs-rows, 14/12). "flaky (green alone g/r)" is a COUNT: g green of r alone
+  -- runs that really ran the row; it is a hole when r or g is 0. The older "flaky (alone a/b)" was two EXIT CODES
+  -- (0 green, 1 red; b copied a when the first run was green), so it cannot say a row ran: every such line is a hole,
+  -- and only the allow-list keeps a verdict that has one. A 0-row confirm never unblocks a release.
   local rows, hole = {}, false
   for index = from, at - 1 do
-    local name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(alone (%d+)/(%d+)%)")
+    local name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(green alone (%d+)/(%d+)%)")
+    local legacy = false
+    if not name then
+      name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(alone (%d+)/(%d+)%)")
+      legacy = name ~= nil
+    end
     if name then
-      local row = { name = trim(name), alone = tonumber(alone) or 0, total = tonumber(total) or 0 }
+      local row = { name = trim(name), alone = tonumber(alone) or 0, total = tonumber(total) or 0, legacy = legacy or nil }
       rows[#rows + 1] = row
-      if row.total == 0 then hole = true end
+      if legacy or row.total == 0 or row.alone == 0 then hole = true end
     end
   end
   return { rows = rows, hole = hole, from = from, at = at }
+end
+
+local function health_red_label(red)
+  return tostring(red.name) .. (red.legacy and " (alone " or " (green alone ") .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
 end
 
 -- <keep> -> the one sentence the gate step's detail, the journal and a human read: how many full-run reds were
@@ -6963,12 +7429,12 @@ end
 function M.health_keep_text(kept)
   local parts = {}
   for _, red in ipairs((kept and kept.reds) or {}) do
-    parts[#parts + 1] = tostring(red.name) .. " (alone " .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
+    parts[#parts + 1] = health_red_label(red)
   end
   if #parts == 0 then return "no full-run red was behind the verdict" end
   local listed = table.concat(parts, ", ")
   if kept.hole then
-    return #parts .. " full-run red(s) behind the verdict, waved through by a 0-row confirm and each named in " ..
+    return #parts .. " full-run red(s) behind the verdict, waved through by a 0-row confirm (or one whose line cannot prove a run) and each named in " ..
       tostring(kept.allow_file or M.HEALTH_ALLOW_FILE) .. ": " .. listed
   end
   return #parts .. " full-run red(s) behind the verdict, each green again alone: " .. listed
@@ -6985,7 +7451,12 @@ function M.health_gate_keep(run, health_text)
   end
   local repo = tostring(journal.repo or "") ~= "" and tostring(journal.repo) or M.repo()
   if not repo then return nil, "this node names no checkout, so factory health's log cannot be read" end
-  if health_text == nil then health_text = M.health_log(repo) end
+  -- THE RECORD FIRST, THE LOG SECOND (factory-steps-1-3, measured 08/12): the cut is ADMITTED by the record
+  -- (M.health_verdict_text, main-health.json) and the keep used to read only the log - which factory-health.sh writes
+  -- two to three minutes AFTER the record. release-20261208T233944Z started 11 s after the record said e77432a309bc
+  -- green, read a log that did not have the line yet, and re-ran the gate for 824 s on a tree health had judged.
+  -- One owner of the verdict, asked the same way at admission and at the gate.
+  if health_text == nil then health_text = M.health_verdict_text(repo, commit) end
   local found = nil
   -- THE COMMIT THIS RELEASE NAMES FIRST. The usual case is `--commit <the sha health judged>`, so the verdict is
   -- already about the right commit and only its TREE has to agree with the one being shipped.
@@ -7039,7 +7510,7 @@ function M.health_gate_keep(run, health_text)
   local allow = M.health_allow_list(allow_text)
   local blocked, listed = {}, {}
   for _, red in ipairs(reds.rows) do
-    listed[#listed + 1] = tostring(red.name) .. " (alone " .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
+    listed[#listed + 1] = health_red_label(red)
     if reds.hole and not allow[red.name] then blocked[#blocked + 1] = tostring(red.name) end
   end
   if #blocked > 0 then
@@ -7053,7 +7524,7 @@ function M.health_gate_keep(run, health_text)
   return found
 end
 
--- `wa release cut --dry-run`: the plan, and whether signing and publishing are ready. Nothing is fetched,
+-- `wa factory release --dry-run`: the plan, and whether signing and publishing are ready. Nothing is fetched,
 -- written, built or asked of GitHub beyond `gh auth status`.
 -- <options> -> true, { by = {name -> {name, path, sha256, reason}}, list, text } | false, {error, observed, next}.
 -- A WAIVER IS A RECORD, NOT A SKIP (Fable 01/12, law 9): release only; a reason; every entry <check>=<file> whose
@@ -7068,12 +7539,12 @@ function M.waive_check(options, check_names)
   end
   for _, name in ipairs(check_names) do known[tostring(name)] = true; known_list[#known_list + 1] = tostring(name) end
   if not options.release then
-    return refuse("waive_not_release", "--waive is for a release cut only", "wa release cut --waive <check>=<evidence file> --waive-reason <text>")
+    return refuse("waive_not_release", "--waive is for a release cut only", "wa factory release --waive <check>=<evidence file> --waive-reason <text>")
   end
   local entries = options.waive
   if type(entries) == "string" then entries = { entries } end
   if type(entries) ~= "table" or #entries == 0 then
-    return refuse("waive_no_check", "--waive-reason was given but no --waive <check>=<evidence file>", "wa release cut --waive <check>=<evidence file> --waive-reason <text>")
+    return refuse("waive_no_check", "--waive-reason was given but no --waive <check>=<evidence file>", "wa factory release --waive <check>=<evidence file> --waive-reason <text>")
   end
   local reason = trim(tostring(options.waive_reason or ""))
   if reason == "" then
@@ -7083,7 +7554,7 @@ function M.waive_check(options, check_names)
   for _, entry in ipairs(entries) do
     local name, path = tostring(entry):match("^([%w%-%._]+)=(.+)$")
     if not name then
-      return refuse("waive_malformed", "--waive " .. tostring(entry) .. " is not <check>=<evidence file>", "wa release cut --waive cargo-codemode=/path/to/transcript.log")
+      return refuse("waive_malformed", "--waive " .. tostring(entry) .. " is not <check>=<evidence file>", "wa factory release --waive cargo-codemode=/path/to/transcript.log")
     end
     if name == "fast" then
       return refuse("waive_not_allowed", "fast is the suite: it is kept from factory health's verdict or run, never waived by hand",
@@ -7151,7 +7622,7 @@ end
 -- ---------------------------------------------------------------- the release lane's own unit
 --
 -- THE CUT RUNS INSIDE THE RELEASE LANE'S OWN UNIT BY ITSELF (Fable 01/12, item 2). Measured 01/12 (the v0.1.3
--- cut): `wa release cut` could not sign at all - "no host was found that can reach wa-vault's admin listener" -
+-- cut): `wa factory release` could not sign at all - "no host was found that can reach wa-vault's admin listener" -
 -- because the vault's URL and the token's path live in ONE file, ~/.wasm-agent/lane/release.env, that only
 -- orch-release.service reads (EnvironmentFile=). The cut was then run BY HAND as a transient user unit with that
 -- file, a PATH that had ~/.cargo/bin (cargo, cargo-zigbuild) and ~/.local/bin (zig) in it, the GH binary from
@@ -7159,7 +7630,7 @@ end
 -- DBUS_SESSION_BUS_ADDRESS). Every one of those was a human step, and a human step is a way for the signing
 -- environment to be missing, wrong or copied somewhere it must not be.
 --
--- So `wa release cut` starts ITSELF as a transient user unit when it is not already one:
+-- So `wa factory release` starts ITSELF as a transient user unit when it is not already one:
 --   * the EnvironmentFile is named as a PATH only - systemd reads the file, so no secret ever passes through a
 --     shell, a command line, a log line or a message from here (this module never reads that file's values);
 --   * the PATH is discovered from the caller's own shell plus the conventional tool directories and mise's gh - a
@@ -7201,7 +7672,7 @@ function M.release_lane_path(facts)
   local probe_path = M.release_lane_work() .. "/path-probe.sh"
   local out_path = M.release_lane_work() .. "/path-probe." .. tostring(now()) .. ".out"
   local script = table.concat({
-    "# written by wa release cut: which directories the lane's unit runs with (nothing here is a secret)",
+    "# written by wa factory release: which directories the lane's unit runs with (nothing here is a secret)",
     "set -u",
     -- NO WORD SPLITTING AND NO GLOBBING ON THE PATH (Fable 02/12, note b): `${CALLER_PATH//:/ }` split on every
     -- IFS character, so a directory with a space in its name became two entries and a glob became whatever it
@@ -7303,11 +7774,12 @@ function M.release_lane_command(plan, argv, mode)
     words[#words + 1] = tostring(word)
     if tostring(word) == "--in-lane" then marked = true end
   end
-  -- `wa release cut` hands this function its own argv, which already begins with `release cut`; a caller that
-  -- hands it only the flags gets them added, so the child is always exactly `wa release cut <the same words>`.
-  if words[1] ~= "release" or words[2] ~= "cut" then
-    table.insert(words, 1, "cut")
+  -- `wa factory release` hands this function its own argv, which already begins with `factory release`; a caller
+  -- that hands it only the flags gets them added, so the child is always exactly
+  -- `wa factory release <the same words>` - the one spelling, in the unit as on the command line.
+  if words[1] ~= "factory" or words[2] ~= "release" then
     table.insert(words, 1, "release")
+    table.insert(words, 1, "factory")
   end
   if not marked then words[#words + 1] = "--in-lane" end
   local parts = {
@@ -7357,7 +7829,7 @@ function M.release_lane_spawn(plan, argv)
     return false, { error = "release_lane_unit_failed",
       observed = first_line(tostring(result.stderr or "") ~= "" and result.stderr or result.stdout),
       command = command,
-      next = "wa release cut --in-lane   (run the cut in this shell instead), or read `systemctl --user status " ..
+      next = "wa factory release --in-lane   (run the cut in this shell instead), or read `systemctl --user status " ..
         tostring(plan.unit) .. "`" }
   end
   return true, { unit = plan.unit, log = plan.log, command = command,
@@ -7375,7 +7847,7 @@ function M.release_lane_run(plan, argv)
   if (result.code or 1) == 125 then
     return false, { error = "release_lane_unit_failed",
       observed = first_line(tostring(result.stderr or "")), command = command,
-      next = "wa release cut --dry-run --in-lane   (ask this shell instead: it has no vault URL)" }
+      next = "wa factory release --dry-run --in-lane   (ask this shell instead: it has no vault URL)" }
   end
   return true, { code = result.code or 1, stdout = tostring(result.stdout or ""), stderr = tostring(result.stderr or "") }
 end
@@ -7421,7 +7893,7 @@ function M.release_lane_enter(argv)
   local plan = M.release_lane_plan()
   if not plan.do_run then
     print("release: environment: NOT the release lane's unit - " .. tostring(plan.why_not))
-    print("release:   the cut runs in this shell, with this shell's environment (wa release cut --dry-run says the same)")
+    print("release:   the cut runs in this shell, with this shell's environment (wa factory release --dry-run says the same)")
     return nil
   end
   -- THE DRY RUN IS ASKED IN THE LANE'S OWN ENVIRONMENT, IN THE FOREGROUND (item 2). The readiness rows are the
@@ -7456,11 +7928,14 @@ function M.release_lane_enter(argv)
   return 0
 end
 
--- `wa release cut ...`: the release loop's door (lua/core/init.lua hands `release cut` here; every other
+-- `wa factory release ...`: the release loop's door (lua/core/factory.lua hands the cut's own flags here; every
 -- `wa release` verb belongs to the binary and lua/core/release_trust.lua). The flags are `wa land`'s own.
+-- ONE SPELLING (EVOLUTION-PLAN.md section 5, 12/12): the argv is {"factory", "release", ...}. The retired second
+-- spelling never reaches this function - lua/core/init.lua refuses it by name - and this check is the second wall:
+-- a caller that still says `release cut` gets nil here, not a cut.
 function M.release_cli(argv)
   argv = type(argv) == "table" and argv or {}
-  if argv[1] ~= "release" or argv[2] ~= "cut" then return nil end
+  if argv[1] ~= "factory" or argv[2] ~= "release" then return nil end
   -- THE CUT'S ENVIRONMENT, BEFORE ANYTHING ELSE (item 2): a transient user unit that reads the lane's
   -- EnvironmentFile and runs with the PATH the signing and publishing steps need. Nothing is fetched or written
   -- before it, and a start that failed is a refusal by name with the command that runs the cut here instead.
@@ -7485,8 +7960,18 @@ function M.status_text(journal)
     local step = (journal.steps or {})[name] or { state = "pending" }
     lines[#lines + 1] = string.format("  %-10s %-8s %s", name, tostring(step.state), tostring(step.detail or ""))
   end
+  -- A RUN NOBODY IS WRITING IS NOT RUNNING (factory-unjam, 15/12). Measured: `wa land status` showed
+  -- land-20261211T171820Z-91422463 as "in_progress, gate running" four days after its journal was last written, and a
+  -- reader took it for live work. A live run rewrites its journal at every step; one silent for STALE_AFTER is named.
+  local written = tonumber(journal.updated_at)
+  if tostring(journal.result) == "in_progress" and written and now() - written > M.STALE_AFTER then
+    lines[#lines + 1] = string.format("  stale: nothing has written this journal for %s (last %s): no landing is running it; "
+      .. "`wa land --resume` continues it, a new `wa land` starts its own run", M.duration_text(now() - written),
+      os.date("!%Y-%m-%dT%H:%MZ", written))
+  end
   return table.concat(lines, "\n")
 end
+M.STALE_AFTER = 6 * 3600
 
 function M.ready_mark(branch, sha, brief)
   if type(branch) ~= "string" or branch == "" or branch:find("%s") then
@@ -7870,8 +8355,11 @@ function M.cli(argv)
       -- ever start a second unit in a loop.
       options.in_lane = true; index = index + 1
     elseif flag == "--full" then options.full = true; index = index + 1
+    elseif flag == "--no-precheck" then
+      -- The gate without its precheck (M.precheck): the consistency rows still run inside the gate itself.
+      options.no_precheck = true; index = index + 1
     elseif flag == "--gate-full" then
-      -- `wa release cut --gate-full`: THE GATE ITSELF, whatever factory health judged (Fable 01/12, amendment
+      -- `wa factory release --gate-full`: THE GATE ITSELF, whatever factory health judged (Fable 01/12, amendment
       -- 17:04Z). The keep is a shortcut for a tree health proved on the same bytes; this is the flag that says
       -- "do not take that shortcut", and it needs no other flag beside it to mean the whole gate.
       options.gate_full = true; options.full = true; index = index + 1
@@ -7897,7 +8385,7 @@ function M.cli(argv)
       options.account = value; index = index + 2
     elseif flag == "--no-deploy" then options.no_deploy = true; index = index + 1
     elseif flag == "--waive" then
-      -- `wa release cut --waive <check>=<evidence file>`: THE HONEST HAND STEP (Fable 01/12, law 9) - one gate check
+      -- `wa factory release --waive <check>=<evidence file>`: THE HONEST HAND STEP (Fable 01/12, law 9) - one gate check
       -- not run here, recorded as waived with its evidence and reason (M.waive_check), never as passed or kept.
       local value = read_value(flag); if not value then return 2 end
       options.waive = options.waive or {}
@@ -7906,7 +8394,7 @@ function M.cli(argv)
       local value = read_value(flag); if not value then return 2 end
       options.waive_reason = value; index = index + 2
     elseif flag == "--commit" then
-      -- `wa release cut --commit <sha>`: a release of the commit factory health judged (M.release_commit_check).
+      -- `wa factory release --commit <sha>`: a release of the commit factory health judged (M.release_commit_check).
       local value = read_value(flag); if not value then return 2 end
       options.release_commit = value; index = index + 2
     elseif flag == "--rollback" then options.rollback = true; index = index + 1
@@ -7960,7 +8448,7 @@ function M.cli(argv)
       print("wa land --rollback                 put every node's kept pair back (reverse ring order)")
       print("wa land mark <step> --evidence <file> [--run <id>]   record a step done out of band, after re-verifying it")
       print("wa land status [--run <id>]        the journal, read-only")
-      print("wa release cut [--dry-run] [--commit <sha>] [--in-lane] [--no-deploy] [--signer <node|local>] [--run <id>] [--resume]")
+      print("wa factory release [--dry-run] [--commit <sha>] [--in-lane] [--no-deploy] [--signer <node|local>] [--run <id>]")
       print("                                   a signed release of main's tip (or --commit), rolled to the fleet; lands nothing")
       print("                                   it starts itself in the release lane's unit (--dry-run says which environment)")
       print("wa land ready <branch> <sha> [--brief <file>]   record a READY line for a finished branch")
@@ -7969,6 +8457,8 @@ function M.cli(argv)
       print("  --until <step>         stop cleanly after that step: exit 0, result stopped_at_until")
       print("  --full                 ignore the plan: run every step and the whole suite (no narrowed rows)")
       print("  --gate-full            run the gate itself on a release: do not keep factory health's verdict")
+      print("  --no-precheck          skip the precheck (" .. M.PRECHECK_LIST .. " run first; a red one stops the gate)")
+      print("                         a worker runs the same precheck on its own tree: bash " .. M.PRECHECK_SCRIPT)
       print("  --waive <check>=<file> --waive-reason <text>   release only: that gate check is not run; it is recorded")
       print("                         as waived with the evidence file's path and sha256 (refused without evidence)")
       print("  --signer <node|local>   where the release is signed (default: the node whose WA_VAULT_ADMIN_URL is set)")

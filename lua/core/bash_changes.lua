@@ -18,6 +18,9 @@
 -- work tree, or the command could not be observed, nothing is claimed at all - unknown is not
 -- nothing changed.
 local json = dofile("lua/vendor/json.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 
 local M = {}
 
@@ -31,7 +34,10 @@ local function exec(command, cwd)
   local decoded_ok, decoded = pcall(json.decode, raw)
   if not decoded_ok or type(decoded) ~= "table" then return nil end
   if decoded.code ~= 0 then return nil end
-  return tostring(decoded.stdout or "")
+  -- A clipped view (~24 KiB, head and tail) is not the text: `git show :<file>` of a large source file came back
+  -- cut in the middle. The whole stream is at `stdout_path`; when it cannot be read the answer is "unavailable"
+  -- (nil), never a truncated text mistaken for the file.
+  return (exec_stdout.full(decoded))
 end
 
 -- The repository root a command's directory belongs to, or nil when it is not in a work tree.
@@ -130,6 +136,23 @@ function M.changed(before)
     end
   end
   return out, refused
+end
+
+-- The LIST a caller on another node receives for what a command changed: path, line counts, created/deleted,
+-- and never a file's text (a file's content is not what crosses a wire for a display row). One builder for the
+-- direct bash branch (lua/core/tools.lua) and a peer's handled bash (lua/core/codemode_pending.lua watch_settle).
+function M.summary(files, refused)
+  local changeset = dofile("lua/core/changeset.lua")
+  local out = {}
+  for _, item in ipairs(files or {}) do
+    local added, removed = changeset.line_delta(item.before_text or "", item.after_text or "")
+    out[#out + 1] = { path = item.path, added = added, removed = removed,
+      created = (item.before_text or "") == "", deleted = item.deleted == true }
+  end
+  for _, item in ipairs(refused or {}) do
+    out[#out + 1] = { path = item.path, refused = tostring(item.why or "unreadable") }
+  end
+  return out
 end
 
 return M

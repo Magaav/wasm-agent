@@ -454,9 +454,15 @@ for p in rust/Cargo.toml wit/x.wit Cargo.lock components.lock rust/README.md scr
   wa_compiled_input "$p" || fail "$p is a compiled input and was not classified as one"
 done
 ok
-for p in docs/a.md README.md lua/core/x.lua scripts/deploy.sh ui/index.html tests/x.sh skills/x/SKILL.md; do
+for p in docs/a.md README.md lua/core/x.lua scripts/deploy.sh ui/index.html tests/x.sh skills/x/SKILL.md releases/index-linux.json factory/module-map.json factory/engine-selects measure/x.sh records/rows.tsv rust/wa-engine/src/main.rs rust/wa-engine/Cargo.toml; do
   wa_compiled_input "$p" && fail "$p is not a compiled input and was classified as one"
 done
+ok
+
+# THE ENGINE IS NOT A NODE INPUT ONLY WHILE NO NODE CRATE NAMES IT: wa_compiled_input drops rust/wa-engine/ on that
+# premise, so a crate that starts to depend on the engine must fail here, by name, before a stale wa is reused.
+eng_users=$(grep -l 'wa-engine' "$ROOT"/rust/*/Cargo.toml 2>/dev/null | grep -v '/rust/wa-engine/Cargo.toml' || true)
+[ -z "$eng_users" ] || fail "a node crate depends on wa-engine ($eng_users): make rust/wa-engine/ a compiled input again"
 ok
 
 # <base> <commit> [digest] -> a stub tag directory `<base>/node-<sha12>/` with the manifest and the payload

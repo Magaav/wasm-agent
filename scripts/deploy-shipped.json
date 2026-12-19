@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "declared_by": "Derived from the two things that install a tree: scripts/deploy.sh (an upgrade of a running install) and scripts/upgrade.sh (the self-update path). scripts/check-deploy-shipped.mjs re-derives the list from them on every gate run and fails when either installs something this file does not cover, so this file cannot drift from the installers without the gate saying so. The predicate the hook answers with is read from here (scripts/subagent-return-hook.mjs, loadShipped/shipsToDeploy) - one declaration, one reader.",
+  "declared_by": "Derived from the two things that install a tree: scripts/deploy.sh (an upgrade of a running install) and scripts/upgrade.sh (the self-update path). scripts/check-deploy-shipped.mjs re-derives the list from them on every gate run and fails when either installs something this file does not cover, so this file cannot drift from the installers without the gate saying so. The deploy verdict the completion outbox measures once for every settled child is read from here (lua/core/deploy_verdict.lua, from the child checkout's main) - one declaration, one rule.",
   "directories": [
     "ui/",
     "rust/",
@@ -43,6 +43,7 @@
     "scripts/lib/deploy-lock.sh",
     "scripts/lib/deploy-signal.sh",
     "scripts/lib/deploy-target.sh",
+    "scripts/lib/held-dir.sh",
     "scripts/lib/download-asset.sh",
     "scripts/lib/git-env.sh",
     "scripts/lib/glibc-floor.sh",
@@ -77,7 +78,6 @@
     "scripts/whatsapp-*",
     "scripts/lib/*",
     "scripts/wave-*",
-    "scripts/subagent-return-*",
     "scripts/sentinel-return-*"
   ],
   "wave_closure_files": [
@@ -90,7 +90,7 @@
     "scripts/ship-wave.mjs"
   ],
   "over_included": {
-    "jobs/": "deploy.sh installs the job definitions it names (jobs/whatsapp-*.json, jobs/on-subagent-return.json, jobs/subagent-return-observe.json) into the sentinel's job store, and every definition in jobs/ changes what the node runs. The whole directory is therefore treated as shipped: over-inclusion costs a needless deploy decision, under-inclusion is a node running a job nobody decided about.",
+    "jobs/": "deploy.sh installs the job definitions it names (jobs/whatsapp-*.json, jobs/on-sentinel-return.json, jobs/on-stale.json, ...) into the sentinel's job store, and every definition in jobs/ changes what the node runs. The whole directory is therefore treated as shipped: over-inclusion costs a needless deploy decision, under-inclusion is a node running a job nobody decided about.",
     "scripts/lib/*": "deploy.sh ships the scripts/lib modules the shipped scripts import, found by grepping `./lib/<name>` out of each shipped script. The whole flat directory is treated as shipped for the same reason (the glob is flat, matching that grep: scripts/lib/nested/x is NOT covered).",
     "deploy/": "install.sh installs deploy/*.service, deploy/caddy and deploy/env.example on a fresh install. Neither deploy.sh nor upgrade.sh copies them, so this entry is deliberately conservative rather than derived: a child editing the install path is not reported as having no install impact.",
     "config/features/": "deploy.sh installs config/features/features.json into the sentinel's config directory (the feature registry `wa features` reads live), not beside the binary, so it is a declared directory and not a part."

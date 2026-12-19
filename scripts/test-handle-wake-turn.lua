@@ -1,4 +1,4 @@
--- A settled handle starts a model step with nobody typing (21/11).
+-- A settled handle starts a model step with nobody typing (21/11), through the session inbox (R1, 15/12).
 --
 -- The whole point of the wake is that no operator action is needed and the model never polls: the work
 -- ends, a durable row exists, and a MODEL CALL happens. This row holds that last hop without a
@@ -71,11 +71,15 @@ local op = tostring(started.op)
 if host.sleep then host.sleep(2500) end
 local swept = handle_wake.sweep()
 check(type(swept) == 'table' and (tonumber(swept.settled) or 0) >= 1,
-  'the sweep settles it and schedules the wake: ' .. json.encode(swept or {}):sub(1, 200))
+  'the sweep settles it into the inbox: ' .. json.encode(swept or {}):sub(1, 200))
+-- The idle door waits out its gather window (lua/core/session_inbox.lua GATHER_S), then schedules ONE turn.
+host.sql_exec('UPDATE session_inbox SET created_at=created_at-10', '[]')
+local idle = dofile('lua/core/session_inbox.lua').idle()
+check(idle.scheduled == 1, 'the idle session gets one turn for its unread result: ' .. json.encode(idle))
 
 -- 2. Claim it the way the node tick and the CLI's idle prompt do, then run the turn.
 local row = selfloop.claim_due(sid, owner)
-check(type(row) == 'table' and tostring(row.id) == 'handle:' .. op,
+check(type(row) == 'table' and tostring(row.id):match('^inbox:') ~= nil,
   'the wake is due and claimed: ' .. json.encode(row or {}):sub(1, 200))
 local provider = dofile('lua/core/provider.lua')
 local original_dofile = dofile
@@ -106,7 +110,7 @@ for _, turn in ipairs(memory.session_messages(sid, { limit = 40 })) do
   if tostring(turn.content):find('[self-wake', 1, true) then found = tostring(turn.content) end
 end
 check(found ~= nil, 'the wake is a durable row in the transcript')
-check(found and found:find('a pending call settled', 1, true) ~= nil,
+check(found and found:find('results waiting', 1, true) ~= nil,
   'and it says what woke the session: ' .. tostring(found):sub(1, 240))
 
 

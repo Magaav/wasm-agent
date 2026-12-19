@@ -84,8 +84,13 @@ const HOMES = [
     "Handle the human's requested task directly and serially", 'No subagents',
     'Self-review is', 'ordinary Git integration', 'Periodic watcher wakes remain disabled',
     'unknown', 'never replay or falsely settle',
-    '## Orchestration off', '## Orchestration on', 'orchestration_route_required',
-    'orchestration_delegate_required', 'Relay ALL original subagent feedback', 'including criticism',
+    '## Orchestration off', '## Orchestration on',
+    // PHASE 6 (orchestration = permission only; lua/core/orchestration_mode.lua, M.subagent_permission): the
+    // routing this list used to require - 'orchestration_route_required' and 'orchestration_delegate_required' -
+    // is retired from the code and from the instructions, so the home must now state the rule that replaced it:
+    // permission, and the one refusal that survives when it is off. Retired below, so it cannot come back.
+    'permission, not a routing requirement', 'subagent_not_allowed',
+    'Relay ALL original subagent feedback', 'including criticism',
     'never silently omit feedback', 'after settlement only',
     'pre-delegation reasoning/checks', 'guest/WhatsApp/third-party'] },
   { file: 'AGENTS.subagents.md', contains: [
@@ -192,6 +197,12 @@ const RETIRED = [
   { id: 'no-growing-session', phrase: 'Do not pile unrelated follow-ups into a growing or failed session',
     home: null, wasHome: 'AGENTS.orchestrator.md',
     why: 'steering a warm session is the practice; the bounds are what limit it' },
+  { id: 'route-refusal', phrase: 'orchestration_route_required',
+    home: null, wasHome: 'AGENTS.orchestrator.md',
+    why: 'Phase 6 (orchestration = permission only) retired routing: no effect needs a route, and mode off refuses the child start by name (subagent_not_allowed) instead' },
+  { id: 'delegate-refusal', phrase: 'orchestration_delegate_required',
+    home: null, wasHome: 'AGENTS.orchestrator.md',
+    why: 'same: there is no delegate route left to be missing' },
 ];
 
 // Duplicates in files this change does not own, or must not edit. Printed, never fatal; an entry whose

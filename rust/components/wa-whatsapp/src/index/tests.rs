@@ -3434,3 +3434,67 @@ fn a_recorded_hole_is_catching_up_even_with_an_empty_inbox() {
     assert_eq!(behind.len(), 1, "one entry per chat: {behind:?}");
     assert_eq!(behind[0].1, gap.to_ms, "the waiting record keeps its instant");
 }
+
+// ---- whatsapp-finds-the-person (15/12, openclaw): a person is found by a word of the name ----------
+
+const FERNANDA: &str = "149048350785711@lid";
+const GROUP_A: &str = "120363000000000801@g.us";
+const GROUP_B: &str = "120363000000000802@g.us";
+
+/// One message from `sender` (push name `name`) in group `chat`.
+fn in_group(chat: &str, sender: &str, name: &str, id: &str, ts: i64, body: &str) -> Record {
+    let envelope = Envelope {
+        chat: chat.into(),
+        id: id.into(),
+        sender: sender.into(),
+        own: false,
+        group: true,
+        ts,
+        received: ts + 5,
+        push_name: name.into(),
+        ..Default::default()
+    };
+    let message = wap::Message { conversation: Some(body.to_string()), ..Default::default() };
+    record::from_message(&envelope, &message)
+}
+
+#[test]
+fn a_two_word_name_lists_the_person_who_carries_one_word_above_groups_and_picks_nobody() {
+    // Measured 15/12: "fernanda menezes" answered 3 GROUPS (their MEMBERS' names together carried both words,
+    // `matched_source: words`), picked the newest group, and never listed the person chat "Fernanda".
+    let store = Memory::new();
+    block_on(put(&store, &direct(FERNANDA, "Fernanda", "F1", base() + 10, "oi"))).unwrap();
+    for (group, at) in [(GROUP_A, 20), (GROUP_B, 30)] {
+        block_on(put(&store, &in_group(group, SENDER, "Carlos Menezes", &format!("{group}-1"), base() + at, "bom dia"))).unwrap();
+        block_on(put(&store, &in_group(group, OTHER, "Fernanda Lima", &format!("{group}-2"), base() + at + 1, "oi"))).unwrap();
+    }
+    let answer = block_on(contacts(&store, &named("fernanda menezes"))).unwrap();
+    assert!(answer["chat"].is_null(), "some words are never the answer: {answer}");
+    assert!(answer.get("picked").is_none(), "nothing is picked on partial candidates: {answer}");
+    assert_eq!(answer["ambiguous"], true, "{answer}");
+    let groups_as_whole = answer["candidates"].as_array().unwrap().iter().filter(|c| c["type"] == "group" || c["chat"].as_str().unwrap_or("").ends_with("@g.us")).count();
+    assert_eq!(groups_as_whole, 0, "two members' names are not one name of the group: {answer}");
+    assert_eq!(answer["some_words"][0]["chat"], FERNANDA, "the person who carries a word ranks above groups: {answer}");
+}
+
+#[test]
+fn a_sender_named_by_a_name_is_searched_in_every_chat_and_inside_one() {
+    // Measured 15/12: `search {from:"Fernanda"}` was refused `bad_chat` ("chat is not an address") with no chat passed.
+    let store = Memory::new();
+    block_on(put(&store, &direct(FERNANDA, "Fernanda", "F1", base() + 10, "oi"))).unwrap();
+    block_on(put(&store, &in_group(GROUP_A, FERNANDA, "Fernanda", "G1", base() + 20, "bom dia"))).unwrap();
+    block_on(put(&store, &in_group(GROUP_A, SENDER, "Ana", "G2", base() + 30, "oi gente"))).unwrap();
+    let everywhere = seam::Request { op: "search".into(), from: Some("Fernanda".into()), limit: Some(15), ..Default::default() }.validate();
+    let everywhere = everywhere.expect("a sender's name is a search filter");
+    let answer = block_on(search(&store, &everywhere)).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["count"], 2, "her message in her chat and in the group: {answer}");
+    assert_eq!(answer["from_resolved"][0]["chat"], FERNANDA, "{answer}");
+    let inside = seam::Request { op: "search".into(), chat: Some(GROUP_A.into()), from: Some("Ana".into()), ..Default::default() }.validate().unwrap();
+    let answer = block_on(search(&store, &inside)).unwrap();
+    assert_eq!(answer["count"], 1, "a member with no chat of their own is matched by the name they write: {answer}");
+    assert_eq!(answer["hits"][0]["id"], "G2", "{answer}");
+    let malformed = seam::Request { op: "search".into(), from: Some("a b@lid".into()), ..Default::default() }.validate().unwrap_err();
+    assert_eq!(malformed.code, "bad_from", "a refusal names the argument it is about");
+}
+

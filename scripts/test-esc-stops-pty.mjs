@@ -9,7 +9,7 @@
 //   headers  - the provider accepted the request and sent no response headers at all (30 s hold)
 //   stream   - one content chunk arrived, then ten seconds of silence mid-stream
 //   bash     - a local shell call (sleep 30) is running
-//   remote   - tools.remote to a peer endpoint that accepts and never answers
+//   remote   - tools.at(peer).read to a peer endpoint that accepts and never answers (P3: remote is retired)
 //   subagent - a supervised child whose own provider call is held
 //
 // It also reads back what the ledger and the screen must say about it: an input|interrupt row stamped
@@ -232,7 +232,7 @@ const server = http.createServer((req, res) => {
       if (round === 1) {
         sse(res, toolCallChunk('tool_search', {names: ['remote']}));
       } else {
-        sse(res, toolCallChunk('remote', {node: 'ghost', capability: 'read', path: '/etc/hostname'}));
+        sse(res, toolCallChunk('run', {code: 'return await tools.at("ghost").read({path: "/etc/hostname"});'}));
       }
       sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
       res.write('data: [DONE]\n\n');
@@ -259,32 +259,15 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (opts.reply === 'detached-await') {
-      // A COMMAND THE TURN STARTED DETACHED, AND WAITS ON (week 1, item 3). Round 1 pins the `operation`
-      // facade (it is an outer facade, exactly like `remote`/`subagent`); round 2 starts the shell with
-      // `wait_s: 0`, which is the caller saying "I am not waiting for this" - the record keeps that fact at
-      // the moment the call STARTS; round 3 awaits the very handle it just got, and THAT wait is what Esc
-      // ends. The command must outlive the stop: a server a person asked for is not the turn's to kill.
-      if (round > 3) return;
+      // A COMMAND THE TURN STARTED DETACHED, AND WAITS ON (week 1, item 3). Since one-command-tool (bash contract
+      // step 5) the model's one spelling is a script: `tools.bash({command, wait_s: 0})` starts the shell - the
+      // caller saying "I am not waiting for this", which the record keeps at the moment the call STARTS - and
+      // `wait(h.op)` waits on the very handle it just got, and THAT wait is what Esc ends. (The `operation` facade
+      // this used to drive is no longer in the model's list.) The command must outlive the stop: a server a person
+      // asked for is not the turn's to kill.
+      if (round > 1) return;
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
-      if (round === 1) {
-        sse(res, toolCallChunk('tool_search', {names: ['operation']}));
-      } else if (round === 2) {
-        // DETACHED THE DECLARED WAY (27/11): this used to be `bash {command, wait_s: 0}` - and `wait_s`
-
-        // is not a parameter `bash` declares, so the argument validator refuses the call by name
-
-        // (`unknown_argument:wait_s`), no operation id comes back, and the `await` below fails with "needs
-
-        // `id` and the call did not carry one". `operation start` is the tool that starts work without
-
-        // waiting, and it answers with the id this round then awaits.
-
-        sse(res, toolCallChunk('operation', {action: 'start', command: 'sleep 30'}));
-      } else {
-        const id = (toolResultText(body).match(/"op":\s*"(op-[^"]+)"/) || [])[1] || '';
-        if (!id) { state.requests.push({path: 'no-op-id', at: Date.now(), body: toolResultText(body)}); }
-        sse(res, toolCallChunk('operation', {action: 'await', id: id, wait_ms: 10000}));
-      }
+      sse(res, toolCallChunk('run', {code: "const h = await tools.bash({command: 'sleep 30', wait_s: 0});\nreturn await wait(h.op);"}));
       sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
       res.write('data: [DONE]\n\n');
       res.end();
@@ -382,8 +365,15 @@ function environment(home) {
     TERM: 'xterm-256color',
     LANG: 'C.UTF-8',
     WASM_AGENT_HOME: home,
-    WASM_AGENT_LUA_ROOT: REPO,
+    WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '',
     WA_INSTALL_DIR: INSTALL_DIR,
+    // THIS ROW NO LONGER TURNS THE NODE'S ORCHESTRATION DEFAULT OFF. It did while a routed turn was the floor
+    // (08/12-Phase 6): mode ON refused every direct effect until a route existed, so the fixture's own bash call
+    // was refused before Esc could be pressed. Phase 6 (orchestration = permission only,
+    // lua/core/orchestration_mode.lua M.subagent_permission) gates NOTHING but the model's `subagent` start, so
+    // that reason is gone - and the other way round now applies: the `subagent` leg below needs the permission,
+    // and with the default off its child start is refused by name (subagent_not_allowed) before Esc has anything
+    // to interrupt. The node's own default (ON) is what this row runs under, as the operator's does.
     WASM_AGENT_PROVIDER: 'opencode-go',
     WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
     WASM_AGENT_LLM_API_KEY: 'test-only',
@@ -833,13 +823,13 @@ const SCENARIOS = [
    ready: () => screen().some(row => row.includes('sleep 30'))
      && Boolean(state.panePid) && descendants(state.panePid).some(process_ => process_.comm === 'sleep')},
   {name: 'detached', opts: {reply: 'detached-await'},
-   what: 'Esc while the run waits on a command it started detached (operation start): the command must outlive the stop',
-   // The shell must be RUNNING and the await must be the thing in flight: the same honesty the bash leg
+   what: 'Esc while the run waits on a command it started detached (bash wait_s:0, then wait(op)): the command must outlive the stop',
+   // The shell must be RUNNING and the wait must be the thing in flight: the same honesty the bash leg
    // states, because "the command survived" about a command that never started proves nothing.
-   ready: () => providerCalls().length >= 3 && Boolean(state.panePid)
+   ready: () => providerCalls().length >= 1 && Boolean(state.panePid)
      && descendants(state.panePid).some(process_ => process_.comm === 'sleep')},
   {name: 'remote', opts: {reply: 'remote-tool', promptWaitMs: 3500},
-   what: 'Esc while tools.remote waits on a peer that never answers',
+   what: 'Esc while tools.at(peer) waits on a peer that never answers',
    ready: () => state.peerHeld > 0},
   {name: 'subagent', opts: {reply: 'subagent-start'},
    what: 'Esc while the run waits on a supervised child (its own provider call held)',
@@ -1069,7 +1059,7 @@ if (crash) {
   const detached = results.find(result => result.name === 'detached');
   if (detached && detached.escMs !== null) {
     const aliveNow = (detached.survivors || []).length > 0;
-    check('detached: the command the turn started detached (operation start) outlives the stop', aliveNow,
+    check('detached: the command the turn started detached (bash wait_s:0) outlives the stop', aliveNow,
       'survivors: ' + JSON.stringify(detached.survivors) + ', shell gone: ' + String(detached.shellGoneMs)
         + ', why: ' + String(detached.shellWhy));
     const detachedText = (detached.finalRows || []).join('\n');

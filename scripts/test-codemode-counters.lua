@@ -203,7 +203,7 @@ end
 local child="env WASM_AGENT_HOME='"..home.."' WASM_AGENT_LUA_ROOT='"..root.."' '"..binary.."' --db '"..db.."'"
 local as_json,why=shell(child.." counters --json 2>&1")
 check(type(as_json)=='table','`wa counters --json` ran: '..tostring(why or (as_json and (as_json.stderr or as_json.stdout))))
-local printed=json.decode(tostring(as_json.stdout or ''))
+local printed=json.decode(dofile('lua/core/exec_stdout.lua').full(as_json) or '')
 check(type(printed)=='table',
  'and printed one JSON document: '..tostring(as_json.stdout):sub(1,300)..tostring(as_json.stderr):sub(1,300))
 local totals=counters.read()

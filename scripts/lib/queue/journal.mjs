@@ -144,7 +144,12 @@ export function position(db, req) {
   return ahead.n;
 }
 
-export function openRequests(db) {
+export function openRequests(db, sha) {
+  if (sha !== undefined) {
+    return db.prepare(`SELECT * FROM requests r WHERE r.sha = ?
+                        AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.req = r.id)
+                        ORDER BY r.prio DESC, r.id`).all(sha);
+  }
   return db.prepare(`SELECT * FROM requests r
                       WHERE NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.req = r.id)
                       ORDER BY r.prio DESC, r.id`).all();
@@ -266,10 +271,46 @@ export function awaitingReview(db) {
                       ORDER BY r.prio DESC, r.id`).all();
 }
 
-export function nextRunnable(db) {
+// A RE-QUEUED REQUEST WAITS OUT ITS BACKOFF (land-free): an environment rejection put it back as `queued` with the cause
+// `re-queued: <cause> (<kind>), attempt n/N` and its evidence names `not_before` (epoch seconds). Until then it is open
+// and not runnable. One reader for the runner, the wait and the door.
+export const REQUEUED = 're-queued:';
+export function requeueOf(db, req) {
+  const last = db.prepare('SELECT state, cause, evidence FROM transitions WHERE req = ? ORDER BY id DESC LIMIT 1').get(req);
+  if (!last || last.state !== 'queued' || !String(last.cause || '').startsWith(REQUEUED)) return null;
+  try { return {cause: last.cause, ...JSON.parse(last.evidence || '{}')}; } catch { return {cause: last.cause}; }
+}
+/// The newest re-queue of a request, whatever happened after it (requeueOf answers only while it is still queued): the
+/// land cap reads the cap the previous attempt hit from it (land-cap.mjs). Null when it was never re-queued.
+export function lastRequeueOf(db, req) {
+  const last = db.prepare(`SELECT cause, evidence FROM transitions WHERE req = ? AND state = 'queued' AND cause LIKE '${REQUEUED}%' ORDER BY id DESC LIMIT 1`).get(req);
+  if (!last) return null;
+  try { return {cause: last.cause, ...JSON.parse(last.evidence || '{}')}; } catch { return {cause: last.cause}; }
+}
+export function backingOff(db, req, now = Date.now() / 1000) {
+  const again = requeueOf(db, req);
+  return Boolean(again && Number(again.not_before) > now);
+}
+export function attemptsOf(db, req) {
+  return db.prepare(`SELECT COUNT(*) AS n FROM transitions WHERE req = ? AND state = 'queued' AND cause LIKE '${REQUEUED}%'`).get(req).n;
+}
+/// Seconds until the earliest backoff ends, or null when nothing is backing off.
+export function nextWakeIn(db, now = Date.now() / 1000) {
+  let best = null;
+  for (const row of openRequests(db)) {
+    const again = requeueOf(db, row.id);
+    if (!again || !(Number(again.not_before) > now)) continue;
+    const wait = Number(again.not_before) - now;
+    if (best === null || wait < best) best = wait;
+  }
+  return best;
+}
+
+export function nextRunnable(db, now = Date.now() / 1000) {
   const open = openRequests(db);
   for (const row of open) {
     if (lastState(db, row.id) === 'needs_review') continue;
+    if (backingOff(db, row.id, now)) continue;
     return row;
   }
   return null;

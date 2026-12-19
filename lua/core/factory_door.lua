@@ -2,7 +2,7 @@
 --
 -- WHY (measured 07/12, one session, one change): a top-level session took a redraw fix from a branch to this node
 -- by hand through five commands that each owned a piece of the answer - landing-queue.mjs prove, lane-owner.mjs
--- request, queue.mjs approve, wa release cut, wa-sentinel request deploy - and stumbled at each seam: it asked the
+-- request, queue.mjs approve, the release cut, wa-sentinel request deploy - and stumbled at each seam: it asked the
 -- operator for a lease it could grant itself, requested a deploy of a commit that had no release, started a proof
 -- that deleted a running cut's build directory, and followed its own deploy from the turn that was holding it.
 -- Nothing was missing but the order, and the order lived in notes.
@@ -21,7 +21,7 @@
 --
 -- WHAT IT IS NOT (law 17). A second implementation of anything. The proof is landing-queue.mjs prove; who may
 -- ask the lane is lane-lease.mjs authority; which session is asking is lane-guard.mjs callerSession; a release is
--- wa release cut; "is this commit installable" is scripts/lib/deploy-target.sh; the install is the sentinel's. The
+-- wa factory release; "is this commit installable" is scripts/lib/deploy-target.sh; the install is the sentinel's. The
 -- doors hold the ORDER, and nothing else.
 local M = {}
 
@@ -53,6 +53,32 @@ local function lines_of(text, limit)
   return out
 end
 
+-- THE INNER COMMAND'S OWN REFUSAL (factory-boring item 3, measured 14/12: `wa factory release` answered "cut refused"
+-- and nothing else, because the door kept only the inner command's `release:` lines and the refusal was not one).
+-- Whenever a command a door runs exits non-zero, its last refusal line - the last line that says "refus", else its
+-- last line on stderr, else on stdout - is one of the door's facts, unless the door already printed it.
+function M.inner_refusal(facts, out, err)
+  local said = {}
+  for _, line in ipairs(lines_of(tostring(out or "") .. "\n" .. tostring(err or ""))) do said[#said + 1] = line end
+  local pick
+  for index = #said, 1, -1 do
+    if said[index]:lower():find("refus", 1, true) then pick = said[index] break end
+  end
+  if not pick then
+    local fallback = lines_of(err)
+    if #fallback == 0 then fallback = lines_of(out) end
+    pick = fallback[#fallback]
+  end
+  if not pick then
+    facts[#facts + 1] = "refused by: the inner command printed nothing"
+    return facts
+  end
+  pick = pick:sub(1, 300)
+  for _, fact in ipairs(facts) do if fact == pick or fact:find(pick, 1, true) then return facts end end
+  facts[#facts + 1] = "refused by: " .. pick
+  return facts
+end
+
 -- THE SCRIPTS A DOOR RUNS ARE THE ONES ITS OWN LUA SHIPPED WITH (law 11: the same program). An installed node runs
 -- the canonical checkout's; a wa started on a tree (WASM_AGENT_LUA_ROOT) runs that tree's.
 function M.scripts_root(F, repo)
@@ -73,8 +99,18 @@ function M.lines(a)
   return out
 end
 
+-- THE SESSION THE OPERATION SUPERVISOR EXPORTED (factory-boring item 10, measured 14/12: `wa factory land` from a
+-- managed operation answered "session unknown"). A session's operation carries its id in WA_OPERATION_SESSION
+-- (rust/wa-operation OPERATION_SESSION_ENV); the door's own commands run in operations that name no session, so the
+-- door reads it HERE and names it to whoami. A seam, so a row can say it without an environment.
+function M.exported_session()
+  local value = trim(host and host.getenv and host.getenv("WA_OPERATION_SESSION") or "")
+  return value ~= "" and value or nil
+end
+
 -- Who is asking (scripts/lane-owner.mjs whoami): the session, and what the lane lets it do. One call.
 local function whoami(F, repo, root, named)
+  named = named or M.exported_session()
   local code, out, err = sh(F, "node " .. q(root .. "/scripts/lane-owner.mjs") .. " whoami --json"
     .. (named and (" --session " .. q(named)) or ""), repo)
   local who = code == 0 and decode(out) or nil
@@ -82,7 +118,147 @@ local function whoami(F, repo, root, named)
   return who
 end
 
-local function fetch(F, repo) sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
+local function fetch(F, repo) return sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
+
+-- THE HINTS QUOTE THE LEDGER, NOT A DAY (factory-boring item 8, measured 14/12: the notes said "a proof took
+-- 450-700 s (07/12)" and "a cut published in 7-13 min (07/12)" while proofs took 600-1500 s and health 36 min). Each
+-- duration a door quotes is the median of the newest samples of the record that times it, named with its source:
+--   proof    landing-queue.mjs history --proves (record.seconds)
+--   landing  landing-queue.mjs history (enqueued -> landed, per queue id)
+--   cut      <data>/land/release-*/journal.json (lua/core/release_measure.lua go_to_published)
+--   health   <git dir>/wa-factory/health.log ("phases:" lines, summed)
+-- No sample is said as such: a door never quotes a number nobody measured.
+local LEDGER_SAMPLES = 20
+
+local function span(seconds)
+  if seconds >= 120 then return tostring(math.floor(seconds / 60 + 0.5)) .. " min" end
+  return tostring(math.floor(seconds + 0.5)) .. " s"
+end
+
+-- <samples newest-last, what, source> -> the hint. Pure: the rows read it directly.
+function M.median_hint(samples, what, source)
+  local recent = {}
+  for index = math.max(1, #samples - LEDGER_SAMPLES + 1), #samples do
+    local value = tonumber(samples[index])
+    if value and value >= 0 then recent[#recent + 1] = value end
+  end
+  if #recent == 0 then return what .. ": no measurement in " .. source .. " yet" end
+  table.sort(recent)
+  local mid = math.floor((#recent + 1) / 2)
+  local median = #recent % 2 == 1 and recent[mid] or (recent[mid] + recent[mid + 1]) / 2
+  return what .. " took a median " .. span(median) .. " over the last " .. #recent .. " (" .. source .. ")"
+end
+
+-- The proof records, as `landing-queue.mjs history --proves --json` lists them (newest first), into seconds newest-last.
+local function proof_seconds(records)
+  local out = {}
+  for index = #(records or {}), 1, -1 do
+    local record = records[index]
+    if type(record) == "table" and tonumber(record.seconds) then out[#out + 1] = tonumber(record.seconds) end
+  end
+  return out
+end
+
+local function proof_hint(records)
+  return M.median_hint(proof_seconds(records), "a proof", "landing-queue history --proves")
+end
+
+-- History can exceed the host stdout limit. Concurrent callers must never share a file,
+-- including two calls for the same branch during one second.
+local function history(F, repo, root, proofs)
+  local dir = F.data_dir() .. "/factory"
+  local kind = proofs and "proofs" or "landings"
+  local code, file = sh(F, "mkdir -p " .. q(dir) .. " && mktemp " .. q(dir .. "/" .. kind .. "-XXXXXXXXXX"))
+  if code ~= 0 or file == "" then return nil end
+  local status = sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history "
+    .. (proofs and "--proves " or "") .. "--json --limit 400 --repo " .. q(repo)
+    .. (proofs and " --door-sha " .. q(proofs) or "") .. " > " .. q(file), repo)
+  local text = status == 0 and F.read(file)
+  sh(F, "rm -f " .. q(file))
+  if type(text) ~= "string" or not text:match("^%s*%[") then return nil end
+  local rows = decode(text)
+  if type(rows) == "table" then return rows end
+end
+
+local function landing_hint(F, repo, root)
+  local rows = history(F, repo, root, false) or {}
+  local attempts, order = {}, {}
+  for _, row in ipairs(type(rows) == "table" and rows or {}) do
+    local id = type(row) == "table" and row.queue_id or nil
+    if id then
+      if not attempts[id] then attempts[id] = {}; order[#order + 1] = id end
+      local a = attempts[id]
+      if row.action == "enqueued" then a.start = tonumber(row.at) end
+      if row.action == "landed" then a.landed = tonumber(row.at) end
+    end
+  end
+  local samples = {}
+  for _, id in ipairs(order) do
+    local a = attempts[id]
+    if a.start and a.landed and a.landed >= a.start then samples[#samples + 1] = { at = a.landed, s = a.landed - a.start } end
+  end
+  table.sort(samples, function(x, y) return x.at < y.at end)
+  local seconds = {}
+  for _, sample in ipairs(samples) do seconds[#seconds + 1] = sample.s end
+  return M.median_hint(seconds, "a landing", "landing-queue history, enqueued to landed")
+end
+
+local function cut_hint(F)
+  local dir = F.data_dir() .. "/land"
+  local names = {}
+  for _, name in ipairs(F.list(dir)) do
+    if tostring(name):match("^release%-") then names[#names + 1] = name end
+  end
+  table.sort(names)
+  local ok, measure = pcall(dofile, "lua/core/release_measure.lua")
+  local seconds = {}
+  for index = math.max(1, #names - LEDGER_SAMPLES + 1), #names do
+    local journal = decode(F.read(dir .. "/" .. names[index] .. "/journal.json"))
+    local s = ok and type(measure) == "table" and type(journal) == "table" and measure.go_to_published(journal) or nil
+    if s then seconds[#seconds + 1] = s end
+  end
+  return M.median_hint(seconds, "a cut", "release journals, go to published")
+end
+
+local function health_hint(F, repo)
+  local seconds = {}
+  for line in tostring(F.read(repo .. "/.git/wa-factory/health.log") or ""):gmatch("[^\n]+") do
+    local phases = line:match(" factory%-health: %x+ phases: (.+)$")
+    if phases then
+      local total = 0
+      for n in phases:gmatch("(%d+)s[,%s]") do total = total + tonumber(n) end
+      for n in phases:gmatch("(%d+)s$") do total = total + tonumber(n) end
+      seconds[#seconds + 1] = total
+    end
+  end
+  return M.median_hint(seconds, "a health verdict", "health.log phases")
+end
+
+-- A STOPPED LANE LANDS NOTHING, AND THE DOOR SAYS SO (factory-boring item 6, measured 14/12: `wa factory land` and
+-- `--approve` said "the lane lands it next" while the lane was STOPPED, and nobody saw it for 12 min). The lane's own
+-- answer (lane-owner.mjs status --json: {stopped: {at, why, request}}) is read whenever the door is about to say the
+-- lane will land something; stopped, the answer names it and its clear, and the next command is that clear.
+local function lane_answer(F, repo, root, door, state, facts, again, note)
+  local _, out = sh(F, "node " .. q(root .. "/scripts/lane-owner.mjs") .. " status --json", repo)
+  local stop = (decode(out) or {}).stopped
+  if type(stop) ~= "table" then return answer(door, state, facts, again, note) end
+  local request = stop.request
+  if type(request) == "table" then request = request.id or request.queue_id end
+  local clear = "node " .. root .. "/scripts/lane-owner.mjs clear"
+  facts[#facts + 1] = "lane STOPPED since " .. tostring(stop.at or "?") .. (request and (" (#" .. tostring(request) .. ")") or "")
+    .. ": " .. tostring(stop.why or "no reason recorded"):sub(1, 200) .. "; clear: " .. clear
+  return answer(door, state .. ", lane STOPPED", facts, clear, "nothing lands while the lane is STOPPED; after the clear: " .. again)
+end
+
+-- WHAT HEALTH SAID ABOUT <sha> (factory-boring item 4, law 17): the record the factory reads (F.health_record, its
+-- seam), judged by the ONE function `wa factory status` judges it with (lua/core/land.lua M.health_judgement).
+-- -> "green" | "red" | "not judged" | nil (the record is about another commit), and the record itself.
+local function health_of(F, sha)
+  local record = F.health_record and F.health_record() or nil
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if not ok or type(land) ~= "table" or not land.health_judgement then return nil, record or {} end
+  return land.health_judgement(record, sha), record or {}
+end
 
 local function main_tip(F, repo)
   local code, sha = sh(F, "git -C " .. q(repo) .. " rev-parse origin/main")
@@ -125,6 +301,67 @@ local function prove_files(F, sha)
   return dir, dir .. "/prove-" .. short(sha) .. ".pid", dir .. "/prove-" .. short(sha) .. ".log"
 end
 
+-- A PROOF IS OF A BRANCH, AND THE PROVER MOVES THE BRANCH'S TIP (07/12, measured). `landing-queue.mjs prove` merges
+-- origin/main into a branch that is behind it, so the tip the door reads a minute later is a NEW commit - and the
+-- files above are named by the tip. Asked again, the door found no proof of that tip and started a SECOND proof of
+-- change/built-once-per-inputs beside the first (pid 1428556, stopped by hand): the one thing a door promises not to do.
+-- So a running proof also leaves a record under the BRANCH's name: its pid, when it started, the tip it began at
+-- and its log.
+-- WHAT AN APPROVAL READS (factory-boring item 9, measured 14/12): approving a proven branch, the tip was "the reviewed
+-- commit + a merge of main" - the prover merges origin/main into a branch behind it - and nothing said so, so the
+-- reader re-read a diff that was main's. When the tip has exactly two parents, the second is on origin/main, and the
+-- tip's tree IS the clean merge of the two (git merge-tree --write-tree), the tip adds nothing of its own: the
+-- approval prompt says "tip = <commit> + merge of main, no other change". Anything else says nothing.
+local function merge_of_main_fact(F, repo, sha)
+  local script = 'set -- $(git -C "$0" rev-list --parents -n1 "$1"); [ $# -eq 3 ] || exit 1;'
+    .. ' git -C "$0" merge-base --is-ancestor "$3" origin/main || exit 1;'
+    .. ' t=$(git -C "$0" merge-tree --write-tree "$2" "$3") || exit 1;'
+    .. ' [ "$t" = "$(git -C "$0" rev-parse "$1^{tree}")" ] && echo "$2 $3"'
+  local code, out = sh(F, "bash -c " .. q(script) .. " " .. q(repo) .. " " .. sha)
+  local reviewed, main = out:match("^(%x+) (%x+)$")
+  if code ~= 0 or not reviewed then return nil end
+  return "tip = " .. short(reviewed) .. " + merge of main " .. short(main) .. ", no other change: the diff to read is " .. short(reviewed) .. "'s"
+end
+
+local function branch_pidfile(F, branch)
+  -- Keep change/x compatible. Escape nested separators and literal percent signs.
+  local name = branch:gsub("%%","%%25"):gsub("^change/","change-"):gsub("/","%%2F")
+  if not branch:match("^change/") then name = "other-" .. name end
+  return F.data_dir() .. "/factory/prove-branch-" .. name .. ".pid"
+end
+
+-- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"). Measured 16/12: session
+-- 19fbb350 approved and landed (#638) a proof 7b270076 had started, and 7b270076 learned it from a transcript. The
+-- queue's log table owns the answer (scripts/landing-queue.mjs who): ONE line per branch, or nil when nothing is
+-- recorded. It is a fact on every answer, never a gate.
+local function who_line(F, repo, root, branch)
+  local _, out = sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " who --branch " .. q(branch) .. " --json --repo " .. q(repo), repo)
+  local who = decode(out)
+  return type(who) == "table" and type(who.line) == "string" and who.line ~= "" and who.line or nil
+end
+
+-- A SESSION'S ACT ON A BRANCH (approved, queued), recorded by the queue (landing-queue.mjs act), which also tells the
+-- starter of the branch's proof when that is another session. Best-effort (laws 14-16): the who fact (facts[1]) is
+-- the line after the act, a note that was not posted is one more fact, and nothing here changes the door's answer.
+local function record_act(F, repo, root, facts, branch, action, session, id, sha)
+  if not session then
+    facts[#facts + 1] = "not recorded who " .. action .. " it: which session asks is unknown"
+    return
+  end
+  local code, out = sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " act --branch " .. q(branch) .. " --action " .. action
+    .. " --by " .. q(session) .. (id and (" --id " .. q(id)) or "") .. " --sha " .. sha .. " --json --repo " .. q(repo), repo)
+  local acted = decode(out)
+  if code ~= 0 or type(acted) ~= "table" then
+    facts[#facts + 1] = "not recorded who " .. action .. " it (landing-queue.mjs act exit " .. tostring(code) .. "); nothing else changed"
+    return
+  end
+  local line = type(acted.who) == "table" and acted.who.line or nil
+  if type(line) == "string" and line ~= "" then
+    if facts[1] and tostring(facts[1]):find("^proof started by ") then facts[1] = line else table.insert(facts, 1, line) end
+  end
+  if type(acted.note_line) == "string" and acted.note_line ~= "" then facts[#facts + 1] = acted.note_line end
+end
+
 function M.land(F, opts)
   local branch = opts.branch
   local door = "land " .. tostring(branch or "")
@@ -136,19 +373,90 @@ function M.land(F, opts)
   local repo = F.repo()
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
-  local code, sha = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q("refs/heads/" .. branch .. "^{commit}"))
-  if code ~= 0 or not sha:match("^%x+$") then
+  local code, sha, detail = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q("refs/heads/" .. branch .. "^{commit}"))
+  if (code ~= 0 and code ~= 1) or (code == 1 and (detail ~= "" or sha ~= "")) or (code == 0 and not sha:match("^%x+$")) then
+    return answer(door, "branch lookup failed", { detail:sub(1, 240) },
+      "git -C " .. q(repo) .. " status", "check the checkout and Git access before retrying", 1)
+  end
+  if code ~= 0 then
     return answer(door, "no such branch", { repo .. " has no branch " .. branch },
       "git -C " .. repo .. " worktree add -b " .. branch .. " <dir> origin/main", "then commit the change there and run " .. again, 1)
   end
-  fetch(F, repo)
+  if opts.check then
+    -- Local snapshot only. Pin both objects even if another node updates the tracking ref.
+    local tip = main_tip(F, repo)
+    local recheck = again .. " --check"
+    if not tip then return answer(door, "missing origin/main", {}, "git -C " .. q(repo) .. " fetch origin", nil, 1) end
+    local facts = { short(sha) .. " against local origin/main " .. short(tip) .. " (no fetch)" }
+    local git = "git -C " .. q(repo)
+    if sh(F, git .. " merge-base --is-ancestor " .. sha .. " " .. tip) == 0 then
+      return answer(door, "already on local origin/main", facts, "wa factory next")
+    end
+    local tree = worktree_of(F, repo, branch)
+    if tree then
+      local status, dirty = sh(F, "git -C " .. q(tree) .. " status --porcelain")
+      if status ~= 0 or dirty ~= "" then
+        return answer(door, "check worktree", facts, "git -C " .. q(tree) .. " status", "only commits are proved", 1)
+      end
+    end
+    -- Match scripts/lib/merge-drivers.mjs. Git invokes the driver through a second shell.
+    local driver = "merge.wa-module-map.driver=node " .. q(root .. "/scripts/lib/module-map-merge.mjs") .. " %O %A %B"
+    local rc, result, err = sh(F, git .. " -c " .. q(driver) .. " merge-tree --write-tree --name-only " .. tip .. " " .. sha)
+    if rc == 1 then
+      local paths = result:match("^[^\n]+\n(.-)\n\n") or result
+      for _, line in ipairs(lines_of(paths, 8)) do facts[#facts + 1] = line end
+      return answer(door, "merge conflict", facts, recheck, "resolve against origin/main in the branch worktree, commit, then recheck", 1)
+    end
+    if rc ~= 0 or not result:match("^%x+$") then
+      facts[#facts + 1] = err:sub(1, 240)
+      return answer(door, "merge check failed", facts, recheck, nil, 1)
+    end
+    if not tree then
+      return answer(door, "no worktree", facts, "git -C " .. q(repo) .. " worktree add <dir> " .. q(branch), nil, 1)
+    end
+    facts[#facts + 1] = "merge tree " .. short(result) .. " in " .. tree
+    return answer(door, "merges locally", facts, again, "the lane still checks the latest main and requires a proof")
+  end
+  -- While this branch's launcher holds the lock, the only useful answer is progress.
+  -- Verify the PID as well. A left-over stamp alone cannot hide a completed proof.
+  local branch_file = branch_pidfile(F, branch)
+  local bpid, bstarted, bsha, blog = tostring(F.read(branch_file) or ""):match("^(%d+) (%d+) (%x+) ([^\n]+)")
+  if bpid and not opts.approve then
+    local _, _, expected = prove_files(F, bsha)
+    if blog == expected then
+      local live, last = sh(F, "kill -0 " .. bpid .. " 2>/dev/null || exit 1; "
+        .. "test -f " .. q(branch_file .. ".lock") .. " || exit 1; "
+        .. "flock -n -E 73 -s " .. q(branch_file .. ".lock") .. " true; test $? = 73 || exit 1; "
+        .. "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
+      if live == 0 then
+        local facts = {"proving " .. branch .. "@" .. bsha .. " for " .. tostring(F.now()-tonumber(bstarted))
+          .. " s (pid " .. bpid .. ")"}
+        if bsha ~= short(sha) then facts[#facts+1] = "current branch tip " .. short(sha) .. "; proof started at " .. bsha end
+        if last ~= "" then facts[#facts+1] = "last line: " .. last end
+        facts[#facts+1] = "log: " .. blog
+        return answer(door, "proving", facts, again, "this only reads")
+      end
+    end
+  end
+  local fetched = fetch(F, repo)
+  if fetched ~= 0 then
+    return answer(door, "fetch failed", {"git fetch origin exited " .. fetched}, again .. " --check", "offline preview only", 1)
+  end
   local tip = main_tip(F, repo)
+  if not tip or #tip ~= 40 then
+    return answer(door, "missing origin/main", {"cannot resolve the fetched main commit"}, again, nil, 1)
+  end
   local at = branch .. "@" .. short(sha)
-  if sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. sha .. " origin/main") == 0 then
-    return answer(door, "landed", { at .. " is on origin/main (" .. short(tip) .. ")" },
+  local who_fact = who_line(F, repo, root, branch)
+  local ancestor = sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. sha .. " " .. tip)
+  if ancestor ~= 0 and ancestor ~= 1 then
+    return answer(door, "ancestry check failed", {"git merge-base exited " .. ancestor}, again, nil, 1)
+  end
+  if ancestor == 0 then
+    return answer(door, "landed", { at .. " is on origin/main (" .. short(tip) .. ")", who_fact },
       "wa factory release", "main's tip is released once factory health judges it green")
   end
-  local facts = {}
+  local facts = { who_fact }
   local tree = worktree_of(F, repo, branch)
   if tree then
     local _, dirty = sh(F, "git -C " .. q(tree) .. " status --porcelain | wc -l")
@@ -158,39 +466,64 @@ function M.land(F, opts)
   end
 
   -- 1. Is it already in the lane?
-  local _, open_text = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " status --json", repo)
-  for _, request in ipairs(decode(open_text) or {}) do
+  local queue_code, open_text, queue_error = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " status --json --sha " .. q(sha), repo)
+  local requests = open_text:match("^%s*%[") and decode(open_text)
+  local valid = queue_code == 0 and type(requests) == "table"
+  if valid then
+    for _, row in ipairs(requests) do
+      if type(row) ~= "table" or type(row.sha) ~= "string" or not tonumber(row.id) then valid=false; break end
+    end
+  end
+  if not valid then
+    facts[#facts+1] = queue_error ~= "" and queue_error:sub(1,240) or "invalid queue response"
+    return answer(door, "queue unavailable", facts, again, "no proof or request started", 1)
+  end
+  for _, request in ipairs(requests) do
     if request.sha == sha then
       local _, shown = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " show " .. tostring(request.id) .. " --json", repo)
       local detail = decode(shown) or {}
       local last = (detail.transitions or {})[#(detail.transitions or {})] or {}
       local state = tostring(last.state or "queued")
       facts[#facts + 1] = "#" .. tostring(request.id) .. " " .. at .. " is " .. state .. " since " .. tostring(last.at or request.submitted_at or "?")
+      -- AN ENVIRONMENT REJECTION RE-QUEUES THE SAME SHA (land-free): the door says so, with the attempt, instead of a
+      -- bare "queued" that reads like nothing happened.
+      if tostring(last.cause or ""):match("^re%-queued:") then facts[#facts + 1] = tostring(last.cause) end
       if state == "needs_review" then
         facts[#facts + 1] = "why: " .. tostring(last.evidence or "a reviewed path"):sub(1, 300)
+        local merged = merge_of_main_fact(F, repo, sha)
+        if merged then facts[#facts + 1] = merged end
+        -- WHO ENDS THE WAIT (land-free, Victor 15/12): an independent machine review, except for the lane-policy guard.
+        if tostring(last.evidence or ""):find("only a person", 1, true) then
+          facts[#facts + 1] = "the lane-policy guard: the operator or a top-level session's own self-review approves this diff (policies/landing-policy.json person); a machine review is refused for it"
+        else
+          facts[#facts + 1] = "an independent machine review lands it: a reviewer that is not this session or its child reads the diff and records: node "
+            .. root .. "/scripts/lane-owner.mjs review --id " .. tostring(request.id) .. " --sha " .. sha .. " --verdict APPROVE --findings '<what it read>'"
+        end
         if not opts.approve then
           return answer(door, "waits for review", facts, again .. " --approve",
             "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
         end
         local acode, aout, aerr = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " approve " .. q(branch) .. " " .. sha .. " --repo " .. q(repo), repo)
         for _, line in ipairs(lines_of(aout ~= "" and aout or aerr, 4)) do facts[#facts + 1] = line end
+        if acode ~= 0 then M.inner_refusal(facts, aout, aerr) end
         if acode ~= 0 then return answer(door, "approval refused", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami", "it says who is asking and why the review lane refused", 1) end
-        return answer(door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main, 5-11 min measured")
+        record_act(F, repo, root, facts, branch, "approved", whoami(F, repo, root, opts.session).session, request.id, sha)
+        return lane_answer(F, repo, root, door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main; " .. landing_hint(F, repo, root))
       end
-      return answer(door, "in the lane", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
+      return lane_answer(F, repo, root, door, "in the lane", facts, again, "the lane lands it by itself; " .. landing_hint(F, repo, root) .. "; this only reads")
     end
   end
 
   -- 2. Is there a proof of exactly this commit?
   local dir, pidfile, log = prove_files(F, sha)
-  sh(F, "mkdir -p " .. q(dir))
-  local out = dir .. "/proofs-" .. tostring(F.now()) .. ".json"
-  sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history --proves --json --limit 400 --repo " .. q(repo) .. " > " .. q(out), repo)
+  local proofs = history(F, repo, root, sha)
+  if not proofs then
+    return answer(door, "proof history unavailable", facts, again, "could not check prior proofs; no new work started", 1)
+  end
   local proof
-  for _, record in ipairs(decode(F.read(out)) or {}) do
+  for _, record in ipairs(proofs) do
     if record.sha == sha then proof = record break end
   end
-  sh(F, "rm -f " .. q(out))
   if proof and proof.verdict == "green" then
     facts[#facts + 1] = "proof of " .. short(sha) .. ": green in " .. tostring(proof.seconds or "?") .. " s"
     local who = whoami(F, repo, root, opts.session)
@@ -202,14 +535,18 @@ function M.land(F, opts)
       .. " --session " .. q(who.session), repo)
     for _, line in ipairs(lines_of(rout ~= "" and rout or rerr, 4)) do facts[#facts + 1] = (line:gsub("^lane%-owner: ", "")) end
     if rcode ~= 0 then
+      M.inner_refusal(facts, rout, rerr)
       return answer(door, "refused by the lane", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami",
         "it says who is asking and what the lane lets that session do; nothing was queued", 1)
     end
+    record_act(F, repo, root, facts, branch, "queued", who.session, (rout .. rerr):match("#(%d+)"), sha)
     if (rout .. rerr):find("WAITS FOR REVIEW", 1, true) then
+      local merged = merge_of_main_fact(F, repo, sha)
+      if merged then facts[#facts + 1] = merged end
       return answer(door, "waits for review", facts, again .. " --approve",
         "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
     end
-    return answer(door, "requested", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
+    return lane_answer(F, repo, root, door, "requested", facts, again, "the lane lands it by itself; " .. landing_hint(F, repo, root) .. "; this only reads")
   end
   if proof and not opts.again then
     facts[#facts + 1] = "proof of " .. short(sha) .. ": " .. tostring(proof.verdict) .. " in " .. tostring(proof.seconds or "?") .. " s"
@@ -223,16 +560,29 @@ function M.land(F, opts)
   end
 
   -- 3. Is its proof running, or did one end without a verdict?
+  -- 3a. For the BRANCH first: a live prover is this branch's proof whatever its tip has become since.
+  do
+    if bpid and bsha ~= short(sha) and sh(F, "kill -0 " .. bpid .. " 2>/dev/null") == 0 then
+      local _, last = sh(F, "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
+      facts[#facts + 1] = "proving " .. branch .. " for " .. tostring(F.now() - tonumber(bstarted)) .. " s (pid " .. bpid .. ")"
+      facts[#facts + 1] = "it began at " .. bsha .. " and the prover merged origin/main into the branch: the tip is " .. short(sha) .. " now, and it is the same proof"
+      if last ~= "" then facts[#facts + 1] = "last line: " .. last end
+      facts[#facts + 1] = "log: " .. blog
+      return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
+    end
+  end
   local stamp = F.read(pidfile)
   local pid, started = tostring(stamp or ""):match("^(%d+) (%d+)")
-  if pid and not opts.again then
+  if pid then
     if sh(F, "kill -0 " .. pid .. " 2>/dev/null") == 0 then
       local _, last = sh(F, "tail -n 1 " .. q(log) .. " 2>/dev/null | cut -c1-200")
       facts[#facts + 1] = "proving " .. at .. " for " .. tostring(F.now() - tonumber(started)) .. " s (pid " .. pid .. ")"
       if last ~= "" then facts[#facts + 1] = "last line: " .. last end
       facts[#facts + 1] = "log: " .. log
-      return answer(door, "proving", facts, again, "a proof took 450-700 s (07/12); this only reads")
+      return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
     end
+  end
+  if pid and not opts.again then
     local _, tail = sh(F, "tail -n 5 " .. q(log) .. " 2>/dev/null | cut -c1-240")
     facts[#facts + 1] = "the proof of " .. short(sha) .. " ended and recorded no verdict"
     for _, line in ipairs(lines_of(tail, 5)) do facts[#facts + 1] = "log: " .. line end
@@ -259,15 +609,25 @@ function M.land(F, opts)
   local prove = "node " .. q(root .. "/scripts/landing-queue.mjs") .. " prove --branch " .. q(branch) .. " --worktree " .. q(tree)
     .. " --owner " .. q(who.session) .. " --repo " .. q(repo)
   -- Detached, with its own log: a proof outlives the call that started it, and a door never waits.
-  local scode, _, serr = sh(F, "setsid -f bash -c " .. q("echo \"$$ $(date +%s)\" > " .. q(pidfile) .. "; exec " .. prove .. " > " .. q(log) .. " 2>&1")
-    .. " >/dev/null 2>&1 < /dev/null", repo)
+  -- Two sessions can both read an absent PID. Acquire before detaching and let
+  -- the prover inherit the lock, so the loser cannot truncate the winner's log.
+  local launch = "flock -n -E 73 -F " .. q(branch_file .. ".lock")
+    .. " flock -n -E 73 -F " .. q(pidfile .. ".lock") .. " setsid -f bash -c "
+  local child = "set -e; exec >" .. q(log) .. " 2>&1; stamp=\"$$ $(date +%s)\"; "
+    .. "echo \"$stamp\" > " .. q(pidfile) .. "; echo \"$stamp\"" .. q(" " .. short(sha) .. " " .. log)
+    .. " > " .. q(branch_file) .. "; exec " .. prove
+  local scode, _, serr = sh(F, launch .. q(child) .. " >/dev/null < /dev/null", repo)
+  if scode == 73 then
+    facts[#facts + 1] = "another caller holds the proof lock for " .. at
+    return answer(door, "proving", facts, again, "read the existing proof")
+  end
   if scode ~= 0 then
     facts[#facts + 1] = "the proof could not be started: " .. serr:sub(1, 200)
     return answer(door, "not started", facts, again, nil, 1)
   end
   facts[#facts + 1] = "started the proof of " .. at .. " in " .. tree
   facts[#facts + 1] = "log: " .. log
-  return answer(door, "proving", facts, again, "a proof took 450-700 s (07/12); this only reads")
+  return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
 end
 
 -- ------------------------------------------------------------------------------------------- wa factory release
@@ -287,6 +647,74 @@ local function newest_cut_of(F, sha)
   return nil
 end
 
+-- IS <sha> RELEASED, AND HOW? (factory-boring item 7, measured 14/12: after a Lua-only release `wa factory next` still
+-- said `wa factory release`, because it asked only "does a release install it by download" - and a Lua-only cut
+-- publishes no node release.) One answer for `wa factory release` and `wa factory next`:
+--   "download"  a release installs it by download (scripts/lib/deploy-target.sh);
+--   "lua_only"  a finished cut chose its lua-scripts-only set and signed the Lua-tree record (land.lua);
+--   "index_only" its code IS the last release's: only the Linux index and next-cut version may differ (item 11, below);
+--   "current"    that exact indexed release is installed (next only);
+--   nil         none of these - with the download answer (true/false/nil) and the newest cut of it, for the caller.
+--
+-- AN INDEX-ONLY TIP IS NOT A NEW RELEASE (factory-boring item 11, measured 14/12: `wa factory release`, asked before
+-- a landing finished, started a cut of the tip a release cut had just written - releases/index-linux.json and
+-- nothing else). The last release is the newest entry of the index AT <sha>; <sha> carries its code when nothing
+-- differs between them but releases/index-linux.json and the PRODUCT_VERSION line of
+-- lua/core/build_identity.lua (ed6aa125f, v0.1.19: the index and "0.1.19" -> "0.1.20"). Unknown (no index, a commit
+-- this checkout lacks) is never "the same".
+local function last_release_of(F, repo, sha)
+  -- The index is ~30 KB and a host command's stdout is clipped near 24 KB (item 25): the shell keeps the one entry.
+  local code, text = sh(F, "git -C " .. q(repo) .. " show " .. q(sha .. ":releases/index-linux.json")
+    .. " 2>/dev/null | jq -c '.releases[0] | {tag, commit}'")
+  local newest = code == 0 and decode(text) or nil
+  local commit = type(newest) == "table" and tostring(newest.commit or "") or ""
+  if #commit ~= #sha or not commit:match("^%x+$") or commit == sha then return nil end
+  local git = "git -C " .. q(repo) .. " "
+  local pair = q(commit) .. " " .. q(sha)
+  if sh(F, git .. "merge-base --is-ancestor " .. pair) ~= 0 then return nil end
+  local identity = "lua/core/build_identity.lua"
+  local diff = git .. "diff --no-ext-diff --no-textconv --no-renames --ignore-submodules=none "
+  if sh(F, diff .. "--quiet " .. pair .. " -- . ':(exclude)releases/index-linux.json' ':(exclude)" .. identity .. "'") ~= 0 then return nil end
+  local rc, patch = sh(F, diff .. "--no-color -U0 " .. pair .. " -- " .. identity)
+  -- Accept one version assignment replacement, not extra edits, file type or mode changes.
+  local version = 'M%.PRODUCT_VERSION = "%d+%.%d+%.%d+"'
+  if rc ~= 0 or (patch ~= "" and not patch:match(
+    '^diff %-%-git [^\n]+\nindex %x+%.%.%x+ 100644\n%-%-%- [^\n]+\n%+%+%+ [^\n]+\n'
+    .. '@@ %-%d+ %+%d+ @@[^\n]*\n%-' .. version .. '\n%+' .. version .. '$')) then return nil end
+  return { tag = tostring(newest.tag or "?"), commit = commit }
+end
+
+local function installed_is(F, repo, installed, commit)
+  if installed == commit then return true end
+  if #installed < 7 or #installed >= #commit or commit:sub(1, #installed) ~= installed then return false end
+  -- Resolve abbreviations to a unique Git object, not just a matching prefix.
+  local code, resolved = sh(F, "git -C " .. q(repo) .. " rev-parse --disambiguate=" .. q(installed))
+  return code == 0 and resolved == commit
+end
+
+local function released(F, repo, root, sha, installed)
+  local last
+  if installed then
+    last = last_release_of(F, repo, sha)
+    if last and installed_is(F, repo, installed, last.commit) then return "current", nil, nil, last end
+  end
+  local is = proven(F, repo, root, sha)
+  local journal = newest_cut_of(F, sha)
+  if is == true then return "download", is, journal end
+  if journal and journal.result == "done" and type(journal.plan) == "table" and journal.plan.lua_only then return "lua_only", is, journal end
+  if not installed then last = last_release_of(F, repo, sha) end
+  if last then return "index_only", is, journal, last end
+  return nil, is, journal
+end
+
+-- Node downloads and the Linux index do not prove GitHub Latest serves the
+-- Windows client. Only a measured gap is a reason to cut again.
+local function latest_client_gap(F, root)
+  local code, reason = sh(F, "bash -c " .. q('. "$1" && wa_release_latest_client_gap') .. " _ "
+    .. q(root .. "/scripts/lib/release-latest.sh"))
+  return code == 0 and reason ~= "" and reason or nil
+end
+
 function M.release(F, opts)
   local door = "release" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory release" .. (opts.commit and (" --commit " .. opts.commit) or "")
@@ -295,6 +723,7 @@ function M.release(F, opts)
   local root = M.scripts_root(F, repo)
   fetch(F, repo)
   local sha = main_tip(F, repo)
+  local tip = sha
   if opts.commit then
     local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
     if code ~= 0 or sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. named .. " origin/main") ~= 0 then
@@ -306,65 +735,102 @@ function M.release(F, opts)
   if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
   local facts = { "commit " .. short(sha) .. (opts.commit and "" or " (origin/main)") }
 
-  local is = proven(F, repo, root, sha)
-  local journal = newest_cut_of(F, sha)
+  local how, is, journal, last = released(F, repo, root, sha)
+  local gap = sha == tip and latest_client_gap(F, root)
+  if gap then facts[#facts + 1] = gap end
   local tag = journal and type(journal.publish) == "table" and journal.publish.tag or nil
-  if is == true then
+  if not gap and how == "download" then
     facts[#facts + 1] = "a release that installs " .. short(sha) .. " by download exists" .. (tag and (" (" .. tostring(tag) .. ")") or "")
     return answer(door, "released", facts, "wa factory deploy", "it installs it on this node")
+  end
+  -- A LUA-ONLY RELEASE PUBLISHES NO NODE RELEASE (land.lua: the cut's lua-scripts-only set, chosen when a published
+  -- release holds this host program): its signed Lua-tree record is the release, and a tree node installs it.
+  if not gap and how == "lua_only" then
+    facts[#facts + 1] = tostring(journal.plan.lua_only)
+    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
+    return answer(door, "released (Lua only)", facts, "wa factory deploy",
+      "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
+  end
+  if not gap and how == "index_only" then
+    facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit)
+      .. "): only release metadata differs, so a cut of it would publish the same program again"
+    return answer(door, "nothing to release", facts, "wa factory deploy --commit " .. short(last.commit),
+      "it installs " .. last.tag .. "; the next release is cut after the next landing", 1)
   end
   local unit = cut_running(F)
   if unit then
     local _, last = sh(F, "f=$(ls -t " .. q(F.data_dir() .. "/release-lane") .. "/cut-*.log 2>/dev/null | head -1); grep '^land:' \"$f\" 2>/dev/null | tail -n 1 | cut -c1-200")
     facts[#facts + 1] = unit .. " is cutting a release"
     if last ~= "" then facts[#facts + 1] = "last step: " .. last end
-    return answer(door, "cutting", facts, again, "a cut published in 7-13 min (07/12); this only reads")
+    return answer(door, "cutting", facts, again, cut_hint(F) .. "; this only reads")
   end
-  if journal and type(journal.publish) == "table" and journal.publish.state == "published" then
+  if journal and is ~= true and type(journal.publish) == "table" and journal.publish.state == "published" then
     facts[#facts + 1] = tostring(tag) .. " is published (cut " .. tostring(journal.run) .. ")"
     facts[#facts + 1] = is == nil and "the download check did not answer in 45 s" or "its assets do not all answer by download yet"
     return answer(door, "published, not yet installable", facts, again, "the channel answers within a minute of a publish")
   end
   if journal and (journal.result == "stopped" or journal.stopped_at) then
     facts[#facts + 1] = "cut " .. tostring(journal.run) .. " stopped at " .. tostring(journal.stopped_at) .. ": " .. tostring(journal.stop_detail or ""):sub(1, 300)
-    if not opts.resume then
-      return answer(door, "cut stopped", facts, again .. " --resume", "it continues that cut from the step that stopped; read the detail first", 1)
-    end
-    local rcode, rout, rerr = sh(F, "wa release cut --run " .. q(journal.run) .. " --resume", repo)
+    -- ASKING AGAIN CONTINUES IT (EVOLUTION-PLAN.md section 5: --resume is retired, and this door's own contract is
+    -- that asking again is how its work is followed - "asking again starts nothing twice"). The machine continues
+    -- the SAME journal, named by --run: nothing is started beside it and no step is repeated.
+    local rcode, rout, rerr = sh(F, "wa factory release --run " .. q(journal.run), repo)
     for _, line in ipairs(lines_of(rout ~= "" and rout or rerr, 6)) do facts[#facts + 1] = line end
-    return answer(door, rcode == 0 and "cut resumed" or "resume refused", facts, again, rcode == 0 and "this only reads from now on" or nil, rcode == 0 and 0 or 1)
+    if rcode ~= 0 then M.inner_refusal(facts, rout, rerr) end
+    return answer(door, rcode == 0 and "cut resumed" or "resume refused", facts, again,
+      rcode == 0 and "it continues that cut from the step that stopped; this only reads from now on" or "its refusal names the step that stopped",
+      rcode == 0 and 0 or 1)
   end
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
-  local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
-  if record.sha == sha and record.verdict == "green" then
+  -- GREEN IS ONE RULE (mission health-confirm-runs-rows, 14/12, with factory-boring item 4): health_of asks
+  -- land.health_judgement, which judges green by land.health_record_green - the same rule the cut's admission
+  -- reads, so a record red in its full run is green here only with a confirmation that ran.
+  local judged, record = health_of(F, sha)
+  if judged == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
-    local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha, repo)
+    if type(record.confirmed_alone) == "table" and type(record.confirmed_alone.rows) == "table" then
+      local parts = {}
+      for _, row in ipairs(record.confirmed_alone.rows) do
+        parts[#parts + 1] = tostring(row.row) .. " green alone " .. tostring(row.green) .. "/" .. tostring(row.ran)
+      end
+      if #parts > 0 then facts[#facts + 1] = "red in the full run, confirmed green alone: " .. table.concat(parts, ", ") end
+    end
+    -- PEERS ARE NOT PART OF THIS NODE'S RELEASE (factory-steps-1-3 item A, measured 08/12): the last three cuts each
+    -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
+    -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
+    -- that peer's, never this release's. With the deploy skipped, canaries asks this node only ("fleet: not asked").
+    local ccode, cout, cerr = sh(F, "wa factory release --commit " .. sha .. " --no-deploy", repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
     end
-    if ccode ~= 0 then return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1) end
-    return answer(door, "cut started", facts, again, "a cut published in 7-13 min (07/12); this only reads")
+    if ccode ~= 0 then
+      M.inner_refusal(facts, cout, cerr)
+      return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1)
+    end
+    facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
+    return answer(door, "cut started", facts, again, cut_hint(F) .. "; this only reads")
   end
-  if record.sha == sha then
-    facts[#facts + 1] = "factory health judged " .. short(sha) .. " " .. tostring(record.verdict) .. " at " .. tostring(record.at)
+  if judged == "red" then
+    facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
     for index, row in ipairs(type(record.failed) == "table" and record.failed or {}) do
       if index > 8 then break end
-      facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.name or json.encode(row)) or tostring(row)):sub(1, 200)
+      facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.row or row.name or json.encode(row)) or tostring(row)):sub(1, 200)
     end
     facts[#facts + 1] = "log: " .. tostring(record.log)
     return answer(door, "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left", 1)
   end
-  facts[#facts + 1] = "factory health has not judged " .. short(sha) .. " yet" .. (record.sha and (" (its newest verdict is for " .. short(record.sha) .. ")") or "")
+  facts[#facts + 1] = judged == "not judged" and ("factory health measured " .. short(sha) .. " and judged nothing: " .. tostring(record.reason or "no reason recorded"):sub(1, 200))
+    or ("factory health has not judged " .. short(sha) .. " yet" .. (record.sha and (" (its newest verdict is for " .. short(record.sha) .. ")") or ""))
   local group = tostring(F.read(repo .. "/.git/wa-factory/health.pid") or ""):match("%d+")
   if group and sh(F, "kill -0 -- -" .. group .. " 2>/dev/null") == 0 then
     facts[#facts + 1] = "a health run is alive (process group " .. group .. ")"
-    return answer(door, "health is judging", facts, again, "a verdict took 8-13 min per commit (07/12); this only reads")
+    return answer(door, "health is judging", facts, again, health_hint(F, repo) .. "; this only reads")
   end
   local hcode = sh(F, "setsid -f nice -n 19 bash " .. q(repo .. "/scripts/factory-health.sh") .. " --repo " .. q(repo) .. " >/dev/null 2>&1 < /dev/null")
   facts[#facts + 1] = hcode == 0 and "started factory health beside the train" or "factory health could not be started"
   return answer(door, hcode == 0 and "health started" or "health not started", facts, again,
-    hcode == 0 and "a verdict took 8-13 min per commit (07/12); this only reads" or nil, hcode == 0 and 0 or 1)
+    hcode == 0 and (health_hint(F, repo) .. "; this only reads") or nil, hcode == 0 and 0 or 1)
 end
 
 -- -------------------------------------------------------------------------------------------- wa factory deploy
@@ -391,14 +857,60 @@ local function installed_commit()
 end
 M.installed = installed_commit
 
+-- Is the process running this door older than the installed tree? lua/core/update_banner.lua owns the answer
+-- (running_stale); a seam here so a row can say yes without a second install.
+function M.session_stale()
+  local ok, banner = pcall(dofile, "lua/core/update_banner.lua")
+  if not ok or type(banner) ~= "table" or type(banner.running_stale) ~= "function" then return nil end
+  local answered, stale = pcall(banner.running_stale)
+  return answered and stale or nil
+end
+
+-- DOES <sha> CHANGE ANYTHING THIS NODE LOADS SINCE <installed>? (factory-steps-1-3 item A, measured 08/12.) A release cut
+-- writes its own commit onto main (releases/index-linux.json), and a Lua-only install records the commit its tree came
+-- from, so the tip and the install differed by name forever: every `wa factory deploy` - "this only reads" - asked
+-- the sentinel again, and the node restarted for a byte-identical tree (20.9 s, 03:23Z). The same bytes are: the same
+-- compiled inputs (the binary), the same Lua-tree digest (lua-core) and no change under scripts/ (the shipped
+-- pipeline). Unknown is never "same".
+function M.loads_same(F, repo, root, installed, sha)
+  if tostring(installed or "") == "" or tostring(sha or "") == "" then return false end
+  local script = ". " .. q(root .. "/scripts/lib/node-binaries.sh") .. " && . " .. q(root .. "/scripts/lib/lua-tree.sh")
+    .. " && a=$(wa_compiled_inputs_digest \"$0\" \"$1\") && b=$(wa_compiled_inputs_digest \"$0\" \"$2\")"
+    .. " && c=$(wa_lua_tree_digest \"$0\" \"$1\") && d=$(wa_lua_tree_digest \"$0\" \"$2\")"
+    .. " && [ -n \"$a\" ] && [ \"$a\" = \"$b\" ] && [ -n \"$c\" ] && [ \"$c\" = \"$d\" ]"
+    .. " && git -C \"$0\" diff --quiet \"$1\" \"$2\" -- scripts"
+  local code = sh(F, "timeout 60 bash -c " .. q(script) .. " " .. q(repo) .. " " .. q(installed) .. " " .. q(sha))
+  return code == 0
+end
+
 function M.deploy(F, opts)
   local door = "deploy" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory deploy" .. (opts.commit and (" --commit " .. opts.commit) or "")
+  -- READING IS ITS OWN COMMAND (factory-steps-1-3 item A, measured 08/12): `wa factory deploy` with no flag ASKS when the
+  -- target is not installed, so a "this only reads" follow-up of the same words wrote a second request and restarted
+  -- the node (03:23Z). Every follow-up this door prints is `--status`, which never writes a request.
+  local read_again = again .. " --status"
   local repo = F.repo()
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
   fetch(F, repo)
   local sha = main_tip(F, repo)
+  -- THE TREE PATH INSTALLS THE CHECKOUT, NOT ORIGIN/MAIN (measured 08/12): scripts/deploy.sh installs the canonical
+  -- checkout's HEAD, and a release cut pushes its own commit (releases/index-linux.json) straight to origin/main,
+  -- so the checkout stood at ebe2f2d43 under an origin/main of 05a218c73 - and every `wa factory deploy` asked for
+  -- 05a218c73 and got ebe2f2d43 again, a node restart each time. With no --commit, the target is what the tree path
+  -- will install: the checkout's HEAD when it is behind origin/main, and the answer says so. The next landing moves it.
+  local head_behind = nil
+  if not opts.commit and sha then
+    local hcode, head = sh(F, "git -C " .. q(repo) .. " rev-parse HEAD")
+    head = trim(head or "")
+    if hcode == 0 and head:match("^%x+$") and #head >= 7 and head ~= sha
+        and sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. head .. " " .. sha) == 0 then
+      head_behind = sha
+      sha = head
+    end
+  end
+  local tip = sha
   if opts.commit then
     local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
     if code ~= 0 then return answer(door, "unknown commit", { tostring(opts.commit) .. " is not a commit this checkout has" }, "wa factory deploy", nil, 1) end
@@ -406,11 +918,35 @@ function M.deploy(F, opts)
   end
   if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
   local installed, install, update = M.installed()
-  local facts = { "target " .. short(sha) .. (opts.commit and "" or " (origin/main)") .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
-  if update.same_commit(installed, sha) then
-    local vcode, vout = sh(F, "timeout 50 bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. sha .. " 2>&1 | tail -n 1", repo)
+  local facts = { "target " .. short(sha) .. (opts.commit and "" or (head_behind and " (the checkout's HEAD)" or " (origin/main)")) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
+  if head_behind then
+    facts[#facts + 1] = "origin/main is " .. short(head_behind) .. ", ahead of the checkout: the tree path installs the checkout (scripts/deploy.sh), and the next landing moves it"
+  end
+  local same = update.same_commit(installed, sha)
+  local verified_commit = sha
+  if not same and M.loads_same(F, repo, root, installed, sha) then
+    same, verified_commit = true, installed
+    facts[#facts + 1] = short(sha) .. " changes nothing this node loads since " .. short(installed) .. " (same binary inputs, Lua tree and scripts)"
+  end
+  if same then
+    local vcode, vout = sh(F, "timeout 50 bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. verified_commit .. " 2>&1 | tail -n 1", repo)
     if vout ~= "" then facts[#facts + 1] = vout:sub(1, 200) end
     if vcode == 0 and vout:find("PASS", 1, true) then
+      -- THE SESSION READING THIS IS A PROCESS TOO (factory-steps-1-3 item A): the node verifies, but the process that
+      -- asked may have started before the install, and then it runs the older tree (08/12). It names itself.
+      local stale = M.session_stale()
+      if type(stale) == "table" and stale.stale then
+        facts[#facts + 1] = stale.why
+        return answer(door, "installed, this session is stale", facts, "restart this session: it runs the tree it started with")
+      end
+      -- THE ENGINE HALF, ADVISORY (factory-ground-up item 1 (b), 10/12): the newest signed engine release, verified and
+      -- installed into a preview, compared pin by pin with the live components. It writes nothing live and never
+      -- changes this answer; it is the record the switch to the engine's deploy is judged on.
+      if sh(F, "test -f " .. q(root .. "/scripts/engine-deploy.sh")) == 0 then
+        local _, eout = sh(F, "timeout 60 bash " .. q(root .. "/scripts/engine-deploy.sh") .. " 2>&1 | tail -n 8", repo)
+        local line = eout:match("engine%-deploy compare ([^\n]+)") or eout:match("engine_deploy_failed: ([^\n]+)")
+        if line then facts[#facts + 1] = "engine (advisory): " .. line:sub(1, 240) end
+      end
       return answer(door, "installed", facts, "none - this node runs " .. short(sha) .. " and the install verifies")
     end
     return answer(door, "installed, not verified", facts, "bash " .. root .. "/scripts/verify-deployed.sh --commit " .. sha, "it names each check that differs", 1)
@@ -423,13 +959,13 @@ function M.deploy(F, opts)
     -- The sentinel's own line, up to its advice: what the caller does next is this door's last line, once.
     facts[#facts + 1] = "the sentinel holds a request for it: " .. trim((waiting:gsub(";? ?next:.*$", ""))):sub(1, 260)
     for holder in status:gmatch("\n%s+busy%s+([^\n]+)") do facts[#facts + 1] = "held by: " .. trim(holder):sub(1, 160) end
-    return answer(door, "queued", facts, again,
+    return answer(door, "queued", facts, read_again,
       "it runs when no turn the NODE runs is in flight (bound 180 s, then it comes back once when the node is quiet); this only reads")
   end
   local _, unit = sh(F, "systemctl --user list-units 'wa-deploy-*' --state=active,activating --plain --no-legend 2>/dev/null | awk '{print $1}' | tail -n 1")
   if unit ~= "" then
     facts[#facts + 1] = unit .. " is installing"
-    return answer(door, "installing", facts, again, "an install took 40-260 s (07/12); this only reads")
+    return answer(door, "installing", facts, read_again, "no ledger times the sentinel's install yet, so no duration is quoted; this only reads")
   end
   -- What the last installer said about THIS commit (the sentinel's deploy.out, from its last unit header).
   local log = F.data_dir() .. "/sentinel/deploy.out"
@@ -451,6 +987,10 @@ function M.deploy(F, opts)
   -- answers historical_effect_source_path_mismatch, `retire-preinstall` correctly refuses because the install DID
   -- happen). A door that stops at the guard is a door that cannot do its one job, so it takes the other path and says
   -- whose refusal sent it there - the caller decides nothing.
+  if opts.status then
+    facts[#facts + 1] = "not installed; --status asks nothing"
+    return answer(door, "not installed", facts, again, "it asks the sentinel to install it")
+  end
   local is = proven(F, repo, root, sha)
   local who = whoami(F, repo, root, opts.session)
   if not who.session then
@@ -467,10 +1007,18 @@ function M.deploy(F, opts)
   end
   local reason = "wa factory deploy: install " .. short(sha) .. (opts.commit and "" or " (origin/main)")
   local function request(protocol)
+    -- THE TREE PATH INSTALLS ORIGIN/MAIN'S TIP, WHATEVER THE DOOR WAS ASKED (measured 08/12: `--commit fdc35eee6977`
+    -- was answered "requested", and the sentinel installed a8d9618ad, the tip - a compiled install of a commit health had
+    -- not judged yet). The request carries no commit, so a commit that is not the tip is refused HERE, by name, and
+    -- nothing is asked.
+    if not protocol and opts.commit and tip and sha ~= tip then
+      return 1, "", "tree_path_installs_main_tip: the tree path installs origin/main's tip " .. short(tip) ..
+        ", not " .. short(sha) .. " - deploy the tip, or publish a release of " .. short(sha) .. " (wa factory release --commit " .. short(sha) .. ")"
+    end
     local command = q(sentinel) .. " request deploy --if-no-pending"
     if protocol then command = command .. " --expected-sha " .. sha .. " --owner " .. q(owner) end
     return sh(F, command .. " --session " .. q(who.session)
-      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy")
+      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy --status")
       .. " --reason " .. q(reason .. (protocol and "" or " (tree path: the protocol path is shut)")), repo)
   end
   local rcode, rout, rerr = 1, "", ""
@@ -506,7 +1054,7 @@ function M.deploy(F, opts)
     return answer(door, "request refused", facts, q(sentinel) .. " status", "it names what holds the box; nothing was queued", 1)
   end
   facts[#facts + 1] = "asked the sentinel: " .. trim(file)
-  return answer(door, "requested", facts, again,
+  return answer(door, "requested", facts, read_again,
     "the sentinel installs it when no turn the NODE runs is in flight - a turn in your own CLI holds nothing; this only reads")
 end
 
@@ -523,25 +1071,66 @@ function M.next(F)
   if not sha then return answer("next", "main unknown", { "origin/main could not be read in " .. repo }, "wa factory status", nil, 1) end
   local installed, _, update = M.installed()
   local facts = { "origin/main " .. short(sha) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
-  if update.same_commit(installed, sha) then
-    return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
+  local gap = latest_client_gap(F, root)
+  if gap then
+    facts[#facts + 1] = gap
+  else
+    if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
+      return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
+    end
+    local how, _, journal, last = released(F, repo, root, sha, installed)
+    if how == "current" then
+      facts[#facts + 1] = "installed release " .. last.tag .. " (" .. short(last.commit) .. "); origin/main differs only in release metadata"
+      return answer("next", "up to date", facts, "none - this node runs the current release; a new change starts with: wa factory land <branch>")
+    end
+    if how == "index_only" then
+      facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit) .. "): only release metadata differs"
+      return answer("next", "the last release is main's code", facts, "wa factory deploy --commit " .. short(last.commit), "it installs " .. last.tag)
+    end
+    if how == "download" then
+      facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
+      return answer("next", "a release waits to be installed", facts, "wa factory deploy")
+    end
+    if how == "lua_only" then
+      facts[#facts + 1] = "cut " .. tostring(journal.run) .. " released " .. short(sha) .. " as a Lua-tree record (no node release)"
+      return answer("next", "a Lua-only release waits to be installed", facts, "wa factory deploy",
+        "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
+    end
+    facts[#facts + 1] = "no release installs " .. short(sha) .. " by download yet"
   end
-  local is = proven(F, repo, root, sha)
-  if is == true then
-    facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
-    return answer("next", "a release waits to be installed", facts, "wa factory deploy")
+  -- A RED MAIN IS RED HERE TOO (factory-boring item 4): the same judgement `wa factory release` refuses by.
+  local judged, record = health_of(F, sha)
+  if judged == "red" then
+    facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
+    return answer("next", "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left")
   end
-  facts[#facts + 1] = "no release installs " .. short(sha) .. " by download yet"
-  return answer("next", "main is not released", facts, "wa factory release")
+  return answer("next", gap and "a public client cut is due" or "main is not released", facts, "wa factory release")
 end
 
 -- ------------------------------------------------------------------------------------------------------ the CLI
 
 local FLAGS = {
-  land = { ["--session"] = "value", ["--approve"] = "flag", ["--again"] = "flag" },
-  release = { ["--commit"] = "value", ["--resume"] = "flag" },
-  deploy = { ["--commit"] = "value", ["--session"] = "value", ["--again"] = "flag" },
+  land = { ["--check"] = "flag", ["--session"] = "value", ["--approve"] = "flag", ["--again"] = "flag" },
+  release = { ["--commit"] = "value" },
+  deploy = { ["--commit"] = "value", ["--session"] = "value", ["--again"] = "flag", ["--status"] = "flag" },
   next = {},
+}
+
+-- THE FLAGS THAT ONLY MEAN "run the same verb again" ARE RETIRED (EVOLUTION-PLAN.md section 5, 12/12): --again
+-- survives on land and deploy, where it means re-prove and ignore the cached proof; --resume is gone here, because a
+-- door asked again continues the same work - a stopped cut, a proof in flight - and a flag for that was a second
+-- spelling of the verb. Refused BY NAME: the reader is told the word that works, not only the one that does not.
+local RETIRED = {
+  land = { ["--resume"] = "--resume is retired: ask the door again (wa factory land <branch>) and it continues the same proof" },
+  release = {
+    ["--resume"] = "--resume is retired: ask the door again (wa factory release) and it continues the same stopped cut",
+    ["--again"] = "--again survives on land and deploy only (it re-proves and ignores the cached proof); this door asked again continues the same cut",
+  },
+  deploy = { ["--resume"] = "--resume is retired: ask the door again (wa factory deploy) and it reads the same install and names the next step" },
+  next = {
+    ["--resume"] = "--resume is retired, and this door changes nothing: wa factory next names the one command that is due",
+    ["--again"] = "--again survives on land and deploy only, and this door changes nothing: wa factory next names the one command that is due",
+  },
 }
 
 -- An argument a door does not declare is refused by name (law 6): nothing is read as a branch by accident.
@@ -555,10 +1144,14 @@ function M.parse(verb, args)
       if not args[index + 1] then return nil, arg .. " needs a value" end
       index = index + 1
     elseif known[arg] == "flag" then opts[arg:sub(3)] = true
+    elseif type(RETIRED[verb]) == "table" and RETIRED[verb][arg] then return nil, RETIRED[verb][arg]
     elseif arg:sub(1, 1) == "-" then return nil, "unknown argument " .. arg
     elseif verb == "land" and not opts.branch then opts.branch = arg
     else return nil, "unknown argument " .. arg end
     index = index + 1
+  end
+  if opts.check and (opts.approve or opts.again or opts.session) then
+    return nil, "--check runs alone; it does not start or approve work"
   end
   return opts
 end

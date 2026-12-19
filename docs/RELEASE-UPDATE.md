@@ -382,6 +382,13 @@ lock and prints the `gh release create` command. Until that release exists a nod
 can still deploy (a local build needs `WA_DEPLOY_COMPONENT_REPIN=1`), and a node without one refuses by
 name instead of half-installing.
 
+The factory's Linux channel checks the released commit's component set before uploading, including
+when resuming an existing tag or finishing a deferred signature. Reusing an already-indexed channel
+also rechecks the components without uploading. The publisher downloads the matching lock and its
+assets; a missing descriptor or a WASM hash or size mismatch stops publication. After upload, every
+archive and both signed-checksum files must read back with the exact name and byte count before the
+publisher writes the index. A failed readback does not undo the upload.
+
 **Installing is not enabling.** The new components are inert until `policy.json` says otherwise
 (`features`), and `wa features` answers which of them this node actually routes to - installed sha,
 enabled, source, active path and reason. A rollback restores the previous component set along with the

@@ -109,19 +109,13 @@ check(bash_result.slim(handle) == handle, 'a pending handle passes through untou
 -- 3. WHICH answer is a command's, decided by the call, never by the answer's text.
 check(bash_result.slim_for('bash', {}, old_local) ~= old_local, 'a bash call is slimmed')
 check(#outside(bash_result.slim_for('bash', {}, old_local)) == 0, 'and it has nothing outside the kept set')
-check(#outside(bash_result.slim_for('remote', { capability = 'bash' }, old_remote)) == 0,
-  'an OLD PEER answer over remote{capability:"bash"} is slimmed by the CALLER')
+-- P3 (mission peer-is-local): a peer's bash is the bash tool with its node, so an OLD PEER answer is slimmed as
+-- `bash` by the CALLER; the retired remote tool and its caller-side batch have no shape of their own any more.
+check(#outside(bash_result.slim_for('bash', {}, old_remote)) == 0 and bash_result.slim_for('bash', {}, old_remote).node == 'nextcloud',
+  'an OLD PEER answer is slimmed by the CALLER, and keeps its node')
 local page = { content = 'text', path = '/etc/hostname', bytes = 4, status = 200 }
-check(bash_result.slim_for('remote', { capability = 'read' }, page) == page,
+check(bash_result.slim_for('read', { path = '/etc/hostname' }, page) == page,
   'a peer READ is not a command: its answer keeps every field it had')
-local batch = { ok = true, node = 'nextcloud', failed = 0, round_trips = 1,
-  results = { old_remote, page } }
-local slim_batch = bash_result.slim_for('remote', { capability = 'batch', calls = {
-  { capability = 'bash', command = 'echo hi' }, { capability = 'read', path = '/etc/hostname' } } }, batch)
-check(slim_batch ~= batch and #outside(slim_batch.results[1]) == 0, 'the batch entry that ran a command is slimmed')
-check(slim_batch.results[2] == page, 'the batch entry that was a read is byte-identical')
-check(slim_batch.ok == true and slim_batch.node == 'nextcloud' and slim_batch.round_trips == 1,
-  'the batch answer itself keeps its own fields')
 
 -- 4. THE REAL PATH: one run block, the route a model's script takes.
 local sid = memory.start_session('', 'slim bash result', { user_id = 'master' })
@@ -151,7 +145,7 @@ check(direct.operation_id == scripted.operation_id or type(direct.operation_id) 
   'the direct answer names its operation too')
 
 -- 5. THE ONE READER THAT DEPENDED ON A REMOVED FIELD: a non-zero exit is a result, not a throw.
-local failed = run('text(JSON.stringify(await tools.bash({command:"exit 3"})));')
+local failed = run('text(JSON.stringify(await tools.bash({command:"exit 3", nothrow:true})));')
 check(failed.ok == true and failed.code == 3, 'a command that exited 3 is an answer with code 3, not an error')
 check(#outside(failed) == 0, 'and that answer keeps the same shape')
 
@@ -161,7 +155,7 @@ local promoted = tools.dispatch(memory, 'bash', { command = 'sleep 4 & exit 0' }
 check(#outside(promoted) == 0, 'a promoted answer keeps the same shape: ' .. table.concat(outside(promoted), ','))
 check(type(promoted.note) == 'string' and promoted.note:find(tostring(promoted.operation_id), 1, true) ~= nil,
   'and it keeps the note naming the operation it left behind: ' .. tostring(promoted.note))
-tools.dispatch(memory, 'operation', { action = 'cancel', id = promoted.operation_id }, 'master', ctx)
+tools.supervise(memory, { action = 'cancel', id = promoted.operation_id }, 'master', ctx)
 
 -- A refusal keeps the NAME of what refused it: the path guard's answer is what a caller acts on, and a
 -- refusal that says only "no" is the round the model spends guessing.
@@ -176,9 +170,9 @@ check(guarded.blocked_by == 'path_guard' and guarded.ok == false and guarded.blo
 -- is the record plus the LIVE-wait facts the manager computes on demand (`overdue`, `shell_exited`,
 -- `output_idle_ms`), which a settled record read from disk need not carry. Every removed field is on one
 -- of them, which is what this row holds: the fields did not disappear, they moved one handle away.
-local record = tools.dispatch(memory, 'operation', { action = 'status', id = direct.operation_id }, 'master', ctx)
+local record = tools.supervise(memory, { action = 'status', id = direct.operation_id }, 'master', ctx)
 check(type(record) == 'table' and record.error == nil, 'the operation record answers by its id: ' .. json.encode(record or {}):sub(1, 300))
-local live = tools.dispatch(memory, 'operation', { action = 'wait', id = direct.operation_id, wait_ms = 0 }, 'master', ctx)
+local live = tools.supervise(memory, { action = 'wait', id = direct.operation_id, wait_ms = 0 }, 'master', ctx)
 check(type(live) == 'table' and live.error == nil, 'the hold of the same operation answers too: ' .. json.encode(live or {}):sub(1, 300))
 local reachable = {}
 for key, value in pairs(live) do reachable[key] = value end
@@ -206,8 +200,8 @@ check(record.timing ~= nil and type(record.timing.total_ms) == 'number', 'the ti
 -- real; an OLD peer is covered by the recorded answer above, which the caller slims.
 local here = tostring(nodes.node_name() or '')
 local remote_ok = here ~= ''
-local remote = remote_ok and tools.dispatch(memory, 'remote',
-  { node = here, capability = 'bash', command = 'echo hi' }, 'master', ctx) or nil
+local remote = remote_ok and tools.dispatch(memory, 'bash', { command = 'echo hi' }, 'master', ctx, nil, nil,
+  { node = here }) or nil
 if remote_ok and type(remote) == 'table' and remote.error == nil then
   check(#outside(remote) == 0, 'a remote bash call has nothing outside the kept set')
   check(remote.stdout == 'hi\n' and remote.code == 0, 'and the peer-produced output is the output the command printed')

@@ -48,10 +48,14 @@ M.ACTING = {
     -- THE THREE DOORS AND THE QUESTION (lua/core/factory_door.lua, 07/12). Each reads where its stage stands, does
     -- the one step that is due, and ends with "next: <command>"; none of them waits.
     { name = "land", lines = {
-      "usage: wa factory land <branch> [--approve] [--again] [--session <id>]   a committed branch onto main:",
-      "  proves it, asks the lane, reads the landing; --approve is your self-review of a reviewed path" } },
+      "usage: wa factory land <branch> [--check] [--approve] [--again] [--session <id>]   a committed branch onto main:",
+      "  --check previews the local merge offline. Omit it to prove and queue. --approve records self-review" } },
+    -- THE CUT IS THIS VERB AND THERE IS NO SECOND SPELLING (EVOLUTION-PLAN.md section 5, 12/12): `wa factory
+    -- release` absorbs the cut, so the cut's own flags travel through it and no other verb cuts a release.
     { name = "release", lines = {
-      "usage: wa factory release [--commit <sha>] [--resume]   a release of main's tip: health, then the cut" } },
+      "usage: wa factory release [--commit <sha>]   a release of main's tip: health, then the cut;",
+      "  the cut's own flags travel through the same verb: --dry-run, --no-deploy, --until <step>, --signer <node|local>;",
+      "  asking it again continues a stopped cut (there is no --resume/--again here)" } },
     { name = "deploy", lines = {
       "usage: wa factory deploy [--commit <sha>] [--again] [--session <id>]   install the release on this node" } },
     { name = "next", lines = {
@@ -64,30 +68,24 @@ M.ACTING = {
       "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue" } },
     { name = "measure", lines = {
       "usage: wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel" } },
-  }, valued = { ["--repo"] = true, ["--session"] = true, ["--commit"] = true }, tail = {
-    "       wa release cut --commit <sha>            the one release path: cut a release of a commit health judged green" } },
+  }, valued = { ["--repo"] = true, ["--session"] = true, ["--commit"] = true } },
   { verb = "release", lines = {
-    "usage: wa release cut [--commit <sha>] [--dry-run] [--in-lane] [--run <id>] [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
-    "  it starts itself in the release lane's own unit (EnvironmentFile ~/.wasm-agent/lane/release.env, the lane's",
-    "  PATH and the keyring addresses), so no hand step and no secret in a shell; --dry-run says which environment",
-    "  --in-lane: run the cut in THIS shell instead (no unit)",
-    "  --commit <sha>: cut that commit - it must be on origin/main and judged green by factory health",
-    "  a tree factory health judged green keeps the gate: the checks are recorded kept-from-health, not re-run",
-    "  --gate-full: run the gate itself, never factory health's kept verdict (a red it only confirmed 0 rows of",
-    "  must also be named in scripts/factory-health-allow.txt, or the gate runs)",
-    "       wa release trust-key ... --node <peer>   another node's trust set",
-    "  a release writes a commit on main (the public channel's index) and it cannot be undone quietly" } },
+    "usage: wa release trust-key ... --node <peer>   another node's trust set",
+    "       wa release rehearse   the gates a cut depends on, asked of the real fleet; it changes nothing",
+    "  the CUT itself is wa factory release (one spelling per verb: this verb no longer cuts a release)" } },
   { verb = "clean", lines = {
     "usage: wa clean [--dry-run] [--days N] [--pin <path>] [--cap <percent>] [--status]",
     "  reclaims this node's one build root: landed worktrees, old operations/logs/temp, and the cap" } },
   { verb = "session", lines = {
     "usage: wa session park <id> [--reason <text>] [--mission <name>]   hold a session's schedule",
     "       wa session release <id> | status [<id>]",
+    "       wa session note <id> \"<text>\" [--by <entity>] [--label <word>]   leave a note for its next turn; starts none",
+    "       wa session handover <from> [<to>] [--reason <text>] [--force]   take over its notes, wakes and ops",
     "       wa session start <node> --prompt <text> [--cwd <dir>]   start a session on another node" } },
   { verb = "steer", lines = {
     "usage: wa steer <session> \"<note>\" [--status]   queue a note for a session whose run is in flight" } },
   { verb = "bind", lines = {
-    "usage: wa bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>",
+    "usage: wa bind [service|status|check <peer>|renew|run] | unbind | nodes pending | accept <pairing-code>",
     "  a binding is a pairing this node accepts and acts on; it is written where the runtime reads it" } },
   { verb = "unbind", lines = { "usage: wa unbind [service|status]   stop acting on a binding this node holds" } },
   { verb = "accept", lines = { "usage: wa accept <pairing-code>   accept a pending pairing request" } },
@@ -98,6 +96,7 @@ M.ACTING = {
     "usage: wa network role <node-id> master|guest | forget <node-id> | remove <node-id> | approve <node-id>",
     "  administrator-controlled changes to who this network is" } },
   { verb = "fleet", lines = {
+    "usage: wa fleet recovery-check --help   check signed snapshots offline; no trust changes",
     "usage: wa fleet push-roster <node> [--replace-key <hex>]   install this fleet's roster on a node, then verify it" } },
   { verb = "approve", lines = {
     "usage: wa approve [on|off|status|list|only|except|send|edit|reject|cancel]   the gate on outgoing drafts",
@@ -133,11 +132,11 @@ M.DELEGATES = {
     local second = tostring((args or {})[2] or "")
     return second ~= "" and second:sub(1, 1) ~= "-"
   end,
-  -- `wa release <sub>` is a table of subcommands whose ACTING one is `cut`; every other form is answered by the
-  -- binary's own release CLI (rust/wa-host/src/release.rs, `wa release verify` / `wa release trust-key`), which
-  -- prints its usage and runs nothing before the interpreter boots. So this file answers for `release cut --help`
-  -- alone - the one form that would cut a release.
-  release = function(args) return tostring((args or {})[2] or "") ~= "cut" end,
+  -- EVERY `wa release` form is answered by the binary's own release CLI (rust/wa-host/src/release.rs, `wa
+  -- release verify` / `wa release trust-key`), which prints its usage and runs nothing before the interpreter
+  -- boots - or, for the retired `cut`, by the refusal in lua/core/init.lua. So this file answers for no form of
+  -- it: a verb that is a question either way has nothing to guard here.
+  release = function(args) local _ = args; return true end,
 }
 
 -- The verbs whose bare `--help` is answered by another layer that already had the words (the binary's release

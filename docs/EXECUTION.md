@@ -179,9 +179,10 @@ one, the peer runs the call in ITS copy of the directory the caller means - its 
 mapping of that project, else a directory at the same path when one exists there -
 and otherwise in its own default directory. The answer always says which:
 `effective_cwd` is the directory that really ran, `cwd_source` is `explicit`,
-`project_map`, `project_path` or `node`, and when this node has neither copy
-`cwd_note` names the directory the caller meant plus both repairs (pass `cwd`, or map
-the project here). A read-only command inside the project is still a read, so it may
+`project_map`, `project_path` or `node`. When this node has neither copy the answer
+is only those two keys - no `cwd_note`, no fix - because the caller named no `cwd`;
+a mapping that points at a directory that is gone travels as the `cwd`, and the
+operation layer's substitution writes the one `cwd_note`. A read-only command inside the project is still a read, so it may
 travel in a `calls` batch with its project, one signed round trip.
 
 A mapping is a file the operator writes on the node that RUNS the work:

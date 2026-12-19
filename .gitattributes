@@ -9,6 +9,10 @@
 # `eol=lf` states the intent, so the hook goes back to being a backstop instead of a minefield.
 * text=auto eol=lf
 
+# The module map merges by module id (scripts/lib/module-map-merge.mjs), when the merging command turns the driver
+# on (scripts/lib/merge-drivers.mjs); without it git merges the file as text.
+factory/module-map.json merge=wa-module-map
+
 # Windows scripts are the exception, and only for the worktree: the stored blob stays LF, which is what the
 # hook checks, while cmd.exe and PowerShell get the endings they expect on disk.
 *.cmd text eol=crlf

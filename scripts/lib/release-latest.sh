@@ -25,6 +25,28 @@ wa_release_expected_asset() {
   esac
 }
 
+# GitHub Latest is also the Windows client channel. Match complete names, not substrings.
+wa_release_missing_windows_client() {
+  local asset
+  for asset in install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256; do
+    if ! printf '%s\n' "$1" | grep -Fxq -- "$asset"; then printf '%s\n' "$asset"; fi
+  done
+}
+
+# Read-only coverage check. Print a reason only for a measured gap; an API
+# failure or malformed response is not evidence that a new cut is due.
+wa_release_latest_client_gap() {
+  local release tag assets missing
+  release=$(curl -fsS --max-time 8 https://api.github.com/repos/Magaav/wasm-agent/releases/latest) || return 2
+  tag=$(jq -er '.tag_name | strings' <<< "$release") && wa_release_full_tag "$tag" || return 2
+  assets=$(jq -r 'if (.assets | type) == "array" and all(.assets[]; (.name | type) == "string")
+                  then .assets[].name else error("invalid asset list") end' <<< "$release") || return 2
+  missing=$(wa_release_missing_windows_client "$assets")
+  if [ -n "$missing" ]; then
+    printf 'GitHub Latest %s lacks Windows client assets: %s\n' "$tag" "$(paste -sd ' ' <<< "$missing")"
+  fi
+}
+
 # A FULL version is v<digits>.<digits>.<digits>, nothing else. A suffix (v0.2.0-rc1, a rehearsal) never takes Latest.
 wa_release_full_tag() {
   printf '%s' "${1:-}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'

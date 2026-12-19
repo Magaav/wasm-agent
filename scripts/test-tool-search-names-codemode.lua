@@ -91,7 +91,7 @@ local batch,batch_result=run({names={'read','grep','ls','write'}})
 check(batch.error==nil,'a guest named batch is accepted: '..json.encode(batch):sub(1,240))
 check(table.concat(names_of(batch),',')=='read,grep,ls,write','the guest batch returns the named definitions in order')
 check(#batch==4 and #missing_of(batch)==0,'the guest batch answers exactly the four names, and nothing is missing')
-for _,entry in ipairs(batch)do check(entry.callable==true and entry.schema and entry.schema['function'],'each guest entry carries its schema and is callable') end
+for _,entry in ipairs(batch)do check(entry.callable==true and entry.schema==nil and type(entry.parameters)=='table' and type(entry.description)=='string','each guest entry says its schema once (description + parameters, no schema copy) and is callable: '..json.encode(entry):sub(1,160)) end
 check(#(batch_result.calls or {})==0,'a guest batch admits no tool call: it is metadata only')
 
 -- 2. Mixed known and unknown: the known name is there, the unknown one is in missing with suggestions.
@@ -115,8 +115,9 @@ check(refusal(empty_value,empty_result)=='invalid_tool_search_names','an empty g
 
 -- 5. Inside the guest, "not callable here" is disclosed with its route, not hidden: parity with the
 -- existing searchTools contract, and different from a name outside the ceiling.
-local outside=run({names={'subagent'}})
-check(outside[1] and outside[1].name=='subagent' and outside[1].callable==false,'an outside tool is returned with callable:false')
+-- `node_update` (direct-call-only); `subagent` is callable in a top-level script since 08/12 (lua/core/tool_policy.lua).
+local outside=run({names={'node_update'}})
+check(outside[1] and outside[1].name=='node_update' and outside[1].callable==false,'an outside tool is returned with callable:false')
 check(tostring(outside[1].route):find('Direct call only',1,true)~=nil and #missing_of(outside)==0,'an outside tool keeps its route instead of reading as missing')
 
 -- 6. A name outside the caller's ceiling is never disclosed as a suggestion.
@@ -173,18 +174,18 @@ local builtins=run('select:searchTools,results,showCall')
 check(#builtins==3 and builtins[1].name=='searchTools' and builtins[2].name=='results' and builtins[3].name=='showCall',
  'the guest built-ins are selectable, in the order asked for: '..json.encode(builtins):sub(1,200))
 for _,entry in ipairs(builtins)do
- check(entry.callable==true and entry.builtin==true and type(entry.schema)=='table'
+ check(entry.callable==true and entry.builtin==true and entry.schema==nil
   and type(entry.description)=='string' and #entry.description>0,
   'a built-in entry is callable, marked builtin, and carries its help: '..json.encode(entry):sub(1,200))
 end
-check(tostring(builtins[1].description):find('plain ARRAY',1,true)~=nil and builtins[1].schema.name=='searchTools',
- 'the searchTools help is the entry and its schema: '..json.encode(builtins[1]):sub(1,200))
-check(builtins[2].schema.name=='results','results carries its own help')
-check(builtins[3].version==1 and builtins[3].schema.version==1,'showCall still answers the presentation help, as it always did')
+check(tostring(builtins[1].description):find('plain ARRAY',1,true)~=nil and builtins[1].name=='searchTools',
+ 'the searchTools help is the entry itself: '..json.encode(builtins[1]):sub(1,200))
+check(builtins[2].name=='results' and type(builtins[2].description)=='string','results carries its own help')
+check(builtins[3].version==1,'showCall still answers the presentation help, as it always did')
 
 -- 10. `describeTool(name)` is only the hidden compatibility alias of `searchTools("select:"..name)[0]`:
 -- the same object, for a callable tool, a fenced one, a built-in, and a name that is not there.
-for _,name in ipairs({'read','subagent','searchTools','results','showCall','nope_tool'})do
+for _,name in ipairs({'read','node_update','searchTools','results','showCall','nope_tool'})do
  local one=alias(name)
  local batch=run('select:'..name)
  check(type(batch)=='table' and type(batch[1])=='table' and json.encode(one)==json.encode(batch[1]),

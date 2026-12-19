@@ -12,6 +12,7 @@ here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 items="$(cd "$repo" && git rev-parse --path-format=absolute --git-common-dir)/wa-factory" || exit 2
 work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-row-XXXXXX"); trap 'rm -rf "$work"' EXIT
 health_row_at "$repo" "$items/health-tree" "$work" "$items/health.log" "$3" "$1" "$2"; rc=$?
-[ "$rc" = 3 ] && rc=2   # the queue's re-judge reads only green / red / unjudged
+# the queue's re-judge reads only green / red / unjudged: absent (3) and "fast itself FAILED" (5) are unjudged
+case "$rc" in 3|5) rc=2 ;; esac
 printf '%s factory-health: re-judge %s at %s: %s\n' "$(date -u +%FT%TZ)" "$2" "${3:0:12}" "$(case $rc in 0) echo green;; 1) echo red;; *) echo unjudged;; esac)" >> "$items/health.log"
 exit $rc

@@ -1,0 +1,12 @@
+{
+  "name": "outcome refuses bytes that are not an outcome",
+  "tool": "outcome",
+  "arguments": {
+    "payload_hex": "00"
+  },
+  "expect": {
+    "ok": false,
+    "code": "not_an_outcome"
+  },
+  "why": "a worker's outcome is decoded by the contract; garbage is refused by name, never guessed"
+}

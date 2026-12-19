@@ -26,7 +26,8 @@ Sentinel.
   Do not fabricate a factory receipt or disable remote protection; remote protection is the
   boundary that cannot be skipped, hooks are a convenience.
 - **Day to day: the fast path.** `bash scripts/fast.sh` (minutes) must pass before you integrate;
-  report what it SKIPPED. The full gate (`scripts/test.sh`) is nightly and for releases, never a landing
+  report what it SKIPPED. Before handing back, `bash scripts/precheck.sh` (~1 min): the pin, generated
+  and list rows the gate runs first. The full gate (`scripts/test.sh`) is nightly and for releases, never a landing
   gate. Test-component contract, what a SKIP means, and a new test's home: `skills/fast-path/SKILL.md`.
 - **Cleanup**: back up dirty drafts, rejected code and evidence before retiring verified obsolete
   work. Unknown effects remain unresolved: never manufacture settlement or replay them. Report

@@ -23,15 +23,110 @@ include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
 pub const COMMIT_SOURCE: &str = SOURCE;
 
 /// The PRODUCT version: the number a person reads (`0.1.0`), owned by the tree's `VERSION` file and written by
-/// `wa release cut` - never cargo's `CARGO_PKG_VERSION`, which is metadata and the same on every node.
+/// `wa factory release` - never cargo's `CARGO_PKG_VERSION`, which is metadata and the same on every node.
 ///
 /// WHY IT IS NOT THE IDENTITY (Victor, 18/11 vs 22/11): a version cannot tell two nodes apart - a hundred
 /// commits can share it - so the NAME of a build stays `label()`. The version is the other half of the same
 /// line: which release this is, and which bytes. Victor, 22/11: "make v0.1.0 be reflected into the entrance;
 /// v1.0 is wrong. each release we add v0.1.0 then v0.1.1 and so on".
-pub fn product_version() -> &'static str {
+///
+/// THE TREE THIS PROCESS RUNS NAMES IT FIRST (factory-steps-1-3 item A, measured 08/12). The release lane bumps
+/// `M.PRODUCT_VERSION` in its own index commit, and that file is Lua: a Lua-only deploy installs it beside a kept
+/// binary, so a value read only at build time went stale (`--version` said 0.1.6 under a 0.1.7 tree). The line is
+/// read from the Lua tree in force - WASM_AGENT_LUA_ROOT, or the installed tree the loader verified - and the
+/// build-time value answers only when no tree can be read (a rollback on a broken node).
+pub fn product_version() -> String {
+    if let Some(version) = crate::tree_product_version() {
+        return version;
+    }
     let text = PRODUCT_VERSION.trim();
-    if text.is_empty() { "unknown" } else { text }
+    if text.is_empty() { "unknown".to_string() } else { text.to_string() }
+}
+
+/// `M.PRODUCT_VERSION = "x"` out of a build_identity.lua text - the same extraction build.rs uses.
+pub fn parse_product_version(text: &str) -> Option<String> {
+    let marker = "M.PRODUCT_VERSION";
+    let at = text.find(marker)?;
+    let rest = &text[at + marker.len()..];
+    let start = rest.find('"')? + 1;
+    let end = rest[start..].find('"')? + start;
+    let value = rest[start..end].trim();
+    if value.is_empty() { None } else { Some(value.to_string()) }
+}
+
+/// IS THIS NODE EVOLVING ITS OWN HARNESS? The `dev=` line of the identity document, and the only surface
+/// that can answer it on a node whose interpreter will not start (docs/EVOLUTION-PLAN.md section 2).
+///
+/// THE SWITCH IS A NODE DEFAULT, so the record is a KEY=VALUE line in `<home>/.wasm-agent/env` written by
+/// `/options dev on` (lua/core/dev_mode.lua): the value, the session that set it, and the time. This reader
+/// says the same sentence in the same words as the Lua side, because two surfaces answering one question in
+/// two vocabularies is how a node ends up in dev mode with nothing saying so. `--build-info` runs BEFORE the
+/// home is resolved and before the env file is loaded (`main`, by design, because a rollback asks it on a
+/// broken node), so the file is read here and `WASM_AGENT_HOME` is honoured first, exactly as `resolve_home`
+/// would: a read that fails is "no default", never an error and never a guess.
+pub const DEV_VALUE_KEY: &str = "WASM_AGENT_OPTIONS_DEV";
+pub const DEV_AUTHOR_KEY: &str = "WASM_AGENT_OPTIONS_DEV_SET_BY";
+pub const DEV_AT_KEY: &str = "WASM_AGENT_OPTIONS_DEV_AT";
+
+fn dev_word(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Some("on"),
+        "off" | "0" | "false" | "no" => Some("off"),
+        _ => None,
+    }
+}
+
+/// The last line for `key`, as the host's own loader reads the file. A quoted value is unquoted; a file that
+/// is not there is the empty string and answers "no default".
+fn dev_record(text: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let Some((name, value)) = line.split_once('=') else { continue };
+        if name.trim() == key {
+            found = Some(value.trim().trim_matches('"').trim_matches('\'').to_string());
+        }
+    }
+    found
+}
+
+/// The line, from the env file's text and this process's value for the key (which the loader never lets the
+/// file override, so a value that differs from the file's came from the environment).
+pub fn dev_line_from(file_text: &str, env: Option<&str>) -> String {
+    let file_word = dev_record(file_text, DEV_VALUE_KEY).and_then(|raw| dev_word(&raw).map(|word| (word, raw)));
+    if let Some(word) = env.and_then(dev_word) {
+        if !file_word.as_ref().is_some_and(|(from_file, _)| *from_file == word) {
+            return format!("dev={word} (env)");
+        }
+    }
+    match file_word {
+        Some((word, _)) => {
+            let author = dev_record(file_text, DEV_AUTHOR_KEY).unwrap_or_default();
+            let at = dev_record(file_text, DEV_AT_KEY).unwrap_or_default();
+            if author.is_empty() {
+                format!("dev={word} (node default)")
+            } else if at.is_empty() {
+                format!("dev={word} (node default, set by session {author})")
+            } else {
+                format!("dev={word} (node default, set by session {author} at {at})")
+            }
+        }
+        None => "dev=off (default)".to_string(),
+    }
+}
+
+/// The same line, read from the node this process was started on.
+pub fn dev_line() -> String {
+    let home = std::env::var("WASM_AGENT_HOME").ok().filter(|home| !home.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_default();
+    let home = home.trim().trim_end_matches('/');
+    let text = if home.is_empty() { String::new() } else {
+        std::fs::read_to_string(format!("{home}/.wasm-agent/env")).unwrap_or_default()
+    };
+    let env = std::env::var(DEV_VALUE_KEY).ok();
+    dev_line_from(&text, env.as_deref())
 }
 
 /// The identity document, one `key=value` per line - the same shape `installed.txt` uses, so a record can
@@ -41,7 +136,7 @@ pub fn render() -> String {
     // loader already verified, or "embedded" for the compiled-in copy. One call, no path guessing here.
     let (lua_tree, lua_tree_digest) = crate::lua_tree_report();
     format!(
-        "version={}\ncommit={}\ntree={}\ndirty={}\nsource={}\nsource_shared={}\nbuilt_epoch={}\nancestors={}\nancestors_complete={}\nancestors_floor={}\nlua_tree={}\nlua_tree_digest={}\n",
+        "version={}\ncommit={}\ntree={}\ndirty={}\nsource={}\nsource_shared={}\nbuilt_epoch={}\nancestors={}\nancestors_complete={}\nancestors_floor={}\nlua_tree={}\nlua_tree_digest={}\nterm_protocol={}\ndev={}\n",
         product_version(),
         if COMMIT.is_empty() { "unknown" } else { COMMIT },
         if TREE.is_empty() { "unknown" } else { TREE },
@@ -54,6 +149,10 @@ pub fn render() -> String {
         if ANCESTORS_FLOOR.is_empty() { "unknown" } else { ANCESTORS_FLOOR },
         lua_tree,
         if lua_tree_digest.is_empty() { "-" } else { lua_tree_digest.as_str() },
+        // The terminal protocol of these bytes: `scripts/fleet-install.sh` swaps `wa` alone and compares this
+        // with the `wa-term` beside the target before it replaces anything (console-stream-2, phase A).
+        wa_capabilities::screen::term_protocol(),
+        dev_line(),
     )
 }
 
@@ -81,7 +180,8 @@ pub fn render() -> String {
 /// banner's installed side.
 pub fn label() -> String {
     if COMMIT.is_empty() { return "unknown build".to_string(); }
-    let short = &COMMIT[..COMMIT.len().min(8)];
+    // Match the twelve hex digits required by publish-node-binaries.sh before upload.
+    let short = &COMMIT[..COMMIT.len().min(12)];
     if DIRTY == "true" { format!("{short}+dirty") } else { short.to_string() }
 }
 
@@ -328,7 +428,7 @@ mod tests {
     #[test]
     fn render_names_every_field_the_records_read() {
         let document = render();
-        for key in ["version=", "commit=", "tree=", "dirty=", "source=", "source_shared=", "built_epoch=", "ancestors=", "ancestors_complete=", "ancestors_floor="] {
+        for key in ["version=", "commit=", "tree=", "dirty=", "source=", "source_shared=", "built_epoch=", "ancestors=", "ancestors_complete=", "ancestors_floor=", "term_protocol=", "dev="] {
             assert!(document.lines().any(|line| line.starts_with(key)), "missing {key} in:\n{document}");
         }
         assert!(document.ends_with('\n'), "the document is line-oriented");
@@ -370,6 +470,35 @@ mod tests {
         std::fs::write(install.join("installed.txt"), "").unwrap();
         assert!(!install_label(&state, &install, "", "").contains("tree "));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// IS THIS NODE IN DEV MODE, AND WHO PUT IT THERE (docs/EVOLUTION-PLAN.md section 2): `--build-info`
+    /// answers from the node's own env file, in the same words as `wa status`, without an interpreter.
+    #[test]
+    fn the_dev_line_names_the_value_and_who_set_it() {
+        // No file, no environment: the node is not dev, and the line says which of the two it is not.
+        assert_eq!(dev_line_from("", None), "dev=off (default)");
+        assert_eq!(dev_line_from("WASM_AGENT_LLM_API_KEY=x\n", None), "dev=off (default)");
+        // A value with no author is still a value: the words do not invent a session.
+        assert_eq!(dev_line_from("WASM_AGENT_OPTIONS_DEV=on\n", None), "dev=on (node default)");
+        // The record a flip writes: the value, the session, the time.
+        let flipped = "WASM_AGENT_LLM_API_KEY=kept\nWASM_AGENT_OPTIONS_DEV=on\nWASM_AGENT_OPTIONS_DEV_SET_BY=d7026e19-ab12-4f0a-9d1e-2b3c4d5e6f70\nWASM_AGENT_OPTIONS_DEV_AT=2025-12-12T10:52\n";
+        assert_eq!(dev_line_from(flipped, None),
+            "dev=on (node default, set by session d7026e19-ab12-4f0a-9d1e-2b3c4d5e6f70 at 2025-12-12T10:52)");
+        // Off is written the same way, so the node can never be left in dev mode silently.
+        let written_back = "WASM_AGENT_OPTIONS_DEV=off\nWASM_AGENT_OPTIONS_DEV_SET_BY=s1\nWASM_AGENT_OPTIONS_DEV_AT=2025-12-12T11:04\n";
+        assert_eq!(dev_line_from(written_back, None), "dev=off (node default, set by session s1 at 2025-12-12T11:04)");
+        // A value that differs from the file's came from the environment (the loader never lets the file
+        // overwrite the real environment), and one that agrees with it did not.
+        assert_eq!(dev_line_from(written_back, Some("on")), "dev=on (env)");
+        assert_eq!(dev_line_from(written_back, Some("off")),
+            "dev=off (node default, set by session s1 at 2025-12-12T11:04)");
+        assert_eq!(dev_line_from("", Some("1")), "dev=on (env)");
+        // A word nobody understands is not "off": there is no default it can claim.
+        assert_eq!(dev_line_from("WASM_AGENT_OPTIONS_DEV=maybe\n", None), "dev=off (default)");
+        // The document carries the line, so every record written from it can be read back.
+        let document = render();
+        assert!(document.lines().any(|line| line.starts_with("dev=")), "no dev= in:\n{document}");
     }
 
     /// A build with no git and no stamp says unknown rather than inventing an identity.

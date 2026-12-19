@@ -5,6 +5,7 @@
 #   scripts/mission.sh start  <name>                 # ONE fresh session, detached; never a resume
 #   scripts/mission.sh status [name]                 # every mission, or one: the node's run, counts
 #   scripts/mission.sh report <name>                 # status + the evidence a handover needs
+#   scripts/mission.sh queue  [QUEUE.md]             # every "done" row's commits/branch must be on origin/main
 #   scripts/mission.sh verify <name> <cmd...>        # run <cmd> in the worktree, record its rc
 #   scripts/mission.sh prove  <name>                 # THE WORKER IS THE PROVER: merge origin/main into the mission's
 #                                                    # branch, run its ship check in its own tree at low priority,
@@ -79,7 +80,7 @@ refuse() { # <state> <reason> <command that clears it by hand>
   printf 'mission: clear it by hand: %s\n' "$3" >&2
   exit 1
 }
-usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 m_dir() { printf '%s/%s' "$MISSIONS" "$1"; }
 
@@ -293,7 +294,7 @@ presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and r
     if [ ! -r "$db" ]; then
       err="$db is missing or unreadable"
     elif out=$(sqlite3 -readonly -cmd '.timeout 2000' "$db" \
-      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int) from session_presence" 2>&1); then
+      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int), cast(started_at as int) from session_presence" 2>&1); then
       printf '%s\n' "$out"
       return 0
     else
@@ -305,8 +306,21 @@ presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and r
   cannot_tell "$err, after $attempt attempt(s) - so which process serves which session cannot be told"
   return 2
 }
+# When a process started, in epoch seconds, from /proc/<pid>/stat - which, unlike /proc/<pid>/cwd, every user can
+# read (field 22, clock ticks since boot, plus btime). Empty when it cannot be read.
+proc_started_at() { # <pid>
+  local stat rest ticks btime hz
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  rest=${stat##*) }
+  ticks=$(printf '%s' "$rest" | awk '{print $20}')
+  btime=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null)
+  hz=$(getconf CLK_TCK 2>/dev/null)
+  case "$ticks$btime$hz" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$hz" -gt 0 ] || return 1
+  printf '%s\n' $((btime + ticks / hz))
+}
 node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><age><TAB><cwd>"
-  local rows sid pid age cwd mdir wtdir why='' prc
+  local rows sid pid age cwd mdir wtdir why='' prc started pstart
   # THE READ ITSELF IS presence_rows (23/11): retried, with a busy timeout, and its reason passed through.
   rows=$(presence_rows); prc=$?
   if [ "$prc" -ne 0 ]; then printf '%s\n' "$rows"; return 2; fi
@@ -318,7 +332,7 @@ node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><
   # kernel answered.
   mdir=$(cd "$1" 2>/dev/null && pwd -P) || mdir=$1
   wtdir=$(cd "$2" 2>/dev/null && pwd -P) || wtdir=$2
-  while IFS='|' read -r sid pid age; do
+  while IFS='|' read -r sid pid age started; do
     [ -n "$sid" ] || continue
     case $pid in
       '')
@@ -340,6 +354,15 @@ node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><
       # kernel without /proc/<pid>/cwd) leaves it working somewhere this read cannot see - which is 'unknown',
       # not 'no writer' (round 5: '|| continue' let such a live process through as if it had exited).
       if [ -d "/proc/$pid" ]; then
+        # A PID THE KERNEL HANDED TO SOMEONE ELSE (13/12, avell): after a reboot nine presence rows named pids
+        # 1133/1134, which were by then threads of a root daemon (intel_lpmd) - a process that started AFTER the
+        # row was written cannot be the process the row names. /proc/<pid>/stat says when it started, for any
+        # user; only a process at least as old as its row stays 'cannot be told'.
+        pstart=$(proc_started_at "$pid")
+        case "$started" in
+          ''|*[!0-9]*) ;;
+          *) if [ -n "$pstart" ] && [ "$pstart" -gt $((started + 2)) ]; then continue; fi ;;
+        esac
         why="$why pid $pid (session $sid) is running and /proc/$pid/cwd cannot be read - another user's process, or hidepid - so the directory it works in cannot be told;"
       fi
       continue                        # the process is gone: no writer
@@ -1672,7 +1695,96 @@ cmd_status() {
     one_status "$(basename "$d")"
   done
   [ "$n" -eq 0 ] && say "no missions under $MISSIONS"
+  # A queue row that reads "done" is judged here too, so the overview never says done for what is not on main.
+  if [ -r "$REPO/docs/missions/QUEUE.md" ]; then
+    say ''
+    queue_check "$REPO/docs/missions/QUEUE.md" | grep -v '^queue ok '
+  fi
   return 0
+}
+
+# ---------------------------------------------------------------- queue
+# "DONE" MEANS ON MAIN (ARCHITECTURE.md law 21; docs/missions/factory-boring.md item 1). Measured 13/12:
+# docs/missions/QUEUE.md said change/vault-one (5cd9a710) was "done" for 25 days and none of its commits was on
+# main - every reader planned on a vault that did not exist. So a queue row whose state STARTS with "done" or
+# "landed" (markdown emphasis ignored; "CLOSED ... read 'done'" is not a done row) is read against the ref:
+#   * the commits it names (7-40 hex with a digit, in the mission or state cell) must all be ancestors of it;
+#   * a row naming no commit is judged by its branch (change/<x> in the mission cell): an ancestor of the ref,
+#     or a merge subject on it ("merge(<branch>)" - the land door's - or git's "Merge branch '<branch>'");
+#   * a row naming neither cannot be proven and is refused too.
+# The ref is origin/main unless MISSION_QUEUE_REF names another. Output: one line per done row,
+# "queue ok ..." or "queue REFUSED ..."; rc 1 when any row is refused, 2 when the file or ref cannot be read.
+queue_row_landed() { # <git dir> <ref> <shas> <branch> -> rc 0 and the evidence, or rc 1 and the reason
+  local g=$1 ref=$2 shas=$3 branch=$4 s full bad=''
+  if [ -n "$shas" ]; then
+    for s in $shas; do
+      full=$(git -C "$g" rev-parse --verify -q "$s^{commit}" 2>/dev/null) || { bad="$bad $s(unknown here)"; continue; }
+      git -C "$g" merge-base --is-ancestor "$full" "$ref" 2>/dev/null || bad="$bad $s(not on $ref)"
+    done
+    [ -z "$bad" ] && { printf 'commit(s)%s on %s' "$(printf ' %s' $shas)" "$ref"; return 0; }
+    printf 'commit(s)%s' "$bad"; return 1
+  fi
+  if [ -n "$branch" ]; then
+    local b
+    for b in "refs/remotes/origin/$branch" "refs/heads/$branch"; do
+      if git -C "$g" rev-parse --verify -q "$b" >/dev/null 2>&1 && git -C "$g" merge-base --is-ancestor "$b" "$ref" 2>/dev/null; then
+        printf 'branch %s is an ancestor of %s' "$branch" "$ref"; return 0
+      fi
+    done
+    s=$( { git -C "$g" log --format='%h %s' -F --grep="merge($branch)" "$ref" 2>/dev/null
+           git -C "$g" log --format='%h %s' -F --grep="Merge branch '$branch'" "$ref" 2>/dev/null; } | head -1)
+    [ -n "$s" ] && { printf 'branch %s merged on %s: %s' "$branch" "$ref" "${s%% *}"; return 0; }
+    printf 'branch %s is not on %s (no ancestor, no merge subject)' "$branch" "$ref"; return 1
+  fi
+  printf 'it names no commit and no change/<branch>, so nothing can show it on %s' "$ref"; return 1
+}
+
+queue_check() { # <queue file> -> the verdict lines; rc 0 all done rows landed, 1 a row refused, 2 unreadable
+  local file=$1 ref=${MISSION_QUEUE_REF:-origin/main} g
+  [ -r "$file" ] || { say "queue: cannot read $file"; return 2; }
+  g=$(cd "$(dirname "$file")" && pwd -P)
+  git -C "$g" rev-parse --verify -q "$ref^{commit}" >/dev/null 2>&1 \
+    || { say "queue: cannot read $ref in $g (set MISSION_QUEUE_REF, or git fetch)"; return 2; }
+  local rows rc=0 n=0 refused=0 num mission state shas branch why
+  # awk splits the tables: the header names the mission and state columns, a row's cells are read by them.
+  rows=$(awk -F'|' '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    /^[ \t]*\|/ {
+      if ($0 ~ /^[ \t]*\|[ \t:|-]+$/) next
+      found = 0
+      for (i = 2; i < NF; i++) { c = tolower(trim($i)); if (c == "mission") { mc = i; found = 1 } if (c == "state") sc = i }
+      if (found) { have = (sc > 0); next }
+      if (!have) next
+      st = trim($sc); gsub(/\*/, "", st); st = tolower(trim(st))
+      if (st !~ /^(done|landed)([^a-z]|$)/) next
+      m = trim($mc); num = trim($2)
+      shas = ""; t = m " " trim($sc)
+      while (match(t, /(^|[^0-9a-zA-Z])[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+/)) {
+        w = substr(t, RSTART, RLENGTH); sub(/^[^0-9a-f]/, "", w); rest = substr(t, RSTART + RLENGTH, 1)
+        if (rest !~ /[g-zG-Z0-9a-f_]/ && w ~ /[0-9]/ && w ~ /[a-f]/ && length(w) <= 40) shas = shas " " w
+        t = substr(t, RSTART + RLENGTH)
+      }
+      br = ""; if (match(m, /change\/[A-Za-z0-9._-]+/)) br = substr(m, RSTART, RLENGTH)
+      print num "\037" m "\037" trim(shas) "\037" br
+    }' "$file")
+  while IFS=$'\037' read -r num mission shas branch; do
+    [ -n "$mission" ] || continue
+    n=$((n + 1))
+    if why=$(queue_row_landed "$g" "$ref" "$shas" "$branch"); then
+      say "queue ok      #$num $mission: $why"
+    else
+      refused=$((refused + 1)); rc=1
+      say "queue REFUSED #$num $mission: reads done, but $why - land it, or re-mark the row (waiting/closed) in $file"
+    fi
+  done <<EOF
+$rows
+EOF
+  say "queue: $n done row(s), $refused refused (against $ref)"
+  return $rc
+}
+
+cmd_queue() { # [queue file]
+  queue_check "${1:-$REPO/docs/missions/QUEUE.md}"
 }
 
 # ---------------------------------------------------------------- report
@@ -1788,14 +1900,32 @@ cmd_prove() {
     use_host_wa "$M"           # the presence rows of the node that hosted this mission
     owner=$(node_presence "$M" "$wt" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1; exit}')
   fi
+  # THE WORKER HAS ENDED, THE CALLER HAS NOT (law 22, 15/12): a mission whose worker session ended has no lock session
+  # and no presence row, and the proof was refused with 'no session id' while the session asking for it was right here.
+  # The calling top-level session is read the way the lane reads it (scripts/lib/lane-guard.mjs callerSession: the
+  # process lineage first, an exported WA_OPERATION_SESSION only when the lineage cannot answer and the caller is not
+  # spawned work) - read BEFORE the proof's environment is cleaned below, so a subagent is still not believed.
+  [ -n "$owner" ] || owner=$(caller_session)
   repo=${MISSION_REPO:-$REPO}
   local args=(prove --branch "$branch" --worktree "$wt" --repo "$repo")
   # The proof is evidence: who ran what, on which tree. A proof with no owner is refused by the queue by name (never
   # recorded anonymously); here it is named with the command that supplies one.
-  [ -n "$owner" ] || die "mission.sh prove: no session id for $name (its run.lock names none and the node has no presence row for $wt); pass one: mission.sh prove $name --owner <session id>"
+  [ -n "$owner" ] || die "mission.sh prove: no session id for $name (its run.lock names none, the node has no presence row for $wt and no calling session could be read); pass one: mission.sh prove $name --owner <session id>"
   [ "$owner_given" = 1 ] || args+=(--owner "$owner")
   args+=("${args_extra[@]}")
-  node "$repo/scripts/landing-queue.mjs" "${args[@]}"
+  # A PROOF IS JUDGED WHERE HEALTH IS JUDGED (law 22, 15/12): run from a wa session, this inherited WASM_AGENT_IN_TURN
+  # and WASM_AGENT_PROVENANCE, so install-guards and update-two-truths answered 'upgrade: refused inside a turn' and the
+  # proof was red for 28 minutes for where it ran, not for the branch. The prover already runs its ship check outside
+  # any wa process tree (landing-queue.mjs outsideWa, c50a4673e); the proof starts here without those two markers too.
+  env -u WASM_AGENT_IN_TURN -u WASM_AGENT_PROVENANCE node "$repo/scripts/landing-queue.mjs" "${args[@]}"
+}
+
+# The calling top-level session, or nothing (scripts/lib/lane-guard.mjs callerSession; its refusal reason on stderr).
+caller_session() {
+  local guard
+  guard=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/lane-guard.mjs
+  [ -f "$guard" ] || return 0
+  node --input-type=module -e 'const m = await import(process.argv[1]); const r = m.callerSession(); if (r.session) process.stdout.write(String(r.session)); else process.stderr.write("mission.sh prove: no calling session either (" + (r.why || "unknown") + ")\n");' "file://$guard"
 }
 
 
@@ -1966,6 +2096,7 @@ case ${1-} in
   clean) shift; cmd_clean "$@" ;;
   landed) shift; cmd_landed "$@" ;;
   amend) shift; cmd_amend "$@" ;;
+  queue) shift; cmd_queue "$@" ;;
   ''|-h|--help|help) usage ;;
   *) usage >&2; die "unknown command: $1" ;;
 esac

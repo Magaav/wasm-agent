@@ -3,6 +3,7 @@
 #
 #   bash scripts/main-health.sh [--repo <checkout>] [--out <file>] [--keep]
 #   bash scripts/main-health.sh --line [--record <file>] [--behind <n>] [--max-age <seconds>]
+#   bash scripts/main-health.sh --out <record> --sha <commit> --confirmed-alone <tsv: row, green, ran>
 #       (the AGE of the last real verdict, and how far behind the tip it is: what scripts/health-line.sh and
 #        ~/Work/missions/status.sh print. Read-only, one line, RED past N landings or an hour.)
 #
@@ -55,7 +56,8 @@ env_max_reds=${WA_HEALTH_ENV_MAX_REDS:-25}
 lock=${WA_SUITE_LOCK:-$missions/.suite.lock}
 nice_level=${WA_MAIN_HEALTH_NICE:-19}
 keep=0
-line_mode=0 behind_max=2 age_max=3600
+line_mode=0 behind_max=2 age_max=3600 confirmed_alone=''
+judged_line='' judged_verdict='' judged_blocking=''
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --repo needs a directory" >&2; exit 2; }; repo=$2; shift 2 ;;
@@ -66,11 +68,51 @@ while [ $# -gt 0 ]; do
     --behind) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --behind needs a number" >&2; exit 2; }; behind_max=$2; shift 2 ;;
     --max-age) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --max-age needs seconds" >&2; exit 2; }; age_max=$2; shift 2 ;;
     --line) line_mode=1; shift ;;
+    --judged) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --judged needs the verdict line" >&2; exit 2; }; judged_line=$2; shift 2 ;;
+    --verdict) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --verdict needs green or red" >&2; exit 2; }; judged_verdict=$2; shift 2 ;;
+    --blocking) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --blocking needs a number" >&2; exit 2; }; judged_blocking=$2; shift 2 ;;
+    --confirmed-alone) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --confirmed-alone needs a file" >&2; exit 2; }; confirmed_alone=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "main-health: refused(unknown_argument): $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 [ -n "$out" ] || out=$missions/main-health.json
+
+# ---- the final verdict of a run beside a landing (factory-boring item 5, measured 14/12) ----------------------
+#
+# health.log said 0557bf149 green (its one red row flaky, not counted) at 12:26Z, and this record kept the red of
+# its 12:22Z suite run: the suite's verdict is not the run's. scripts/factory-health.sh confirms each red row alone
+# and reaches the FINAL verdict after this script wrote its own - so it hands that verdict back HERE, in the same
+# step it logs it (one record, one writer: this file), and the two can never disagree:
+#   main-health.sh --out <record> --sha <tip> --judged "<the judged line>" --verdict green|red --blocking <n>
+# It only amends a record about that same commit; counts.failed becomes the blocking rows, and the suite's own
+# count stays as counts.failed_in_suite. The rows red in the suite (failed[]) are kept as they were.
+# A record --confirmed-alone already turned green keeps that shape (its full run's counts, failed[], .full_run and
+# .confirmed_alone): the final verdict only adds .judged. A green over full-run reds no confirmation took is refused.
+if [ -n "$judged_line" ]; then
+  case $judged_verdict in green|red) ;; *) echo "main-health: refused(verdict_unknown): --verdict is green or red, not '$judged_verdict'" >&2; exit 2 ;; esac
+  case $judged_blocking in ''|*[!0-9]*) echo "main-health: refused(blocking_unknown): --blocking needs a number" >&2; exit 2 ;; esac
+  [ -n "${want_sha:-}" ] || { echo "main-health: refused(value_missing): --judged needs --sha" >&2; exit 2; }
+  recorded=$(jq -r '.sha // empty' "$out" 2>/dev/null)
+  [ "$recorded" = "$want_sha" ] || { echo "main-health: refused(record_names_another_commit): $out is about ${recorded:-nothing}, not $want_sha - the verdict was not written" >&2; exit 2; }
+  # GREEN HAS ONE RULE HERE TOO (mission health-confirm-runs-rows, 14/12): a record red in its full run turns green
+  # only through --confirmed-alone (every red row green alone, ran > 0). A final "green" over full-run reds that
+  # record never took is refused by name, and the record keeps its red - a 0-row confirm never unblocks a release.
+  if [ "$judged_verdict" = green ]; then
+    unconfirmed=$(jq -r 'if ((.failed // []) | length) > 0 and ((.verdict == "green" and ((.confirmed_alone.rows // []) | length) > 0) | not)
+      then ([.failed[]? | (.row // .name // .) | tostring] | join(", ")) else "" end' "$out" 2>/dev/null) \
+      || { echo "main-health: refused(record_unreadable): $out" >&2; exit 2; }
+    [ -z "$unconfirmed" ] || { echo "main-health: refused(unconfirmed): $out is red in its full run on $unconfirmed and took no alone confirmation (--confirmed-alone) - the verdict was not written" >&2; exit 2; }
+  fi
+  tmp_record="$out.judged.$$"
+  jq --arg v "$judged_verdict" --arg line "$judged_line" --argjson blocking "$judged_blocking" --arg at "$(date -u +%FT%TZ)" \
+    'if $v == "green" and ((.confirmed_alone.rows // []) | length) > 0 then .judged = {line: $line, at: $at}
+     else .verdict = $v | .ok = ($v == "green")
+       | .counts = ((.counts // {}) | .failed_in_suite = (.failed_in_suite // .failed) | .failed = $blocking)
+       | .judged = {line: $line, at: $at} end' "$out" > "$tmp_record" && mv "$tmp_record" "$out" \
+    || { rm -f "$tmp_record"; echo "main-health: refused(record_unwritable): $out" >&2; exit 2; }
+  exit 0
+fi
 
 # ---- the line: how old the last REAL verdict is, and how far behind it is (Fable 02/12) ----------------
 #
@@ -121,7 +163,8 @@ health_line() {
     return 1
   fi
   if [ "$verdict" = "green" ]; then
-    line="health: last verdict ${short:-unknown tip} green, $where, $when"
+    local flaky; flaky=$(jq -r '(.confirmed_alone.rows // []) | length' "$out" 2>/dev/null)
+    line="health: last verdict ${short:-unknown tip} green$([ "${flaky:-0}" -gt 0 ] 2>/dev/null && echo " ($flaky full-run red(s) confirmed green alone)"), $where, $when"
   else
     line="health: last verdict ${short:-unknown tip} MAIN RED${rows:+ (${rows} row(s))}, $where, $when"
   fi
@@ -132,6 +175,42 @@ health_line() {
   return 1
 }
 if [ "$line_mode" = 1 ]; then health_line; exit $?; fi
+
+# ---- a red record whose every red row was CONFIRMED GREEN ALONE (mission health-confirm-runs-rows, 14/12) ----
+# scripts/factory-health.sh runs each red row of the full run alone; a row green there is flaky, not main's red.
+# The record stays the one answer: this writer, and only this one, turns it green - when the record is about
+# --sha, its verdict is red, it is no mass red, and EVERY row in .failed has a confirmation with ran > 0 and
+# 0 < green <= ran. Anything less is refused by name and the record is left as it was (a 0-row confirm proves
+# nothing, and never unblocks a release). The full run's own facts stay: .failed and .counts are not rewritten;
+# .full_run says it was red, .confirmed_alone says which rows were proved flaky and by how many runs.
+if [ -n "$confirmed_alone" ]; then
+  [ -n "$want_sha" ] || { echo "main-health: refused(value_missing): --confirmed-alone needs --sha" >&2; exit 2; }
+  [ -s "$out" ] || { echo "main-health: refused(no_record): $out does not exist" >&2; exit 2; }
+  [ -f "$confirmed_alone" ] || { echo "main-health: refused(no_confirmation): $confirmed_alone does not exist" >&2; exit 2; }
+  rows_json=$(jq -R -s '[split("\n")[] | select(length > 0) | split("\t") | {row: .[0], green: (.[1] | tonumber? // 0), ran: (.[2] | tonumber? // 0)}]' "$confirmed_alone") \
+    || { echo "main-health: refused(confirmation_unreadable): $confirmed_alone" >&2; exit 2; }
+  why=$(jq -r --arg sha "$want_sha" --argjson rows "$rows_json" '
+    (.verdict // (if .ok then "green" else "red" end)) as $v
+    | ([.failed[]?.row] | unique) as $red
+    | (.sha // "") as $rs
+    | if (($rs != "") and (($rs | startswith($sha)) or ($sha | startswith($rs)))) | not then "record_other_commit: the record is about \(.sha // "nothing"), not \($sha)"
+      elif $v != "red" then "record_not_red: the record says \($v)"
+      elif .mass_red then "mass_red: a mass red is not confirmed row by row"
+      elif ($red | length) == 0 then "no_red_rows: the record names no red row"
+      else ([ $red[] as $n | select(([ $rows[] | select(.row == $n and .ran > 0 and .green > 0 and .green <= .ran) ] | length) == 0) | $n ]) as $miss
+        | if ($miss | length) > 0 then "unconfirmed: \($miss | join(", ")) has no alone confirmation that ran (green > 0 of ran > 0)" else "" end
+      end' "$out" 2>/dev/null) || why="record_unreadable: $out"
+  if [ -n "$why" ]; then echo "main-health: refused($why)" >&2; exit 2; fi
+  jq --argjson rows "$rows_json" --arg at "$(date -u +%FT%TZ)" '
+    ([.failed[]?.row] | unique) as $red
+    | . + {verdict: "green", ok: true,
+           full_run: {verdict: "red", failed: ($red | length)},
+           confirmed_alone: {at: $at, by: "scripts/factory-health.sh",
+                             rows: [ $rows[] | select(.row as $n | $red | index($n)) ]}}' "$out" > "$out.tmp" && mv "$out.tmp" "$out" \
+    || { echo "main-health: refused(write_failed): cannot write $out" >&2; exit 2; }
+  echo "main-health: $(jq -r '.sha[0:12]' "$out") green: $(jq -r '[.confirmed_alone.rows[] | "\(.row) green alone \(.green)/\(.ran)"] | join(", ")' "$out") (red in the full run, confirmed alone) -> $out" >&2
+  exit 0
+fi
 
 # THE TEMP FLOOR, BEFORE MAIN'S TIP IS EVEN CHECKED OUT (item 4 of the tests-clean-their-tmp round, 23/11).
 #
@@ -255,6 +334,35 @@ WA_FAST_RESULT=$result WA_FAST_KEEP_LOGS=$root/fast-logs-$short \
   > "$root/fast-$short.log" 2>&1
 rc=$?
 seconds=$(( $(date +%s) - started ))
+# THE RECORD FOLLOWS MAIN (fresh-records 15/12): this run just filled the ledger with what every row read at $sha,
+# so the row map the selection widens by is regenerated from it, here, beside the train - never in a landing. A
+# proof then selects by what rows read on a recent main, not by a snapshot (records/rows.tsv was 6 days and 80
+# always-selected rows stale). Best effort: a failure leaves the previous record, and says so.
+# ABSOLUTE (health 15/12): from the canonical checkout --git-common-dir says ".git", and the generator runs in
+# "$tree" - "ENOTDIR: .git/wa-factory/records/rows.tsv.<pid>", and no record was regenerated.
+records_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory/records"
+if [ -f "$tree/scripts/records-from-ledger.mjs" ] && mkdir -p "$records_dir" 2>/dev/null; then
+  if (cd "$tree" && node scripts/records-from-ledger.mjs --rev "$sha" --out "$records_dir/rows.tsv.$$") > "$root/records-$short.log" 2>&1; then
+    mv -f "$records_dir/rows.tsv.$$" "$records_dir/rows.tsv"
+    echo "main-health: row record regenerated at $short: $(head -1 "$root/records-$short.log" | cut -c1-160)" >&2
+  else
+    rm -f "$records_dir/rows.tsv.$$"
+    echo "main-health: row record NOT regenerated at $short (kept the previous one): $(tail -1 "$root/records-$short.log" | cut -c1-200)" >&2
+  fi
+fi
+# KEEP MAIN'S BUILD FOR THE BRANCHES (golden path 12/12, scripts/lib/main-build.sh): the binary this run measured, when
+# it is this commit's, and the engine built in the same warm tree, kept by commit. A branch whose compiled inputs are
+# main's runs on them with no cargo at all. Kept whatever the verdict: a branch is built on main either way.
+if [ -f "$result" ] && [ -f "$here_mh/scripts/lib/main-build.sh" ] && [ "${WA_MAIN_BUILD_KEEP:-1}" = 1 ]; then
+  kept_bin=$(jq -r '.env.bin // empty' "$result" 2>/dev/null)
+  kept_commit=$(jq -r '.env.commit // empty' "$result" 2>/dev/null)
+  case "$sha" in "$kept_commit"*) ;; *) kept_bin='' ;; esac
+  [ -n "$kept_commit" ] || kept_bin=''
+  ( . "$here_mh/scripts/lib/build-target.sh"; . "$here_mh/scripts/lib/main-build.sh"
+    kept=$(wa_main_build_keep "$tree" "$sha" "$kept_bin" 2>>"$root/keep-$short.log") \
+      && echo "main-health: kept main's build for branches at $kept" >&2 \
+      || echo "main-health: main's build was not kept (see $root/keep-$short.log); branches build as before" >&2 )
+fi
 
 # THE VERDICT COMES FROM THE RUNNER'S OWN RESULT FILE, never from the exit code alone: a run that wrote no
 # result file judged nothing, and that is `ok: false` with a named why (unknown is not yes).
@@ -271,8 +379,25 @@ jq --arg sha "$sha" --arg at "$now" --argjson seconds "$seconds" \
    verdict: (if ((.summary.ok == true) and ((.summary.failed // 1) == 0)) then "green" else "red" end),
    counts: {checks: (.summary.checks // null), passed: (.summary.passed // null), failed: (.summary.failed // null), skipped: (.summary.skipped // null)},
    failed: [ (.checks // [])[] | select(.status == "fail") | {row: .name, section: (.section // ""), first_lines: [ (if (.first_error // "") == "" then "(the row printed no first line)" else .first_error end) ]} ] }
-' "$result" > "$out.tmp" && mv "$out.tmp" "$out" || {
-  echo "main-health: refused(write_failed): cannot write $out" >&2; exit 2; }
+' "$result" > "$out.tmp" || {
+  echo "main-health: refused(write_failed): cannot stage $out" >&2; exit 2; }
+# A deferred green must not become visible before its job is durable.
+if [ "${WA_HEALTH_SPEED_MODE:-inline}" = deferred ] && jq -e '.ok == true' "$out.tmp" >/dev/null; then
+  speed_worker="$(dirname "${BASH_SOURCE[0]}")/factory-speed.py"
+  speed_db="$missions/speed-jobs.sqlite3"
+  if ! receipt=$(python3 -B "$speed_worker" "$speed_db" enqueue "$sha" "$tree" "$result" "$missions") ||
+     ! jq --argjson receipt "$receipt" '.performance = ($receipt + {state:"pending"})' "$out.tmp" > "$out.pending" ||
+     ! mv "$out.pending" "$out.tmp"; then
+    rm -f "$out.pending"
+    not_judged speed_enqueue "could not persist deferred speed handoff for $sha"
+    exit 2
+  fi
+  speed_deferred=1
+fi
+mv "$out.tmp" "$out" || { echo "main-health: refused(write_failed): cannot publish $out" >&2; exit 2; }
+if [ "${speed_deferred:-0}" = 1 ]; then
+  python3 -B "$speed_worker" "$speed_db" kick || echo "main-health: speed worker launch failed; job remains queued" >&2
+fi
 
 # MORE REDS THAN A LANDING CAN MAKE IS NOT A VERDICT ABOUT MAIN (mission health-verdict-has-one-owner, 02/12).
 # MEASURED 02/12: 511 of 659 rows failed because this run's own binary had been deleted under it, and health then
@@ -324,6 +449,7 @@ if [ "$reds" -gt "$env_max_reds" ]; then
         1) sample_red=$((sample_red + 1)); confirmed_json=$(printf '%s' "$confirmed_json" | jq --arg n "$s_name" '. + [$n]') ;;
         0) sample_why="${sample_why:+$sample_why; }$s_name is GREEN alone" ;;
         4) sample_why="${sample_why:+$sample_why; }$s_name did not run alone (0 rows selected)" ;;
+        5) sample_why="${sample_why:+$sample_why; }$s_name passed alone but its fast run FAILED (not judged)" ;;
         3) sample_why="${sample_why:+$sample_why; }$s_name does not exist at this commit" ;;
         *) sample_why="${sample_why:+$sample_why; }could not run $s_name alone (rc $s_rc)" ;;
       esac
@@ -376,7 +502,7 @@ fi
 #     fallback for a machine whose build could not run);
 #   * else no --bin at all: the board then says 'unavailable' and speed-stats judges that a RED row, which
 #     is the honest answer for a commit nothing could measure.
-if [ -f "$tree/scripts/speed-board.sh" ]; then
+if [ "${speed_deferred:-0}" != 1 ] && [ -f "$tree/scripts/speed-board.sh" ]; then
   # WHICH BINARY, MEASURED TWICE (mission speed-board-landing-kinds, 23/11). The rule used to be "the
   # installed binary, and only when installed.txt names exactly this commit", so nearly every commit got
   # four rows of 'unavailable' (071d1ab5, 899fdd47, fe60dc0a, 3665b1b7, e9a42d20, da912828, ae3cbb37 in

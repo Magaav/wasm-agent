@@ -20,6 +20,9 @@
 --                       the hold is lifted, never once per missed interval. `kind` says which hold it
 --                       is: `pause` is lifted by coming back to the session, `park` only by
 --                       `wa session release <id>`.
+--   console_holds       one row per session whose open console (`wa chat`'s idle prompt) claims its own due
+--                       wakes. Beaten by the console, read by the node's tick: while the beat is fresh the
+--                       tick leaves that session's due rows to the console (M.console_beat, below).
 --
 -- Dispatch: a wake becomes due on the node's existing placement tick (`wa_orchestrator_tick`, every
 -- 2s, `lua/core/subagents.lua`) and is handed to the run scheduler through
@@ -56,7 +59,17 @@ local function sql(method, statement, params)
   if value.error then error(tostring(value.error)) end
   return value
 end
-local function exec(statement, params) return sql("sql_exec", statement, params) end
+local function notify_wakes()
+  if host.wake_changed then pcall(host.wake_changed) end
+end
+local function exec(statement, params)
+  local result = sql("sql_exec", statement, params)
+  if (tonumber(result.changes) or 0) > 0 and statement:find("self_wake", 1, true)
+      and (statement:match("^%s*UPDATE") or statement:match("^%s*INSERT") or statement:match("^%s*DELETE")) then
+    notify_wakes()
+  end
+  return result
+end
 local function query(statement, params) return sql("sql_query", statement, params) end
 
 local ready = false
@@ -94,7 +107,12 @@ local SCHEMA = {
     cancel_requested REAL NOT NULL DEFAULT 0,
     -- HOW MANY TIMES THIS ROW REACHED THE MODEL (R4, Victor 03/12): a repeating row is one row for all of its
     -- firings, so 'delivered' rows alone undercount them. Moved by M.finish on a turn that ran, on both paths.
-    fired INTEGER NOT NULL DEFAULT 0
+    fired INTEGER NOT NULL DEFAULT 0,
+    -- THE REPLACE-BY KEY (W1, mission wake-core 16/12). MEASURED: stale and stacked wakes of one promise fired one
+    -- after another (29 turn notes). A wake with the same key as a PENDING row of its session updates that row
+    -- instead of adding one. '' (a row written before the column, or by a writer that never sets it) reads as the
+    -- row's reason: `KEY_SQL` below.
+    wake_key TEXT NOT NULL DEFAULT ''
   )]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_due_idx ON self_wakes(status, due_at)]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_session_idx ON self_wakes(session_id, status, due_at)]],
@@ -122,7 +140,36 @@ local SCHEMA = {
     owner TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
     paused_at REAL NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'pause'
+    kind TEXT NOT NULL DEFAULT 'pause',
+    -- WHO PARKED IT (session-control A2, 16/12): the entity - a session id, cli:<user>@<node> - not the user
+    -- the row is owned by, so "released park by <entity>" names who stopped the session.
+    by_entity TEXT NOT NULL DEFAULT ''
+  )]],
+  -- A LOOP THE SESSION CLOSED ITSELF (W2, mission wake-core 16/12): `wake({done:true, reason})` writes one row,
+  -- and the node's re-arm (`M.rearm_stopped_loops`) holds back while it is there. A new wake, or a notes write that
+  -- does not start with `done:`, deletes it. Kernel state, written by this file on both paths.
+  [[CREATE TABLE IF NOT EXISTS self_loop_closed (
+    session_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    closed_at REAL NOT NULL
+  )]],
+  -- WHEN THE LOOP WAS LAST REOPENED (W2 review fix, 16/12): notes that start `done:` close the loop only when they
+  -- were written AFTER this, so a new wake reopens a loop whose notes still say done (finding 1 of the review).
+  [[CREATE TABLE IF NOT EXISTS self_loop_reopened (
+    session_id TEXT PRIMARY KEY,
+    reopened_at REAL NOT NULL
+  )]],
+  -- ITS OWN FACT, NEVER session_presence (mission console-stream, 13/12): that row is one per session, rewritten by
+  -- every run, deleted when a run ends, and the landing lane reads its heartbeat as the owner's liveness - a console
+  -- beating it would either be erased by the next run or keep a dead owner alive. `owner` is the user the console
+  -- claims as: the tick only leaves a row the console's own claim (`claim_due`, which filters on owner) can take.
+  [[CREATE TABLE IF NOT EXISTS console_holds (
+    session_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT '',
+    pid INTEGER NOT NULL DEFAULT 0,
+    boot TEXT NOT NULL DEFAULT '',
+    beat_at REAL NOT NULL
   )]],
 }
 
@@ -139,10 +186,12 @@ local SCHEMA = {
 -- upgraded ledger's column set equals a fresh ledger's for every table (scripts/test-ledger-upgrade.sh).
 local UPGRADE_COLUMNS = {
   { table = "self_wake_pauses", column = "kind", definition = "TEXT NOT NULL DEFAULT 'pause'" },
+  { table = "self_wake_pauses", column = "by_entity", definition = "TEXT NOT NULL DEFAULT ''" },
   { table = "self_wakes", column = "resume_chain", definition = "INTEGER NOT NULL DEFAULT 0" },
   { table = "self_wakes", column = "run_id", definition = "INTEGER" },
   { table = "self_wakes", column = "cancel_requested", definition = "REAL NOT NULL DEFAULT 0" },
   { table = "self_wakes", column = "fired", definition = "INTEGER NOT NULL DEFAULT 0" },
+  { table = "self_wakes", column = "wake_key", definition = "TEXT NOT NULL DEFAULT ''" },
 }
 
 -- Create the five tables once per interpreter. `IF NOT EXISTS` makes a second interpreter safe; the
@@ -190,6 +239,77 @@ end
 -- is the model's.
 function M.min_repeat_seconds()
   return math.max(1, setting("WA_SELF_WAKE_MIN_SECONDS", 5))
+end
+
+-- WHO RUNS A DUE WAKE OF A SESSION WITH AN OPEN CONSOLE (mission console-stream, 13/12). Two processes claimed the
+-- same due rows every 2 s: the console's idle prompt (lua/core/chat.lua, `wake_if_due` -> M.claim_due) and the
+-- node's tick (M.tick). The claim is a compare-and-set, so nothing ran twice - but when the node won, the open
+-- console only showed the turn afterwards, as rows another process wrote. So the console beats a hold from its idle
+-- loop on its slow tick (cli_restart.CHECK_SECONDS = 2 s), and while that beat is fresh the tick leaves the
+-- session's due rows to it. Fresh is three beats: a console busy in a turn, frozen or dead stops beating, and after
+-- this window the tick takes the rows exactly as it did before - the hold can delay a wake by this much, never keep it.
+M.CONSOLE_HOLD_FRESH_SECONDS = 6
+
+-- The console's beat. One row per session: a second console on the same session overwrites the first one's row
+-- (last console wins) - both claim through the same compare-and-set, so whichever beat last only decides which
+-- console the node defers to, never whether the wake runs. A process that cannot name itself (pid 0) holds
+-- nothing, and the tick keeps the rows as before.
+function M.console_beat(session_id, owner, opts)
+  opts = opts or {}
+  session_id = tostring(session_id or "")
+  if session_id == "" then return nil, "console_hold_requires_session" end
+  local who = opts.identity or dep("memory").process_identity()
+  if (tonumber(who and who.pid) or 0) == 0 then return nil, "console_hold_requires_process_id" end
+  M.setup()
+  local now = clock(opts)
+  exec([[INSERT INTO console_holds(session_id, owner, pid, boot, beat_at) VALUES(?,?,?,?,?)
+    ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner, pid=excluded.pid, boot=excluded.boot,
+    beat_at=excluded.beat_at]], { session_id, tostring(owner or "master"), tonumber(who.pid), tostring(who.boot or ""), now })
+  return { pid = tonumber(who.pid), boot = tostring(who.boot or ""), at = now }
+end
+
+-- The console's release when its loop ends: only its OWN row (pid+boot), so a console closing after another one
+-- took the session over does not drop the newer console's hold. A console that dies without releasing leaves a
+-- row that simply goes stale.
+function M.console_release(session_id, opts)
+  opts = opts or {}
+  local who = opts.identity or dep("memory").process_identity()
+  M.setup()
+  local changed = exec("DELETE FROM console_holds WHERE session_id=? AND pid=? AND boot=?",
+    { tostring(session_id or ""), tonumber(who and who.pid) or 0, tostring(who and who.boot or "") })
+  return (tonumber(changed and changed.changes) or 0) > 0
+end
+
+-- The SQL predicate "a fresh console hold covers this self_wakes row", and its two parameters. Bounded on both
+-- sides: a beat stamped ahead of the tick's clock (a wall clock stepped back) is not trusted for longer than a
+-- fresh one would be.
+local CONSOLE_HELD = [[EXISTS (SELECT 1 FROM console_holds h WHERE h.session_id=self_wakes.session_id
+    AND h.owner=self_wakes.owner AND h.beat_at>=? AND h.beat_at<=?)]]
+local function console_window(now)
+  return now - M.CONSOLE_HOLD_FRESH_SECONDS, now + M.CONSOLE_HOLD_FRESH_SECONDS
+end
+
+-- A CONSOLE THAT DIES IN THE MIDDLE OF A WAKE TURN IT CLAIMED (second reader 13/12, finding 7) - a trade-off, kept on
+-- purpose. The console's claim (claim_due) marks the row `dispatching` and runs the turn IN ITS OWN PROCESS; the row is
+-- settled when that turn ends (M.finish). A console killed in between leaves it `dispatching`, and after
+-- M.stale_seconds() (1800 s by default, never under 60) the next tick marks it `unknown, not replayed`. The node's own
+-- dispatch settles at acceptance instead, so with the hold the console owns more of a session's wakes and this ending is
+-- more frequent than before - but only for a console killed mid-turn (a clean exit or an interrupt goes through
+-- finish). It is NOT returned to `pending`: the turn may already have sent a message or run a command, and a wake whose
+-- effect is unknown is never replayed - the model sees the unknown row and decides. Measured nowhere yet: no count of
+-- console kills mid-wake exists to put beside the node-side number.
+
+-- THE ONE NATIVE READ OF "WHICH DUE ROWS MAY THIS TICK DISPATCH" (console-stream, second reader 13/12, finding 3): the
+-- fallback's page and the component path's refill of slots its plan spent on a console's held rows. It must select
+-- exactly what the component's `plan` selects (rust/components/selfloop/src/lib.rs: pending, due, not paused, by
+-- due_at), minus the console-held rows; scripts/test-wake-console-holds.lua compares the two on the component path,
+-- so a condition added to the plan (a backoff, an attempt limit) without this read fails that row instead of letting
+-- the refill dispatch a row the plan held back.
+function M.dispatchable(now, limit)
+  local fresh_from, fresh_to = console_window(now)
+  return query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
+    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND NOT ]] .. CONSOLE_HELD
+    .. [[ ORDER BY due_at LIMIT ?]], { now, fresh_from, fresh_to, tonumber(limit) or 8 })
 end
 
 -- How long a `dispatching` row may be in flight before another process treats it as interrupted. A
@@ -248,8 +368,7 @@ end
 -- component sees anything.
 -- The switch is the `selfloop` feature (docs/FEATURES.md), asked at every route through the one
 -- resolver (`lua/core/features.lua`): turning it on in `policy.json` reaches a running node without a
--- restart, and a feature that is on with no component installed answers `component_missing` (reported
--- below) instead of the loop quietly looking native.
+-- restart. The resolver reports missing components even when the prompt does not log them.
 local features = dofile("lua/core/features.lua")
 -- The test seam: two instances of this module in one process (native and seam) share one `host.features`
 -- table, so the component test sets this on the instance it wants routed. A node never sets it.
@@ -273,8 +392,8 @@ end
 -- One component call. Returns the seam's answer (which may be a refusal), or nil and the reason there
 -- is none.
 local function seam(op, args)
-  local active, reason = seam_component()
-  if not active then return nil, reason end
+  local active, reason, source = seam_component()
+  if not active then return nil, reason, source end
   if type(host.selfloop) ~= "function" then return nil, "component_capability_missing" end
   args.op = op
   local ok, answer = pcall(host.selfloop, json.encode(args))
@@ -293,9 +412,18 @@ end
 
 -- Route one operation, or answer nil when the native path has to run.
 local function routed(op, args)
-  local answer, reason = seam(op, args)
-  if answer ~= nil then return answer end
-  if reason ~= "seam_disabled" then note_fallback(op, reason) end
+  local answer, reason, source = seam(op, args)
+  if answer ~= nil then
+    if op == "schedule" or op == "cancel" or op == "finish" or op == "cancel_claimed" or op == "settle_dispatch" then
+      notify_wakes()
+    end
+    return answer
+  end
+  -- Standalone clients ship no seam components. Default absence is visible in
+  -- `wa features`; explicit enablement and other failures still log here.
+  if reason ~= "seam_disabled" and not (reason == "component_missing" and source == "default") then
+    note_fallback(op, reason)
+  end
   return nil
 end
 
@@ -322,6 +450,7 @@ local function plain_shape(args)
     local value = args[key]
     if value ~= nil and type(value) ~= "number" then return false end
   end
+  if args.key ~= nil and type(args.key) ~= "string" then return false end
   if args.on ~= nil then
     if type(args.on) ~= "table" then return false end
     -- A subscription entry that is not a string has its own refusal
@@ -350,14 +479,34 @@ local function decode_topics(raw)
   return {}
 end
 
+-- The view's prompt bound. Only the VIEW is cut: the row, and the wake turn it renders (`M.turn_content`), keep the
+-- whole prompt (W4: a reader of a 400-byte slice took it for the whole prompt).
+local PROMPT_VIEW = 400
+-- The replace-by key (W1): `key` as the model gave it, trimmed, else the trimmed reason; at most KEY_LIMIT bytes.
+M.KEY_LIMIT = 200
+-- A row's key in SQL: its `wake_key`, or its reason for a row written without one. The component's `KEY_SQL`.
+local KEY_SQL = "(CASE WHEN wake_key<>'' THEN wake_key ELSE reason END)"
+M.KEY_SQL = KEY_SQL
+-- The sentence beside the wake whose own turn is listing (W4). The component's `CURRENT_NOTE`.
+M.CURRENT_NOTE = "ends with this turn"
+
+local function key_of_row(row)
+  local key = tostring(row and row.wake_key or "")
+  if key == "" then key = tostring(row and row.reason or "") end
+  return key
+end
+
 local function view(row, now)
   if not row then return nil end
+  local whole = tostring(row.prompt or "")
   local out = {
     id = row.id,
     status = row.status,
     reason = row.reason,
-    prompt = slice(row.prompt, 400),
-    prompt_bytes = #tostring(row.prompt or ""),
+    prompt = slice(whole, PROMPT_VIEW),
+    prompt_bytes = #whole,
+    prompt_cut = (#whole > PROMPT_VIEW) or nil,
+    key = key_of_row(row),
     due_at = tonumber(row.due_at),
     every_seconds = tonumber(row.every_seconds),
     on = decode_topics(row.on_topics),
@@ -512,7 +661,7 @@ function M.keep_prompt_text(kept, message, limit)
 end
 
 
-function M.schedule(args, ctx)
+local function schedule_wake(args, ctx)
   M.setup()
   args = args or {}
   if plain_shape(args) then
@@ -526,6 +675,7 @@ function M.schedule(args, ctx)
       at = args.at,
       every_seconds = args.every_seconds,
       on = args.on,
+      key = args.key,
       now = schedule_clock(),
     })
     if seam_answer then return seam_answer end
@@ -538,6 +688,10 @@ function M.schedule(args, ctx)
   local reason = trim(args.reason)
   if reason == "" then return { error = "wake_reason_required", effect = "none" } end
   if #reason > 500 then return { error = "wake_reason_too_long", effect = "none" } end
+  if args.key ~= nil and type(args.key) ~= "string" then return { error = "wake_key_must_be_a_string", effect = "none" } end
+  local key = trim(args.key)
+  if key == "" then key = reason end
+  if #key > M.KEY_LIMIT then return { error = "wake_key_too_long", effect = "none" } end
   local prompt = tostring(args.prompt or "")
   if #prompt > 8000 then return { error = "wake_prompt_too_long", effect = "none" } end
   local probe = tostring(args.probe or "")
@@ -616,8 +770,9 @@ function M.schedule(args, ctx)
       -- cannot produce is a parity defect, not extra information: measured, scripts/test-selfloop-component.lua:115
       -- 'PARITY: schedule a time wake differs' on the extra key alone. No caller read either key (nothing in
       -- lua/ or scripts/ reads `schedule(...).replaced` or `.inherited`), and which row won is in the answer's
-      -- `wake.id` plus the superseded rows in the ledger.
-      return { ok = true, wake = view(row, now) }
+      -- `wake.id` plus the superseded rows in the ledger. `replaced` is back since W1 (16/12) because the CONTRACT
+      -- now carries it (`schedule-report`): the component answers it for every same-key replace, this one included.
+      return { ok = true, wake = view(row, now), replaced = tostring(pending_row.id), same_id = true }
     end
     local running = query([[SELECT * FROM self_wakes WHERE session_id=? AND reason=? AND status='dispatching'
       ORDER BY created_at LIMIT 1]], { session.id, reason })[1]
@@ -626,14 +781,40 @@ function M.schedule(args, ctx)
       inherited_chain = tonumber(running.resume_chain) or 0
     end
   end
+  -- REPLACE BY KEY (W1, mission wake-core 16/12). A PENDING row of this session with the same key is the same
+  -- promise made again: it is UPDATED in place (prompt, probe, clock, cadence, subscription) and keeps its id, and
+  -- the answer names it (`replaced`). A `dispatching` row is never touched - its turn is running - so the new row is
+  -- inserted beside it, and `M.finish` refuses to re-arm the running one (`superseded_by`). The resume collapse
+  -- above (r6/r6b) answered its own reason first and keeps its own rules (oldest created_at, the chain).
+  if not (resume_reason ~= nil and reason == resume_reason) then
+    local same = query("SELECT id FROM self_wakes WHERE session_id=? AND status='pending' AND " .. KEY_SQL
+      .. "=? ORDER BY created_at LIMIT 1", { session.id, key })[1]
+    if same then
+      local changed = exec([[UPDATE self_wakes SET reason=?, prompt=?, probe=?, probe_result='', event_json='',
+          on_topics=?, wake_key=?, due_at=NULL, every_seconds=NULL, last_error='', updated_at=?
+        WHERE id=? AND status='pending']], { reason, prompt, probe, json.encode(topics or {}), key, now, tostring(same.id) })
+      if (tonumber(changed.changes) or 0) == 1 then
+        if timed then
+          if every then
+            exec("UPDATE self_wakes SET due_at=?, every_seconds=? WHERE id=?", { due_at, every, tostring(same.id) })
+          else
+            exec("UPDATE self_wakes SET due_at=? WHERE id=?", { due_at, tostring(same.id) })
+          end
+        end
+        local replaced_row = query("SELECT * FROM self_wakes WHERE id=?", { tostring(same.id) })[1]
+        return { ok = true, wake = view(replaced_row, now), replaced = tostring(same.id), same_id = true }
+      end
+      -- Claimed between the read and the write: it is dispatching now, and the new row below is owed.
+    end
+  end
   local id = host.uuid()
   local at = now
   -- Two statements rather than one with a nil parameter: the store encodes parameters as JSON, and a
   -- nil in the middle of that array makes it sparse (the failure memory.lua documents).
   exec([[INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result,
-      event_json,fired_at,created_at,updated_at,attempts,last_error,boot)
-      VALUES(?,?,?,'pending',?,?,?,?,'','',0,?,?,0,'','')]], {
-    id, owner, session.id, reason, prompt, json.encode(topics or {}), probe, at, at,
+      event_json,fired_at,created_at,updated_at,attempts,last_error,boot,wake_key)
+      VALUES(?,?,?,'pending',?,?,?,?,'','',0,?,?,0,'','',?)]], {
+    id, owner, session.id, reason, prompt, json.encode(topics or {}), probe, at, at, key,
   })
   if timed then
     if every then
@@ -651,23 +832,32 @@ function M.schedule(args, ctx)
   return { ok = true, wake = view(row, at) }
 end
 
+-- `wake`: the tool's one door. `done` closes the loop (W2, `M.close_loop`); anything else schedules, and a
+-- wake that was armed reopens a loop the session had closed - arming the next turn is the opposite of done.
+function M.schedule(args, ctx)
+  args = args or {}
+  if args.done ~= nil and type(args.done) ~= "boolean" then
+    return { error = "wake_done_must_be_a_boolean", effect = "none",
+      note = "done:true closes this session's loop; leave done out (or false) to arm a wake." }
+  end
+  if args.done == true then return M.close_loop(args, ctx) end
+  local answer = schedule_wake(args, ctx)
+  if type(answer) == "table" and answer.ok and type(answer.wake) == "table" then
+    M.reopen_loop(tostring((ctx or {}).session_id or args.session_id or ""))
+  end
+  return answer
+end
+
 -- The pending wake facts for a session (the footer's and the window's one read).
--- A settled pending handle wakes its session (21/11; lua/core/handle_wake.lua). The row is a one-shot
--- wake exactly like the model's own, with two differences that make it safe to ask for twice: the caller
--- supplies the reason and the words, and the id is DERIVED from the handle - so a second sweep, in this
--- process or after a restart, cannot schedule the same wake again (INSERT OR IGNORE), and the handle
--- record is only marked woken after this answered.
---
--- It is NOT a second scheduling mechanism: the claim, the dispatch (a completion on the node, the idle
--- prompt in a terminal), the pause, the hooks and the durable turn are the ones every self-wake takes.
-function M.schedule_settled(op, owner, session_id, reason, prompt, opts)
+-- A ONE-SHOT WAKE WITH A DERIVED ID, safe to ask for twice: the caller names the id (an inbox batch,
+-- lua/core/session_inbox.lua; an operator request, lua/core/approve.lua), so a second ask - in this process or
+-- after a restart - is a no-op (INSERT OR IGNORE). It is NOT a second scheduling mechanism: the claim, the
+-- dispatch, the pause, the hooks and the durable turn are the ones every self-wake takes.
+function M.schedule_once(id, owner, session_id, reason, prompt, opts)
   M.setup()
-  session_id, owner = tostring(session_id or ""), tostring(owner or "")
-  -- A refusal, but not a model-facing one: nothing renders it through lua/core/refusal.lua, so it is a
-  -- reason rather than a refusal code (a code here would enter the shipped inventory and promise a
-  -- message and a fix that no reader ever sees).
-  if session_id == "" or owner == "" then return { ok = false, reason = "handle_wake_requires_a_session" } end
-  local id = "handle:" .. tostring(op)
+  id, session_id, owner = tostring(id or ""), tostring(session_id or ""), tostring(owner or "")
+  -- A refusal, but not a model-facing one: nothing renders it through lua/core/refusal.lua.
+  if id == "" or session_id == "" or owner == "" then return { ok = false, reason = "wake_once_requires_an_id_and_a_session" } end
   local now = clock(opts)
   local changed = exec([[INSERT OR IGNORE INTO self_wakes
     (id, owner, session_id, status, reason, prompt, due_at, on_topics, probe, probe_result, event_json,
@@ -675,6 +865,24 @@ function M.schedule_settled(op, owner, session_id, reason, prompt, opts)
     VALUES (?,?,?,'pending',?,?,?,'[]','','','',0,?,?,0,'','')]],
     { id, owner, session_id, tostring(reason or ""), tostring(prompt or ""), now, now, now })
   return { ok = true, id = id, created = (tonumber(changed.changes) or 0) == 1 }
+end
+
+-- Door (b) of the inbox: the ONE turn an idle session gets for its unread loud items. The words are only the
+-- reason; the items themselves are carried by the turn's own boundary (session_inbox.carry), so a result read
+-- between this row and its turn is not repeated, and a row whose items were all read spends no turn.
+M.INBOX_REASON = "results waiting"
+M.INBOX_PROMPT = "A call you left running finished while no script was waiting for it; its result follows."
+function M.schedule_inbox_turn(session_id, owner, id, opts)
+  return M.schedule_once(id, owner, session_id, M.INBOX_REASON, M.INBOX_PROMPT, opts)
+end
+
+-- Close a claimed inbox wake whose items are all read: a named exit, no turn. Answers true when it closed it.
+function M.close_spent(row, now)
+  local ok, spent = pcall(function() return dep("session_inbox").wake_is_spent(row) end)
+  if not (ok and spent) then return false end
+  exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, last_error='inbox already read', updated_at=?
+    WHERE id=? AND status IN ('pending','dispatching')]], { tonumber(now) or clock({}), tostring(row.id) })
+  return true
 end
 
 function M.summary(session_id, opts)
@@ -688,6 +896,8 @@ function M.summary(session_id, opts)
     -- the component's own shape: only a report gains the two fields.
     if type(seam_answer) == "table" and seam_answer.error == nil then
       seam_answer.fired = M.fired_count(session_id)
+      local unread, notes = dep("session_inbox").waiting(session_id)
+      seam_answer.inbox, seam_answer.notes = unread - notes, notes
       local held = M.paused(session_id)
       seam_answer.paused = held ~= nil
       seam_answer.paused_since = held and tonumber(held.paused_at) or nil
@@ -713,6 +923,10 @@ function M.summary(session_id, opts)
   }
   out.total = out.pending + out.dispatching
   out.fired = M.fired_count(session_id)
+  -- Unread results beside the pending wakes (R1 ruling 6): one read model, so the footer and /wakes agree. A note
+  -- (session_inbox.note) is counted with its own noun: it is not a result.
+  local unread, notes = dep("session_inbox").waiting(session_id)
+  out.inbox, out.notes = unread - notes, notes
   if out.next_at then out.next_in_seconds = math.max(0, math.floor(out.next_at - now + 0.999)) end
   local held = M.paused(session_id)
   out.paused = held ~= nil
@@ -748,6 +962,10 @@ function M.count_text(summary, opts)
     parts[#parts + 1] = opts.empty
   end
   if fired > 0 then parts[#parts + 1] = tostring(fired) .. " delivered" end
+  local inbox = tonumber(summary.inbox) or 0
+  if inbox > 0 then parts[#parts + 1] = tostring(inbox) .. (inbox == 1 and " result waiting" or " results waiting") end
+  local notes = tonumber(summary.notes) or 0
+  if notes > 0 then parts[#parts + 1] = tostring(notes) .. (notes == 1 and " note waiting" or " notes waiting") end
   return table.concat(parts, " \194\183 ")
 end
 
@@ -757,7 +975,7 @@ end
 -- paused, and the count is what it is holding. Every branch is `count_text`.
 function M.footer_text(session_id, opts)
   local ok, summary = pcall(M.summary, session_id, opts)
-  if not ok or not summary or (summary.total or 0) == 0 then return "" end
+  if not ok or not summary or ((summary.total or 0) == 0 and (summary.inbox or 0) == 0 and (summary.notes or 0) == 0) then return "" end
   -- A park is not an interruption: it is the operator stopping the session, and the footer names it so
   -- a reader does not go looking for the interrupt that paused it.
   if summary.parked then return "\226\143\176 " .. M.count_text(summary, { state = "held (session parked)" }) end
@@ -767,13 +985,28 @@ function M.footer_text(session_id, opts)
   return "\226\143\176 " .. text
 end
 
+-- The wake whose OWN turn is calling, from the trace the run carries (`agent.self_wake`, the same list the
+-- transcript marks). "" when this call is not being made from a wake's own turn.
+local function turn_wake_id(ctx)
+  local marker = type(ctx) == "table" and ctx.self_wake or nil
+  if type(marker) ~= "table" then return "" end
+  local entry = type(marker[1]) == "table" and marker[1] or marker
+  if tostring(entry.kind or "") ~= "self_wake" then return "" end
+  return tostring(entry.id or "")
+end
+
 function M.list(args, ctx)
   M.setup()
   args = args or {}
+  -- THE WAKE WHOSE OWN TURN IS ASKING (W4, mission wake-core 16/12). MEASURED: wake_list from a wake's turn counted
+  -- that wake as still to come. It is listed with `current = true` and `note = "ends with this turn"`, and never
+  -- counted in `pending` - on both paths (the component takes it as `current`).
+  local current = turn_wake_id(ctx)
   local seam_answer = routed("list", {
     owner = tostring((ctx or {}).user_id or args.owner or "master"),
     session_id = tostring((ctx or {}).session_id or args.session_id or ""),
     all = args.all and true or false,
+    current = current,
     now = clock(args),
   })
   if seam_answer then
@@ -797,22 +1030,21 @@ function M.list(args, ctx)
   local rows = query("SELECT * FROM self_wakes WHERE owner=? AND session_id=? AND status IN " .. statuses ..
     " ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at, created_at LIMIT 100", { owner, session.id })
   local wakes = {}
-  for _, row in ipairs(rows) do wakes[#wakes + 1] = view(row, now) end
+  local current_pending = 0
+  for _, row in ipairs(rows) do
+    local item = view(row, now)
+    if current ~= "" and tostring(row.id) == current then
+      item.current, item.note = true, M.CURRENT_NOTE
+      if row.status == "pending" then current_pending = current_pending + 1 end
+    end
+    wakes[#wakes + 1] = item
+  end
   local summary = M.summary(session.id, { now = now })
+  summary.pending = math.max(0, (tonumber(summary.pending) or 0) - current_pending)
   return { wakes = wakes, count = #wakes, now = now, pending = summary.pending,
     event_pending = summary.event_pending, next_at = summary.next_at,
     paused = summary.paused and true or false, paused_reason = summary.paused_reason,
     parked = summary.parked and true or false, fired = summary.fired }
-end
-
--- The wake whose OWN turn is calling, from the trace the run carries (`agent.self_wake`, the same list the
--- transcript marks). "" when this call is not being made from a wake's own turn.
-local function turn_wake_id(ctx)
-  local marker = type(ctx) == "table" and ctx.self_wake or nil
-  if type(marker) ~= "table" then return "" end
-  local entry = type(marker[1]) == "table" and marker[1] or marker
-  if tostring(entry.kind or "") ~= "self_wake" then return "" end
-  return tostring(entry.id or "")
 end
 
 function M.cancel(args, ctx)
@@ -919,9 +1151,23 @@ function M.resume(session_id, owner, opts)
   local pending = query([[SELECT COUNT(*) AS n, MIN(CASE WHEN due_at IS NOT NULL AND due_at<=? THEN due_at END) AS overdue_at,
       SUM(CASE WHEN due_at IS NOT NULL AND due_at<=? THEN 1 ELSE 0 END) AS overdue
     FROM self_wakes WHERE session_id=? AND status='pending']], { now, now, session_id })[1] or {}
+  if held and tostring(held.kind or "pause") == "park" and opts and opts.lift_park then
+    -- A USER MESSAGE, OR ANOTHER SESSION'S EXPLICIT RESUME/HANDOVER, LIFTS A PARK (session-control A2, Victor
+    -- 16/12). Only a caller that names itself as one passes `lift_park` (agent.lua for a user turn, chat.lua for
+    -- `--resume <id>`, session_park for a handover): the session's own wakes, the node's tick and the re-arm
+    -- keeper never call this, so the 22/11 guarantee - nothing automatic unstops a park - stands.
+    local lifted = exec("DELETE FROM self_wake_pauses WHERE session_id=? AND kind='park'", { session_id })
+    if (tonumber(lifted.changes) or 0) == 1 then
+      return { ok = true, paused = false, resumed = true, released_park = true, since = tonumber(held.paused_at),
+        reason = tostring(held.reason or ""), by = tostring(held.by_entity or ""), lifted_by = tostring(opts.lift_park),
+        pending = tonumber(pending.n) or 0, overdue = tonumber(pending.overdue) or 0,
+        overdue_at = tonumber(pending.overdue_at) }
+    end
+    return { ok = true, paused = true, resumed = false, note = "the hold changed underneath this call" }
+  end
   if held and tostring(held.kind or "pause") == "park" then
-    -- The operator stopped this session on purpose (22/11): coming back to it is not the release. The
-    -- call is not refused - a resume that answers `held` is what every caller needs - but it lifts
+    -- The operator stopped this session on purpose (22/11): coming back to it without saying so is not the
+    -- release. The call is not refused - a resume that answers `held` is what every caller needs - but it lifts
     -- nothing, and it names the command that does.
     return { ok = true, paused = true, resumed = false, parked = true, since = tonumber(held.paused_at),
       reason = tostring(held.reason or ""), pending = tonumber(pending.n) or 0,
@@ -963,7 +1209,7 @@ function M.hold(session_id)
   if type(row) ~= "table" then return nil end
   return { session_id = tostring(row.session_id or ""), kind = tostring(row.kind or "pause"),
     owner = tostring(row.owner or ""), reason = tostring(row.reason or ""),
-    since = tonumber(row.paused_at) }
+    by = tostring(row.by_entity or ""), since = tonumber(row.paused_at) }
 end
 
 -- How many of a session's wakes a hold is keeping, and how many of those are already due. The same
@@ -985,17 +1231,18 @@ function M.park(session_id, owner, reason, opts)
   session_id = tostring(session_id or "")
   if session_id == "" then return { error = "selfloop_requires_session", effect = "none" } end
   local now = clock(opts)
-  local inserted = exec([[INSERT INTO self_wake_pauses(session_id, owner, reason, paused_at, kind)
-    VALUES(?,?,?,?,'park') ON CONFLICT(session_id) DO NOTHING]],
-    { session_id, tostring(owner or ""), slug(reason), now })
+  local by = tostring(type(opts) == "table" and opts.by or "")
+  local inserted = exec([[INSERT INTO self_wake_pauses(session_id, owner, reason, paused_at, kind, by_entity)
+    VALUES(?,?,?,?,'park',?) ON CONFLICT(session_id) DO NOTHING]],
+    { session_id, tostring(owner or ""), slug(reason), now, by })
   local wrote = (tonumber(inserted.changes) or 0) == 1
   local upgraded = false
   if not wrote then
     -- `paused_at` is deliberately NOT written here: the schedule stopped when it stopped, and a park
     -- that moved that moment would report a hold that started later than it did.
-    local changed = exec([[UPDATE self_wake_pauses SET kind='park', owner=?, reason=?
+    local changed = exec([[UPDATE self_wake_pauses SET kind='park', owner=?, reason=?, by_entity=?
       WHERE session_id=? AND kind<>'park']],
-      { tostring(owner or ""), slug(reason), session_id })
+      { tostring(owner or ""), slug(reason), by, session_id })
     upgraded = (tonumber(changed.changes) or 0) == 1
   end
   local held = M.hold(session_id)
@@ -1224,9 +1471,27 @@ function M.notes_read(args, ctx)
     updated_at = row and tonumber(row.updated_at) or nil, empty = text == "" }
 end
 
+-- factory-boring item 30 (measured 13-14/12): a script read `notes_read().content` (the field is `text`), got
+-- nothing, and wrote that nothing back - the whole document was replaced by an empty body. Replacing
+-- non-empty notes with an empty (or whitespace-only) body is refused here, before either path (the selfloop
+-- component or the native one) can store it; the previous document is untouched and the refusal names the
+-- field to read. Starting empty is still fine, and so is replacing notes with any real text.
+local function empty_overwrite(args, ctx)
+  if type(args.text) ~= "string" or args.text:match("%S") then return nil end
+  local current = M.notes_read({ owner = args.owner, session_id = args.session_id, now = args.now }, ctx)
+  local text = type(current) == "table" and type(current.text) == "string" and current.text or ""
+  if text == "" then return nil end
+  return { error = "notes_empty_overwrite_refused", effect = "none", current_bytes = #text,
+    message = "notes_write was given an empty body and these notes hold " .. #text .. " bytes; nothing was replaced.",
+    fix = "notes_read answers the document in `text` (not `content`): write the new document there. "
+      .. "To close the notes, write a one-line body that says so." }
+end
+
 function M.notes_write(args, ctx)
   M.setup()
   args = args or {}
+  local refused = empty_overwrite(args, ctx)
+  if refused then return refused end
   if type(args.text) == "string" then
     local seam_answer = routed("notes_write", {
       owner = tostring((ctx or {}).user_id or args.owner or "master"),
@@ -1234,7 +1499,13 @@ function M.notes_write(args, ctx)
       text = args.text,
       now = clock(args),
     })
-    if seam_answer then return seam_answer end
+    if seam_answer then
+      -- Notes without the `done:` marker reopen a loop the session closed (W2), on both paths.
+      if type(seam_answer) == "table" and seam_answer.error == nil and not M.done_in_notes(args.text) then
+        M.reopen_loop(tostring((ctx or {}).session_id or args.session_id or ""))
+      end
+      return seam_answer
+    end
   end
   local owner, session, refusal = owner_of(args, ctx)
   if not owner then return refusal end
@@ -1245,6 +1516,7 @@ function M.notes_write(args, ctx)
   local archived
   if previous ~= "" and previous ~= args.text then archived = notes_archive(session.id, previous, "write", now) end
   notes_put(session.id, args.text, now)
+  if not M.done_in_notes(args.text) then M.reopen_loop(session.id) end
   return { ok = true, bytes = #args.text, archived = archived, replaced = previous ~= "" }
 end
 
@@ -1319,6 +1591,61 @@ function M.notes_compact(args, ctx)
   return { ok = true, archived = archived, kept_lines = keep, archived_lines = #lines - keep,
     before_bytes = #current, bytes = #text,
     note = "The previous document is kept; read it with notes_read {version}." }
+end
+
+-- ---- what another session reads, and what a handover moves (session-control A2, 16/12) ----------
+
+-- The notes as a fact: the text, when it was written, and whether it says it waits on the operator.
+function M.notes_fact(session_id)
+  M.setup()
+  local row = notes_row(tostring(session_id or ""))
+  local text = row and tostring(row.text or "") or ""
+  return { text = text, updated_at = row and tonumber(row.updated_at) or nil,
+    waiting_on_operator = M.waiting_on_operator(text) }
+end
+
+-- The pending wakes, soonest first, each as its id, its time and the head of its prompt.
+function M.pending_wakes(session_id, limit)
+  M.setup()
+  local rows = query([[SELECT id, reason, prompt, due_at, every_seconds, on_topics FROM self_wakes
+    WHERE session_id=? AND status='pending' ORDER BY COALESCE(due_at, 9e18), created_at LIMIT ?]],
+    { tostring(session_id or ""), tonumber(limit) or 20 })
+  local out = {}
+  for _, row in ipairs(rows) do
+    out[#out + 1] = { id = row.id, due_at = tonumber(row.due_at), reason = slice(row.reason, 80),
+      prompt = slice(row.prompt, 120), every_seconds = tonumber(row.every_seconds),
+      on = decode_topics(row.on_topics) }
+  end
+  return out
+end
+
+-- A handover's notes: `to` gets `first_line` and then `from`'s notes. `from`'s are archived (and left as they are);
+-- `to`'s own, when `force` replaces them, are archived first. Refused by name when `to` has notes and no force.
+function M.notes_handover(from, to, first_line, opts)
+  M.setup()
+  opts = opts or {}
+  from, to = tostring(from or ""), tostring(to or "")
+  local now = clock(opts)
+  local text, mine = M.notes_text(from), M.notes_text(to)
+  if trim(mine) ~= "" and not opts.force then
+    return { error = "handover_target_has_notes", effect = "none", bytes = #mine }
+  end
+  local archived_from = notes_archive(from, text, "handed over to " .. to, now)
+  local archived_to = notes_archive(to, mine, "replaced by a handover from " .. from, now)
+  local body = tostring(first_line or "") .. (text ~= "" and ("\n" .. text) or "")
+  local cut = #body > NOTES_LIMIT
+  if cut then body = body:sub(1, NOTES_LIMIT) end
+  notes_put(to, body, now)
+  return { ok = true, bytes = #text, cut = cut or nil, archived_from = archived_from, archived_to = archived_to }
+end
+
+-- A handover's wakes: every PENDING wake of `from` becomes `to`'s, keeping its id, time, cadence and prompt.
+-- A dispatching one is left where it is: its turn is running, and moving it would claim an effect.
+function M.move_wakes(from, to, owner, opts)
+  M.setup()
+  local changed = exec([[UPDATE self_wakes SET session_id=?, owner=?, updated_at=? WHERE session_id=? AND status='pending']],
+    { tostring(to or ""), tostring(owner or "master"), clock(opts), tostring(from or "") })
+  return tonumber(changed.changes) or 0
 end
 
 -- ---- events and probes -----------------------------------------------------------------
@@ -1407,9 +1734,22 @@ function M.run_probe(script, row, opts)
   end
   local owner = host.sha256("selfloop:probe:" .. tostring(row.id))
   local timeout = math.min(60000, math.max(1000, tonumber(opts.probe_timeout_ms) or 15000))
+  -- The component's tick plan projects a narrow row; read its persisted result without taking over any writes.
+  local previous = row.probe_result
+  if previous == nil then
+    local stored = query("SELECT probe_result FROM self_wakes WHERE id=?", { tostring(row.id) })[1]
+    previous = stored and stored.probe_result
+  end
+  local last = "null"
+  if type(previous) == "string" and previous:match("^%s*{") and pcall(json.decode, previous) then
+    last = previous
+  end
+  -- QuickJS's globals list is for host callbacks, not data. Quote the JSON as a string so the prior result
+  -- cannot become executable source and its nested nulls/empty objects survive delivery.
+  local code = "globalThis.last = JSON.parse(" .. json.encode(last) .. ");\n" .. script
   local ok, raw = pcall(host.quickjs, "start", json.encode({
     owner = owner, tools = descriptors, globals = {}, store = {},
-    code = script, timeout_ms = timeout,
+    code = code, timeout_ms = timeout,
   }))
   if not ok then return nil, "probe_start_failed: " .. slug(raw) end
   local started = type(raw) == "string" and json.decode(raw) or raw
@@ -1642,6 +1982,20 @@ function M.finish(row, ok, detail, opts)
       return { status = "cancelled", due_at = nil, cancel_applied = true }
     end
   end
+  -- A CLOSED LOOP DOES NOT RE-ARM (W2): a repeating row whose session closed its loop while this turn ran settles
+  -- like a one-shot row instead of coming back at its cadence. Kernel state (`self_loop_closed`, or notes that start
+  -- `done:`), so it is read here before either path settles the row.
+  local settling = query("SELECT session_id, every_seconds FROM self_wakes WHERE id=? AND status='dispatching'",
+    { tostring(row.id) })[1]
+  if settling and (tonumber(settling.every_seconds) or 0) > 0 then
+    local closed = M.loop_closed_reason(tostring(settling.session_id or ""))
+    if closed then
+      local status = ok and "delivered" or "failed"
+      local done = exec([[UPDATE self_wakes SET status=?, due_at=NULL, probe_result='', event_json='', updated_at=?,
+        last_error=? WHERE id=? AND status='dispatching']], { status, clock(opts), ok and "" or slug(detail), tostring(row.id) })
+      if (tonumber(done.changes) or 0) == 1 then return { status = status, due_at = nil, loop_closed = closed } end
+    end
+  end
   local seam_answer = routed("finish", {
     id = tostring(row.id),
     ok = (ok and true) or false,
@@ -1652,9 +2006,21 @@ function M.finish(row, ok, detail, opts)
   local now = clock(opts)
   local every = tonumber(row.every_seconds)
   local status = ok and "delivered" or "failed"
+  -- A NEWER ROW WITH THIS KEY SUPERSEDES A REPEATING ONE (W1): it was scheduled while this row ran (a same-key
+  -- wake while this one was pending would have replaced it instead), so it is the promise now and this row settles
+  -- rather than re-arming beside it. The component's `finish` reads the same.
+  local superseded_by
+  if every and every > 0 then
+    local stored = query("SELECT * FROM self_wakes WHERE id=?", { tostring(row.id) })[1] or row
+    local newer = query("SELECT id FROM self_wakes WHERE session_id=? AND id<>? AND status='pending' AND " .. KEY_SQL
+      .. "=? ORDER BY created_at DESC LIMIT 1", { tostring(stored.session_id or row.session_id or ""), tostring(row.id),
+      key_of_row(stored) })[1]
+    if newer then superseded_by, every = tostring(newer.id), nil end
+  end
   if every and every > 0 then
     status = "pending"
-    exec([[UPDATE self_wakes SET status=?, due_at=?, probe_result='', event_json='', updated_at=?,
+    -- The next probe reads this outcome as `last`; event payloads still belong to one turn.
+    exec([[UPDATE self_wakes SET status=?, due_at=?, event_json='', updated_at=?,
       last_error=? WHERE id=? AND status='dispatching']], { status, now + every, now, ok and "" or slug(detail), row.id })
     return { status = status, due_at = now + every }
   end
@@ -1670,7 +2036,7 @@ function M.finish(row, ok, detail, opts)
   exec([[UPDATE self_wakes SET status=?, due_at=NULL, probe_result='', event_json='', updated_at=?,
     last_error=? WHERE id=? AND status='pending' AND (attempts IS NULL OR attempts=0)]],
     { status, now, ok and "" or slug(detail), row.id })
-  return { status = status, due_at = nil }
+  return { status = status, due_at = nil, superseded_by = superseded_by }
 end
 
 -- ONE RESUME TURN PER INTERRUPTION (r8a, Fable 24/11). Two paid turns for one pause were measured live: at 10:19:17Z
@@ -1734,53 +2100,6 @@ function M.resource_refused(text)
     if message:find(code, 1, true) then return true end
   end
   return false
-end
-
--- THE STATUS OF A WAKE ROW, NAMED ONCE (review 24/11). Two modules act on this vocabulary: selfloop writes it
--- (claim_due -> dispatching, finish -> delivered/failed, a withdrawal -> cancelled) and
--- lua/core/codemode_pending.lua reads it to decide whether the wake or a script has already told the model. It
--- was spelled as string literals in both places once, and they drifted on the first try: the reader tested a
--- status ("claimed") that does not exist, so a wake that was IN FLIGHT - 'dispatching', its own turn holding it
--- and running right now - was not recognised as the notice, and that turn's first script said the same news a
--- second time. One name, one reader, no drift.
-M.STATUS_PENDING = "pending"
-M.STATUS_DISPATCHING = "dispatching"   -- claimed by a turn that is running right now
-M.STATUS_DELIVERED = "delivered"
-
--- Is a wake in this status ALREADY the notice to the model? 'dispatching' means a turn holds it and is telling
--- the model at this moment; 'delivered' means it has told it. In both, a script must say nothing.
-function M.wake_is_notice(status)
-  status = tostring(status or "")
-  return status == M.STATUS_DISPATCHING or status == M.STATUS_DELIVERED
-end
-
--- Is a wake in this status still OWED - i.e. withdrawable by a script that has just told the model itself?
-function M.wake_is_owed(status)
-  return tostring(status or "") == M.STATUS_PENDING
-end
-
--- THE WAKE THAT CARRIED THIS HANDLE'S NEWS IS NOT OWED ANY MORE (G blocker, Fable 24/11).
---
--- A script that has just been told (lua/core/codemode_pending.lua, M.announce) means the model already knows
--- the call settled, so the durable wake for that handle must deliver NOTHING NEW - otherwise the same news
--- arrives twice, once in the turn and once in a turn of its own. Only a PENDING row is withdrawn: a row that
--- was already claimed or delivered keeps its record, because that turn really happened.
-function M.withdraw_handle_wake(op)
-  M.setup()
-  local id = "handle:" .. tostring(op or "")
-  if id == "handle:" then return false end
-  local write = exec("UPDATE self_wakes SET status='cancelled', last_error='announced in turn', updated_at=? "
-    .. "WHERE id=? AND status='pending'", { clock({}), id })
-  return (tonumber(write and write.changes) or 0) == 1
-end
-
--- What became of the wake that carried this handle's news: "pending", "claimed", "delivered", "cancelled",
--- "failed", or nil when no wake was ever scheduled for it. Read-only, one row by its own id.
-function M.handle_wake_state(op)
-  M.setup()
-  local rows = query("SELECT status FROM self_wakes WHERE id=?", { "handle:" .. tostring(op or "") })
-  local status = rows[1] and rows[1].status
-  return type(status) == "string" and status or nil
 end
 
 function M.defer_refused(row, refusal, opts)
@@ -1876,6 +2195,10 @@ function M.run_wake(args)
   -- line and a due time, and the node-thread is free before a turn is ever attempted. `unknown` is not a yes and it
   -- is not a wait either: the run's own claim still decides, and `agent.lua` refuses that turn with the same words
   -- instead of blocking - which is the belt this pre-check does not need to be perfect.
+  -- A node re-arm that is no longer true (another wake armed, a run in flight) is withdrawn here, before it can
+  -- spend a turn or a deferral (amendment 16/12 13:47Z).
+  local stale_rearm = M.withdraw_stale_rearm(row, now, { claim_state = args.claim_state, presence = args.presence })
+  if stale_rearm then return stale_rearm end
   local claim_state = dep("deploy_pause").claim_state(row.session_id)
   if claim_state == "held" then
     local deferred = M.defer_refused(row, "session_busy", { now = now })
@@ -1891,9 +2214,9 @@ function M.run_wake(args)
   if tostring(row.reason or "") == tostring(dep("deploy_pause").RESUME_REASON) then
     M.withdraw_siblings(row, now)
   end
--- A wake whose only input is a settled handle IS the wake-only round (21/11): counted here, where
-  -- the step is about to run, so the number is turns and not sweeps (lua/core/counters.lua).
-  if tostring(row.id or ""):match("^handle:") then
+-- A wake whose only input is unread news IS the wake-only round (21/11): counted here, where the step is
+  -- about to run, so the number is turns and not sweeps (lua/core/counters.lua).
+  if tostring(row.id or ""):match("^inbox:") then
     pcall(function() dofile("lua/core/counters.lua").bump("wake_only_round") end)
   end
   local content, trace = M.turn_content(row, { now = now })
@@ -1902,7 +2225,7 @@ function M.run_wake(args)
   -- it was (one list, never two); a timer, an event or a probe wake says it here, from the session's own
   -- handles, so a model whose context was compacted learns what it left running from the turn itself
   -- instead of having to remember it. A read, and a failure to read is never in the way of the wake.
-  if not tostring(row.id or ""):match("^handle:") then
+  if not tostring(row.id or ""):match("^inbox:") then
     local ok_pending, block = pcall(function() return dep("handle_wake").pending_text(row.session_id) end)
     if ok_pending and type(block) == "string" and block ~= "" then content = content .. "\n" .. block end
   end
@@ -1940,6 +2263,9 @@ function M.run_wake(args)
   if waiting_now then
     return M.defer_refused(row, waiting_now, { now = now })
   end
+  -- AN INBOX WAKE ABOUT NOTHING IS CLOSED, NOT RUN (R1): its results were carried by a turn that started for
+  -- another reason, or read by a script, between the row and now.
+  if M.close_spent(row, now) then return { skipped = true, wake_id = row.id, reason = "inbox already read" } end
   local agentlib = dep("agent")
   -- `self_wake`: a wake's own turn does not open the session again (R3) - only a process a person or a mission
   -- started does - so a session whose only life is its own wakes still reaches the bound.
@@ -2082,6 +2408,167 @@ M.REARM_LIMIT = 3
 M.REARM_IDLE_SECONDS = 60
 M.REARM_DELAY_SECONDS = 30
 
+-- WAITING ON THE OPERATOR (factory-boring item 31, measured 13-14/12: a session whose next step was the operator's
+-- answer was re-armed and had to poll). A session says so in the one document it already owns: notes that START
+-- with `waiting-on-operator:` hold the re-arm back - the session stays alive, and the operator's message is an
+-- ordinary turn. Rewriting the notes without the marker resumes the loop. No new tool, no schema byte.
+M.WAITING_ON_OPERATOR = "waiting-on-operator:"
+function M.waiting_on_operator(notes)
+  local text = tostring(notes or ""):gsub("^%s+", ""):lower()
+  return text:sub(1, #M.WAITING_ON_OPERATOR) == M.WAITING_ON_OPERATOR
+end
+
+-- A LOOP THE SESSION CLOSED ITSELF (W2, mission wake-core 16/12). MEASURED: a session whose goal was done could not
+-- end its own loop - wake_cancel left the notes holding a goal, so the D1 re-arm armed it again (T-080ebb, T-1c2185,
+-- T-2b47da). Two ways to say "done", the mirror of `waiting-on-operator:`:
+--   * `wake({done:true, reason})` - cancels every pending wake of the session and records the close here;
+--   * notes that START with `done:`.
+-- Either holds the re-arm back by name ("the loop was closed: <reason>") and stops a repeating wake from re-arming
+-- when its turn ends. A new wake, or a notes_write that does not start with `done:`, reopens the loop.
+M.DONE_MARKER = "done:"
+-- <notes> -> the words after the marker on its line ("" when there are none), or nil when the notes do not start with it.
+function M.done_in_notes(notes)
+  local text = tostring(notes or ""):gsub("^%s+", "")
+  if text:sub(1, #M.DONE_MARKER):lower() ~= M.DONE_MARKER then return nil end
+  local rest = text:sub(#M.DONE_MARKER + 1):match("^[^\n]*") or ""
+  return trim(rest)
+end
+
+-- <session_id> [notes] -> why the loop is closed, or nil. `notes` saves a read when the caller already holds them.
+function M.loop_closed_reason(session_id, notes)
+  session_id = tostring(session_id or "")
+  if session_id == "" then return nil end
+  M.setup()
+  local row = query("SELECT reason FROM self_loop_closed WHERE session_id=?", { session_id })[1]
+  if row then return tostring(row.reason or "") end
+  local written_at
+  if notes == nil then
+    local stored = notes_row(session_id)
+    notes = stored and stored.text or ""
+    written_at = stored and tonumber(stored.updated_at) or nil
+  end
+  local said = M.done_in_notes(notes)
+  if said == nil then return nil end
+  -- A wake armed after the notes were written reopened the loop (review finding 1): the marker is older than it.
+  local reopened = query("SELECT reopened_at FROM self_loop_reopened WHERE session_id=?", { session_id })[1]
+  if reopened then
+    if written_at == nil then
+      local stored = notes_row(session_id)
+      written_at = stored and tonumber(stored.updated_at) or nil
+    end
+    if written_at ~= nil and written_at < (tonumber(reopened.reopened_at) or 0) then return nil end
+  end
+  return said ~= "" and said or "the notes start with done:"
+end
+
+function M.reopen_loop(session_id)
+  session_id = tostring(session_id or "")
+  if session_id == "" then return false end
+  local ok, changed = pcall(exec, "DELETE FROM self_loop_closed WHERE session_id=?", { session_id })
+  pcall(exec, [[INSERT INTO self_loop_reopened(session_id, reopened_at) VALUES(?,?)
+    ON CONFLICT(session_id) DO UPDATE SET reopened_at=excluded.reopened_at]], { session_id, schedule_clock() })
+  return ok and type(changed) == "table" and (tonumber(changed.changes) or 0) > 0 or false
+end
+
+-- `wake({done:true, reason})`: <args> <ctx> -> {ok, closed, reason, cancelled, still_dispatching}.
+function M.close_loop(args, ctx)
+  M.setup()
+  args = args or {}
+  local owner, session, refusal = owner_of(args, ctx)
+  if not owner then return refusal end
+  for _, name in ipairs({ "in_seconds", "at", "every_seconds", "on", "probe", "prompt", "key" }) do
+    if args[name] ~= nil then
+      return { error = "wake_done_takes_no_schedule", argument = name, effect = "none",
+        note = "done:true closes this session's loop; it schedules nothing. Call wake again without done to arm a wake." }
+    end
+  end
+  local reason = trim(args.reason)
+  if reason == "" then return { error = "wake_reason_required", effect = "none" } end
+  if #reason > 500 then return { error = "wake_reason_too_long", effect = "none" } end
+  local now = schedule_clock()
+  local own = turn_wake_id(ctx)
+  local cancelled, still, owed = {}, {}, {}
+  local resume_reason
+  do
+    local loaded, pause = pcall(dofile, "lua/core/deploy_pause.lua")
+    if loaded and type(pause) == "table" then resume_reason = pause.RESUME_REASON end
+  end
+  local rows = query([[SELECT id, status, reason FROM self_wakes WHERE session_id=? AND status IN ('pending','dispatching')
+    ORDER BY created_at]], { session.id })
+  for _, row in ipairs(rows) do
+    local id = tostring(row.id)
+    local moved = { changes = 0 }
+    -- ONLY THE MODEL'S OWN WAKES ARE CLOSED (review finding 2, 16/12). A row with a derived id (`handle:`, `inbox:`,
+    -- an operator request) or a deploy resume is the node's promise to this session - an operator's decision, a
+    -- result, a resume after a swap - and `schedule_once` can never re-arm a derived id it cancelled. Those stay
+    -- owed and are reported (`still_owed`).
+    local node_owned = id:find(":", 1, true) ~= nil or (resume_reason ~= nil and tostring(row.reason or "") == resume_reason)
+    if node_owned then
+      owed[#owed + 1] = id
+    elseif row.status == "pending" then
+      moved = exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, last_error=?, updated_at=?
+        WHERE id=? AND status='pending']], { slug("the loop was closed: " .. reason), now, id })
+    end
+    if (tonumber(moved.changes) or 0) == 1 then
+      cancelled[#cancelled + 1] = id
+    end
+    if node_owned then
+      -- reported above, untouched
+    elseif (tonumber(moved.changes) or 0) ~= 1 then
+      -- A running turn is not cancelled by a call that cannot observe it. Its own turn's row is asked to stop when
+      -- the turn ends (the same request `wake_cancel` records); any other one is reported, and `M.finish` will not
+      -- re-arm it while the loop is closed.
+      if id == own then
+        exec("UPDATE self_wakes SET cancel_requested=?, updated_at=? WHERE id=? AND status='dispatching'", { now, now, id })
+      end
+      still[#still + 1] = id
+    end
+  end
+  exec([[INSERT INTO self_loop_closed(session_id, owner, reason, closed_at) VALUES(?,?,?,?)
+    ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner, reason=excluded.reason, closed_at=excluded.closed_at]],
+    { session.id, owner, reason, now })
+  return { ok = true, closed = true, reason = reason, cancelled = cancelled, still_dispatching = still, still_owed = owed }
+end
+
+-- IS A RUN OF THIS SESSION IN FLIGHT? (amendment 16/12 13:47Z, measured on session b47565fd): a run that spent 50
+-- minutes in one blocking wait wrote no message, so "no message for REARM_IDLE_SECONDS" read it as idle and the node
+-- armed a re-arm under it. The answer is asked of the run claim (`deploy_pause.claim_state`, the one owner of "who
+-- runs this session", r5d) and, when the claim store cannot say, of a live presence row. `opts.claim_state` and
+-- `opts.presence` are the test seams.
+M.REARM_PRESENCE_SECONDS = 120
+function M.run_in_flight(session_id, opts)
+  opts = opts or {}
+  session_id = tostring(session_id or "")
+  if session_id == "" then return false end
+  local asked, state = pcall(function() return dep("deploy_pause").claim_state(session_id, { claim_state = opts.claim_state }) end)
+  if asked and state == "held" then return true end
+  if asked and state == "free" then return false end
+  if type(opts.presence) == "function" then return opts.presence(session_id) and true or false end
+  local read, live = pcall(function() return dep("memory").presence_live(session_id, M.REARM_PRESENCE_SECONDS) end)
+  return (read and live ~= nil) and true or false
+end
+
+-- A RE-ARM THAT IS NO LONGER TRUE SPENDS NO TURN (amendment 16/12 13:47Z). MEASURED: re-arm 04539033 was refused
+-- `session_busy` 52 times and then delivered after the run had armed its own wake (870d463f), saying "nothing ran for
+-- 950s" - false at delivery. At dispatch, a re-arm row whose session now has another pending/dispatching wake, or a
+-- run in flight, is withdrawn (`superseded`, no turn): the W1 rule, replace - do not stack.
+function M.withdraw_stale_rearm(row, now, opts)
+  if type(row) ~= "table" or tostring(row.reason or "") ~= M.REARM_REASON then return nil end
+  local session_id = tostring(row.session_id or "")
+  local other = query([[SELECT id FROM self_wakes WHERE session_id=? AND id<>? AND status IN ('pending','dispatching')
+    ORDER BY created_at LIMIT 1]], { session_id, tostring(row.id) })[1]
+  local why
+  if other then
+    why = "superseded: the session armed its own wake (" .. tostring(other.id) .. ")"
+  elseif M.run_in_flight(session_id, opts) then
+    why = "superseded: a run of the session was in flight"
+  end
+  if not why then return nil end
+  exec([[UPDATE self_wakes SET status='superseded', due_at=NULL, last_error=?, updated_at=?
+    WHERE id=? AND status IN ('pending','dispatching')]], { why, tonumber(now) or clock({}), tostring(row.id) })
+  return { skipped = true, superseded = true, wake_id = row.id, reason = why }
+end
+
 -- <now> [opts] -> {rearmed, held_back, sessions, reasons}. Pure reads plus INSERTs in this file's own table.
 function M.rearm_stopped_loops(now, opts)
   M.setup()
@@ -2092,7 +2579,7 @@ function M.rearm_stopped_loops(now, opts)
   local idle = tonumber(opts.idle_seconds) or M.REARM_IDLE_SECONDS
   local out = { rearmed = 0, held_back = 0, sessions = {}, reasons = {} }
   local rows = query([[
-    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at
+    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at, MAX(n.text) AS notes
       FROM self_notes n
       JOIN self_wakes w ON w.session_id = n.session_id
      WHERE length(trim(n.text)) > 0
@@ -2112,16 +2599,28 @@ function M.rearm_stopped_loops(now, opts)
       local session = query("SELECT ended_at, objective, parent_session_id, user_id FROM sessions WHERE id=?",
         { session_id })[1]
       local already = query([[SELECT COUNT(*) AS n FROM self_wakes
-        WHERE session_id=? AND reason=? AND created_at>=?]], { session_id, M.REARM_REASON, now - window })[1]
+        WHERE session_id=? AND reason=? AND created_at>=? AND status<>'superseded']], { session_id, M.REARM_REASON, now - window })[1]
       local quiet = now - (tonumber(newest and newest.at) or 0)
-      if (tonumber(armed and armed.n) or 0) > 0 then why = "a wake is armed"
+      local closed = M.loop_closed_reason(session_id, row.notes)
+      if closed then why = "the loop was closed: " .. closed
+      elseif (tonumber(armed and armed.n) or 0) > 0 then why = "a wake is armed"
       elseif (tonumber(paused and paused.n) or 0) > 0 then why = "the session is held"
       elseif not session then why = "no such session"
       elseif session.ended_at ~= nil then why = "the session has ended"
       elseif tostring(session.objective or "") == "subagent" or session.parent_session_id ~= nil then
         why = "a subagent has no loop of its own"
+      elseif M.run_in_flight(session_id, opts) then why = "a run is in flight"
       elseif quiet < idle then why = "a turn is writing"
       elseif (tonumber(already and already.n) or 0) >= limit then why = "re-armed " .. limit .. " times already"
+      elseif M.waiting_on_operator(row.notes) then why = "the session waits on the operator"
+      else
+        -- Defer only this automatic recovery, never a scheduled turn. Even a timestamp tie goes to
+        -- the user: an older operation must not hold recovery of a newer request.
+        local since = dep("handle_wake").expected_result_since(session_id, now)
+        if since and not query([[SELECT 1 FROM messages
+          WHERE session_id=? AND role='user' AND created_at>=? LIMIT 1]], { session_id, since })[1] then
+          why = "waiting for an operation result in the inbox"
+        end
       end
     end
     if why then
@@ -2134,8 +2633,12 @@ function M.rearm_stopped_loops(now, opts)
         "Your loop stopped: the last turn in this session ended WITHOUT arming a wake, so nothing ran for %ds."
         .. " The node re-armed this one for you (%s). Read your notes (notes_read), do the ONE next step they name,"
         .. " and arm the next wake yourself before this turn ends - an answer that arms none ends the loop for good."
-        .. " If the notes' goal is already done, cancel the loop (wake_list, wake_cancel) and say so instead.",
-        gap, M.REARM_REASON)
+        .. " If the notes' goal is already done, say so and close the loop with `wake({done:true, reason:\"<why>\"})`"
+        .. " (or start your notes with `done:`): it cancels your pending wakes and this re-arm stops; `wa session end %s`"
+        .. " ends the whole session. Cancelling a wake (wake_cancel) does not stop this re-arm while the notes hold a goal."
+        .. " If you are waiting on the operator, start your notes with `waiting-on-operator:` and the question:"
+        .. " the node stops re-arming and the session stays alive until a message arrives.",
+        gap, M.REARM_REASON, session_id)
       local id = host.uuid()
       local due_at = now + M.REARM_DELAY_SECONDS
       exec([[INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result,
@@ -2231,6 +2734,19 @@ function M.tick(opts)
   local held_due = query([[SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL
     AND due_at<=? AND session_id IN (SELECT session_id FROM self_wake_pauses)]], { now })[1]
   out.paused = tonumber(held_due and held_due.n) or 0
+  -- AND A SESSION WHOSE OPEN CONSOLE BEATS A FRESH HOLD IS THE CONSOLE'S (M.CONSOLE_HOLD_FRESH_SECONDS): its due
+  -- rows stay pending for the console's own claim, on both paths, and are counted here once - not counted again
+  -- when the session is also paused (the pause already holds them, and the console's claim honours it too).
+  local fresh_from, fresh_to = console_window(now)
+  local console = {}
+  for _, row in ipairs(query("SELECT session_id, owner FROM console_holds WHERE beat_at>=? AND beat_at<=?",
+    { fresh_from, fresh_to })) do
+    console[tostring(row.session_id) .. "\n" .. tostring(row.owner)] = true
+  end
+  local console_due = query([[SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL
+    AND due_at<=? AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND ]] .. CONSOLE_HELD,
+    { now, fresh_from, fresh_to })[1]
+  out.console_held = tonumber(console_due and console_due.n) or 0
   -- The state machine's half (which rows are due, what a probe decided, who won the claim, what the
   -- scheduler said) is the component's; the node's half (running the probe, dispatching the turn) is
   -- this loop's, on both paths.
@@ -2238,12 +2754,37 @@ function M.tick(opts)
     local plan = routed("plan", { now = now, stale_seconds = tonumber(opts.stale_seconds) or M.stale_seconds() })
     if plan then
       out.reconciled = tonumber(plan.reconciled) or 0
+      -- The component's plan does not know console_holds (it reads self_wake_pauses only, and this file does not
+      -- change it), so a console's held rows can sit in its page of 8. Each one the page spent on them is given
+      -- back here: the next dispatchable rows by the same native read the fallback below pages with, read only -
+      -- the claim, the probe decision and the settle stay the component's, row by row, as for a planned row.
+      local page, in_page, console_slots = {}, {}, 0
       for _, row in ipairs(plan.due or {}) do
+        page[#page + 1] = row
+        in_page[tostring(row.id)] = true
+        if console[tostring(row.session_id or "") .. "\n" .. tostring(row.owner or "")] then
+          console_slots = console_slots + 1
+        end
+      end
+      if console_slots > 0 then
+        for _, row in ipairs(M.dispatchable(now, 8)) do
+          if console_slots > 0 and not in_page[tostring(row.id)] then
+            page[#page + 1] = row
+            console_slots = console_slots - 1
+          end
+        end
+      end
+      for _, row in ipairs(page) do
         local skip = false
         -- Not reachable through the plan, whose query excludes a held session (see the block above): kept as
         -- the guard for a node running a component older than that exclusion, and already counted in
         -- out.paused.
         if held[tostring(row.session_id or "")] then
+          skip = true
+        end
+        -- A row an open console holds is that console's to claim (counted in out.console_held; its slot was
+        -- given back above).
+        if console[tostring(row.session_id or "") .. "\n" .. tostring(row.owner or "")] then
           skip = true
         end
         -- THE PROBE STEP HAS ONE OWNER (M.probe_gate), the same function the CLI's idle prompt calls before it
@@ -2289,9 +2830,9 @@ function M.tick(opts)
   -- A HELD SESSION'S ROWS ARE NOT CANDIDATES, IN THE QUERY ITSELF (Fable 24/11: one parked session's 13 overdue
   -- rows filled every page of 8 and no other wake on the node was dispatched for two hours). The page is the 8
   -- earliest DISPATCHABLE rows, so a row this tick cannot dispatch never takes a slot from one it can.
-  local rows = query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
-    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) ORDER BY due_at LIMIT 8]],
-    { now })
+  -- A row an open console holds is excluded the same way (counted in out.console_held): it is not this tick's to
+  -- dispatch, so it must not take a slot either.
+  local rows = M.dispatchable(now, 8)
   for _, row in ipairs(rows) do
     local skip = false
     if held[tostring(row.session_id or "")] then
@@ -2406,7 +2947,13 @@ end
 function M.on_user_message(session_id, opts)
   session_id = tostring(session_id or "")
   local resumed
-  local resumed_ok, answer = pcall(M.resume, session_id, opts and opts.user_id, opts)
+  -- A user message lifts a park too (session-control A2): `opts.lift_park` names who came back. A caller that
+  -- runs an automated turn without a wake marker (a child's completion notice) passes `lift_park = false`.
+  opts = opts or {}
+  local resume_opts = {}
+  for key, value in pairs(opts) do resume_opts[key] = value end
+  if resume_opts.lift_park == nil then resume_opts.lift_park = "user:" .. tostring(opts.user_id or "master") end
+  local resumed_ok, answer = pcall(M.resume, session_id, opts.user_id, resume_opts)
   if resumed_ok then resumed = answer end
   local ok, result = pcall(M.publish, "session.message",
     { session_id = session_id, id = (opts and opts.message_id) or nil }, opts)

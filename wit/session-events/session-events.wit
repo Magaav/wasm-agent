@@ -1,0 +1,13 @@
+package wa:session-events@0.3.0;
+
+interface journal {
+    /// A hint to read the next owner-scoped journal snapshot, never evidence.
+    enum session-event { snapshot, changed, wakes-changed }
+    // sync-export: subscribe installs the watch before the snapshot; waiting for events happens on the returned stream.
+    /// The host binds the session. Dropping the stream cancels observation.
+    subscribe: func() -> stream<session-event>;
+}
+
+world console {
+    import journal;
+}

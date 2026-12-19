@@ -85,7 +85,7 @@ const ENV = {
   WASM_AGENT_HOME: HOME,
   // THE TREE'S OWN LUA, not the copy embedded in whatever binary this is: a row on a worktree must
   // exercise the lua/ the branch carries, or it silently tests the last build instead.
-  WASM_AGENT_LUA_ROOT: REPO,
+  WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '',
   WASM_AGENT_PROVIDER: 'opencode-go',
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
   WASM_AGENT_LLM_API_KEY: KEY,

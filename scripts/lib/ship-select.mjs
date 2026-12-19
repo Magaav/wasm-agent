@@ -30,7 +30,7 @@ import {fileURLToPath} from 'node:url';
 // The tree this selector ships FROM (scripts/lib/ship-select.mjs -> the root): the one that holds the check rules.
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/** <paths> -> {ruled, reached}: every check scripts/lib/fast-rows.sh has a ROW for, and the reason a check this
+/** <paths> -> {ruled, reached, fixtureSkips}: every check scripts/lib/fast-rows.sh has a ROW for, and the reason a check this
  *  diff reaches was reached (a `<decision> <check> <why>` line, wa_fast_checks_for). null when the rules cannot
  *  be read - an old checkout, a machine without bash - and `select` then runs EVERY check: a selector that
  *  narrowed on a table it could not read would narrow to nothing. */
@@ -38,14 +38,15 @@ export function checkRules(paths) {
   try {
     const out = execFileSync('bash', ['-c', '. scripts/lib/fast-rows.sh >/dev/null 2>&1 || exit 3; wa_fast_checks_for "$@"',
       'fast-rows', ...paths], {cwd: REPO, encoding: 'utf8', timeout: 300000, maxBuffer: 8 << 20});
-    const ruled = new Set(), reached = new Map();
+    const ruled = new Set(), reached = new Map(), fixtureSkips = new Set();
     for (const line of String(out).split('\n')) {
-      const [decision, name, why] = line.split('\t');
+      const [decision, name, why, scope] = line.split('\t');
       if (!name) continue;
       ruled.add(name);
       if (decision === 'run') reached.set(name, why || 'reached by this diff');
+      if (decision === 'skip' && scope === 'fixture') fixtureSkips.add(name);
     }
-    return {ruled, reached};
+    return {ruled, reached, fixtureSkips};
   } catch { return null; }
 }
 
@@ -90,10 +91,15 @@ export const AREAS = [
 export function checksOf(fastText) {
   const out = new Map();
   for (const line of fastText.split('\n')) {
-    if (line.trim().startsWith('#')) continue;
-    const m = /(?:^|[\s;&|(])(?:check|check_alone) ([A-Za-z0-9._-]+) (.*)$/.exec(line);
+    // Keep the runner's command prefixes (including conditionals and env assignments),
+    // but not quoted prose like printf 'the check was not run'. Mask at equal width
+    // so the original arguments still give us quoted driver paths.
+    const code = line.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\.|(?:^|\s)#.*/g,
+      token => '@'.repeat(token.length));
+    const m = /(?:^|[\s;&|(])check(?:_alone)?\s+([\w.-]+)\s+/.exec(code);
     if (!m) continue;
-    const scripts = [...m[2].matchAll(/scripts\/[A-Za-z0-9._\/-]+\.(?:sh|mjs|js|lua|py|cjs)/g)].map(x => x[0]);
+    const args = line.slice(m.index + m[0].length);
+    const scripts = [...args.matchAll(/scripts\/[A-Za-z0-9._\/-]+\.(?:sh|mjs|js|lua|py|cjs)/g)].map(x => x[0]);
     const entry = out.get(m[1]) || new Set();
     for (const s of scripts) entry.add(s);
     out.set(m[1], entry);
@@ -105,7 +111,21 @@ export function checksOf(fastText) {
 // checks that name it, and the sentinel is the deploy area's.
 const NOT_THE_NODE = /^rust\/(components\/|wa-sentinel\/|browser-html\/|ui-wasm\/|vision-ocr\/)/;
 
-export function select({fastText, changed, required = '', root = '.', read = p => fs.readFileSync(path.join(root, p), 'utf8')}) {
+// A module-map pattern turned into a matcher. The same three rules the map itself documents: a trailing ** matches
+// anything under a directory, a single * stays inside one path segment, and everything else is literal.
+export const toRegExp = (pattern) => {
+  const body = pattern.endsWith("/") ? pattern + "**" : pattern;
+  let out = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === "*") { if (body[i + 1] === "*") { out += ".*"; i += 1; } else { out += "[^/]*"; } }
+    else if (".+^$()|[]?{}".includes(ch)) { out += String.fromCharCode(92) + ch; }
+    else { out += ch; }
+  }
+  return new RegExp("^" + out + "$");
+};
+
+export function select({fastText, changed, required = '', root = '.', read = p => fs.readFileSync(path.join(root, p), 'utf8'), engine = null}) {
   const checks = checksOf(fastText);
   const all = [...checks.keys()];
   const why = new Map();
@@ -119,6 +139,39 @@ export function select({fastText, changed, required = '', root = '.', read = p =
   if (!rules) {
     for (const n of all) mark(n, 'scripts/lib/fast-rows.sh could not be read here: every check runs');
     return {names: all, why};
+  }
+  // WA_ENGINE_SELECTS=1 (phase 4): THE PLAN DECIDES. The selection is the always-on CORE rows, the two rows that
+  // prove the modules, and the checks each planned module DECLARES in the map. Two refusals, both selecting
+  // everything rather than less: a plan naming a module the map does not have, and a changed path no module owns.
+  // A narrowed run that cannot account for a path is the failure this mission exists to prevent.
+  // THE ROWS THAT PROVE THE MODULES ARE NOT THIS SELECTION TO MAKE. scripts/test-engine-plan.mjs (which proves every
+  // module its plan names) is a gate_run in scripts/test.sh, and a gate is not narrowable - so a switched selection
+  // narrows fast.sh rows and leaves the evidence rows untouched, by construction rather than by a list here.
+  // THE SWITCH WITHOUT A PLAN FILE (09/12): required-rows.sh is the one authority. Its engine branch is what was
+  // replayed and measured (the whole-node filter, the rules' Lua rows kept); this takes the checks it named, plus CORE.
+  if (engine) {
+    // Apply the runner's explicit fixture skips before counting checks. Don't apply every
+    // skip: the ship sees Rust projected onto Lua paths, unlike the runner (windows-compile).
+    const effective = () => {
+      for (const n of rules.fixtureSkips) why.delete(n);
+      return {names: all.filter(n => why.has(n)), why};
+    };
+    if (engine.fromRequired) {
+      for (const n of CORE) mark(n, 'core');
+      for (const line of required.split('\n')) mark(line.trim(), 'required-rows.sh (engine) selected it');
+      return effective();
+    }
+    const modules = new Map((engine.map.modules || []).map((module) => [module.id, module]));
+    const patternsOf = (module) => [...(module.paths || []), ...(module.wit || []), ...(module.tests || [])].map(toRegExp);
+    let refused = "";
+    for (const id of engine.modules || []) if (!modules.has(id)) refused = "a plan names the module " + id + ", which the map does not have";
+    const owned = (file) => [...modules.values()].some((module) => patternsOf(module).some((re) => re.test(file)));
+    const orphan = changed.find((file) => !owned(file));
+    if (orphan) refused = "no module owns the changed path " + orphan;
+    if (refused) { for (const n of all) mark(n, refused); return {names: all, why}; }
+    for (const n of CORE) mark(n, "core");
+    for (const id of engine.modules || []) for (const name of modules.get(id).checks || []) mark(name, "module " + id + " declares it");
+    return effective();
   }
   for (const n of CORE) mark(n, 'core');
   for (const [name, reason] of rules.reached) mark(name, reason);
@@ -151,17 +204,27 @@ function changedFrom(base) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
-  let fast = 'scripts/fast.sh', base = null, paths = null, required = '';
+  let fast = 'scripts/fast.sh', base = null, paths = null, required = '', enginePlan = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--fast') fast = args[++i];
     else if (args[i] === '--base') base = args[++i];
     else if (args[i] === '--required') required = fs.readFileSync(args[++i], 'utf8');
+    else if (args[i] === '--engine-plan') enginePlan = args[++i];
     else if (args[i] === '--paths') { paths = args.slice(i + 1); break; }
     else { console.error(`ship-select: unknown argument ${args[i]}`); process.exit(2); }
   }
   if (!paths && !base) { console.error('usage: ship-select.mjs [--fast f] [--required file] (--base <rev> | --paths p...)'); process.exit(2); }
   const changed = paths || changedFrom(base);
-  const {names, why} = select({fastText: fs.readFileSync(fast, 'utf8'), changed, required});
+  // THE SWITCH. WA_ENGINE_SELECTS=1 says the plan decides; --engine-plan names the file it decided with. Asking for the
+  // switch without a plan is a REFUSAL, not a silent fallback: a caller that meant to narrow and did not must hear it.
+  let engine = null;
+  const asked = process.env.WA_ENGINE_SELECTS === '1';
+  // Switched with no plan file: the checks come from --required, which ship-check.sh then asks in diff mode (one
+  // authority). Switched with neither is still a refusal: nothing would say what the engine chose.
+  if (asked && !enginePlan && !required) { console.error('ship-select: WA_ENGINE_SELECTS=1 but neither --engine-plan nor --required was given'); process.exit(2); }
+  if (asked && !enginePlan) engine = {fromRequired: true};
+  if (enginePlan) engine = {modules: JSON.parse(fs.readFileSync(enginePlan, 'utf8')).modules || [], map: JSON.parse(fs.readFileSync('factory/module-map.json', 'utf8'))};
+  const {names, why} = select({fastText: fs.readFileSync(fast, 'utf8'), changed, required, engine});
   console.error(`ship-select: ${names.length} of ${checksOf(fs.readFileSync(fast, 'utf8')).size} checks for ${changed.length} changed path(s)`);
   for (const n of names) console.error(`ship-select:   ${n}: ${why.get(n)}`);
   console.log(names.join('\n'));

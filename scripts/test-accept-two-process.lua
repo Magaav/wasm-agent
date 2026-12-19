@@ -83,30 +83,16 @@ end
 local function sh(command, timeout)
   local raw = host.exec(command, "", timeout or 60, json.encode({ tool = "bash" }))
   local decoded = decode(raw or "{}") or {}
+  assert(tonumber(decoded.code), "host.exec failed: " .. tostring(decoded.error or decoded.stderr or "missing exit code"))
   return tonumber(decoded.code) or 1, tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
 end
 
--- Is this directory outside every git checkout? Asked of git, never guessed from the path.
-local function outside_any_repo(dir)
-  if type(dir) ~= "string" or dir == "" then return false end
-  local code = sh("git -C " .. string.format("%q", dir) .. " rev-parse --show-toplevel >/dev/null 2>&1")
-  return code ~= 0
-end
-local scratch, scratch_why
-for _, candidate in ipairs({ os.getenv("TMPDIR"), "/tmp", os.getenv("GATE_ROOT") }) do
-  if outside_any_repo(candidate) then scratch, scratch_why = candidate, "not a git checkout" break end
-end
-if not scratch then
-  print("SKIP accept two process: every scratch candidate (TMPDIR, /tmp, GATE_ROOT) is inside a git checkout, and the fleet key this pair needs refuses one")
-  return
-end
-scratch = tostring(scratch):gsub("/+$", "")
-local root = scratch .. "/accept-pair-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+local root = guard.fleet_scratch(sh, "accept-pair")
 local home_b = root .. "/b"
 local home_rdv = root .. "/rdv"
 local lua_root = host.getenv("WASM_AGENT_LUA_ROOT") or "."
 lua_root = tostring(host.canonical_path(lua_root) or lua_root)
-print("accept two process: the pair's tree is " .. root .. " (" .. tostring(scratch_why) .. ")")
+print("accept two process: the pair's tree is " .. root)
 
 local runtime = decode(host.runtime_info() or "{}") or {}
 local binary = host.getenv("WA_FAST_BIN") or host.getenv("WA_TEST_BIN") or host.getenv("WA_BIN")

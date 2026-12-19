@@ -123,14 +123,9 @@ local function binary_path()
   return tostring(info and info.binary_path or "")
 end
 
--- A prefetch that cannot run is a COSMETIC loss (a panel that is older than it could be), never a line
--- in the middle of the conversation: the reason goes to the node's log once, the way local_views'
--- M.report does.
-local function log_once(reason)
-  reason = tostring(reason or "unknown")
-  if state.reported == reason then return end
-  state.reported = reason
-  if type(host.log) == "function" then pcall(host.log, "idle reads: " .. reason) end
+-- host.log writes over the interactive prompt. Keep prefetch diagnostics in session state.
+local function record_failure(reason)
+  state.reported = tostring(reason or "unknown")
 end
 
 local function start(opts)
@@ -169,13 +164,13 @@ local function settle(opts)
   local snapshot = ok and decode(raw) or nil
   if not ok or type(snapshot) ~= "table" then
     state.op = nil
-    log_once("status_unreadable: " .. tostring(raw))
+    record_failure("status_unreadable: " .. tostring(raw))
     return true
   end
   if snapshot.error and snapshot.settled ~= true then
     -- Another session's id, or one the host no longer knows: forget it rather than ask again every tick.
     state.op = nil
-    log_once("status_refused: " .. tostring(snapshot.error))
+    record_failure("status_refused: " .. tostring(snapshot.error))
     return true
   end
   if snapshot.settled ~= true then return false end
@@ -201,13 +196,18 @@ local function settle(opts)
     state.reads = (tonumber(state.reads) or 0) + 1
     if state.reads <= 2 then return false end
     state.op, state.reads = nil, nil
-    log_once("answer_unreadable: " .. tostring(snapshot.code or snapshot.state or ""))
+    -- -1 is also the supervisor fallback. Keep its category, never stderr or paths.
+    local category = type(snapshot.error) == "string" and snapshot.error:match("^([a-z_][a-z0-9_]*)")
+    local code = tonumber(snapshot.code)
+    state.diagnostic = (category or "answer_unreadable"):sub(1, 64) .. (code and (" (code " .. code .. ")") or "")
+    record_failure("answer_unreadable: " .. tostring(snapshot.code or snapshot.state or ""))
     return true
   end
   state.op, state.reads = nil, nil
+  state.reported, state.diagnostic = nil, nil
   if type(opts.apply) == "function" then
     local applied, why = pcall(opts.apply, payload)
-    if not applied then log_once("apply_failed: " .. tostring(why)) end
+    if not applied then record_failure("apply_failed: " .. tostring(why)) end
   end
   return true
 end
@@ -221,19 +221,19 @@ function M.tick(opts)
   end
   local now = host.now()
   if now - tonumber(state.started or 0) < (tonumber(opts.max_age) or M.MAX_AGE) then
-    return { started = false, settled = true }
+    return { started = false, settled = true, reason = state.reported }
   end
   local ok, why = start(opts)
   -- A start that could not happen waits a full interval before it is tried again: a refusal retried at
   -- every idle tick (every two seconds) is a spawn loop, not a prefetch.
   state.started = now
-  if not ok then log_once(why) end
+  if not ok then record_failure(why) end
   return { started = ok, settled = not ok, reason = why }
 end
 
 -- Forget what is in flight and what has been reported. For tests, and for a caller whose session changed.
 function M.forget()
-  state.op, state.started, state.reported = nil, 0, nil
+  state.op, state.started, state.reported, state.diagnostic = nil, 0, nil, nil
 end
 
 return M

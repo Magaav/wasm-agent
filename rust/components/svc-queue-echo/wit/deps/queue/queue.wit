@@ -187,6 +187,8 @@ interface worker {
     done: async func(queue: string, job-id: u64, worker: string, output: list<u8>) -> result<job, error>;
 
     /// Record a failure: retry with exponential backoff, or dead-letter once `max-attempts` is spent.
+    /// A `reason` that starts with `permanent:` dead-letters at once, whatever attempts remain: the worker
+    /// is saying a retry cannot help (a deterministic refusal). Any other reason keeps the backoff.
     fail: async func(queue: string, job-id: u64, worker: string, reason: string) -> result<fail-outcome, error>;
 
     /// Append one progress chunk (streamed segments). Returns its sequence number.

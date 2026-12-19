@@ -71,8 +71,13 @@ eq(#other.drawn, 1, "and it drew one row, not two: nothing is drawn twice")
 local file = assert(io.open("lua/core/chat.lua", "r"))
 local source = file:read("*a")
 file:close()
-check(source:find("catch_up()\n      idle_refresh()", 1, true) ~= nil,
-  "the idle prompt reads what it has not drawn (catch_up) before it waits for a line")
+-- While a node run of this session is FOLLOWED live (lua/core/run_follow.lua, console-stream end state 7) the follower
+-- draws it and the tail waits for the run's end, where the follow hook catches up: a tail in the middle of the run
+-- could draw a row whose checkpoint the follower has not read yet (a second copy). Otherwise the rule is unchanged.
+check(source:find("if not following then catch_up() end\n        idle_refresh()", 1, true) ~= nil,
+  "the idle prompt reads what it has not drawn (catch_up) before it waits for a line, unless it follows a node run")
+check(source:find("pcall(view.follow_ended, view, state, reply)\n      catch_up()", 1, true) ~= nil,
+  "and a followed run's end reads what was not drawn (catch_up) before the prompt comes back")
 check(source:find("Whatever the last command wrote (a turn, a `!` line, /new) is this CLI's own: already shown.", 1, true) == nil,
   "and the blind mark_seen() that jumped over a foreign row at the prompt is gone")
 

@@ -1,34 +1,62 @@
 local json=dofile('lua/vendor/json.lua')
-local memory=dofile('lua/core/memory.lua')
+local memory=dofile('lua/core/memory.lua');memory.setup()
 local workspaces=dofile('lua/core/workspaces.lua')
 local resources=dofile('lua/core/resources.lua')
 local paths=dofile('lua/core/paths.lua')
 local tools=dofile('lua/core/tools.lua')
 local checks=0
 local function check(value,label) assert(value,label);checks=checks+1 end
+-- A release reclaims IGNORED files (build output, caches) with the tree and keeps untracked non-ignored
+-- files as evidence, refusing by name (item 17, operator 14/12). Runs alone in the fast path with its own
+-- fixture repository, or inside scripts/test-session-workspaces.cjs, which names its own source.
 local source_path=host.getenv('WASM_AGENT_TEST_SOURCE')
+if not source_path or source_path=='' then
+  source_path=paths.data()..'/release-fixture-source'
+  local made=json.decode(host.exec('git init -q "'..source_path..'"',paths.data(),60))
+  assert(made.code==0,'initialize fixture source: '..tostring(made.stderr))
+  local seeded=json.decode(host.exec('git config user.name release-fixture && git config user.email release-fixture@invalid'
+    ..' && printf "clean baseline\\n" > seed.txt && git add seed.txt && git commit -q -m baseline'
+    ..' && git update-ref refs/remotes/origin/main HEAD',source_path,60))
+  assert(seeded.code==0,'seed fixture source: '..tostring(seeded.stderr))
+end
+-- The repository's OWN .gitignore is what decides reclaimable, so the fixture ignores exactly what it ignores.
+local ignore_rules=assert(host.read_file('.gitignore'),'the repository .gitignore is readable')
+local common=json.decode(host.exec('git rev-parse --path-format=absolute --git-common-dir',source_path,30))
+assert(common.code==0,'fixture common git dir')
+host.write_file((tostring(common.stdout):gsub('%s+$',''))..'/info/exclude',ignore_rules)
 local parent=memory.start_session('local','release-parent',{id='release-parent',user_id='owner',node_id='test-node'})
 memory.set_session_worktree(parent,source_path)
 local id=memory.start_session('local','subagent',{id='release-target',user_id='owner',node_id='test-node',parent_session_id=parent,workspace_required=true})
 local workspace,why=workspaces.ensure(memory,id,parent)
 check(workspace~=nil,'allocate cleanup target: '..tostring(why))
+-- The build output children leave behind: every shape must be ignored by the repository, so reclaimable.
+local BUILD={'.cargo-target/debug/big.bin','.target86/release/wa','.scratch/run/out.log','.scratch-land/x','rust/target/debug/lib.rlib','.local-target/x'}
+for _,file in ipairs(BUILD) do host.write_file(workspace.worktree..'/'..file,'build output') end
+local function build_output_present()
+  for _,file in ipairs(BUILD) do if host.read_file(workspace.worktree..'/'..file)~='build output' then return false end end
+  return true
+end
+local listed=json.decode(host.exec('git status --porcelain --untracked-files=all',workspace.worktree,30))
+check(listed.code==0 and listed.stdout=='','every common build dir is ignored by the repository .gitignore: '..tostring(listed.stdout))
 local denied,denial=workspaces.release(memory,id,'other')
 check(not denied and denial=='forbidden','other principal cannot remove workspace')
 local running={user_id='owner',session_id=id,run_id='release-running'}
 check(resources.begin(running).ok,'participating run owns session')
 local busy,busy_why=workspaces.release(memory,id,'owner')
 check(not busy and busy_why=='resource_busy','active session cannot be cleaned')
+check(build_output_present(),'a worktree a live run holds keeps its build output untouched')
 resources.finish(running)
 host.write_file(workspace.worktree..'/keep.txt','uncommitted evidence')
+host.write_file(workspace.worktree..'/notes/finding.md','more evidence')
 local dirty,dirty_why=workspaces.release(memory,id,'owner')
-check(not dirty and dirty_why=='workspace_release_dirty_or_ignored_files','uncommitted files refuse cleanup')
-check(host.read_file(workspace.worktree..'/keep.txt')=='uncommitted evidence','refused cleanup preserves file')
-assert(os.remove(workspace.worktree..'/keep.txt'))
-host.write_file(workspace.worktree..'/.gitignore','ignored.txt\n')
-host.write_file(workspace.worktree..'/ignored.txt','ignored evidence')
-local ignored,ignored_why=workspaces.release(memory,id,'owner')
-check(not ignored and ignored_why=='workspace_release_dirty_or_ignored_files','ignored files refuse cleanup too')
-assert(os.remove(workspace.worktree..'/.gitignore'));assert(os.remove(workspace.worktree..'/ignored.txt'))
+check(not dirty and dirty_why=='workspace_release_untracked_evidence: keep.txt, notes/finding.md','untracked evidence refuses release by name: '..tostring(dirty_why))
+check(host.read_file(workspace.worktree..'/keep.txt')=='uncommitted evidence','refused cleanup preserves evidence')
+check(build_output_present(),'a refused release touches no ignored build output either')
+assert(os.remove(workspace.worktree..'/keep.txt'));assert(os.remove(workspace.worktree..'/notes/finding.md'))
+host.write_file(workspace.worktree..'/seed.txt','edited\n')
+local edited,edited_why=workspaces.release(memory,id,'owner')
+check(not edited and edited_why=='workspace_release_dirty_files: seed.txt','a tracked edit refuses release by name: '..tostring(edited_why))
+check(json.decode(host.exec('git checkout -- seed.txt',workspace.worktree,30)).code==0,'restore the tracked file')
 local saved=workspace.worktree
 workspace.worktree=source_path
 memory.set_session_workspace(id,workspace)
@@ -53,6 +81,7 @@ end
 local uncertain,uncertain_why=workspaces.release(memory,id,'owner')
 check(not uncertain and uncertain_why=='workspace_release_operation_unresolved:op-fixture-unresolved','unknown relevant operation blocks removal')
 check(observed_cwd==host.canonical_path(saved),'lookup uses actual canonical target')
+check(build_output_present(),'an unresolved operation in the tree leaves its build output untouched')
 host.operation=function(action,args)
   if action=='relevant' then return json.encode({ok=false,error='operation_index_import_required'}) end
   return original_operation(action,args)
@@ -63,6 +92,7 @@ host.operation=original_operation
 local released,release_why=workspaces.release(memory,id,'owner')
 check(released and released.state=='released','clean inactive worktree released: '..tostring(release_why))
 check(host.canonical_path(saved)==nil,'released directory is gone')
+check(not build_output_present(),'ignored build output was reclaimed with the tree')
 local branch=json.decode(host.exec('git show-ref --verify refs/heads/'..workspace.branch,source_path,30))
 check(branch.code==0,'branch and commits remain reachable')
 check(workspaces.release(memory,id,'owner').state=='released','repeat release is idempotent')

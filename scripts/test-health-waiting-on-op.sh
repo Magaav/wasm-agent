@@ -2,7 +2,7 @@
 # A TURN WAITING ON ITS OWN OPERATION IS NOT A DEAD LANE (r8b item 5, Fable 24/11).
 #
 # MEASURED (run 1382, _orch/evidence/dead-beat-3-ca09c1c4/NOTE.md): a turn polled its own backgrounded operation
-# with `operation` every ~5 minutes. Each poll is one short host call, so the lane beat AT each poll and never
+# with `operation` every ~5 minutes (since mission peer-is-local P2 the spelling is a script's wait(op) on a bash handle). Each poll is one short host call, so the lane beat AT each poll and never
 # between them - and /health flipped the lane between "stalled" and "busy" for as long as that work ran, while the
 # operation was alive and progressing. The 10:19Z restart most likely killed run 1349 live on that false signal.
 #
@@ -66,9 +66,11 @@ let calls = 0;
 let step = 0;
 const chunk = (delta, finish) => JSON.stringify({ id: 'stub', object: 'chat.completion.chunk', model: 'stub-model',
   choices: [{ index: 0, delta, finish_reason: finish }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } });
-function tool(argumentText) {
+// The one spelling of backgrounded work since the `operation` tool was retired (mission peer-is-local P2): a script
+// that starts it with bash({wait_s:0}) and then looks at it with wait(op, {wait_s:0}) or pending().
+function tool(code) {
   return { role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + (++calls), type: 'function',
-    function: { name: 'operation', arguments: argumentText } }] };
+    function: { name: 'run', arguments: JSON.stringify({ code: code }) } }] };
 }
 const server = createServer((request, response) => {
   let body = '';
@@ -87,7 +89,7 @@ const server = createServer((request, response) => {
     if (polls === 0) {
       step++;
       response.writeHead(200, head);
-      send(chunk(tool(JSON.stringify({ action: 'start', command: 'sleep 15', timeout_seconds: 60 })), null));
+      send(chunk(tool('return await tools.bash({command: "sleep 15", timeout_seconds: 60, wait_s: 0});'), null));
       send(chunk({}, 'tool_calls'));
       response.write('data: [DONE]\n\n'); response.end();
       console.log('started the operation'); return;
@@ -95,11 +97,11 @@ const server = createServer((request, response) => {
     if (polls <= MAX_POLLS) {
       step++;
       const id = ids[ids.length - 1];
-      const call = polls % 2 === 1 ? { action: 'status', id: id } : { action: 'list' };
+      const call = polls % 2 === 1 ? 'return await wait(' + JSON.stringify(id) + ', {wait_s: 0});' : 'return pending();';
       // THE POLL GAP: the model says nothing for longer than the stall bound while the operation runs.
       setTimeout(() => {
         response.writeHead(200, head);
-        send(chunk(tool(JSON.stringify(call)), null));
+        send(chunk(tool(call), null));
         send(chunk({}, 'tool_calls'));
         response.write('data: [DONE]\n\n'); response.end();
         console.log('poll ' + polls + ' of ' + id);
@@ -175,8 +177,17 @@ echo "  ok: one turn started a backgrounded operation and polled it ($(wc -l < "
 # got wrong: the operation the turn is waiting on is NAMED on the lane and at the top of the body, and the node
 # never calls that lane stalled.
 waiting_seen=$(grep -c "op=op-" "$SAMPLES" || true)
-stalled_seen=$(grep -c "stalled" "$SAMPLES" || true)
-failed_seen=$(grep -c "not-ok" "$SAMPLES" || true)
+# ONLY WHILE AN OPERATION IS LIVE (10/12, measured on main 88167ed67 at load 26-29): the one 'stalled' sample was
+# 'stalled not-ok stalled/-/age=2067 op=- ops=none' - the moment BEFORE the turn's operation existed, when the lane had
+# no beat for just over this row's 2 s bound. A lane with no beat and no operation IS stalled (that rule is the unit
+# test named below), so that sample is the rule working, not the bug this row pins. The claim here is about a LIVE
+# operation: a sample counts only when /health lists one (ops != none).
+stalled_seen=$(grep "stalled" "$SAMPLES" | grep -vc "ops=none" || true)
+pre_op_stalls=$(grep "stalled" "$SAMPLES" | grep -c "ops=none" || true)
+[ "$pre_op_stalls" = "0" ] || echo "  note: $pre_op_stalls 'stalled' sample(s) before any operation existed (no beat, no operation: the stalled rule, not this bug)"
+# The same rule for ok:false (10/12, measured on main cd0d1d581 at load 8-11: 3 'not-ok' samples, all
+# 'stalled ... op=- ops=none' at age 2374-3223 ms - before the operation existed). Counted only while one is live.
+failed_seen=$(grep "not-ok" "$SAMPLES" | grep -vc "ops=none" || true)
 if [ "$waiting_seen" = "0" ]; then
   echo "  FAIL: /health never named the operation the turn is waiting on (waiting_operation) - the row proved nothing";
   sed -n '1,12p' "$SAMPLES" | sed 's/^/    /'; exit 1
@@ -189,7 +200,7 @@ fi
 echo "  ok: it never said 'stalled' while the operation ran (0 of $waiting_seen waiting samples)"
 if [ "$failed_seen" != "0" ]; then
   echo "  FAIL: /health said ok:false $failed_seen time(s) while the turn waited on its own live operation"
-  grep "not-ok" "$SAMPLES" | head -5 | sed 's/^/    /'; exit 1
+  grep "not-ok" "$SAMPLES" | grep -v "ops=none" | head -5 | sed 's/^/    /'; exit 1
 fi
 echo "  ok: the node stayed ok:true throughout"
 if ! grep -q "op=op-" "$SAMPLES"; then

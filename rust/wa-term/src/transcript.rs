@@ -185,7 +185,13 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     pin_shown: bool,
     /// The columns the jump-to-bottom pill covered in the last `view` (1-based, inclusive), or
     /// `None` while no pill was drawn.
-    pill_row: Option<(usize, usize)> }
+    pill_row: Option<(usize, usize)>,
+    /// FIFO: several Enters can arrive before Lua acknowledges the first.
+    /// The reader's line drawn AT ENTER by the input side, before the turn takes it (mission
+    /// console-stream phase 2): `(block index, the line as typed, layout width)`. The turn ADOPTS it
+    /// (`request_adopt`) - replaces the provisional rows in place with its own - so the line is on
+    /// screen in the first frame after Enter and is never drawn twice.
+    pending_requests: std::collections::VecDeque<(usize, String, usize)> }
 
 impl Default for Transcript {
     fn default() -> Self {
@@ -196,7 +202,8 @@ impl Default for Transcript {
             pending_expand: Vec::new(), expand_rows: HashMap::new(), expand_hover: None, copy_hover: None,
             pending_card: Vec::new(), card_rows: HashMap::new(), notice: Notice::default(),
             first_row: isize::MAX, reserved: 0, below_rows: 0,
-            notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None }
+            notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None,
+            pending_requests: Default::default() }
     }
 }
 
@@ -550,6 +557,11 @@ impl Transcript {
             self.blocks.remove(0);
             if !self.counts.is_empty() { self.counts.remove(0); }
             self.focus = self.focus.and_then(|f| f.checked_sub(1));
+            self.pending_requests.retain_mut(|(at, _, _)| {
+                if *at == 0 { return false; }
+                *at -= 1;
+                true
+            });
         }
     }
 
@@ -566,6 +578,43 @@ impl Transcript {
         if let Some(block) = self.blocks.last_mut() { block.request = true; }
         self.blocks.push(Block::default());
         self.counts.push(None);
+    }
+
+    /// The reader's line, drawn by the INPUT side at Enter (phase 2): a request block exactly where the
+    /// turn's own `accepted` would put it, in the provisional shape of `request_rows`. The turn adopts it.
+    pub fn request_pending(&mut self, said: &str, width: usize) {
+        self.block(false);
+        self.write_marked(&request_rows(said, width), true);
+        // write can evict the oldest block. Record the position AFTER that eviction,
+        // just before the empty answer block write_marked appends.
+        let at = self.blocks.len() - 2;
+        self.pending_requests.push_back((at, said.to_string(), width));
+    }
+
+    /// The turn's `accepted`: when the line drawn at Enter is THIS line, its rows are replaced in place
+    /// by the turn's own (`rows`, as it would have written them) and the answer is true - the turn
+    /// writes nothing more. Any other line (a masked `/vault`, a line from elsewhere) takes the
+    /// provisional rows away and answers false, so the turn writes its own: never two copies.
+    pub fn request_adopt(&mut self, said: &str, rows: &str) -> bool {
+        let Some((at, pending, _)) = self.pending_requests.pop_front() else { return false };
+        let Some(block) = self.blocks.get_mut(at) else { return false };
+        if !block.request { return false }
+        let same = pending == said;
+        if same {
+            let body = rows.strip_suffix('\n').unwrap_or(rows);
+            block.lines = body.split('\n').map(str::to_string).collect();
+            block.open = !rows.ends_with('\n');
+        } else {
+            block.lines.clear();
+            block.request = false;
+            block.open = false;
+        }
+        block.copies.clear();
+        block.expands.clear();
+        block.opened.clear();
+        if let Some(count) = self.counts.get_mut(at) { *count = None; }
+        self.dirty = true;
+        same
     }
 
     pub fn topics(&self) -> Vec<usize> { (0..self.blocks.len()).filter(|&i| self.blocks[i].topic && !self.blocks[i].lines.is_empty()).collect() }
@@ -1101,6 +1150,16 @@ impl Transcript {
     /// used to shift the whole conversation down a row for two seconds, twice per copy).
     pub fn view_at(&mut self, width: usize, height: usize, now: std::time::Instant) -> Vec<String> {
         let (width, height) = (width.max(1), height.max(1));
+        // The provisional bubble is already word-wrapped. On resize rebuild it from
+        // the draft, not from those old breaks, before measuring the pin and bar.
+        for (at, said, laid_out) in &mut self.pending_requests {
+            if *laid_out != width {
+                let rows = request_rows(said, width).replace('\r', "");
+                self.blocks[*at].lines = rows.split_terminator('\n').map(str::to_string).collect();
+                if let Some(count) = self.counts.get_mut(*at) { *count = None; }
+                *laid_out = width;
+            }
+        }
         // THE NOTICE IS AN OVERLAY (item 5, 28/11): a balloon - title, dividers, the words - drawn OVER
         // the region's top rows. It used to take rows of its own, which pushed the whole chat down for
         // its two seconds and pulled it back up after (the owner, copying text). Now the chat is laid
@@ -1505,6 +1564,60 @@ pub fn expand_rule(line: &str, width: usize) -> String {
 ///
 /// Nothing else in the protocol emits a bare \1, so this cannot touch text a tool printed.
 fn band_row(line: &str) -> Option<(&str, &str)> { blocks::band(line) }
+
+/// The reader's line as a request bubble, the shape `lua/core/cli_view.lua` `METHODS:accepted` writes:
+/// `❯ ` then the line, continuation rows indented two, every row a white-on-grey band to the end of
+/// the row, wrapped at `width - 3` by words (`codemode_block.wrap`). It is PROVISIONAL - drawn at
+/// Enter and replaced by the turn's own rows when it adopts them - so a rare difference in where a wide
+/// character wraps lasts one frame, never a second copy.
+pub fn request_rows(said: &str, width: usize) -> String {
+    let limit = width.saturating_sub(3).max(10);
+    let mut shown = Vec::new();
+    let mut first = true;
+    for line in said.split('\n') {
+        let mut pieces = word_wrap(line, limit);
+        if pieces.is_empty() { pieces.push(String::new()); }
+        for piece in pieces {
+            let lead = if first { "\u{276f} " } else { "  " };
+            shown.push(format!("\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m{lead}{piece}\x1b[K\x1b[0m"));
+            first = false;
+        }
+    }
+    shown.join("\n") + "\n\n"
+}
+
+/// `codemode_block.wrap`: break at the last space that fits (and swallow it), else at the width.
+fn word_wrap(value: &str, limit: usize) -> Vec<String> {
+    let limit = limit.max(8);
+    let chars: Vec<char> = value.chars().collect();
+    let cells = |c: char| crate::terminal_editor::cell_width_of(c);
+    if chars.iter().map(|&c| cells(c)).sum::<usize>() <= limit { return vec![value.to_string()] }
+    let mut rows = Vec::new();
+    let mut first = 0usize;
+    while first < chars.len() {
+        let (mut used, mut last_fit, mut last_space) = (0usize, first, None::<usize>);
+        let mut cursor = first;
+        while cursor < chars.len() {
+            let width = cells(chars[cursor]);
+            if used + width > limit && cursor > first { break }
+            used += width;
+            if chars[cursor] == ' ' { last_space = Some(cursor); }
+            last_fit = cursor;
+            cursor += 1;
+        }
+        let (mut stop, mut next) = (last_fit, last_fit + 1);
+        if cursor < chars.len() {
+            if let Some(space) = last_space.filter(|&space| space > first) {
+                stop = space - 1;
+                next = space + 1;
+                while next < chars.len() && chars[next] == ' ' { next += 1; }
+            }
+        }
+        rows.push(chars[first..=stop.max(first)].iter().collect());
+        first = next;
+    }
+    rows
+}
 
 pub fn wrap_rows(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
@@ -3823,5 +3936,98 @@ mod tests {
         for _ in 0..100 { let _ = t.view(120, 40); }
         let frozen = start.elapsed() / 100;
         println!("frame (5000 rows, 120x40): following {following:?}, frozen {frozen:?}");
+    }
+}
+
+#[cfg(test)]
+mod request_at_enter {
+    // console-stream phase 2: the reader's line is on screen in the first frame after Enter, and the
+    // turn adopts it - one copy, never two.
+    use super::*;
+
+    fn plain(frame: &str) -> String {
+        let mut out = String::new();
+        let mut chars = frame.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') { chars.next(); while let Some(n) = chars.next() { if n.is_ascii_alphabetic() { break } } }
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    #[test]
+    fn two_enters_before_acceptance_adopt_both_echoes_once() {
+        let mut t = Transcript::default();
+        t.request_pending("/reasoning", 80);
+        t.request_pending("next message", 80);
+        let _ = t.render(60, 12);
+        assert!(t.request_adopt("/reasoning", "/reasoning\n"));
+        assert!(t.request_adopt("next message", "next message\n"));
+        let frame = plain(&t.render(60, 12));
+        assert_eq!(frame.matches("/reasoning").count(), 1);
+        assert_eq!(frame.matches("next message").count(), 1);
+        assert!(!t.request_adopt("next message", "again\n"));
+    }
+
+    #[test]
+    fn pending_survives_history_eviction_at_enter() {
+        let mut t = Transcript::default();
+        t.write(&"old\n".repeat(MAX_LINES));
+        t.request_pending("inspect", 80);
+        assert!(t.request_adopt("inspect", "accepted\n"));
+        let frame = plain(&t.render(80, 12));
+        assert!(frame.contains("accepted") && !frame.contains("inspect"));
+    }
+
+    #[test]
+    fn the_line_is_in_the_first_render_after_enter() {
+        let mut t = Transcript::default();
+        t.write("an earlier answer\n");
+        t.request_pending("hello\nsecond line", 80);
+        let shown = plain(&t.render(80, 12));
+        assert!(shown.contains("\u{276f} hello"), "{shown}");
+        assert!(shown.contains("  second line"), "{shown}");
+    }
+
+    #[test]
+    fn the_turn_adopts_the_line_in_place_and_it_is_drawn_once() {
+        let mut t = Transcript::default();
+        t.request_pending("hello\nsecond line", 80);
+        let turn_rows = "\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m\u{276f} hello\x1b[K\x1b[0m\n\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m  second line\x1b[K\x1b[0m\n\n";
+        assert!(t.request_adopt("hello\nsecond line", turn_rows));
+        let shown = plain(&t.render(80, 12));
+        assert_eq!(shown.matches("second line").count(), 1, "{shown}");
+        assert!(!t.request_adopt("hello\nsecond line", turn_rows), "adopted once: nothing is pending any more");
+        // The request block keeps its mark (the pin) and the answer streams into the block after it.
+        let requests: Vec<_> = t.blocks.iter().filter(|b| b.request).collect();
+        assert_eq!(requests.len(), 1);
+        t.write("the answer\n");
+        assert!(plain(&t.render(80, 12)).contains("the answer"));
+    }
+
+    #[test]
+    fn another_line_takes_the_provisional_rows_away() {
+        // A masked /vault line, or anything the turn writes differently: the caller writes its own
+        // rows, so the provisional ones must go - never two copies.
+        let mut t = Transcript::default();
+        t.request_pending("typed", 80);
+        assert!(!t.request_adopt("something else", "x\n\n"));
+        assert!(!plain(&t.render(80, 12)).contains("typed"));
+    }
+
+    #[test]
+    fn the_wrap_is_codemode_block_wrap() {
+        // lua/core/codemode_block.lua M.wrap: break at the last space that fits and swallow it.
+        assert_eq!(word_wrap("short", 10), vec!["short"]);
+        // The expected rows are what the Lua answered for the same input (run 13/12 with lua5.4): it
+        // breaks at the last space even when the row ends on a word, and keeps the spaces before it.
+        assert_eq!(word_wrap("aaaa bbbb cccc", 9), vec!["aaaa", "bbbb cccc"]);
+        assert_eq!(word_wrap("abcdefghijkl", 8), vec!["abcdefgh", "ijkl"]);
+        assert_eq!(word_wrap("aaa   bbbbbbbbb", 8), vec!["aaa  ", "bbbbbbbb", "b"]);
+        // Wide characters by CELLS, the columns cli_view.accepted hands the wrap.
+        assert_eq!(word_wrap("\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}", 8), vec!["\u{4f60}\u{597d}\u{4f60}\u{597d}", "\u{4f60}"]);
     }
 }

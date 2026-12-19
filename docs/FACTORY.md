@@ -43,21 +43,112 @@ Two invariants hold the whole thing up:
    changes the tree, so the branch's receipt never covers the merge. Re-gate the merged
    tree, then push.
 
-## The four doors (07/12)
+## The seven verbs (12/12; `docs/EVOLUTION-PLAN.md` section 5)
 
-One surface takes a change from a branch to the node that runs it. Each door reads where its stage stands, does the
-one step that is due by calling the owner that already does it, and answers in one shape whose last line is the one
-next command. None of them waits, and asking again starts nothing twice.
+One surface takes a change from a branch to the node that runs it, and it has ONE spelling per verb. Each verb reads
+where its stage stands, does the one step that is due by calling the owner that already does it, and answers in one
+shape whose last line is the one next command. None of them waits, and asking again starts nothing twice.
 
-| door | what it does | the owner it calls |
+| verb | what it does | the owner it calls |
 | --- | --- | --- |
 | `wa factory land <branch>` | proves the branch, asks the land lane for it, approves a reviewed path when told to, reads back the landing | `landing-queue.mjs prove`, `lane-owner.mjs request`, `queue.mjs approve` |
-| `wa factory release` | reads factory health's verdict and cuts a release of a commit it judged green | `wa release cut` |
-| `wa factory deploy` | installs the release on this node, through the protocol path when a release installs the commit and through the tree path when a guard shuts that one | the sentinel's `request deploy` |
-| `wa factory next` | the one command that is due, and why; it changes nothing | - |
+| `wa factory health` | the full suite on the newest main, beside the train; the only thing that can revert a landing | `scripts/factory-health.sh` |
+| `wa factory status [--json]` | read-only: the lanes on one screen, each number against its target | the queue's records, the release journals |
+| `wa factory next` | read-only: the one command that is due, and why | - |
+| `wa factory release [--commit <sha>]` | reads factory health's verdict and cuts a release of a commit it judged green; it IS the cut | `lua/core/land.lua` (the release machine) |
+| `wa factory deploy [--commit <sha>]` | installs the release on this node, through the protocol path when a release installs the commit and through the tree path when a guard shuts that one | the sentinel's `request deploy` |
+| `wa factory measure` | times a fresh install and an update from the public channel, in a scratch home | `measure/update-install.sh` |
 
 An answer is a state, the facts it read, and one `next:` line addressed to whoever ran the door - never an order about
 turns, and never an errand for a person. `next: none - <fact>` is how a door says its stage is done.
+
+**One spelling per verb (12/12).** `wa release cut` is retired: `wa factory release` absorbed it, with every
+argument and every guard it had (the cut's own flags - `--dry-run`, `--no-deploy`, `--until <step>`, `--signer`,
+`--run <id>` - travel through the same verb). The old spelling is refused BY NAME, from the list in
+`lua/core/retired.lua`, and the refusal names `wa factory release`, so a script written against it fails loudly
+instead of quietly. `--again` survives on `land` and `deploy` only, where it means *re-prove and ignore the cached
+proof*; a verb asked again already continues the same work (a stopped cut, a proof in flight), so `--resume` is
+retired. `ship`, `update` and `install` are not verbs: they are three of the LANES `status` shows (`deploy` and
+`release` are the other two), and `--help` lists exactly the seven verbs above.
+
+**A lane that cannot fail is decoration.** `wa factory status` names, on the screen's first line, every lane
+with no measurement (`UNJUDGED deploy, release: ...`), because a lane nothing measures never turns red while the screen
+reads green. The numbers come from `wa factory measure` and from the journals; a lane that loses its measurement is
+deleted or given one.
+
+## Who lands, and with whom (land-free, Victor 15/12)
+
+**Any top-level session lands its own proven branch, in parallel with every other one, with no lease and no operator
+verb.** Admission is per request (`scripts/lib/lane-lease.mjs` `authority`, the one rule the door `lane-owner.mjs
+request` and the runner `q-runner.mjs` both ask): the owner named on the request must be a top-level session in the
+node's ledger (no parent, not a `subagent`/`remote` task), and a subagent's shell (`WASM_AGENT_PROVENANCE=child`) is
+refused at the door. A worker's request is refused BY NAME (`not_top_level`) and never stops the lane. The runner
+serializes only the merge, and the train batches what can ride together.
+
+- **The lease excludes nobody.** It survives only as how a seat (`orchestrator:<uuid>`, which is not a ledger session)
+  is admitted. Two sessions asking while a seat holds the lease are both admitted (measured wall: "the lane is leased to
+  orchestrator:224075fa...", gone).
+- **HOLD is the operator's pause**: `lane-owner.mjs hold --why <reason>` makes the runner admit and land nothing (every
+  request keeps its place); `lane-owner.mjs release-hold` lets them go on. It is never a precondition to land.
+- **`lane-owner.mjs status`** says which sessions have requests in flight, one line per session.
+- **An admitted request is the lane's to the end.** Once the runner admits it (a top-level owner, the exact tip, a
+  green proof of that tip), the owner's liveness is never asked again: the lander passes `--lane-admitted <id>`, and
+  `landing-queue.mjs land` checks only that the owner is a session of the ledger. A session that ended still lands; the
+  tip is still re-checked. The owner is told the verdict (`wa steer <owner> ...`, best-effort, logged in the lane audit).
+
+**What a rejection does depends on its class** (`scripts/lib/lane-lease.mjs` `rejectionClass`; the class is in the
+request's verdict payload):
+
+| class | causes | what happens |
+| --- | --- | --- |
+| `branch` | a red row the branch adds, a conflict, a moved tip, a refused policy (no green proof), a worker asking, a review that did not approve, any cause the list does not name | the SHA is closed; the owner fixes it and asks with a new commit |
+| `environment` | the lander's cap, the network or the remote (`remote_unreachable`: an empty `git ls-remote` is no longer read as a moved main), the disk, a busy database, a runner that died, the lane's own owner check | the runner re-queues the SAME SHA by itself: `re-queued: <cause> (<kind>), attempt n/3`, after 60/300/900 s; after 3 attempts it is rejected with class `environment`, and the owner's next `wa factory land` reopens it |
+
+`wa factory land <branch>` and `lane-owner.mjs request` print the `re-queued:` line. Neither class stops the lane
+except a red landing (a row the change turned red), which still writes STOPPED.
+
+**Who reviews.** A request that stops at `needs_review` - the size gate (more than 400 changed lines) or a reviewed path
+(the installer, a key, the keystore, the host boundary) - lands on an INDEPENDENT machine review: a read-only reviewer
+(the second-reader pattern) reads the exact proven diff and its verdict is recorded with
+`lane-owner.mjs review --id <n> --sha <sha> --verdict APPROVE|APPROVE_WITH_FIXES|REJECT --findings <text>`. Independence
+is read from the ledger: the reviewer is neither the owner nor its descendant, and the session recording it (read from
+the process lineage) is the reviewer or the session that started it - never the owner or its child. So the author's
+own subagent cannot review it; a coordinator's, or another top-level session's, can. APPROVE queues it again with
+`review: machine <session> APPROVE <sha12>`; APPROVE_WITH_FIXES and REJECT return it to the owner with the findings (a
+`branch` rejection). **The lane-policy guard needs the operator or a top-level session's own recorded self-review,
+never a machine review**: the lane's own rules, its admission code and the policy file are listed once, in
+`policies/landing-policy.json` `person`, and a machine review of a diff that touches one is refused by name and waits for
+`queue.mjs approve` - from the operator, or from a top-level session approving its own diff, recorded as a self-review
+(Victor 15/12: a top-level session is free and may self-approve, lane-policy diffs included). The lane does not start
+the reviewer itself.
+
+**A flaky row does not turn a proof red by itself** (`scripts/lib/proof-forgive.mjs`, called from `landing-queue.mjs
+prove`). The flaky list is the one `wa factory status` shows as `not charged (24h): flaky` (`<git dir>/wa-factory/
+items.tsv`, kind `flaky`, written by factory health and ship-check's confirmation). When every red row of a proof is on
+that list, each is re-run ALONE on the proof's tree (`scripts/lib/health-row.sh` `health_row_at`) and charged to the
+branch only if it is red alone AND the branch changes a path of a module whose `checks` name the row
+(`factory/module-map.json`). A row that did not run alone is never forgiven. A proof whose every red row was forgiven is
+green, its log says `forgiven <row>: <why>` for each, and its record carries `forgiven`.
+
+**Who proved, who approved, who acted** (session-control C, Victor 16/12: "just informative"). `wa factory land` and
+`wa factory status` (and `--json`) print ONE line per branch: `proof started by <s> · approved by <s> · last <who>
+<action> <age>`. The queue's log table is the one owner (`landing-queue.mjs who [--branch <b>]`): the prover of the
+branch's newest round, the newest approval made through the door, and the newest of those or a landing. The door's own
+acts - an approval, a request queued for the lane - are one `factory-act` row each (`landing-queue.mjs act`). The
+screen shows the two newest branches; `--json` carries every branch acted on in 24 h.
+
+**The starter of a proof is told when another session acts on it.** A prove, an approval or a request by a session
+other than the one that started the branch's current proof posts one note:
+`wa session note <starter> "<actor> approved|queued|re-proved <branch> (#<id>)" --by <actor> --label Factory`
+(`WA_FACTORY_NOTE_BIN` names another binary - the fixtures' stub). It is best-effort: a note that is not posted is a
+line in the answer (`note to <s> NOT posted (...)`), never a failed step. Until `wa session note` is on main
+(change/session-note) every note reads as not posted.
+
+**A session spends its own rounds.** `NEEDS A HUMAN` comes after `WA_PROVE_ROUNDS_MAX` (3) red rounds of the SAME
+session since the branch's last green, and the label names whose they were: `rounds spent by <s>: another session or a
+human may prove it again`. A prove by another session is that fresh review: it runs as its own round 1 and says
+`(a fresh review: <n> round(s) before it were spent by <s>)`. Nothing refuses a prove on its rounds; the factory
+screen's `needs a human` count is still per branch.
 
 ## Batch ledger (first batch, 2026-09-29)
 
@@ -110,6 +201,22 @@ Each of these cost real time in this batch; each has a cheap detector.
 | profiles live outside git | a subagent profile's model/limits changed and no one could date the change | the profile is live config; journal it, or record the effective limits on the child receipt |
 | machine-wide measurement | "20 rustc, 91% CPU" was counted across the whole box while other children built | sample the process tree, not the machine; state the sampling method with the number |
 | shared hot file | five branches each added one line to `scripts/test.sh`; three touched `subagents.rs` | make the gate discover tests by convention so a new test is a new file; one hot-file editor unlanded at a time |
+| two proofs of one branch (15/12) | two sessions proved `change/land-free` 33 min apart: two of the five slots, both then queued on the same suite and component locks in the one worktree, for one answer | `landing-queue.mjs prove` refuses a second prove of a live one as `prove_running`, naming the pid and owner; wait for its line in `landing-queue.mjs history` |
+| a queue import the snapshot lacks (02/12, 11/12, 15/12) | `landing-queue.mjs` (or a file it imports) imports a new local module that `QUEUE_CODE` does not list; a waiter re-executes from main's snapshot, cannot start, and is never granted - found three times by a red 45-minute proof on `landing-queue-lane` | `check prove-budget` (`scripts/test-prove-budget.mjs` case 8) follows every local import and fails in a second, naming the file to add to `QUEUE_CODE` |
+| a check name nothing runs (15/12) | `factory/module-map.json` named `prove-budget`, but `scripts/fast.sh` had no such line (only the full gate ran it), so every proof skipped it in silence - which is why the row above never caught its own bug | `check module-map-check-names` fails on any module-map check name `fast.sh` does not define; a new test needs its `check <name> ...` line in `fast.sh`, not only a module-map entry |
+| a red row that is not the branch's | a proof is red on a row the branch does not touch; the usual causes are a flaky row (`scripts/test-codemode-globals.lua` 15/12) or machine load | before working on it, read the flaky rows in `<git dir>/wa-factory/items.tsv` (kind `flaky`) and main's last verdict in `~/Work/missions/main-health.json`; prove re-runs a flaky-listed row alone and forgives it by name unless the branch touches its module (land-free item 5) |
+| a proof run from inside a wa turn (15/12) | `mission.sh prove` from a wa session ran the ship check under `wa serve` with `WASM_AGENT_IN_TURN=1`: install-guards and update-two-truths refused ("inside a turn running on the node it would replace") and were red, green in main-health | prove runs its ship check outside any wa process tree (`systemd-run --user`) without the turn markers, and says so on its first lines |
+| a file with no module (15/12) | 22 tracked paths (lua/core/mcp_events.lua, run_follow.lua, ten test rows, ...) reached main unmapped, because `scripts/test-module-map.mjs` ran only in the nightly full gate; the map was red on main and no proof selected checks for those files | `check module-map` is a core check (every proof runs it, ~6 s): a branch that adds a file names its module in `factory/module-map.json` (`row-<name>` for a Lua row, `lua-core-<name>` for a core file) or its own proof is red |
+| a branch's own red stops the whole lane (15/12) | #213's red at the door wrote STOPPED and #214, proven, waited 24 min for a person | a red found before the push (`own_rows_red`, `rows_red`, conflict, stale proof) rejects only that request; the owner is told, and told when a stop does happen, with the clear command (`rejectionStopsTheLane`, q-runner `onRejectedTold`) |
+| a generated file stale after merging main (15/12, 8 proofs) | `lua/core/refusal_codes.lua` etc. right on each side, stale on the merged tree | every proof runs `scripts/regenerate.sh`: what it wrote is amended into prove's merge commit, or - when no merge was needed (the branch's own change, or main merged by hand: 5fbd70d1b, 03759fa20) - is one commit of its own (test-landing-queue-prove 1e) |
+| a proof red for where it ran, or refused for no owner (15/12, 28 min) | `mission.sh prove` from a wa session inherited `WASM_AGENT_IN_TURN`/`WASM_AGENT_PROVENANCE` (install-guards, update-two-truths: 'refused inside a turn'); a mission whose worker had ended had no session to own the proof | `mission.sh prove` starts the proof without those two markers, and with no lock or presence session takes the calling session (`lane-guard.mjs callerSession`, read before the markers are dropped, so a subagent is still not believed) (test-mission.sh, law 22) |
+| rerere replays an old resolution (15/12, twice) | `rerere.enabled` is on in the operator's git config, so a queue merge silently reused a wrong resolution | every merge in landing-queue.mjs passes `-c rerere.enabled=false`; a source check in test-landing-queue-prove holds it |
+| a local hides an import (15/12) | `const held` over an imported `held()` crashed `lane-owner.mjs status` on main | `check import-shadow` (core): no scripts/ .mjs declares a name it imports |
+| too many proofs at once (15/12) | five slots on 16 cores: a proof alone took a median 625 s, with 4-6 beside it 1417 s, for no more proofs landed per hour (359 records) | the default is a fifth of the cores (`scripts/lib/prove-budget.mjs`, 3 on 16); `WA_PROVE_SLOTS` overrides |
+| a check script not named test-* (15/12, reverted e22c1d764) | `check module-map node scripts/module-map-own.mjs`: required-rows' carrier walk counts a non-test script under scripts/ as one the runner USES; it named factory/module-map.json, so every mapped helper answered "the whole suite". The branch proof passed (the file was a changed path there); health on main was red and reverted it | `check trap-guards` (core): every script a fast.sh check runs is named test-* (the seven older ones are listed by name) |
+| a relative git common dir (15/12) | in the canonical checkout `git rev-parse --git-common-dir` answers ".git"; main-health's record generator ran in another directory (ENOTDIR) and the row record was never regenerated | `check trap-guards`: every non-test script asks with `--path-format=absolute` |
+| module-map.json conflicts on every parallel landing (15/12, #612) | every branch appends modules to one 60k-line file; a text merge conflicts, and the door refused a proven branch after its proof | landing merges run the driver scripts/lib/module-map-merge.mjs (merge by module id; .gitattributes names it, scripts/lib/merge-drivers.mjs turns it on); `check module-map-merge` holds it on real git merges, the door's merge-tree included |
+| a module every row loads makes every proof the whole suite (15/12) | lua/core/path_guard.lua is read by 539 rows, paths.lua by 500, bash_changes.lua by 298 - at start, not because they test it - so one edit there was a 20-50 min proof | Law 14 in scripts/lib/recorded-readers.sh: a path more than `WA_WIDE_READERS` (120) rows read selects only the rows named for it (test-path-guard*.lua) and every check; the rest run in main-health, which confirms, bisects and reverts a red. Measured: path_guard 539 -> 13 rows, bash_changes 298 -> 6 |
 
 ## The landing procedure
 

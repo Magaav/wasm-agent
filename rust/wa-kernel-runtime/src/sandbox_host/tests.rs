@@ -138,7 +138,7 @@ fn catalogue() -> Value {
     json!([
         {"name": "sessions", "description": "List sessions", "schema_json": schema("sessions", "List sessions"), "execution": execution},
         {"name": "read", "description": "Read a file", "schema_json": schema("read", "Read a file"), "execution": execution},
-        {"name": "subagent", "description": "Delegate", "schema_json": schema("subagent", "Delegate"), "execution": execution},
+        {"name": "node_update", "description": "Update a node", "schema_json": schema("node_update", "Update a node"), "execution": execution},
         {"name": "codemode", "description": "Code mode", "schema_json": schema("codemode", "Code mode"), "execution": execution},
         {"name": "operation", "description": "Operations", "schema_json": schema("operation", "Operations"), "execution": blocked},
     ])
@@ -224,17 +224,17 @@ fn ten_parallel_calls_arrive_as_ten_ordered_steps() {
 fn a_fenced_tool_is_handed_out_with_the_sentence_that_says_where_it_runs() {
     let Some(config) = config() else { return };
     let seam = Seam { config };
-    let (_, steps) = seam.run("s4", "const r = await tools.subagent({task:\"x\"}); return r;");
+    let (_, steps) = seam.run("s4", "const r = await tools.node_update({node:\"x\"}); return r;");
     assert_eq!(steps[0]["kind"], "call");
-    assert_eq!(steps[0]["name"], "subagent");
+    assert_eq!(steps[0]["name"], "node_update");
     let refusal = &steps[0]["refusal"];
     assert_eq!(refusal["kind"], "target_not_available");
-    assert_eq!(refusal["name"], "subagent");
-    // `subagent` is on the direct-call list, so its sentence is the reviewed one from `DIRECT_ONLY` (a
+    assert_eq!(refusal["name"], "node_update");
+    // `node_update` is on the direct-call list, so its sentence is the reviewed one from `DIRECT_ONLY` (a
     // generic "control plane" line here would be a second wording for the same refusal, and the parity
     // suite compares the two seams' answers).
     assert!(
-        refusal["route"].as_str().unwrap().starts_with("Direct call only: delegation spends model calls"),
+        refusal["route"].as_str().unwrap().starts_with("Direct call only: it updates and restarts a node"),
         "the fence says where it runs: {refusal}"
     );
     // The node's own blocked status wins over the generic sentence.
@@ -269,13 +269,16 @@ fn search_tools_is_answered_inside_the_seam_and_the_guest_gets_the_catalogue() {
     assert_eq!(rows[0]["name"], "codemode");
     assert_eq!(rows[0]["callable"], false);
     assert!(rows[0]["route"].as_str().unwrap().starts_with("Direct call only: a script does not nest"));
-    assert_eq!(rows[1]["name"], "operation");
+    assert_eq!(rows[1]["name"], "node_update");
     assert_eq!(rows[1]["callable"], false);
-    assert!(rows[1]["route"].as_str().unwrap().contains("Not callable in this run"));
-    assert_eq!(rows[2]["name"], "read");
-    assert_eq!(rows[2]["callable"], true);
-    assert!(rows[2]["schema"].is_null(), "a listing row carries no schema: {value}");
-    assert_eq!(rows[2]["description"], "Read a file", "and one line of what it is for");
+    assert!(rows[1]["route"].as_str().unwrap().starts_with("Direct call only: it updates and restarts a node"));
+    assert_eq!(rows[2]["name"], "operation");
+    assert_eq!(rows[2]["callable"], false);
+    assert!(rows[2]["route"].as_str().unwrap().contains("Not callable in this run"));
+    assert_eq!(rows[3]["name"], "read");
+    assert_eq!(rows[3]["callable"], true);
+    assert!(rows[3]["schema"].is_null(), "a listing row carries no schema: {value}");
+    assert_eq!(rows[3]["description"], "Read a file", "and one line of what it is for");
 }
 
 #[test]
@@ -289,7 +292,7 @@ fn a_guest_builtin_is_a_discovery_entry_the_seam_copies_from_the_loop() {
     let value: Value = serde_json::from_str(steps[0]["outcome"]["value"].as_str().unwrap()).unwrap();
     let rows = value.as_array().expect("a plain array");
     let names: Vec<&str> = rows.iter().map(|row| row["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["codemode", "operation", "read", "searchTools", "sessions", "showCall", "subagent"],
+    assert_eq!(names, vec!["codemode", "node_update", "operation", "read", "searchTools", "sessions", "showCall"],
         "the guest's own names are in the one catalogue, sorted with it: {value}");
     let search = rows.iter().find(|row| row["name"] == "searchTools").unwrap();
     assert_eq!(search["callable"], true, "a built-in is a callable global, not a dispatched tool");

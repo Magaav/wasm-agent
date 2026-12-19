@@ -338,6 +338,26 @@ a build is installed - `/update`, `wa update` and the installer each decide a pr
   listed under its own row, never charged to a landing and never fixed forward by whoever met them. A test with no
   live feature and no owner is deleted, not repaired (01/12: the graph, dormant since 23/11, was still built on every
   proof, had 16 test files, drew 30 commits and was red on main six times in a day).
+- **Law 21. The tree is lean: no zombies, no legacy.** A path that is superseded is deleted in the landing that
+  supersedes it - old verb, old spelling, old flag, old installer, old test - not kept "for compatibility". What a
+  new agent reads is what runs; a second, dead way to do the same thing makes it patch the wrong place. The only
+  exceptions are a retired name that refuses BY NAME and points at the live one (one line, `lua/core/retired.lua`),
+  and a migration with an owner and a removal date written beside it. "Done" means on main: a brief, branch or queue
+  row that never landed is closed or re-briefed, never left reading as done. (13-14/12: `wa release cut` beside
+  `wa factory release`; nextcloud's 21/11 installer still choosing `-gnu` and then skipping the supervisor; the
+  `onSubagentReturn` hook kept dormant beside the outbox; fleet SSH recovery marked "done" in the queue for 25 days
+  and never on main - each one cost a session hours and one took a peer offline.)
+- **Law 22. A trap that catches twice is a missing mechanism: fix its cause, never its instance.** When the same
+  failure class appears a second time - in any session, by any agent - the work that meets it stops patching the
+  instance and lands the mechanism that makes the class impossible or self-correcting (a derived list instead of a
+  hand-kept one, a generator run on every merge, a refusal that names the fix, a lint), with a row that fails on the
+  base. The incident goes into the table below with its count and the row that now enforces it. An agent starting
+  with an empty context must not be able to walk into a trap this tree has already met. (15/12, one day on avell:
+  the queue's re-exec snapshot list missed a file it imports or reads three times - `proof-forgive.mjs`,
+  `node-binaries.sh`, after 02/12 and 11/12; `refusal_codes.lua` went stale after a merge three times and the
+  module map lost paths five times, each costing a full proof; rerere replayed an old resolution twice; a lane stop
+  sat unseen for 40 minutes twice; three workers were bound away from the worktree their task named.)
+
 
 ### What enforces each law
 
@@ -366,6 +386,9 @@ or the brief that will.
 | law 12. async WIT for new or moved interfaces | `scripts/lint-wit-async.mjs` + `scripts/test-wit-async-lint.sh` (879891bf, on `change/async-born-interfaces`, NOT landed) |
 | law 13. a new gate runs advisory until a rehearsal is green | NOT ENFORCED YET - `release-rehearsal` |
 | law 20. off means off for the factory | NOT ENFORCED YET - `dormant-costs-nothing` |
+| law 21a. lean tree: no orphan, no retired name reachable outside `lua/core/retired.lua` | `scripts/test-orphan-tests.mjs` (fast row `orphan-tests`; its ledger `scripts/test-orphans.json` only shrinks) |
+| law 21b. "done" means on main | `scripts/test-mission-queue-done.sh` (fast row `mission-queue-done`: `scripts/mission.sh queue` refuses a done row whose commits or branch are not on main; also run on the real `docs/missions/QUEUE.md`) |
+| law 22. a trap that catches twice gets a root fix | the recurring-trap rows: `scripts/test-queue-code-closure.mjs` (the queue snapshot carries every file its code imports or reads); `scripts/lib/merge-drivers.mjs` + `test-module-map-merge.sh` (module map merged by regeneration, trap-guards 15/12); `test-import-shadow.mjs` (factory-root); the rest is NOT ENFORCED YET - `recurring-trap-ledger` |
 
 **The honest count, in laws: 16 clauses. 3 are enforced by a row that tests the law itself** (1, 8, 11; the async lint, 12,
 is enforced on a branch that has not landed). **3 are enforced in part** (2, 3a, 6a: a landed row covers one clause and

@@ -8,8 +8,11 @@
 # learns the two steps from here; scripts/test-publish-components-at-landing.sh proves them with a fixture
 # bundle (the REAL scripts/publish-components.sh verification) and a gh that only records what it was asked.
 #
-# OFF UNTIL THE OPERATOR SAYS: WA_PUBLISH_COMPONENTS=1. A components release is a fleet-wide artifact that
-# every node verifies against its lock, so turning it on is a decision, not a landing's convenience.
+# ON BY DEFAULT (Victor, 14/12: "top-level sessions should have that by default"). It was off until the operator
+# said WA_PUBLISH_COMPONENTS=1, and a release (v0.1.19, node-551eebdb0267) went out that no node without a
+# toolchain could install, because components-548bacd346d4 was never published. The bundle is still verified
+# byte for byte against components.lock before anything is uploaded, and nothing already published is replaced.
+# WA_PUBLISH_COMPONENTS=0 turns it off.
 #
 # WA_COMPONENTS_BUNDLE=<dir> publishes artifacts built where the pins were made; without it the bundle is
 # rebuilt here, which needs cargo and the WASI toolchain (scripts/publish-components.sh refuses by name).
@@ -22,7 +25,7 @@
 # step runs on every --publish run INCLUDING the "covered" one, because a lock-only or docs-only landing
 # publishes no binary at all and still needs its bundle.
 #
-# OFF UNTIL THE OPERATOR SAYS (WA_PUBLISH_COMPONENTS=1). A components release is a fleet-wide artifact that
+# ON BY DEFAULT since 14/12 (WA_PUBLISH_COMPONENTS=0 turns it off). A components release is a fleet-wide artifact that
 # every node verifies against its lock, so turning it on is a decision, not a landing's convenience. With the
 # flag off this step publishes nothing and says the sentence the land report carries.
 #
@@ -70,7 +73,7 @@ components_step() { # needs ROOT, COMMIT, REPO_SLUG, OUT
     case "$status" in
       200) present=$((present + 1)) ;;
       404) missing="$missing $asset" ;;
-      *) if [ "${WA_PUBLISH_COMPONENTS:-0}" = 1 ]; then
+      *) if [ "${WA_PUBLISH_COMPONENTS:-1}" = 1 ]; then
            # NEVER AN UPLOAD OVER SOMETHING NOBODY CAN SEE (Fable, 24/11; Victor: nothing overwritten).
            fail "components_publish_unanswerable: $tag/$asset answered '${status}', so this run cannot tell whether it is published - uploading could replace an asset nobody can see; nothing was uploaded and nothing was replaced" 8
          fi
@@ -84,11 +87,11 @@ components_step() { # needs ROOT, COMMIT, REPO_SLUG, OUT
     say "components: $tag already holds every asset ($present of $owed); nothing was uploaded and nothing was replaced"
     return 0
   fi
-  if [ "${WA_PUBLISH_COMPONENTS:-0}" != 1 ]; then
+  if [ "${WA_PUBLISH_COMPONENTS:-1}" != 1 ]; then
     if [ "$rc" = 0 ]; then
-      say "components: $tag exists but holds $present of $owed assets (missing:${missing}); a node cannot install this commit by download until they are there. WA_PUBLISH_COMPONENTS=1 uploads only the missing ones - nothing already published is replaced"
+      say "components: $tag exists but holds $present of $owed assets (missing:${missing}); a node cannot install this commit by download until they are there. publishing is off here (WA_PUBLISH_COMPONENTS=0); unset, it uploads only the missing ones - nothing already published is replaced"
     else
-      say "components: $tag is NOT published, so this landing is not installable by download on a node without a toolchain (the node binary above is). WA_PUBLISH_COMPONENTS=1 publishes the bundle from this landing - a components release is fleet-wide, so that is the operator's word to give"
+      say "components: $tag is NOT published, so this landing is not installable by download on a node without a toolchain (the node binary above is). publishing is off here (WA_PUBLISH_COMPONENTS=0); unset, this landing publishes the bundle"
     fi
     return 0
   fi

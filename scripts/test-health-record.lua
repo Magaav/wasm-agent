@@ -88,7 +88,7 @@ do
 end
 
 -- ---- THE MEASURED CASE: the record names the commit green and the log has no line yet --------------------------
--- 07/12 15:38Z: `wa release cut --commit a376cbd97` refused release_commit_not_judged while the record said green.
+-- 07/12 15:38Z: `wa factory release --commit a376cbd97` refused release_commit_not_judged while the record said green.
 do
   local missing = "/tmp/wa-health-record-" .. tostring(os.time()) .. "-missing.json"
   local dir = "/tmp/wa-health-record-" .. tostring(os.time())

@@ -35,6 +35,9 @@ memory.setup()
 local selfloop = dofile("lua/core/selfloop.lua")
 selfloop.setup()
 local park = dofile("lua/core/session_park.lua")
+-- A park also asks the node to stop the session's run (session-control A2, POST /runs): this row has no node, and
+-- must never reach a live node's port, so the stop door answers "no node" - the park then reports the run idle.
+park.stop_run = function() return { ok = false, error = "cancel_unreachable" } end
 local RESUME_REASON = dofile("lua/core/deploy_pause.lua").RESUME_REASON
 
 local checks = 0
@@ -136,10 +139,13 @@ local resumed = selfloop.resume(sid)
 eq(resumed.resumed, false, "a resume does not lift a park")
 eq(resumed.parked, true, "it says why")
 contains(tostring(resumed.note or ""), "wa session release", "and names the command that does")
-selfloop.on_user_message(sid, { user_id = "master" })
+-- An automated turn without a wake marker (a child's completion notice passes lift_park=false) does not unstop
+-- it either. A USER message now does (session-control A2, Victor 16/12): that half is pinned in
+-- scripts/test-session-park-stop.lua, because lifting here would run this row's wake before the release below.
+selfloop.on_user_message(sid, { user_id = "master", lift_park = false })
 reset_dispatch()
 eq(tonumber(selfloop.tick({ now = T0 + 3635, dispatch = fake_dispatch }).dispatched) or 0, 0,
-  "a user message in the session does not unstop it either")
+  "an automated turn in the session does not unstop it either")
 eq(park.park({ wanted = sid }).parked, true, "and the hold is still there afterwards")
 eq(selfloop.hold(sid) ~= nil and selfloop.hold(sid).kind, "park", "with its kind intact")
 

@@ -10,9 +10,9 @@
 #   1. WITH the component installed, a send is accepted (a valid JID validates and is queued as before) and
 #      a bare number is refused with the tool's own word, `whatsapp_send_bad_chat`.
 #   2. WITHOUT it, the same send says `outbox_component_absent`. A node that still carried the library
-#      would answer a zone here instead - this is the assertion that the crate left the binary.
+#      could validate the send anyway - this is the assertion that the crate left the binary.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 ROOT=$PWD
 bin=${WA_BIN:-$ROOT/rust/target/release/wa}
 # The artifact: an explicit WA_OUTBOX, else the directory the FACTORY builds into (fast.sh sets
@@ -23,56 +23,96 @@ fail=0
 say() { printf '%s\n' "$*"; }
 [ -x "$bin" ] || { say "outbox-component: no wa at $bin (set WA_BIN)"; exit 1; }
 [ -f "$comp" ] || { say "outbox-component: no outbox.wasm at $comp (run bash scripts/build-components.sh outbox)"; exit 1; }
-root=$HOME/.wasm-agent/tmp/outbox-component-$$
-mkdir -p "$root" || exit 1
-# STOP WHAT THIS ROW STARTS: a node with no rendezvous spawns a wa-operations-supervisor per home, and that
-# supervisor outlives the node by design.
-reap() {
-  for pid in $(ps -eo pid,cmd 2>/dev/null | grep 'wa-operations-supervisor' | grep -v grep \
-      | grep -F -- "--rendezvous $root" | awk '{print $1}'); do
-    kill "$pid" 2>/dev/null || true
-  done
-  rm -rf "$root"
-}
-trap reap EXIT
+scratch=$HOME/.wasm-agent/tmp
+mkdir -p -- "$scratch" || exit 1
+root=$(mktemp -d "$scratch/outbox-component.XXXXXXXX") || exit 1
+trap 'rm -rf -- "$root"' EXIT
+
+with=$root/with
+without=$root/without
+installed=$with/.wasm-agent/components
+mkdir -p -- "$installed" "$without/.wasm-agent/components" || exit 1
+staged=$installed/outbox.wasm
+cp -- "$comp" "$staged" || exit 1
+# Check the staged bytes, not the source pathname (which could be replaced during staging).
+# The checkout pin is authoritative; a source sidecar is the pin when no checkout pin exists.
+pin=
+if [ -f "$ROOT/components.lock" ]; then
+  pin=$(awk '$1 == "outbox" { if (++n > 1 || NF != 3 || $3 !~ /^[0-9]+$/) exit 1; print $2, $3 }' \
+    "$ROOT/components.lock") || { say "FAIL - invalid outbox pin in components.lock"; exit 1; }
+fi
+size=
+if [ -n "$pin" ]; then
+  read -r sha size <<< "$pin"
+else
+  sha=$(awk 'NR == 1 {print $1}' "$comp.sha256") || {
+    say "FAIL - no checkout pin or readable outbox pin at $comp.sha256"
+    exit 1
+  }
+fi
+actual=$(sha256sum < "$staged") && bytes=$(wc -c < "$staged") || exit 1
+if [[ ! $sha =~ ^[0-9a-f]{64}$ || ${actual%% *} != "$sha" ]] ||
+    { [ -n "$size" ] && [ "$bytes" -ne "$size" ]; }; then
+  say "FAIL - outbox.wasm pin mismatch: $comp (sha256 ${actual%% *}, bytes $bytes; expected $sha${size:+, bytes $size})"
+  exit 1
+fi
+printf '%s\n' "$sha" > "$staged.sha256" || exit 1
+cp -- "$ROOT/rust/components/outbox/manifest.json" "$installed/outbox.json" || exit 1
+
 script=$root/probe.lua
-cat > "$script" <<'LUA'
+cat > "$script" <<'LUA' || exit 1
 local json = dofile("lua/vendor/json.lua")
 local memory = dofile("lua/core/memory.lua"); memory.setup()
 local tools = dofile("lua/core/tools.lua")
 local ctx = { user_id = "master", role = "master", codemode_nested = true }
-local function call(name, args) return tools.dispatch(memory, name, args, "master", ctx) end
--- wait_s = 0 (29/11): no worker runs in this home, so a waiting send sat out the tool's 60 s default before
--- answering the same accepted job - the whole of this row's 60 s in the full suite. Accepted is the fact here.
-print("good=" .. json.encode(call("mcp_whatsapp_send", { chat = "5511999999999@lid", text = "hello", wait_s = 0 })))
-print("bad=" .. json.encode(call("mcp_whatsapp_send", { chat = "5511999999999", text = "hello" })))
+local function call(args) return tools.dispatch(memory, "mcp_whatsapp_send", args, "master", ctx) end
+-- No worker is installed in either home. A valid JID should queue locally but never send.
+-- wait_s = 0 observes acceptance without waiting out the tool's 60 s default.
+local good = call({ chat = "5511999999999@lid", text = "hello", wait_s = 0 })
+print("good=" .. json.encode(good))
+local bad = call({ chat = "5511999999999", text = "hello" })
+print("bad=" .. json.encode(bad))
+
+local function refused(result, code)
+  return type(result) == "table" and result.ok == false and result.error == code
+    and result.effect == "none" and result.id == nil
+end
+local phase = os.getenv("OUTBOX_PROBE_PHASE")
+if phase == "with" then
+  assert(type(good) == "table" and good.ok == true and good.error == nil
+    and good.state == "pending" and good.queue_state == "queued" and good.attempts == 0
+    and type(good.id) == "number" and good.id > 0 and good.id % 1 == 0,
+    "valid JID did not return a queued job")
+  -- The host can synthesize bad_chat from missing structuredContent. Require the guest's detail.
+  assert(refused(bad, "whatsapp_send_bad_chat")
+    and bad.detail == "chat is not an exact JID (expected <digits>@s.whatsapp.net, <digits>@lid or <digits>@g.us)",
+    "bare number did not return the guest's bad_chat refusal")
+else
+  assert(phase == "without", "unknown outbox probe phase")
+  assert(refused(good, "outbox_component_absent"), "valid JID did not report outbox_component_absent")
+  assert(refused(bad, "outbox_component_absent"), "bare number did not report outbox_component_absent")
+end
+print("outbox-probe-complete=" .. phase)
 LUA
-run() { # run <home> <out>
-  WASM_AGENT_LUA_ROOT="$ROOT" WASM_AGENT_HOME="$1" WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 \
-    WA_SCRIPT="$script" timeout 300 "$bin" --db "$1/t.db" >"$2" 2>&1
+
+run() { # run <phase> <success message>
+  local phase=$1 home=$root/$1 out=$root/$1.out rc=0
+  # The caller chooses the source, never the runtime component directory, account or fleet.
+  env -i PATH="$PATH" SystemRoot="${SystemRoot:-${SYSTEMROOT:-}}" \
+    HOME="$home" TMPDIR="$home" WASM_AGENT_HOME="$home" WASM_AGENT_LUA_ROOT="$ROOT" \
+    WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 \
+    OUTBOX_PROBE_PHASE="$phase" WA_SCRIPT="$script" \
+    timeout 300 "$bin" --db "$home/t.db" </dev/null >"$out" 2>&1 || rc=$?
+  if [ "$rc" = 0 ] && [ "$(grep -Fxc "outbox-probe-complete=$phase" "$out")" = 1 ]; then
+    say "$2"
+  else
+    say "FAIL - $phase outbox component: dispatch probe did not complete successfully (exit $rc)"
+    sed -n '1,12s/^/     /p' "$out"
+    fail=1
+  fi
 }
 
-with=$root/with; mkdir -p "$with/.wasm-agent/components"
-cp "$comp" "$with/.wasm-agent/components/outbox.wasm"
-sha256sum "$comp" | awk '{print $1}' > "$with/.wasm-agent/components/outbox.wasm.sha256"
-cp "$ROOT/rust/components/outbox/manifest.json" "$with/.wasm-agent/components/outbox.json"
-run "$with" "$root/with.out"
-if grep -q 'bad={.*whatsapp_send_bad_chat' "$root/with.out" && grep -q 'good={.*"ok":true' "$root/with.out"; then
-  say "ok - with the outbox component a valid JID is accepted and a bare number is refused by the contract"
-else
-  say "FAIL - the send path did not answer as the contract says:"
-  sed -e 's/^/     /' "$root/with.out" | head -6
-  fail=1
-fi
-
-without=$root/without; mkdir -p "$without"
-run "$without" "$root/without.out"
-if grep -q 'outbox_component_absent' "$root/without.out"; then
-  say "ok - without the component the node says outbox_component_absent: nothing in the host answers it"
-else
-  say "FAIL - a node with no outbox component validated a send anyway:"
-  sed -e 's/^/     /' "$root/without.out" | head -6
-  fail=1
-fi
+run with "ok - with the outbox component a valid JID is accepted and a bare number is refused by the contract"
+run without "ok - without the component the node says outbox_component_absent: nothing in the host answers it"
 [ "$fail" = 0 ] && say "outbox component: 2 checks, 0 failed"
 exit "$fail"

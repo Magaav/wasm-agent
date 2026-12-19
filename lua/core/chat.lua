@@ -120,7 +120,9 @@ local function printer(view)
     elseif event.type == "reasoning" then
       -- Reasoning is model output and goes through the redactor for the same reason a tool's
       -- output does: it is text this process did not write and is about to print.
-      ready = { type = "reasoning", text = redact.text(tostring(event.text or "")) }
+      -- The view uses chars to distinguish a streamed piece from its settled copy.
+      ready = { type = "reasoning", text = redact.text(tostring(event.text or "")),
+        chars = event.chars, complete = event.complete, subscription_summary = event.subscription_summary }
     end
     -- THE TURN DRAWS ONLY WHILE ITS SESSION IS ON SCREEN (P0 turn-owns-its-session, 30/11). A session picked
     -- mid-turn moves the VIEW, never the turn: everything the turn writes still goes to its own session (the agent's
@@ -313,15 +315,36 @@ function M.run(argv)
   end
   if not session then
     local id = memory.start_session(NODE, "chat", { user_id = USER, node_id = NODE, title = "chat" })
+    -- The node's own orchestration default (the /orchestration screen) is written into a NEW top-level
+    -- session here, at its front door; a resumed thread keeps what it had.
+    pcall(function() dofile("lua/core/orchestration_mode.lua").apply_default(id, { role = "master", user_id = USER }) end)
     session = memory.session(id) or { id = id }
   end
 
-  -- A parked session runs no turn (22/11, docs/SELF-LOOP.md "Park"). The park is the operator's, so
-  -- nothing here lifts it: `--continue`, `--resume <id>` and `--session <id>` all open a thread the
-  -- reader is coming back to, and coming back is exactly what a park must survive - only `wa session
-  -- release <id>` re-arms one. The refusal is by name, before the thread is drawn and before any model
-  -- call, so a parked session answers this with one line and no message, no token and no new turn.
+  -- DEV MODE (docs/EVOLUTION-PLAN.md sections 2 and 3). `--dev <dir>` is a dev session by name - the one
+  -- shot, which never writes this node's default - and every session this process opens then takes its own
+  -- record and, when dev is on, ONE appended block saying what dev means. Nothing is rebuilt: the block is a
+  -- durable row at the end of the transcript, so the frozen prompt prefix survives and no restart is needed.
+  if type(dev) == "string" and dev ~= "" then
+    pcall(function()
+      dofile("lua/core/dev_mode.lua").set(session.id, "on", { role = "master", user_id = USER, node = false })
+    end)
+  end
+  pcall(function() dofile("lua/core/dev_mode.lua").enter(session.id, { role = "master", user_id = USER }) end)
+
+  -- A parked session runs no turn (22/11, docs/SELF-LOOP.md "Park") - unless the reader names it. `--resume <id>`
+  -- and `--session <id>` are an explicit resume and LIFT the park, saying whose park it was (session-control A2,
+  -- Victor 16/12); `--continue` picks the newest thread without naming it, so a parked one is still refused by
+  -- name, before the thread is drawn and before any model call: one line, no message, no token, no new turn.
   local parked_hold = dofile("lua/core/selfloop.lua").hold(session.id)
+  if parked_hold and parked_hold.kind == "park" and session_id then
+    local lifted = dofile("lua/core/selfloop.lua").resume(session.id, USER, { lift_park = "cli:" .. tostring(USER) })
+    if type(lifted) == "table" and lifted.released_park then
+      print("released park by " .. (tostring(lifted.by or "") ~= "" and tostring(lifted.by) or "?")
+        .. " (" .. (tostring(lifted.reason or "") ~= "" and tostring(lifted.reason) or "no reason given") .. ")")
+      parked_hold = nil
+    end
+  end
   if parked_hold and parked_hold.kind == "park" then
     print("session " .. tostring(session.id) .. " is parked"
       .. (tostring(parked_hold.reason or "") ~= "" and (" (" .. tostring(parked_hold.reason) .. ")") or "")
@@ -335,10 +358,7 @@ function M.run(argv)
   -- are this session's (and the default a new session starts from), never another open session's.
   provider.scope_session(session.id)
   local settings = provider.settings()
-  -- WHY there is no model, when there is none. "local mode (no model configured)" was true and useless:
-  -- it named no cause, so a reader could not tell a node with no provider at all from a shell that simply
-  -- did not inherit the node's environment - which is the ordinary case, because `wa serve` reads the
-  -- node's env file and a shell does not (Victor, 18/11).
+  -- Explain local provider state without assuming a managed node exists.
   local why = (not provider.configured()) and provider.why_unconfigured() or ""
   local mode = provider.configured() and (settings.model .. " @ " .. settings.base_url)
     or ("none - " .. why)
@@ -429,6 +449,9 @@ function M.run(argv)
     editor = view.live and view.stdout and height and height >= 7
       and host.getenv("WASM_AGENT_CLI_FRAME") ~= "off" })
   view.editor = input.editor
+  -- On Windows the native editor enables VT output. Without it, keep cooked
+  -- line input and use the plain view rather than drawing ANSI controls.
+  if platform.os() == "windows" and not input.editor then view.live = false end
   -- THE OPENING (Victor, 22/11): green rain, a supernova (flash, debris sphere, one ring), and the
   -- header's star turning matrix green.
   -- It is the host's (`rust/wa-term/src/opening.rs`), on the alternate screen: started here and never
@@ -1101,15 +1124,29 @@ function M.run(argv)
   -- A wake the NODE settles, a call that settles, a /wake cancel elsewhere: the count changes with no turn here, so
   -- an idle prompt re-reads the one fact on its slow tick and redraws the row only when the words changed (R4).
   local wake_text_seen = 0
-  local function refresh_wake_row()
+  local function refresh_wake_row(force)
     local now = host.now()
-    if now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
+    if not force and now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
     wake_text_seen = now
     if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
+  end
+  -- THIS CONSOLE RUNS ITS OWN SESSION'S DUE WAKES (mission console-stream, 13/12): the node's tick claimed the same
+  -- rows every 2 s, and when it won this window only showed the turn afterwards. The hold is beaten here, on the
+  -- same slow tick, as the user `wake_if_due` claims as; while it is fresh (selfloop.CONSOLE_HOLD_FRESH_SECONDS) the
+  -- tick leaves the rows to this claim. A turn, a freeze or a death stops the beat and the tick takes them again.
+  -- Another console on the same session overwrites the row: the last one to beat is the one the node defers to.
+  local console_beaten = 0
+  local function beat_console_hold()
+    local now = host.now()
+    if now - console_beaten < cli_restart.CHECK_SECONDS then return end
+    console_beaten = now
+    pcall(selfloop.console_beat, agent.session_id, agent.user or USER)
   end
   wake_if_due = function()
     local row = selfloop.claim_due(agent.session_id, agent.user or USER)
     if not row then return false end
+    -- An inbox wake whose results a turn already carried spends no turn (lua/core/session_inbox.lua).
+    if selfloop.close_spent(row) then return false end
     print(cli_view.paint("  \226\143\176 self-wake: " .. redact.text(tostring(row.reason or "")), "dim", view.live))
     wake_turn(row)
     return true
@@ -1119,6 +1156,21 @@ function M.run(argv)
   -- same rows, and both are safe: the wake's id comes from the handle, so whichever gets there first
   -- schedules it and the other insert is a no-op (lua/core/handle_wake.lua). The sweep is a status read
   -- per open handle, so it runs on the same slow tick as the restart check, never per keystroke.
+  -- THE CONNECTOR REGISTRY MOVED (mission connector-token-via-vault, 3c): a token stored, a connector added or turned
+  -- on in another chat or by the node is re-read here on the same slow tick, so the /mcp page this chat publishes
+  -- does not wait out its minute. lua/core/mcp_events.lua owns the read and the one event (names only).
+  local mcp_watched = 0
+  local function watch_mcp_if_due()
+    local now = host.now()
+    if now - mcp_watched < cli_restart.CHECK_SECONDS then return end
+    mcp_watched = now
+    local ok, why = pcall(function()
+      return reload.require("lua/core/mcp_events.lua").tick(local_views, { max_age = local_views.MAX_AGE, cached = true,
+        session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
+    end)
+    if not ok and host.log then pcall(host.log, "mcp watch failed: " .. tostring(why)) end
+  end
+
   local handle_swept = 0
   local function sweep_handles_if_due()
     local now = host.now()
@@ -1126,6 +1178,51 @@ function M.run(argv)
     handle_swept = now
     local ok, why = pcall(function() return dofile("lua/core/handle_wake.lua").sweep() end)
     if not ok and host.log then pcall(host.log, "handle wake sweep failed: " .. tostring(why)) end
+  end
+
+  -- A TURN THE NODE RUNS FOR THIS SESSION IS DRAWN WHILE IT RUNS (console-stream, end state 7): lua/core/run_follow.lua
+  -- reads the node's run journal and hands each event to the view, framed the way a wake turn here is framed - the
+  -- status line from its start, `run_finished` and the ledger tail at its end. While one is live the prompt polls at
+  -- run_follow.RUNNING_MS and the slow maintenance below keeps its own pace.
+  local run_follow = dofile("lua/core/run_follow.lua")
+  local follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
+  -- A followed run's `reply` (its final answer, one per run), kept until its end: `follow_ended` closes the answer
+  -- with it, the way `answered` closes a run of this console (mission console-follow-answer).
+  local followed_reply = {}
+  local follow_hooks = {
+    wakes_changed = function() refresh_wake_row(true) end,
+    stalled = function(id, elapsed)
+      view:line(cli_view.paint(string.format(
+        "  run %d: possible stalled decision (no journal progress for %ds); still following. Inspect before retrying.",
+        id, math.floor(elapsed / 1000)), "warning", view.live))
+    end,
+    started = function(id)
+      followed_reply[id] = nil
+      snapshot_status({ color = view.live, cached = true })
+      view:run_started()
+    end,
+    ended = function(id, state)
+      local reply = followed_reply[id]
+      followed_reply[id] = nil
+      -- What the answer still holds is written, then the finished line. `unknown` (its node is gone, or the journal
+      -- stopped listing it) is said as unknown, never as failed.
+      pcall(view.follow_ended, view, state, reply)
+      catch_up()
+      pcall(view.wake_row, view)
+      view:prompt()
+    end,
+  }
+  local function follow_step()
+    if not (view.editor and view.stdout) then return false end
+    if follower.session_id ~= tostring(agent.session_id) then
+      followed_reply = {}
+      follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
+    end
+    return follower:step(function(event, mine, id)
+      if event.type == "checkpoint" then return view:follow_checkpoint(agent.session_id, event.seq, mine) end
+      if event.type == "reply" and id then followed_reply[id] = event.text or "" end
+      return view:event(event)
+    end, follow_hooks)
   end
 
   local function read_line()
@@ -1137,24 +1234,40 @@ function M.run(argv)
     pcall(function()
       return dofile('lua/core/telemetry.lua').event(agent.session_id, '', '', 'input', 'prompt', {})
     end)
+    local following, maintained = false, 0
     while true do
-      record_interrupt()
-      restart_if_due()
-      update_owed.due()
-      attach()
-      catch_up()
-      idle_refresh()
-      sweep_handles_if_due()
-      refresh_wake_row()
-      -- A due self-wake is a turn this session promised itself; run it now rather than at the next
-      -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
-      if wake_if_due() then view:prompt() end
+      -- While a followed node run is live this loop turns every RUNNING_MS: the slow maintenance keeps its
+      -- CHECK_SECONDS pace, and the ledger tail waits for the run's end (the follower draws the run, and a tail
+      -- in the middle of it could draw a row whose checkpoint the follower has not read yet - a second copy).
+      local now = host.now()
+      if not following or now - maintained >= cli_restart.CHECK_SECONDS then
+        maintained = now
+        record_interrupt()
+        restart_if_due()
+        update_owed.due()
+        attach()
+        if not following then catch_up() end
+        idle_refresh()
+        sweep_handles_if_due()
+        watch_mcp_if_due()
+        refresh_wake_row()
+        -- The console's hold on this session's wakes (lua/core/selfloop.lua console_beat), beaten only while no
+        -- node run of this session is being followed: a run the journal still calls running (a node that died
+        -- mid-run keeps that state until it restarts) must not keep the node off this session's wakes, and
+        -- without the beat the node takes them back after CONSOLE_HOLD_FRESH_SECONDS, as before.
+        if not following then beat_console_hold() end
+        -- A due self-wake is a turn this session promised itself; run it now rather than at the next
+        -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
+        if not following and wake_if_due() then view:prompt() end
+      end
+      following = follow_step()
       -- Woken every CHECK_SECONDS (not WAIT_MS, half an hour) so an install is noticed at an idle
       -- prompt; the prompt is drawn once, above, so a wake that brings no line redraws nothing.
       -- The third answer is WHEN THE HOST SAW THE LINE (cli_input:poll), nil on a host that cannot say:
       -- it travels with the line so the turn that runs it can record a keypress that may have happened
       -- long before this interpreter was free (change/chat-start-guard, item 3).
-      local line, eof, keypress_at = input:poll(math.min(cli_input.WAIT_MS, cli_restart.CHECK_SECONDS * 1000))
+      local line, eof, keypress_at = input:poll(((follower.push and follower.retry) or (following and not follower.push)) and run_follow.RUNNING_MS
+        or math.min(cli_input.WAIT_MS, cli_restart.CHECK_SECONDS * 1000))
       if line ~= nil then
         -- The reader's own line, into the transcript, before the input row is reused: the echo of
         -- it lives only on that row, and a message that vanishes when it is sent is one its author
@@ -1373,17 +1486,8 @@ function M.run(argv)
   end
 
 
-  -- /LOGIN IS CHEAP BECAUSE THIS ALREADY ASKED ONCE (claude-inside-wa, slice 4b).
-  -- Measured on this node: the vault status that /login paints costs 51.6 ms per provider, and a paint pays it
-  -- before drawing anything - so the first /login of a session waited ~56 ms for information the session could
-  -- have gathered while the reader was reading the banner. This is that gather: one call, once, after the
-  -- session is drawn (not before it, so the first frame is unaffected), and the cache serves /login from it.
-  -- Wrapped: a provider store that cannot answer must not stop a chat from starting.
-  pcall(function()
-    local management = reload.require('lua/core/provider_management.lua')
-    if management and management.state then management.state('local-operator') end
-  end)
-
+  -- The idle child publishes /login. Warming it here would block the first input
+  -- poll on every configured vault route after the prompt is already visible.
   while true do
     -- WHAT THIS VIEW HAS NOT DRAWN IS DRAWN, NOT SKIPPED (D2, 05/12). This used to be `mark_seen()`: one jump to
     -- the newest row in the ledger, which swallowed every row ANOTHER process wrote while this one was in a turn
@@ -1529,7 +1633,8 @@ function M.run(argv)
       for _, row in ipairs(status.session_lines(agent.session_id, { color = view.live })) do
         rows[#rows + 1] = redact.text(row)
       end
-      ui.show(balloon.paged("Status", rows, { per = 14, nowrap = true }))
+      if idle._state.diagnostic then rows[#rows + 1] = "Idle refresh: " .. idle._state.diagnostic end
+      ui.show(status.pages(balloon, rows))
     elseif line == "/restart" then
       restart_refused = nil
       restart("restart requested from the chat")
@@ -1549,6 +1654,8 @@ function M.run(argv)
           end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
+    elseif line:match('^/vault%s+%-%-') then
+      ui.say('  vault: ' .. keys.manage(line, function(page) return ui.ask(balloon.page(page)) end))
     elseif line == "/vault" or line:sub(1, 7) == "/vault " then
       -- Handled here and nowhere else: the line never reaches `turn`, so the value never reaches a
       -- model, a transcript row or the ledger. Without a value, the value is asked for in a secret page
@@ -1672,6 +1779,7 @@ function M.run(argv)
       local manager = reload.require('lua/core/provider_management.lua')
       local flow = line == "/login" and manager.login_cli or manager.provider_cli
       local done, problem = pcall(flow, {
+        session_id = agent.session_id,
         print = ui.print, show = ui.show,
         -- Only a live console has a clipboard to write to: a pipe would get the escape as text.
         copy = function(text, opts) return view.live and copy_text(text, opts) or false end,
@@ -1747,11 +1855,20 @@ function M.run(argv)
       local on = view:set_console(not view:console_on())
       ui.say(on and "  console on: every event, and a tool's output unclipped"
         or "  console off: the formatted view")
-    elseif line == "/orchestration" or line == "/ochestration" then
-      local mode=dofile('lua/core/orchestration_mode.lua')
-      local current=mode.read(agent.session_id)
-      local result=mode.control({mode_action='toggle',revision=current.revision},{role='master',user_id=USER,session_id=agent.session_id})
-      ui.say(result.ok and ('orchestration '..(result.orchestration.enabled and 'on' or 'off')) or json.encode(result))
+    elseif line == "/orchestration" or line == "/ochestration" or line:sub(1, 15) == "/orchestration " or line:sub(1, 14) == "/ochestration " then
+      -- A screen like /login (Victor, 08/12): this node's default and this session's setting on one balloon,
+      -- and the lines its rows queue (`node on|off`, `limit <n>`, `session on|off`) typed directly too.
+      local rest = line:match("^/orchestration%s*(.*)$") or line:match("^/ochestration%s*(.*)$") or ""
+      local done, problem = pcall(reload.require("lua/core/orchestration_cli.lua").run, rest, {
+        print = ui.say, io = ui, ctx = { role = "master", user_id = USER, session_id = agent.session_id } })
+      if not done then ui.say(redact.text(tostring(problem))) end
+    elseif line == "/options" or line:sub(1, 9) == "/options " then
+      -- A screen like /login (docs/EVOLUTION-PLAN.md section 2): one row per switch, its value and where the
+      -- value came from, and the lines its rows queue (`/options dev on|off`) typed directly too.
+      local rest = line:sub(9):gsub("^%s+", "")
+      local done, problem = pcall(reload.require("lua/core/options_cli.lua").run, rest, {
+        print = ui.say, io = ui, ctx = { role = "master", user_id = USER, session_id = agent.session_id } })
+      if not done then ui.say(redact.text(tostring(problem))) end
     elseif line == "/update" then
       -- What /update says and in which order is lua/core/update_slash.lua's (C2, 03/12): the first line names what
       -- this node runs before anything waits on the network, then the target, then what is true when the request
@@ -1858,6 +1975,9 @@ function M.run(argv)
       turn(line, keypress_at)
     end
   end
+  -- The hold ends with the loop that beat it (only this process's own row: pid+boot), so the node's tick takes the
+  -- session's wakes at once instead of after the freshness window.
+  pcall(selfloop.console_release, agent.session_id)
   agent:close()
   -- The screen's scroll region is not this process's to leave set: a shell whose output scrolls only
   -- the top rows of the window is a bug the next reader gets to explain.

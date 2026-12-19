@@ -1,7 +1,7 @@
 -- GO -> PUBLISHED: ONE OWNER (Fable 02/12, amend 1 on the release-cuts diff).
 --
 -- "How long did this release take" is ONE number with ONE definition, and it is read by three places: the step
--- that writes it (`wa release cut`'s publish, and the install proof), `wa land status`, and the factory's release
+-- that writes it (`wa factory release`'s publish, and the install proof), `wa land status`, and the factory's release
 -- lane. It had two implementations - lua/core/land.lua and lua/core/factory.lua - and they had already drifted:
 -- the factory required `publish.state == "published"` while land treated a MISSING state as published, so a
 -- journal written by an older tree was "published" for one reader and "not measured" for the other. Both now call

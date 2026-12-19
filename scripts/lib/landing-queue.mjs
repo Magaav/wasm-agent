@@ -30,6 +30,7 @@
 // and it is outside the working tree so it can never dirty main), holding `queue.sqlite`, the
 // `leases/` locks and nothing that needs a process to be alive. A node replacement restarts the
 // queue from the same rows; there is no watcher, scheduler or recurring wake anywhere in this file.
+import {MERGE_DRIVERS} from './merge-drivers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -87,18 +88,40 @@ export function testRelevant(file) {
   return true;
 }
 
-// The compiled-inputs rule, verbatim from scripts/lib/node-binaries.sh (wa_compiled_input), which is
-// the one definition the node-binary publisher and the deploy share. Kept as a second
-// implementation ON PURPOSE and pinned by a parity test (scripts/test-landing-queue.mjs compares
-// this function with the shell one over real paths), because the shell function is the authority and
-// a silent divergence here would change which landings publish a binary.
-export function compiledInput(file) {
-  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts)\//.test(file)) {
-    return /^scripts\/(codemode|build-|provision-codemode)/.test(file);
+// The compiled-inputs rule is NOT written here. Its one owner is WA_COMPILED_INPUT_RULES in
+// scripts/lib/node-binaries.sh (the string wa_compiled_input interprets for the deploy, the release digest
+// and the node-binary publisher), and this module reads that string out of the node-binaries.sh beside it
+// (law 17: one owner). Until 14/12 this was a hand copy "pinned by a parity test"; a change that edited
+// only the shell copy (rust/wa-engine/ is not a node input) was refused by the deploy gate as
+// "queue-only rust/wa-engine/...". Reading the rules removes the second copy instead of guarding it.
+// A missing or unreadable rule string is a refusal, never a fallback to a guess.
+const NODE_BINARIES_LIB = new URL('./node-binaries.sh', import.meta.url);
+let compiledRules = null;
+export function compiledInputRules(source) {
+  const text = source === undefined ? fs.readFileSync(NODE_BINARIES_LIB, 'utf8') : source;
+  const match = /^WA_COMPILED_INPUT_RULES='([^']*)'$/m.exec(text);
+  if (!match) {
+    throw new QueueError('compiled-inputs: scripts/lib/node-binaries.sh carries no WA_COMPILED_INPUT_RULES, so a compiled input cannot be classified', 76, 'compiled_rules_missing');
   }
-  if (file.includes('/')) return true;
-  if (/\.md$/.test(file)) return false;
-  return true;
+  const rules = [];
+  for (const line of match[1].split('\n')) {
+    if (!line) continue;
+    const rule = /^([+-]) (\S+)$/.exec(line);
+    if (!rule) throw new QueueError(`compiled-inputs: rule line ${JSON.stringify(line)} is not "<+|-> <glob>"`, 76, 'compiled_rules_malformed');
+    if (/[?[\]\\]/.test(rule[2])) {
+      throw new QueueError(`compiled-inputs: glob ${JSON.stringify(rule[2])} uses a metacharacter other than "*"`, 76, 'compiled_rules_malformed');
+    }
+    const pattern = rule[2].split('*').map(part => part.replace(/[.+^${}()|]/g, '\\$&')).join('.*');
+    rules.push({compiled: rule[1] === '+', glob: rule[2], regex: new RegExp(`^${pattern}$`, 's')});
+  }
+  if (rules.length === 0) throw new QueueError('compiled-inputs: WA_COMPILED_INPUT_RULES is empty', 76, 'compiled_rules_missing');
+  return rules;
+}
+export function compiledInput(file) {
+  if (!file) return false;
+  if (!compiledRules) compiledRules = compiledInputRules();
+  for (const rule of compiledRules) if (rule.regex.test(file)) return rule.compiled;
+  return false;
 }
 
 // One list of path classes, so `status`, the log line and the JSON all say the same thing.
@@ -117,7 +140,8 @@ export function pathClass(file) {
 // The digest's own identity, hashed as the first line: a change to the classifier above MUST
 // invalidate every digest already recorded in the queue rather than silently re-match (the same rule
 // as WA_COMPILED_INPUTS_SCHEMA in scripts/lib/node-binaries.sh).
-export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/1';
+// /3 (14/12): the compiled half follows WA_COMPILED_INPUTS_SCHEMA /4 (rust/wa-engine/ is not a node input).
+export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/3';
 
 // ---- git ---------------------------------------------------------------------------------------
 export function git(repo, args, options = {}) {
@@ -150,7 +174,7 @@ export function mainWorktree(repo) {
   throw new QueueError(`no worktree recorded for ${repo}`, 76, 'no_worktree');
 }
 export function gitCommonDir(repo) {
-  return path.resolve(repo, gitOk(repo, ['rev-parse', '--git-common-dir']).trim());
+  return path.resolve(repo, gitOk(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
 }
 export function resolveCommit(repo, ref) {
   const result = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
@@ -161,7 +185,7 @@ export function resolveCommit(repo, ref) {
 // checkout: `git merge-tree --write-tree` answers "which tree would the landing push". An empty
 // string means the merge conflicts, which is a named blocked input, never a retest question.
 export function candidateTree(repo, base, branch) {
-  const result = git(repo, ['merge-tree', '--write-tree', base, branch]);
+  const result = git(repo, [...MERGE_DRIVERS, 'merge-tree', '--write-tree', base, branch]);
   if (result.status === 0) return String(result.stdout).split('\n')[0].trim();
   if (result.status === 1) {
     return {conflict: true, detail: String(result.stdout || result.stderr || '').split('\n').slice(0, 6).join(' | ')};
@@ -180,7 +204,8 @@ export function candidateTree(repo, base, branch) {
 // about the tree.
 export function treeDigest(repo, treeish) {
   const tree = gitOk(repo, ['rev-parse', '--verify', '-q', `${treeish}^{tree}`]).trim();
-  const listing = new TextDecoder().decode(git(repo, ['ls-tree', '-r', '-z', '--full-tree', tree], {encoding: 'buffer'}).stdout);
+  // A missing subtree can leave a partial listing. Never match a proof on that prefix.
+  const listing = gitOk(repo, ['ls-tree', '-r', '-z', '--full-tree', tree]);
   const retest = [];
   const compiled = [];
   for (const entry of listing.split('\0')) {
@@ -337,8 +362,9 @@ export function openQueue(dir) {
   return db;
 }
 
+// -> the row's id (factory-visibility: an act names the row it wrote).
 export function logRow(db, id, action, detail) {
-  db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(now(), id, action, detail);
+  return Number(db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(now(), id, action, detail).lastInsertRowid);
 }
 
 // A boot identity, so a pid recorded before a node replacement is never read as a live owner after
@@ -494,7 +520,12 @@ function presenceOf(db, owner) {
   } catch { return null; }
 }
 
-export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false, repo, dir} = {}) {
+//  4. `lane-admitted` (land-free, Victor 15/12): `land --owner <uuid> --lane-admitted <request id>`, which only the
+//     lane's own unit runs (requireTheLane: no session, and it holds land.token). The lane admitted that request on a
+//     proven tip (lib/lane-lease.mjs admit) and owns it to the end, so the owner's LIVENESS is never asked again here:
+//     #205 was approved and then rejected `owner_stale: session 9346380d has not been active for 3631s` - the lane
+//     waited on a session that had nothing left to do. The id must still be a session of this node's ledger.
+export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false, repo, dir, laneAdmitted = null} = {}) {
   // A named seat is proven by its own process (resolveSeat), so it is asked before the harness marker: the
   // orchestrator names the seat it holds, and that - not whatever session its environment carries - is the owner.
   if (owner && String(owner).startsWith('orchestrator:')) return resolveSeat({owner: String(owner), repo, dir});
@@ -544,6 +575,10 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
     catch (error) { if (error instanceof BusyError) throw new QueueError(error.message, 75, 'db_busy'); throw error; }
     if (!session) {
       throw new QueueError(`owner_unknown_to_harness: no session ${owner} in ${ledgerPath}; that id is not a session on this node`, 75, 'owner_unknown_to_harness');
+    }
+    if (laneAdmitted) {
+      return {id: owner, source: 'lane-admitted', evidence: {ledger: ledgerPath, request: String(laneAdmitted),
+        ended_at: session.ended_at ?? null, why: 'the lane admitted this request on its proven tip and owns it to the end; the owner\'s liveness is not re-checked at merge'}};
     }
     // Liveness is a running process, never a row's `ended_at` (measured 10/11: the queue refused a
     // live session because its ledger row was closed when the node restarted; a duplicate wake
@@ -850,6 +885,29 @@ export function classOf({kind, requested, branch}) {
     return requested;
   }
   return /^factory\/revert-[0-9a-f]{12}$/.test(branch || '') ? 'revert' : 'feature';
+}
+
+// ---- the merge train's rules -------------------------------------------------------------------------------------
+// ONE OWNER for what may ride: scripts/landing-queue.mjs takes riders by it, and the lane runner (scripts/q-runner.mjs)
+// hands the queue every request that can ride by it, so the two cannot disagree about who rides.
+export const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
+// THE LANDING PATH: the queue itself, the ship check's selection and the sentinel. It is what the check table calls the
+// landing path (`landing-paths`, scripts/lib/fast-rows.sh @landing-paths), and a narrow ship that touches it arrives
+// proven off the lease. It is NOT what rides alone any more (land-free-fleet item 2, below).
+export const LANDING_PATH = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+// WHAT RIDES ALONE (land-free-fleet item 2, Victor 15/12): only what decides HOW a train lands - the lane's own runner
+// (landing-queue, q-runner and its steps/journal under lib/queue/), its admission (lane-lease, lane-owner, the lease),
+// deploy.sh and the sentinel. MEASURED 15/12: 10 of 23 lane requests were sent alone by the wider LANDING_PATH rule, 8
+// of them only for scripts/fast*, scripts/lib/fast-rows or ship-check - check selection, which a train judges like any
+// other change: the checks run once on the merged tip, and a red rider is bisected out. Everything else rides.
+export const TRAIN_ALONE = /^(scripts\/(landing-queue|q-runner|lane-owner)\b|scripts\/lib\/(landing-queue|lane-lease|sqlite-lease)\b|scripts\/lib\/queue\/|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+export const TRAIN_ALONE_WHY = "it touches the landing path (the lane's own runner or admission, deploy.sh or the sentinel)";
+export const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
+export function touchesTrainAlone(canonical, upstream, branch) {
+  try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
+}
+export function touchesLandingPath(canonical, upstream, branch) {
+  try { return changedPaths(canonical, upstream, branch).some(p => LANDING_PATH.test(p)); } catch { return true; }
 }
 
 export function queuePosition(db, id) {

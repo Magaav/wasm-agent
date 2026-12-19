@@ -48,7 +48,10 @@ local run = { id = run_id, tree = host.getenv("WASM_AGENT_LUA_ROOT") or ".",
   journal = { plan = { files = {} }, gate = {} } }
 land.weight_decorator = ""
 local started = os.time()
-local gate_ok = land.impl.gate(run, { checks = { { name = "probe", command = "sh " .. script, timeout = 5 } } })
+-- no_precheck: run.tree is THIS tree, so its scripts/precheck.sh (lua/core/land.lua M.precheck) would run the real fast
+-- path first; this row is about the probe's streamed line, not about the precheck (scripts/test-land-gate-rows.lua).
+local gate_ok = land.impl.gate(run, { no_precheck = true,
+  checks = { { name = "probe", command = "sh " .. script, timeout = 5 } } })
 local elapsed = os.time() - started
 
 -- 1. THE GATE TELLS fast.sh WHERE TO KEEP A FAILED ROW'S OWN LOG (the second half of item 3). Asserted
