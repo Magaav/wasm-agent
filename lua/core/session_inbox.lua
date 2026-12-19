@@ -139,6 +139,11 @@ function M.mark_read(session_id, source, by, opts)
   local now = now_of(opts)
   local changed
   if tostring(session_id or "") ~= "" then
+    -- A sweeper may have observed settlement but not yet published the result.
+    -- Claim the same unique key already read, so its late INSERT OR IGNORE
+    -- cannot resurrect the badge. Preserve an existing item's original metadata.
+    exec([[INSERT OR IGNORE INTO session_inbox(session_id,kind,source,created_at,read_at,read_by)
+      VALUES (?,?,?,?,?,?)]], { tostring(session_id), M.KIND_RESULT, source, now, now, tostring(by or "read") })
     changed = exec([[UPDATE session_inbox SET read_at=?, read_by=? WHERE session_id=? AND source=? AND read_at IS NULL]],
       { now, tostring(by or "read"), tostring(session_id), source })
   else
