@@ -48,13 +48,32 @@ run_attempt() (
   : > "$work/lua.list"
   wa_retry_prepare "$scratch/$3" "$work" "$work/lua.list" || exit 1
   ran=0 fails=0 skipped=0 envfails=0 failed_rows=''
-  check_now repaired bash reads.sh dependency after
-  check_now affected bash reads.sh dependency before
-  check_now independent bash reads.sh independent steady
+  if [[ $phase == flight-* ]]; then
+    check_now concurrent bash slow.sh independent steady
+  else
+    check_now repaired bash reads.sh dependency after
+    check_now affected bash reads.sh dependency before
+    check_now independent bash reads.sh independent steady
+  fi
   cat "$RESULT_ROWS"/*.row > "$work/results.tsv" || exit 1
   node "$ROOT/scripts/fast-result.mjs" --results "$work/results.tsv" --out "$work/result.json"
 )
 
+# Separate attempts share only the ledger and source inputs. A cold race must
+# record one execution and one verified hit, not two independently green runs.
+if command -v flock >/dev/null; then
+  { echo 'sleep 0.6'; cat reads.sh; } > slow.sh
+  run_attempt flight-a 1 a > "$scratch/a.log" 2>&1 & a=$!
+  run_attempt flight-b 1 b > "$scratch/b.log" 2>&1 & b=$!
+  wait "$a" && wait "$b" || fail "concurrent checks failed"
+  node - "$scratch" <<'NODE' || fail 'cold race'
+const assert = require('node:assert/strict');
+const rows = ['a','b'].map(id => require(`${process.argv[2]}/flight-${id}/result.json`).checks[0]);
+assert.ok(rows.every(r => r.name === 'concurrent' && r.status === 'pass'));
+assert.equal(rows.filter(r => r.reused).length, 1);
+console.log('fast-ledger-retry: concurrent cold checks ran once');
+NODE
+fi
 run_attempt cold 1 history > "$scratch/cold.log" 2>&1 || fail "cold: $(cat "$scratch/cold.log")"
 printf '%s\n' after > dependency
 run_attempt retry 1 history > "$scratch/retry.log" 2>&1 || fail "retry: $(cat "$scratch/retry.log")"
