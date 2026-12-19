@@ -10,6 +10,14 @@
 -- field bash declares, one local call and one peer call, compared by the EFFECT they produce - the same answer,
 -- or the same refusal by the same name with nothing run. scripts/test-peer-is-local.lua compares the bytes.
 --
+-- THE TIMEOUT OUTCOME HAS ONE OWNER (mission bash-field-parity-timeout-race, Fable 01/12, #286). The
+-- `timeout_seconds` rows answered two codes 1 s apart, red twice in the landing queue and green twice on
+-- main: `deadline_exceeded` from the operation's own settle, `operation_supervisor_overdue` from a
+-- waiter's alarm that rang at `deadline + CLEANUP_MS` - EARLIER than the settle the operation is allowed
+-- to take (rust/wa-operation/src/lib.rs: SETTLE_AFTER_DEADLINE_MS, OVERDUE_MARGIN_MS). The alarm now rings
+-- only after that allowance, so the code is the same on every route by construction. The forced late poll
+-- below is the row that proves it, on this machine, rather than waiting for the race to be lost.
+--
 -- It fails when a field is declared and not carried, in three ways, all by name:
 --   1. a field `bash` declares and this table does not name (the row is not covering the new field);
 --   2. a field this table names and `operation` does not declare (the peer's handled bash starts an operation:
@@ -78,6 +86,15 @@ local CASES = {
     -- A deadline the three routes must agree on: the command outlives it on every route and is stopped on
     -- every route. (The refusal below is the other half: a value bash never accepts.)
     parity = { args = { command = 'sleep 5; printf carried-late', timeout_seconds = 1 },
+      error = 'deadline_exceeded' },
+    -- THE FORCED LATE POLL (#286). The case above settles about 50 ms past its deadline, so it cannot show
+    -- which code a caller is given when it looks LATER than that - and the tree answered both. This command
+    -- CANNOT settle before `deadline + CLEANUP_MS` (2 s here): `setsid` leaves the process group the
+    -- deadline kills, so the sleep it starts holds the operation's output pipe past the drain allowance,
+    -- and `trap '' TERM` makes the stop spend its whole grace before the KILL. The operation names its own
+    -- outcome - `deadline_exceeded` - on all three routes, and no waiter's alarm may be what the caller is
+    -- told. Needs `setsid`; a node whose children cannot leave their process group says so by name below.
+    late = { args = { command = "trap '' TERM; setsid sleep 3 & sleep 30", timeout_seconds = 1 },
       error = 'deadline_exceeded' },
     refused = { args = { command = 'printf carried-timeout', timeout_seconds = 0 },
       error = 'invalid_timeout_seconds' },
@@ -183,6 +200,39 @@ for _, field in ipairs(declared) do
       check(results[index].effect == results[1].effect,
         field .. ': the ' .. results[index].route .. ' route has the same effect as the ' .. results[1].route
           .. ' one (' .. results[1].effect .. ' vs ' .. results[index].effect .. ')')
+    end
+  end
+end
+
+-- 4. THE FORCED LATE POLL: a command that can only settle AFTER `deadline + CLEANUP_MS`, so the question
+--    "which of the two timeout codes does the caller get" has an answer on this machine every run instead
+--    of once in a while. Nothing charges a route that answers a different name - the parity case above
+--    cannot see it, and that is the whole finding of #286.
+--    `setsid` is what leaves the process group the deadline kills, so a node without it cannot build the
+--    case (a Windows Job Object cannot be left at all): that is said as a SKIP by name, never as a pass.
+local late = CASES.timeout_seconds.late
+-- host.exec answers JSON TEXT, not a table (lua/core/tools.lua decodes it the same way): a probe that
+-- compared the string against a table would report every node as having no setsid.
+local probed, probe_raw = pcall(host.exec, 'command -v setsid', '', 10)
+local probe = probed and type(probe_raw) == 'string' and json.decode(probe_raw) or nil
+if type(probe) ~= 'table' or tonumber(probe.code) ~= 0 then
+  print('SKIP the forced late poll: no setsid on this node (a command cannot leave its process group)')
+else
+  local first_label, first_effect = nil, nil
+  for _, route in ipairs(ROUTES) do
+    local name, call = route[1], route[2]
+    local args = {}
+    for key, value in pairs(late.args) do args[key] = value end
+    local answer = call(args)
+    local refusal = type(answer) == 'table' and tostring(answer.error or '') or ''
+    check(refusal == late.error,
+      'a command that can only settle after the drain allowance still answers ' .. late.error
+        .. ' on the ' .. name .. ' route (and not a waiters alarm): ' .. json.encode(answer):sub(1, 240))
+    if first_effect == nil then first_label, first_effect = name, effect(answer)
+    else
+      check(effect(answer) == first_effect,
+        'the forced late poll answers the same on the ' .. name .. ' route as on the ' .. first_label
+          .. ': ' .. tostring(first_effect) .. ' vs ' .. effect(answer))
     end
   end
 end
