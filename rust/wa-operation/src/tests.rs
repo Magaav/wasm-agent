@@ -734,14 +734,15 @@ fn deadline_covers_both_streams_without_serial_graces() {
 fn cancel_is_independent_of_waiter_and_preserves_prefix() {
     let (m, root) = fixture();
     let id = m.start(shell("printf ready; sleep 30 & wait")).unwrap();
-    for _ in 0..200 {
-        if m.snapshot(&id).unwrap()["output_bytes"]
-            .as_u64()
-            .unwrap_or(0)
-            > 0
-        {
+    // The stdout file may not exist yet. Wait for the complete prefix, not
+    // for process exit: cancellation must still interrupt a live command.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = m.snapshot(&id).unwrap();
+        if state["output_bytes"].as_u64().unwrap_or(0) >= 5 {
             break;
         }
+        assert!(Instant::now() < deadline && state["settled"] != true, "{state}");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(m.read(&id, "stdout", 0, 50).unwrap()["content"], "ready");
