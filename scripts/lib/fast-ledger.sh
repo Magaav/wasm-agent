@@ -73,6 +73,9 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
   # A tree with uncommitted changes has no commit to digest, so there the bytes are the key for every row.
   WA_LEDGER_EMBEDDED_SHA=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1)
   WA_LEDGER_BIN_SHA=$WA_LEDGER_EMBEDDED_SHA
+  # Keep the full bin key. Also name its parts so a miss identifies the source
+  # of the invalidation, including transitions to or from the byte fallback.
+  WA_LEDGER_BIN_MODE=bytes WA_LEDGER_COMPILED=none WA_LEDGER_NOTES=none
   if [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | head -1)" ] \
      && . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null && command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
     local compiled notes roots
@@ -81,10 +84,11 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
     # shellcheck disable=SC2086
     notes=$(git -C "$ROOT" ls-tree -r HEAD -- $roots 2>/dev/null | sha256sum | cut -d' ' -f1)
     if [ -n "$compiled" ] && [ -n "$roots" ]; then
+      WA_LEDGER_BIN_MODE=tree WA_LEDGER_COMPILED=$compiled WA_LEDGER_NOTES=$notes
       WA_LEDGER_BIN_SHA=$(printf 'compiled=%s\nnotes=%s\n' "$compiled" "$notes" | sha256sum | cut -d' ' -f1)
     fi
   fi
-  export WA_LEDGER_EMBEDDED_SHA
+  export WA_LEDGER_EMBEDDED_SHA WA_LEDGER_BIN_MODE WA_LEDGER_COMPILED WA_LEDGER_NOTES
   # THE RUNNER IS ITS CODE, NOT ITS PROSE OR ITS ROW LIST (11/12). Keyed on the whole text of fast.sh and
   # fast-*.sh, every comment and every added check reset the store for every row: all 200 main commits that
   # touched those files Nov 11 to Dec 11 did, and a reset costs about 4 min a run (measured 11/12: 10 rows from
@@ -196,12 +200,46 @@ wa_retry_clear() {
 }
 
 # Exit 0 and one line on stdout when the row need not run.
+# Only coordinate cold rows. The file is a rendezvous, NEVER evidence: even
+# the first lock holder rechecks its own tree (a peer may just have finished).
+# On timeout, no flock, or a forced retry, execute normally. The caller owns
+# flight_fd in its shell, not in the ledger lookup's command substitution.
+wa_ledger_flight() {
+  local key file
+  [ -n "${WA_LEDGER_STORE:-}" ] && command -v flock >/dev/null || return 1
+  if [ -n "${WA_RETRY:-}" ] && [ -f "$WA_RETRY/${1//\//%}" ]; then return 1; fi
+  key=$(printf '%s\0' "$1" "$WA_LEDGER_RUNNER_SHA" "$WA_LEDGER_BIN_SHA" "$WA_LEDGER_EMBEDDED_SHA" | sha256sum) || return 1
+  file="$WA_LEDGER_STORE/flight/${key%% *}"
+  mkdir -p "$WA_LEDGER_STORE/flight" 2>/dev/null || return 1
+  { exec {flight_fd}>>"$file"; } 2>/dev/null || return 1
+  if ! flock -w 15 "$flight_fd" 2>/dev/null; then
+    exec {flight_fd}>&-
+    flight_fd=''
+    return 1
+  fi
+  if ledger_line=$(wa_ledger_check "$1"); then
+    wa_ledger_release
+    return 0
+  fi
+  return 1
+}
+
+wa_ledger_release() {
+  [ -n "${flight_fd:-}" ] || return 0
+  # Unlock explicitly: a row may have spawned a longer lived child.
+  flock -u "$flight_fd" 2>/dev/null || :
+  exec {flight_fd}>&-
+  flight_fd=''
+}
+
 wa_ledger_check() { # <row name>
   if [ -n "${WA_RETRY:-}" ] && [ -f "$WA_RETRY/${1//\//%}" ]; then
     echo "ledger: MISS $1 - failed in a previous attempt"
     return 1
   fi
   "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
+    --input "artifact-mode=${WA_LEDGER_BIN_MODE:-unknown}" --input "artifact-sources=${WA_LEDGER_COMPILED:-unknown}" \
+    --input "artifact-non-lua-embeds=${WA_LEDGER_NOTES:-unknown}" \
     --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" 2>/dev/null
 }
@@ -220,6 +258,8 @@ wa_ledger_store() { # <row name> <trace file> <milliseconds>
   # The staged Lua (fast-binary.sh) is read as the tracked files it was copied from: see --alias in the ledger.
   [ -n "${WA_LEDGER_LUA_COPY:-}" ] && ignore+=(--alias "$WA_LEDGER_LUA_COPY=$WA_LEDGER_TREE")
   "$WA_LEDGER_TOOL" store --tree "$WA_LEDGER_TREE" --name "$1" \
+    --input "artifact-mode=${WA_LEDGER_BIN_MODE:-unknown}" --input "artifact-sources=${WA_LEDGER_COMPILED:-unknown}" \
+    --input "artifact-non-lua-embeds=${WA_LEDGER_NOTES:-unknown}" \
     --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" "${ignore[@]}" \
     --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1 &&

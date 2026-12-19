@@ -151,6 +151,32 @@ node (`§7`), which is the act that is reviewable and verifiable. The old key is
 `wa vault delete <old>` **after** every node confirms the new one - the destroy is the last step, not the
 first.
 
+**Local first enrollment (fresh installations only).** Use a dedicated new OS account
+with no existing WA home, before starting the service. Never delete a node's home
+or move its pins to pass this check. Keep the roster outside the new state directory.
+The local administrator runs `wa fleet first-enroll init` interactively and shares
+only the returned node ID and public key with the authorized signer. Verify both
+independently. The signer reviews membership and levels, signs an expiring first
+revision with no predecessor, then obtains its signed chain hash with:
+
+```
+wa fleet recovery-check signed.json --expected-key "$PUBLIC" --unpinned
+```
+
+Authenticate the full public key and chain hash separately from the file transfer.
+On the new installation, in the same account as init:
+
+```
+wa fleet first-enroll install signed.json --expected-key "$PUBLIC" --chain-hash "$HASH"
+```
+
+Check the displayed signer, hash, local identity, fleet and level before typing
+`ENROLL`. This creates the roster and policy without overwriting files. On partial
+failure keep the directory for inspection; do not start the service. Verify via
+`wa fleet show` on the installed roster. This is local trust initialization only:
+normal operator binding, transport setup and an end-to-end mesh status check are
+still required. Existing installations must use the existing authenticated path.
+
 **Read-only recovery check.** Use signed snapshots and independently authenticated
 64-digit hex public keys, not key files or vault references. For example, if revision 2
 is pinned and its signer is lost:

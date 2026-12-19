@@ -186,11 +186,12 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     /// The columns the jump-to-bottom pill covered in the last `view` (1-based, inclusive), or
     /// `None` while no pill was drawn.
     pill_row: Option<(usize, usize)>,
+    /// FIFO: several Enters can arrive before Lua acknowledges the first.
     /// The reader's line drawn AT ENTER by the input side, before the turn takes it (mission
     /// console-stream phase 2): `(block index, the line as typed, layout width)`. The turn ADOPTS it
     /// (`request_adopt`) - replaces the provisional rows in place with its own - so the line is on
     /// screen in the first frame after Enter and is never drawn twice.
-    pending_request: Option<(usize, String, usize)> }
+    pending_requests: std::collections::VecDeque<(usize, String, usize)> }
 
 impl Default for Transcript {
     fn default() -> Self {
@@ -202,7 +203,7 @@ impl Default for Transcript {
             pending_card: Vec::new(), card_rows: HashMap::new(), notice: Notice::default(),
             first_row: isize::MAX, reserved: 0, below_rows: 0,
             notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None,
-            pending_request: None }
+            pending_requests: Default::default() }
     }
 }
 
@@ -556,7 +557,11 @@ impl Transcript {
             self.blocks.remove(0);
             if !self.counts.is_empty() { self.counts.remove(0); }
             self.focus = self.focus.and_then(|f| f.checked_sub(1));
-            self.pending_request = self.pending_request.take().and_then(|(at, said, width)| at.checked_sub(1).map(|at| (at, said, width)));
+            self.pending_requests.retain_mut(|(at, _, _)| {
+                if *at == 0 { return false; }
+                *at -= 1;
+                true
+            });
         }
     }
 
@@ -583,7 +588,7 @@ impl Transcript {
         // write can evict the oldest block. Record the position AFTER that eviction,
         // just before the empty answer block write_marked appends.
         let at = self.blocks.len() - 2;
-        self.pending_request = Some((at, said.to_string(), width));
+        self.pending_requests.push_back((at, said.to_string(), width));
     }
 
     /// The turn's `accepted`: when the line drawn at Enter is THIS line, its rows are replaced in place
@@ -591,7 +596,7 @@ impl Transcript {
     /// writes nothing more. Any other line (a masked `/vault`, a line from elsewhere) takes the
     /// provisional rows away and answers false, so the turn writes its own: never two copies.
     pub fn request_adopt(&mut self, said: &str, rows: &str) -> bool {
-        let Some((at, pending, _)) = self.pending_request.take() else { return false };
+        let Some((at, pending, _)) = self.pending_requests.pop_front() else { return false };
         let Some(block) = self.blocks.get_mut(at) else { return false };
         if !block.request { return false }
         let same = pending == said;
@@ -1147,7 +1152,7 @@ impl Transcript {
         let (width, height) = (width.max(1), height.max(1));
         // The provisional bubble is already word-wrapped. On resize rebuild it from
         // the draft, not from those old breaks, before measuring the pin and bar.
-        if let Some((at, said, laid_out)) = &mut self.pending_request {
+        for (at, said, laid_out) in &mut self.pending_requests {
             if *laid_out != width {
                 let rows = request_rows(said, width).replace('\r', "");
                 self.blocks[*at].lines = rows.split_terminator('\n').map(str::to_string).collect();
@@ -3951,6 +3956,20 @@ mod request_at_enter {
             out.push(c);
         }
         out
+    }
+
+    #[test]
+    fn two_enters_before_acceptance_adopt_both_echoes_once() {
+        let mut t = Transcript::default();
+        t.request_pending("/reasoning", 80);
+        t.request_pending("next message", 80);
+        let _ = t.render(60, 12);
+        assert!(t.request_adopt("/reasoning", "/reasoning\n"));
+        assert!(t.request_adopt("next message", "next message\n"));
+        let frame = plain(&t.render(60, 12));
+        assert_eq!(frame.matches("/reasoning").count(), 1);
+        assert_eq!(frame.matches("next message").count(), 1);
+        assert!(!t.request_adopt("next message", "again\n"));
     }
 
     #[test]

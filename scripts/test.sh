@@ -664,6 +664,13 @@ if [ "$pin_label" = "77" ]; then
 else
   [ "$pin_label" = "0" ] || exit "$pin_label"
 fi
+# First enrollment needs a Linux pseudo-terminal (util-linux script) and disposable homes.
+if [ "$(uname -s)" = Linux ] && command -v script >/dev/null && command -v python3 >/dev/null; then
+  gate_run python3 scripts/test-fleet-first-enroll.py "$BIN"
+else
+  echo "SKIP: fleet first enrollment requires Linux, script and python3"
+  SKIPPED=$((SKIPPED + 1))
+fi
 # Fleet SSH recovery (docs/VAULT.md): post-quantum KEX pinned, ML-DSA hybrid auth, guests refused, no private key in any
 # output - against throwaway loopback sshd instances. 77 = skipped (no sshd, no wa binary, or a local ssh without mlkem).
 fleet_ssh=0

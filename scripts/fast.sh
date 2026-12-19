@@ -932,7 +932,7 @@ else
   WA_LEDGER=0
 fi
 wa_ledger_prepare "$bin" "$work" "$scratch_root"
-export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store wa_ledger_row_key
+export -f wa_ledger_flight wa_ledger_release wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store wa_ledger_row_key
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
 # watchdog test can RUN it instead of grepping for it.
@@ -954,9 +954,9 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
     return
   fi
   # THE LEDGER FIRST: a row whose recorded inputs are all unchanged passed already, and is not started.
-  local ledger_trace='' ledger_line=''
+  local ledger_trace='' ledger_line='' flight_fd=''
   if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
-    if ledger_line=$(wa_ledger_check "lua:$f"); then
+    if ledger_line=$(wa_ledger_check "lua:$f") || wa_ledger_flight "lua:$f"; then
       printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
       record_row pass lua "$f" 0 0 0 '' '' hit
       printf '0\t0\t%s\t%s\tok\n' "$f" "$(printf '%s' "$ledger_line" | tr '\t' ' ' | cut -c1-160)"
@@ -968,6 +968,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   # test's output: `mkdir ... -> nil`), never the tree. Reported as a row so it is counted, retried and
   # named rather than vanishing into a failed redirection.
   if ! h=$(mktemp -d "$FAST_WORK/h.XXXXXX" 2>/dev/null); then
+    if [ -n "$flight_fd" ]; then wa_ledger_release; fi
     printf '1\t0\t%s\t%s\tenvironment\n' "$f" 'a scratch home could not be made (mkdir -> nil)'
     record_row fail lua "$f" 1 0 1 'a scratch home could not be made (mkdir -> nil)'
     return
@@ -1018,6 +1019,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
     record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")" "$s"
     FAST_STOP_ROW=$f; wa_fast_stop "$f"
   fi
+  if [ -n "$flight_fd" ]; then wa_ledger_release; fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$ms" "$f" "$(printf '%s' "$last" | tr '\t' ' ' | cut -c1-160)" "$kind"
 }
 export -f lua_run run_lua native wa_fast_row_exec wa_fast_row_seconds wa_fast_watchdog
@@ -1502,9 +1504,9 @@ check_now() { name=$1; shift
   fi
   # THE LEDGER FIRST (06/12): a check whose recorded inputs are all unchanged passed already, and is not started.
   # Never for a row that measures the machine (check_alone sets WA_LEDGER_NEVER): its input is not the tree.
-  local ledger_trace='' ledger_line=''
+  local ledger_trace='' ledger_line='' flight_fd=''
   if wa_ledger_on && [ -z "${WA_LEDGER_NEVER:-}" ]; then
-    if ledger_line=$(wa_ledger_check "check:$name"); then
+    if ledger_line=$(wa_ledger_check "check:$name") || wa_ledger_flight "check:$name"; then
       ran=$((ran + 1))
       echo "fast: $name ok (0ms)"; echo "fast:   $ledger_line"
       record_row pass checks "$name" 0 0 0 '' '' hit
@@ -1584,6 +1586,7 @@ check_now() { name=$1; shift
     stray="$(wa_fast_stray_command_line "$work/check-$name.log" "$ROOT")"
     if [ -n "$stray" ]; then
       fails=$((fails + 1)); failed_rows="$failed_rows $name"
+      if [ -n "$flight_fd" ]; then wa_ledger_release; fi
       echo "FAIL $name (exit 0, a stray command): $stray: command not found"
       echo "fast:   $name ran a line it cannot execute, so it is red; its whole log: $work/check-$name.log"
       record_row fail checks "$name" 0 "$ms" 0 "$stray: command not found (exit 0: a line of this row's own script ran a command it does not have)"
@@ -1618,13 +1621,16 @@ check_now() { name=$1; shift
     skip_reason="$(grep -h '^SKIP ' "$work/check-$name.log" 2>/dev/null | sed 's/^SKIP //' | head -1)"
     if [ -n "$skip_reason" ]; then
       skipped=$((skipped + 1))
+      if [ -n "$flight_fd" ]; then wa_ledger_release; fi
       echo "fast: $name SKIPPED (${ms}ms): $skip_reason"
       record_row skip checks "$name" "$c" "$ms" 0 "$skip_reason"
       return 0
     fi
     wa_ledger_store "check:$name" "$ledger_trace" "$ms"
+    if [ -n "$flight_fd" ]; then wa_ledger_release; fi
     echo "fast: $name ok (${ms}ms)"; record_row pass checks "$name" "$c" "$ms" 0 ''; return 0
   fi
+  if [ -n "$flight_fd" ]; then wa_ledger_release; fi
   fails=$((fails + 1))
   failed_rows="$failed_rows $name"
   # WHAT FAILED, IN THE ROW'S OWN WORDS (23/11). This reported `tail -3`, and a row whose failing
@@ -2139,6 +2145,9 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # session as thread. The answer's first line must be on the pane before the last delta, its last line (no newline)
   # exactly once after the run and after a later catch_up. On the base the last line is never drawn (4 of 10 failed).
   WA_BIN="$bin" check follow-answer-pty node scripts/test-follow-answer-pty.mjs
+  if [[ $(uname -s) == Linux ]]; then
+    WA_BIN="$bin" check journal-push-pty node scripts/test-follow-answer-pty.mjs --push
+  fi
   WA_BIN="$bin" check table-submit-pty node scripts/test-table-submit-pty.mjs
   # A RUN BLOCK'S RESULT IS ONE ROW THE READER OPENS (chat-view-round-2, item 4, Victor 23/11: "script
   # output should show 'script output · <n> chars' so we can expand"): the real binary in a private tmux

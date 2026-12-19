@@ -707,6 +707,19 @@ for _, path in ipairs({ "summary", "reasoning_delta", "commentary_delta", "pendi
   ok(copies == 1 and has(sink.text(), "tail"), path .. " settles once")
 end
 
+-- Splitting a paragraph cannot promote its suffix to a heading, list, or quote.
+for _, tail in ipairs({'# literal', '- literal', '> literal', '**bold** text'}) do
+  local function shown(split)
+    local sink = recorder()
+    local v = view_lib.new({out=sink.out, live=false, limit=80})
+    if split then v:flow('say', 'Hello ') end
+    v:flow('say', (split and '' or 'Hello ') .. tail .. '\n# Heading\n')
+    v:flow_end()
+    return sink.text()
+  end
+  eq(shown(true), shown(false), 'inline continuation and real next heading: ' .. tail)
+end
+
 -- ---- the console -------------------------------------------------------------------
 
 local raw = recorder()
