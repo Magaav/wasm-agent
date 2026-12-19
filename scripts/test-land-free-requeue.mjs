@@ -11,7 +11,8 @@
 //   * a branch failure is rejected at once and stays closed; neither class of these stops the lane;
 //   * landing-queue names an empty ls-remote answer remote_unreachable instead of "origin/main moved to ".
 import fs from 'node:fs';
-import os from 'node:os';
+import assert from 'node:assert/strict';
+import {allocateScratch, queueFixture} from './fixtures/queue-scratch.mjs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -25,7 +26,7 @@ const lease = await import('./lib/lane-lease.mjs');
 ok(typeof lease.rejectionClass === 'function', 'every rejection has a class (lib/lane-lease.mjs rejectionClass)');
 const {rejectionClass, rejectionStopsTheLane, reopenRejected, ENVIRONMENT_ATTEMPTS} = lease;
 const journal = await import('./lib/queue/journal.mjs');
-const {openJournal, submit, lastState, show, nextRunnable} = journal;
+const {submit, lastState, show, nextRunnable} = journal;
 const {runOnce} = await import('./q-runner.mjs');
 
 // ---- the classes ----------------------------------------------------------------------------------------------------
@@ -52,10 +53,35 @@ for (const p of [{cause: 'conflict', detail: 'CONFLICT (content): Merge conflict
   eq(rejectionStopsTheLane({cause: 'policy_refused', detail: 'pushed main a..b; then the readback disagreed'}).stop, true, 'a refusal with no named pre-push cause still stops');
 }
 
+// Exercise allocation without requiring Linux, a writable tmpfs, or a particular host load.
+{
+  const dir = {isDirectory: () => true, uid: 0, mode: 0o1777};
+  const space = {type: 0x01021994, bsize: 4096, bavail: 32768, ffree: 1024};
+  const io = {
+    lstatSync: () => dir, statfsSync: () => space, realpathSync: p => p,
+    mkdirSync: (_, opts) => assert.equal(opts.mode, 0o700), mkdtempSync: () => 'disk',
+  };
+  const choose = (overrides = {}, options = {}) => allocateScratch('land-free-requeue', {
+    io: {...io, ...overrides}, platform: 'linux', enabled: true, uid: () => 42, free: () => 2 ** 30, ...options,
+  });
+  assert.equal(choose(), '/dev/shm/wa-land-free-requeue-42');
+  for (const change of [{type: 0}, {bavail: 1}, {ffree: 0}]) {
+    assert.equal(choose({statfsSync: () => ({...space, ...change})}), 'disk');
+  }
+  for (const change of [{uid: 42}, {mode: 0o777}, {isDirectory: () => false}]) {
+    assert.equal(choose({lstatSync: () => ({...dir, ...change})}), 'disk');
+  }
+  assert.equal(choose({mkdirSync: () => { throw new Error('occupied'); }}), 'disk');
+  assert.equal(choose({statfsSync: undefined}), 'disk');
+  assert.equal(choose({}, {enabled: false}), 'disk');
+  assert.equal(choose({}, {platform: 'win32'}), 'disk');
+  assert.equal(choose({}, {free: () => 1}), 'disk');
+  assert.throws(() => allocateScratch('../other'), /unknown queue fixture/);
+}
+
 // ---- the runner re-queues an environment failure, with backoff -------------------------------------------------------
-const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-land-free-requeue-'));
-process.on('exit', () => { try { fs.rmSync(root, {recursive: true, force: true}); } catch { /* best effort */ } });
-const db = openJournal(path.join(root, 'journal.db'));
+const {root, db} = queueFixture('land-free-requeue');
+assert.equal(db.prepare('PRAGMA max_page_count').get().max_page_count, 256);
 const SHA = 'a'.repeat(40);
 const req = submit(db, {branch: 'change/x', sha: SHA, mission: 'x', note: 'owner:s'});
 let script = [];

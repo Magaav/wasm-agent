@@ -10,9 +10,9 @@
 //   * a rejection delivered to a mission directory that is not there - that must be reported, not thrown into
 //     the runner's face mid-queue.
 import fs from 'node:fs';
-import os from 'node:os';
+import {queueFixture} from './fixtures/queue-scratch.mjs';
 import path from 'node:path';
-import {openJournal, submit} from './lib/queue/journal.mjs';
+import {submit} from './lib/queue/journal.mjs';
 import {renderRework, writeRework, escalate, reworkPath} from './lib/queue/rework.mjs';
 import {wakeSession, wakeCommand, wakeUnitName} from './lib/queue/wake.mjs';
 import {runOnce, deliverRejection} from './q-runner.mjs';
@@ -22,8 +22,7 @@ const fail = (message) => { console.error(`FAIL test-queue-rework: ${message}`);
 const ok = (condition, message) => { if (!condition) fail(message); checks += 1; };
 const eq = (actual, expected, message) => ok(Object.is(actual, expected), `${message} (got ${JSON.stringify(actual)}, wanted ${JSON.stringify(expected)})`);
 
-const work = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-queue-rework-'));
-process.on('exit', () => { try { fs.rmSync(work, {recursive: true, force: true}); } catch { /* best effort */ } });
+const {root: work, db} = queueFixture('queue-rework');
 const missions = path.join(work, 'missions');
 fs.mkdirSync(path.join(missions, '_orch'), {recursive: true});
 fs.mkdirSync(path.join(missions, 'my-mission'), {recursive: true});
@@ -72,7 +71,6 @@ const line = fs.readFileSync(attention, 'utf8');
 ok(/QUEUE: my-mission has 3 rejections \(latest q#3 conflict\)/.test(line), `and says which, in one line (${line.trim()})`);
 
 // ---- 5. end to end: a rejected run delivers, once, with all three effects ---------------------------
-const db = openJournal(path.join(work, 'journal.db'));
 const req = submit(db, {branch: 'change/red', sha: 'f'.repeat(40), mission: 'my-mission'});
 const steps = {merge: async () => ({ok: true}), rows: async () => ({ok: false, cause: 'own_rows_red', detail: 'FAIL test-a: red', rows: 'test-a'}), push: async () => ({ok: true})};
 const spawned = [];
