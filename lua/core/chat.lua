@@ -420,6 +420,7 @@ function M.run(argv)
   end
   -- The model in use, shown at the right of the footer under the input; read again after /login
   -- and /provider, which can change it.
+  local local_views = reload.require("lua/core/local_views.lua")
   local function refresh_model()
     local current = provider.settings()
     local level = (function()
@@ -429,8 +430,8 @@ function M.run(argv)
     end)()
     view.model = provider.configured() and (tostring(current.model) .. (level ~= "" and ("\194\183" .. level) or ""))
       or "no model"
+    if view.editor then pcall(local_views.publish_reasoning) end
   end
-  refresh_model()
   local agent = agentlib.new(session.id, printer(view), "master", USER, NODE)
   -- Somebody is at the keyboard unless this is a scripted run: a deploy that is waiting for this node does
   -- not refuse THIS operator's turn, and does not pause it before its first step either (lua/core/agent.lua).
@@ -449,6 +450,7 @@ function M.run(argv)
     editor = view.live and view.stdout and height and height >= 7
       and host.getenv("WASM_AGENT_CLI_FRAME") ~= "off" })
   view.editor = input.editor
+  refresh_model()
   -- On Windows the native editor enables VT output. Without it, keep cooked
   -- line input and use the plain view rather than drawing ANSI controls.
   if platform.os() == "windows" and not input.editor then view.live = false end
@@ -481,10 +483,6 @@ function M.run(argv)
   if input.editor and host.input_commands then pcall(host.input_commands, json.encode(commands.menu())) end
   -- Set once the view is up (below): the `/status` snapshot refreshed at every round of a run.
   local refresh_status
-  -- The local views the client can draw while this interpreter is blocked
-  -- (`lua/core/local_views.lua`, docs/HOST.md), declared here because `agent.steer` below - the round
-  -- boundary - is where they are refreshed.
-  local local_views = reload.require("lua/core/local_views.lua")
   -- Publish the views that are missing or older than `opts.max_age`. Never blocks on the network
   -- itself (`local_views.refresh`) and never waits for anything.
   --

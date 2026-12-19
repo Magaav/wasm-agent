@@ -10,8 +10,8 @@
 //!
 //! A `/` command typed *between* runs is the interpreter's: the REPL arm can re-read the roster, ask
 //! the rendezvous and open the richer panel. Only *during* a run is the reader's line stranded, and
-//! only then does a snapshot answer it. So `route` takes `running` and refuses to answer when it is
-//! false: this crate can never take a command away from the side that could do it properly.
+//! only then does a snapshot answer it. The reasoning picker is the exception: its page is
+//! published with the model footer and choosing a level still goes through the interpreter.
 //!
 //! ## Why nothing is ever silently dropped
 //!
@@ -126,6 +126,11 @@ pub struct Store {
     last_refusal: Option<Refusal>,
 }
 
+/// Only the bare picker bypasses the idle interpreter, never a setting or a message.
+pub fn idle_picker(line: &str) -> bool {
+    matches!(line.trim(), "/reasoning" | "/thinking")
+}
+
 impl Store {
     pub fn new() -> Store {
         Store::default()
@@ -180,10 +185,10 @@ impl Store {
 
     /// Whether a submitted line is one of ours, and if so the panel to draw.
     ///
-    /// `running` false leaves the line to the caller: between runs the REPL's own arm is the better
+    /// Except for the picker, idle lines go to the caller: between runs the REPL's own arm is the better
     /// answer, because it can read the roster again instead of showing a snapshot.
     pub fn route(&mut self, line: &str, running: bool, now: i64) -> Route {
-        if !running {
+        if !running && !idle_picker(line) {
             return Route::Repl;
         }
         let command = line.trim();
@@ -407,6 +412,28 @@ mod tests {
             }));
         }
         json!({"command": "/nodes", "captured_at": captured_at, "views": views}).to_string()
+    }
+
+    #[test]
+    fn idle_picker_consumes_only_the_open_and_queues_one_choice() {
+        for name in ["/reasoning", "/thinking"] {
+            let mut store = Store::new();
+            assert_eq!(store.route(name, false, 1000), Route::Repl);
+            let run = format!("{name} high");
+            let spec = json!({"command": name, "captured_at": 1000, "views": [{
+                "title": "Reasoning", "lines": ["Model: test"],
+                "options": [{"label": "high", "run": run}]
+            }]});
+            store.publish(name, &spec.to_string()).unwrap();
+            assert!(matches!(store.route(name, false, 1000), Route::Local(_)));
+            assert_eq!(store.answer(&json!({"action":"cancel"}), 1000), Answer::Close);
+            assert_eq!(store.route("next message", false, 1000), Route::Repl);
+            assert_eq!(store.route(&run, false, 1000), Route::Repl);
+            assert!(matches!(store.route(name, false, 1000), Route::Local(_)));
+            let pick = json!({"action":"select", "index":1});
+            assert_eq!(store.answer(&pick, 1000), Answer::Queue(run));
+            assert_eq!(store.answer(&pick, 1000), Answer::Close);
+        }
     }
 
     #[test]

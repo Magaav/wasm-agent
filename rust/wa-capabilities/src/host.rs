@@ -5429,12 +5429,10 @@ fn console_reader() {
                                         continue;
                                     }
                                 }
-                                // Every OTHER read-only command with a published balloon (`/mcp`, `/help`,
-                                // `/nodes`): drawn from the snapshot now, over the box, and NOT queued
-                                // behind the run. The store refuses a line between runs on purpose - the
-                                // REPL's own arm can read afresh, and this cannot.
-                                if running {
-                                    let route = wa_cli_views::route(&text, true, wa_cli_views::now_seconds());
+                                // Ask before echoing or queuing. The reasoning picker belongs to the
+                                // reader even between turns; only a selected level goes to Lua.
+                                if running || wa_cli_views::idle_picker(&text) {
+                                    let route = wa_cli_views::route(&text, running, wa_cli_views::now_seconds());
                                     if let wa_cli_views::Route::Local(spec) = route {
                                         let dims = state.editor.as_ref().map(|e| (e.width, e.row + 1));
                                         if let Some((width, rows)) = dims {

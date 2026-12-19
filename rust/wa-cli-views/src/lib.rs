@@ -46,5 +46,5 @@ pub use spec::{
     MAX_LINE_CHARS, MAX_OPTIONS, MAX_SPEC_BYTES, MAX_TITLE_CHARS, MAX_VIEWS,
 };
 pub use store::{
-    answer, dismiss, global, now_seconds, publish, route, Answer, Published, Report, Route, Store,
+    answer, dismiss, global, idle_picker, now_seconds, publish, route, Answer, Published, Report, Route, Store,
 };

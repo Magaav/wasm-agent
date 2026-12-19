@@ -201,6 +201,16 @@ function M.publish(name, set)
   return false, tostring(problem)
 end
 
+-- The keyboard can open the picker before the first idle prefetch or turn. Refresh both
+-- spellings on a model/level change rather than waiting for the next age-based refresh.
+function M.publish_reasoning()
+  if not M.available() then return end
+  for _, name in ipairs({ "/reasoning", "/thinking" }) do
+    local set = model_menu(name)
+    if set then M.publish(name, set) end
+  end
+end
+
 -- A view that could not be published, said ONCE per view and ONLY where a bug is read.
 --
 -- The transcript belongs to the run, and a panel the reader did not ask for is not a failure of it:
