@@ -5,7 +5,7 @@
 # WHY A ROW FOR THIS. The narrowing is the one place a plan can make a green run mean LESS than a full one, so
 # the three rules it must never break are proved here, on lists - no node, no cargo, no build, a second:
 #
-#   1. the always-on core rows run whatever the request says (the row-environment probe and the ten land
+#   1. the always-on core rows run whatever the request says (the row-environment probe and the land
 #      parts since 22/11: the one land row was 655 checks and 55 s, and no narrowed run could drop it);
 #   2. a request naming a row this run cannot execute is a REFUSAL by name, never a silent omission - a plan
 #      that asks for the wrong thing has to be fixed;
@@ -37,7 +37,9 @@ printf '%s\n' scripts/test-alpha.lua scripts/test-beta.lua \
   scripts/test-fast-row-environment.lua \
   scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua \
   scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua \
-  scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua \
+  scripts/test-land-marks.lua scripts/test-land-release.lua \
+  scripts/test-land-release-mixed.lua scripts/test-land-release-unknown.lua scripts/test-land-release-e2e.lua \
+  scripts/test-land-gate-rows.lua \
   scripts/test-land-until.lua > "$candidates"
 
 # ---- 1. the core rows are added, first, and only once ---------------------------------------------------
@@ -50,14 +52,16 @@ ok
 # EVERY land part, because a narrowed run that lost one would go green saying less than a full run.
 for row in scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua \
   scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua \
-  scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua \
+  scripts/test-land-marks.lua scripts/test-land-release.lua \
+  scripts/test-land-release-mixed.lua scripts/test-land-release-unknown.lua scripts/test-land-release-e2e.lua \
+  scripts/test-land-gate-rows.lua \
   scripts/test-land-until.lua; do
   grep -qx "$row" <<< "$out" || fail "a land part is not in the narrowed run: $row ($out)"
 done
 ok
 grep -qx scripts/test-alpha.lua <<< "$out" || fail "the requested row is missing: $out"
 ok
-[ "$(printf '%s\n' "$out" | grep -c .)" = 12 ] || fail "expected 12 rows (11 core + 1 requested), got: $out"
+[ "$(printf '%s\n' "$out" | grep -c .)" = 15 ] || fail "expected 15 rows (14 core + 1 requested), got: $out"
 ok
 # `test-beta.lua` was not asked for and is not core: it is NOT run, and the omission is the point.
 grep -qx scripts/test-beta.lua <<< "$out" && fail "a row nobody asked for ran: $out"
@@ -68,7 +72,7 @@ printf '%s\n' scripts/test-land-plan.lua scripts/test-alpha.lua > "$WORK/request
 out="$(wa_fast_row_filter "$candidates" "$WORK/request-dup")" || fail "a request naming a core row was refused"
 [ "$(printf '%s\n' "$out" | grep -c '^scripts/test-land-plan.lua$')" = 1 ] || fail "test-land-plan.lua appears twice: $out"
 ok
-[ "$(printf '%s\n' "$out" | grep -c .)" = 12 ] || fail "expected 12 unique rows, got: $out"
+[ "$(printf '%s\n' "$out" | grep -c .)" = 15 ] || fail "expected 15 unique rows, got: $out"
 ok
 
 # ---- 3. an unknown row is a refusal, by name ----------------------------------------------------------
@@ -103,12 +107,14 @@ grep -qx scripts/test-fast-row-environment.lua <<< "$core" || fail "the probe ro
 ok
 for row in scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua \
   scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua \
-  scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua \
+  scripts/test-land-marks.lua scripts/test-land-release.lua \
+  scripts/test-land-release-mixed.lua scripts/test-land-release-unknown.lua scripts/test-land-release-e2e.lua \
+  scripts/test-land-gate-rows.lua \
   scripts/test-land-until.lua; do
   grep -qx "$row" <<< "$core" || fail "a land part is no longer a never-dropped row: $row"
 done
 ok
-# ...AND THE LIST IS JUDGED AGAINST THE TREE, not against the ten names above: a row that dofiles the land
+# ...AND THE LIST IS JUDGED AGAINST THE TREE, not against the names above: a row that dofiles the land
 # harness IS part of the land row, so it must be never-dropped whatever it is called. A part added later
 # and left out of the core list is a row a narrowed run silently skips. The land-quick parts dofile
 # scripts/lib/land-quick.lua, which is the same fixtures with the quick row's scripted sentinel, health run
