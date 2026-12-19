@@ -656,6 +656,12 @@ if [ "$pin_label" = "77" ]; then
 else
   [ "$pin_label" = "0" ] || exit "$pin_label"
 fi
+if [ "$(uname -s)" = Linux ] && command -v python3 >/dev/null; then
+  gate_run python3 scripts/test-fleet-bootstrap.py "$BIN"
+else
+  echo "SKIP: offline fleet bootstrap requires Linux and python3"
+  SKIPPED=$((SKIPPED + 1))
+fi
 # First enrollment needs a Linux pseudo-terminal (util-linux script) and disposable homes.
 if [ "$(uname -s)" = Linux ] && command -v script >/dev/null && command -v python3 >/dev/null; then
   gate_run python3 scripts/test-fleet-first-enroll.py "$BIN"
