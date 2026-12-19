@@ -2026,13 +2026,12 @@ function M.handle_call(selector, args)
   if not headers then return { error = problem } end
   local mesh_enabled = M.mesh_enabled()
   local answer = send_route(node, "handle", args, body, headers, mesh_enabled)
-  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
-  -- P2 has no handle route - its door answers a body with no capability with an unsigned `bad_request`, read here as
-  -- remote_refused/bad_request (M.verified_reply) - and still answers a handle through its `operation` capability. Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs
-  -- the release that removes this; scripts/test-peer-is-local.lua pins it, so deleting it turns that check red.
-  if not mesh_enabled and type(answer) == "table" and answer.error == "remote_refused"
+  -- A quick roster lookup provides no authenticated handle version. An unsigned
+  -- refusal cannot select a different capability or authorize replay.
+  if type(answer) == "table" and answer.error == "remote_refused" and answer.layer == "node"
       and answer.reason == "bad_request" and answer.node_status == 200 and answer.verified == false then
-    return M.remote_call(node.node_id, "operation", args)
+    answer.hint = "Unsigned handle bad_request; check peer versions. No fallback attempted; operation state unknown."
+    return answer, answer.hint
   end
   return answer
 end
