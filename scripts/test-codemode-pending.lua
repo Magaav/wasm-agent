@@ -485,7 +485,9 @@ const started = await tools.bash({command: 'sleep 1; echo nobody watched', wait_
 return {op: started.op};
 ]==],60000)
 check(orphan.ok==true and type(orphan_value.op)=='string','a call is started and nobody resumes it')
-host.sleep(2500)
+-- Observe only the underlying operation; leave the handle unread for the very next script.
+local orphan_status=tools.supervise(memory,{action='status',id=orphan_value.op,wait_ms=2600},'master',ctx) or {}
+check(orphan_status.settled==true,'the un-waited operation settled before announcement: '..json.encode(orphan_status):sub(1,300))
 local announced=run('return 1;',30000)
 local reported=false
 for _,row in ipairs(type(announced)=='table' and announced.pending_settled or {})do
