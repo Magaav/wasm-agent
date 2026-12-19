@@ -196,6 +196,38 @@ wa_retry_clear() {
 }
 
 # Exit 0 and one line on stdout when the row need not run.
+# Only coordinate cold rows. The file is a rendezvous, NEVER evidence: even
+# the first lock holder rechecks its own tree (a peer may just have finished).
+# On timeout, no flock, or a forced retry, execute normally. The caller owns
+# flight_fd in its shell, not in the ledger lookup's command substitution.
+wa_ledger_flight() {
+  local key file
+  [ -n "${WA_LEDGER_STORE:-}" ] && command -v flock >/dev/null || return 1
+  if [ -n "${WA_RETRY:-}" ] && [ -f "$WA_RETRY/${1//\//%}" ]; then return 1; fi
+  key=$(printf '%s\0' "$1" "$WA_LEDGER_RUNNER_SHA" "$WA_LEDGER_BIN_SHA" "$WA_LEDGER_EMBEDDED_SHA" | sha256sum) || return 1
+  file="$WA_LEDGER_STORE/flight/${key%% *}"
+  mkdir -p "$WA_LEDGER_STORE/flight" 2>/dev/null || return 1
+  { exec {flight_fd}>>"$file"; } 2>/dev/null || return 1
+  if ! flock -w 15 "$flight_fd" 2>/dev/null; then
+    exec {flight_fd}>&-
+    flight_fd=''
+    return 1
+  fi
+  if ledger_line=$(wa_ledger_check "$1"); then
+    wa_ledger_release
+    return 0
+  fi
+  return 1
+}
+
+wa_ledger_release() {
+  [ -n "${flight_fd:-}" ] || return 0
+  # Unlock explicitly: a row may have spawned a longer lived child.
+  flock -u "$flight_fd" 2>/dev/null || :
+  exec {flight_fd}>&-
+  flight_fd=''
+}
+
 wa_ledger_check() { # <row name>
   if [ -n "${WA_RETRY:-}" ] && [ -f "$WA_RETRY/${1//\//%}" ]; then
     echo "ledger: MISS $1 - failed in a previous attempt"
