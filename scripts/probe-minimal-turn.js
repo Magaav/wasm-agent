@@ -117,6 +117,29 @@ try {
  balloon.open=false;settings=oldSettings;runCounts=null;measuredContexts.delete(transcript);contextPaintKey='';
  // Shared attachment intake: cards acknowledge success; no run status/timer.
  clearStatus();busy=false;runBubble=null;runStepState=null;observedRun=null;runStatusTicker=null;
+ // Exercise real composer history and private form, intercepting only the store boundary.
+ {
+  const store=storeVaultKey, writes=[], value='  synthetic: opaque  ';
+  storeVaultKey=async (name,text)=>{writes.push([name,text]);return {ok:true};};
+  try {
+   input.value=' ordinary ';draftUndo=[];draftRedo=[];draftNow=snapshotDraft();
+   clearTimeout(typingTimer);typingTimer=null;
+   input.value=' /vault sample:'+value;
+   input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste'}));
+   const safe=()=>[draftNow,...draftUndo,...draftRedo].every(d=>!d.text.includes('/vault')&&!d.text.includes('synthetic'));
+   check(safe()&&!localStorage.getItem(DRAFT_KEY),'paste omitted from draft and storage');
+   check(undoDraft()&&input.value===' ordinary '&&safe(),'normal draft survives vault undo');
+   check(redoDraft()&&!input.value&&safe(),'redo cannot recover vault paste');
+   input.value='/vault sample:'+value;
+   chatShell.emit('chat-send',{text:input.value.trim(),busy:false});
+   check(writes[0]?.[1]===value&&!input.value&&safe(),'colon submission preserves spaces');
+   openVault('sample');
+   const dialog=document.querySelector('dialog.vault-dialog');
+   dialog.querySelector('input[type=password]').value=value;
+   dialog.querySelector('form').requestSubmit();await Promise.resolve();
+   check(writes[1]?.[1]===value&&!dialog.isConnected,'private submission preserves spaces');
+  } finally {storeVaultKey=store;clearTimeout(typingTimer);typingTimer=null;clearStatus();}
+ }
  chatShell.clearAttachments();input.value='draft';draftUndo=[];draftRedo=[];draftNow=snapshotDraft();
  const Reader=window.FileReader;
  window.FileReader=class {readAsDataURL(){this.result='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==';queueMicrotask(()=>this.onload());}};
