@@ -1522,6 +1522,12 @@ end
 -- When any of it fails, nothing widens: `verify_peer` falls back to `nodeslib.verify_caller` (the
 -- operator pins, the enrollment, the rendezvous) and refuses `unknown_caller` exactly as before.
 local function mesh_caller(attestation, from, public_key, capability, signature)
+  -- serve.rs passes the mount's proof through call_string. Decode only this host
+  -- argument, never a field of the peer request. Lua callers already pass a table.
+  if type(attestation) == "string" then
+    local ok, proof = pcall(json.decode, attestation)
+    attestation = ok and proof or nil
+  end
   if type(attestation) ~= "table" then return nil, "no_attestation" end
   if type(from) ~= "string" or from == "" then return nil, "attestation_caller_mismatch" end
   if attestation.caller ~= from then return nil, "attestation_caller_mismatch" end
