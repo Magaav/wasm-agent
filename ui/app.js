@@ -6054,6 +6054,10 @@ function vaultFromComposer(text) {
   clearDraft();
   autosize();
   commandMenu.close();
+  if (match?.[1]?.startsWith("--")) {
+    vaultNotice("/vault — management flags are unavailable here. Run this command in a top-level operator session in the terminal (wa chat).", "refused");
+    return;
+  }
   if (match && match[1] && match[2]) void storeVaultKey(match[1], match[2]);
   else openVault(match && match[1] ? match[1] : "");
 }
