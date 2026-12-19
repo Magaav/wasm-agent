@@ -3252,6 +3252,8 @@
       "id": "wa-capabilities",
       "kind": "native",
       "paths": [
+        "wit/session-events/",
+        "scripts/lib/journal-console.lua",
         "rust/wa-capabilities/**"
       ],
       "wit": [
@@ -14392,6 +14394,7 @@
         "features-registry",
         "fence-card-pty",
         "follow-answer-pty",
+        "journal-push-pty",
         "table-submit-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
@@ -14861,6 +14864,7 @@
         "fast-row-environment",
         "fence-card-pty",
         "follow-answer-pty",
+        "journal-push-pty",
         "table-submit-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
@@ -45180,12 +45184,14 @@
       "id": "shell-test-follow-answer-pty",
       "kind": "shell",
       "paths": [
-        "scripts/test-follow-answer-pty.mjs"
+        "scripts/test-follow-answer-pty.mjs",
+        "scripts/lib/journal-idle-opens.py"
       ],
       "checks": [
-        "follow-answer-pty"
+        "follow-answer-pty",
+        "journal-push-pty"
       ],
-      "note": "the pty row of a followed node run's answer (mission console-follow-answer); its one check is the fast.sh row of the same name"
+      "note": "the pty row of a followed node run's answer (mission console-follow-answer); compatibility and Linux push modes"
     },
     {
       "id": "shell-test-table-submit-pty",

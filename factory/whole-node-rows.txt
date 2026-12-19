@@ -12,6 +12,7 @@ diff-card-pty
 drag-selects-pty
 fence-card-pty
 follow-answer-pty
+journal-push-pty
 jump-to-bottom-pty
 links-plugin-pty
 mcp-list-pty

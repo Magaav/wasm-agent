@@ -743,6 +743,12 @@ function M.render(text, opts)
     end
   end
 
+  -- A prefix already reached the screen. Block markers only start real lines.
+  if opts.continuation then
+    push(inline(text, base), indent, nil)
+    return table.concat(out, "\n"), copies
+  end
+
   local function blank()
     if #out > 0 and out[#out] ~= "" then out[#out + 1] = "" end
   end
