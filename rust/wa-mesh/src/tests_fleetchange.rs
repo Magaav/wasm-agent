@@ -203,6 +203,8 @@ fn the_fleet_key_signs_from_the_vault_and_the_seed_is_never_exported() {
     // test in the binary that touches the variable, so nothing races with it; the vault lives in a temp
     // directory and never at a node home.
     std::env::set_var("WASM_AGENT_VAULT_PASSPHRASE", "fleet-test-passphrase");
+    // A passphrase alone still lets a healthy Linux host allocate a persistent wrapping key.
+    std::env::set_var("WASM_AGENT_VAULT_KEYSTORE", "passphrase");
     let (dir, public) = vault_with_fleet_key("vault-sign");
     let mut signer =
         fleetchange::signer_for("vault:fleet", Some(&dir), None).expect("the vault signer opens");
@@ -231,6 +233,7 @@ fn the_fleet_key_signs_from_the_vault_and_the_seed_is_never_exported() {
     assert!(!log.contains(&"09".repeat(32)), "the seed is not in the audit log");
     let doc = std::fs::read_to_string(dir.join(wa_vault::store::DOC_FILE)).expect("document");
     assert!(!doc.contains(&"09".repeat(32)));
+    std::env::remove_var("WASM_AGENT_VAULT_KEYSTORE");
     std::env::remove_var("WASM_AGENT_VAULT_PASSPHRASE");
 }
 

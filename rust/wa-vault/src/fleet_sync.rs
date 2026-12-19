@@ -441,11 +441,6 @@ pub fn share(
         if vault.get_meta(&name).is_none() {
             return Err(format!("fleet_entry_missing:{node}"));
         }
-        let ek_bytes = hex::decode(&pin.mlkem768).ok_or_else(|| "pq_key_invalid".to_string())?;
-        if sha256_hex(&ek_bytes) != pin.fingerprint {
-            return Err(format!("pq_key_invalid:{peer}"));
-        }
-        let ek = encapsulation_key(&ek_bytes)?;
         let value = vault.use_by_ref(&name, &Actor::Kernel)?;
         let inner = Inner {
             record: record.clone(),
@@ -453,23 +448,7 @@ pub fn share(
         };
         let plain = Zeroizing::new(serde_json::to_vec(&inner).map_err(|_| "bundle_encode".to_string())?);
         drop(inner);
-        let ephemeral = Zeroizing::new(random::<32>()?);
-        let epk = MontgomeryPoint::mul_base_clamped(*ephemeral);
-        let shared = montgomery(&to_key)?.mul_clamped(*ephemeral);
-        let m = Zeroizing::new(random::<32>()?);
-        let (kem_ct, pq_shared) = ek.encapsulate_deterministic(&Array::from(*m));
-        let pq_shared = Zeroizing::new(pq_shared.to_vec());
-        bundle.pq_key = pin.fingerprint.clone();
-        bundle.kem_ct = hex::encode(kem_ct.as_slice());
-        let key = wrap_key(&shared, &pq_shared, epk.as_bytes(), &to_key, &bundle.pq_key, kem_ct.as_slice())?;
-        let nonce = random::<24>()?;
-        bundle.epk = hex::encode(epk.as_bytes());
-        bundle.nonce = hex::encode(&nonce);
-        let cipher = XChaCha20Poly1305::new(key.as_ref().into());
-        let sealed = cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_slice(), aad: &bundle.aad() })
-            .map_err(|_| "bundle_seal".to_string())?;
-        bundle.ct = hex::encode(&sealed);
+        seal_payload(&mut bundle, &pin, &plain)?;
         lines.push(format!(
             "{name}: sealed for {peer} (hybrid X25519 + ML-KEM-768: its mesh key {}.., its pinned ML-KEM key {}..; only {peer}'s node.key opens it), signed by {}",
             &bundle.to_key[..16],
@@ -586,32 +565,7 @@ fn verify_and_apply(
     name: &str,
     actor: &Actor,
 ) -> Result<(String, String), String> {
-    // Who: this node is a master and the bundle names it, by name and by its own key.
-    if !roster.is_master() {
-        return Err(format!("guest_not_vault_member:{}", roster.local_name));
-    }
-    if bundle.to != roster.local_name || bundle.to_key != hex::encode(&me.public) {
-        return Err(format!("bundle_not_for_this_node:{} (sealed for {})", roster.local_name, bundle.to));
-    }
-    if roster.signed {
-        me_in_roster(roster, me)?;
-    }
-    // From whom: a master of the signed roster, with the key the signed roster carries for it (and no
-    // rendezvous claim against it).
-    let from_key = match peer_master(roster, &bundle.from) {
-        Ok(key) => key,
-        Err(error) if error.starts_with("guest_not_vault_member") => return Err(format!("bundle_sender_not_master:{}", bundle.from)),
-        Err(error) => return Err(error),
-    };
-    if from_key != bundle.from_key {
-        return Err(format!("bundle_sender_unverified:{}", bundle.from));
-    }
-    let sender = key32(&bundle.from_key, "bundle_tampered")?;
-    let signature = hex::decode(&bundle.sig).ok_or_else(|| "bundle_tampered".to_string())?;
-    UnparsedPublicKey::new(&ED25519, sender)
-        .verify(&bundle.signed_bytes(), &signature)
-        .map_err(|_| "bundle_tampered:signature".to_string())?;
-
+    verify_header(roster, me, bundle)?;
     let mut registry = fleet::load(vault)?;
     let target = bundle.target.clone();
     let own = |record: &Record| record.synced_from.is_empty() || record.scope != "fleet";
@@ -637,15 +591,7 @@ fn verify_and_apply(
     if registry.revoked.get(&target).is_some_and(|revoked| *revoked >= bundle.at) {
         return Err(format!("bundle_superseded:{target} (revoked at {})", registry.revoked[&target]));
     }
-    // Open: only this node's key does (both halves of it, for v2).
-    let key = open_key(me, bundle)?;
-    let nonce = hex::decode(&bundle.nonce).filter(|nonce| nonce.len() == 24).ok_or_else(|| "bundle_tampered".to_string())?;
-    let sealed = hex::decode(&bundle.ct).ok_or_else(|| "bundle_tampered".to_string())?;
-    let plain = Zeroizing::new(
-        XChaCha20Poly1305::new(key.as_ref().into())
-            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &sealed, aad: &bundle.aad() })
-            .map_err(|_| "bundle_tampered:aead".to_string())?,
-    );
+    let plain = open_payload(me, bundle)?;
     let inner: Inner = serde_json::from_slice(&plain).map_err(|_| "bundle_tampered:payload".to_string())?;
     if inner.record.scope != "fleet" {
         return Err(format!("fleet_entry_not_collective:{target}"));
@@ -688,6 +634,212 @@ fn verify_and_apply(
         format!("{name}: received from {} and sealed in this vault (version {}); wa ssh {target} works here", bundle.from, meta.version),
         "ok".to_string(),
     ))
+}
+
+fn seal_payload(bundle: &mut Bundle, pin: &PqPin, plain: &[u8]) -> Result<(), String> {
+    let peer = &bundle.to;
+    let to_key = key32(&bundle.to_key, "peer_key_invalid")?;
+    let ek_bytes = hex::decode(&pin.mlkem768).ok_or_else(|| "pq_key_invalid".to_string())?;
+    if sha256_hex(&ek_bytes) != pin.fingerprint {
+        return Err(format!("pq_key_invalid:{peer}"));
+    }
+    let ek = encapsulation_key(&ek_bytes)?;
+    let ephemeral = Zeroizing::new(random::<32>()?);
+    let epk = MontgomeryPoint::mul_base_clamped(*ephemeral);
+    let shared = montgomery(&to_key)?.mul_clamped(*ephemeral);
+    let m = Zeroizing::new(random::<32>()?);
+    let (kem_ct, pq_shared) = ek.encapsulate_deterministic(&Array::from(*m));
+    let pq_shared = Zeroizing::new(pq_shared.to_vec());
+    bundle.pq_key = pin.fingerprint.clone();
+    bundle.kem_ct = hex::encode(kem_ct.as_slice());
+    let key = wrap_key(&shared, &pq_shared, epk.as_bytes(), &to_key, &bundle.pq_key, kem_ct.as_slice())?;
+    let nonce = random::<24>()?;
+    bundle.epk = hex::encode(epk.as_bytes());
+    bundle.nonce = hex::encode(&nonce);
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let sealed = cipher
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: &bundle.aad() })
+        .map_err(|_| "bundle_seal".to_string())?;
+    bundle.ct = hex::encode(&sealed);
+    Ok(())
+}
+
+fn verify_header(roster: &Roster, me: &NodeKey, bundle: &Bundle) -> Result<(), String> {
+    // Who: this node is a master and the bundle names it, by name and by its own key.
+    if !roster.is_master() {
+        return Err(format!("guest_not_vault_member:{}", roster.local_name));
+    }
+    if bundle.to != roster.local_name || bundle.to_key != hex::encode(&me.public) {
+        return Err(format!("bundle_not_for_this_node:{} (sealed for {})", roster.local_name, bundle.to));
+    }
+    if roster.signed {
+        me_in_roster(roster, me)?;
+    }
+    // From whom: a master of the signed roster, with the key the signed roster carries for it (and no
+    // rendezvous claim against it).
+    let from_key = match peer_master(roster, &bundle.from) {
+        Ok(key) => key,
+        Err(error) if error.starts_with("guest_not_vault_member") => return Err(format!("bundle_sender_not_master:{}", bundle.from)),
+        Err(error) => return Err(error),
+    };
+    if from_key != bundle.from_key {
+        return Err(format!("bundle_sender_unverified:{}", bundle.from));
+    }
+    let sender = key32(&bundle.from_key, "bundle_tampered")?;
+    let signature = hex::decode(&bundle.sig).ok_or_else(|| "bundle_tampered".to_string())?;
+    UnparsedPublicKey::new(&ED25519, sender)
+        .verify(&bundle.signed_bytes(), &signature)
+        .map_err(|_| "bundle_tampered:signature".to_string())?;
+    Ok(())
+}
+
+fn open_payload(me: &NodeKey, bundle: &Bundle) -> Result<Zeroizing<Vec<u8>>, String> {
+    // Open: only this node's key does (both halves of it, for v2).
+    let key = open_key(me, bundle)?;
+    let nonce = hex::decode(&bundle.nonce).filter(|nonce| nonce.len() == 24).ok_or_else(|| "bundle_tampered".to_string())?;
+    let sealed = hex::decode(&bundle.ct).ok_or_else(|| "bundle_tampered".to_string())?;
+    let plain = Zeroizing::new(
+        XChaCha20Poly1305::new(key.as_ref().into())
+            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &sealed, aad: &bundle.aad() })
+            .map_err(|_| "bundle_tampered:aead".to_string())?,
+    );
+    Ok(plain)
+}
+
+const OP_STRING: &str = "string-replica";
+
+/// Only the dedicated namespace can be replicated, never SSH, provider or registry entries.
+pub fn string_entry_name(id: &str) -> Result<String, String> {
+    fleet::valid_node(id).map_err(|_| "string_id_invalid".to_string())?;
+    if matches!(id, "." | "..") {
+        return Err("string_id_invalid".into());
+    }
+    Ok(format!("string/{id}"))
+}
+
+fn check_string(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() || bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return Err("string_invalid".into());
+    }
+    Ok(())
+}
+
+/// Operator metadata only. Never route a string through a reveal or file API.
+pub(crate) fn string_control(vault: &mut Vault, actor: &Actor, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    vault.authorize_admin(actor)?;
+    let action = request["action"].as_str().ok_or("invalid_action")?;
+    let mut reply = json!({"ok":true});
+    if action != "list" {
+        let id = request["name"].as_str().ok_or("invalid_key_name")?;
+        let name = string_entry_name(id)?;
+        let meta = vault.get_meta(&name);
+        if meta.as_ref().is_some_and(|m| m.kind != Kind::Secret) {
+            return Err("string_entry_unavailable".into());
+        }
+        let version = meta.map(|m| m.version);
+        if let Some(expected) = request.get("expected") {
+            if expected.as_u64() != Some(version.unwrap_or_default() as u64) {
+                return Err("key_changed".into());
+            }
+        }
+        reply["name"] = json!(id);
+        match action {
+            "add" | "create" if version.is_some() => return Err("key_already_exists".into()),
+            "get" | "update" | "remove" | "delete" if version.is_none() => return Err("key_not_found".into()),
+            "get" => reply["version"] = json!(version),
+            "remove" | "delete" => {
+                if request["confirm"].as_str() != Some(id) { return Err("confirmation_required".into()); }
+                vault.delete(&name, actor)?;
+                reply["removed"] = json!(true);
+            }
+            "add" | "create" | "update" | "set" => {
+                let value = request["value"].as_str().ok_or("key_value_required")?;
+                check_string(value.as_bytes())?;
+                let meta = vault.set(&name, Kind::Secret, value.as_bytes(), actor)?;
+                reply["version"] = json!(meta.version);
+                reply["replaced"] = json!(version.is_some());
+            }
+            _ => return Err("invalid_action".into()),
+        }
+    }
+    let names: Vec<_> = vault.list().into_iter().filter_map(|(name, meta)| {
+        let id = name.strip_prefix("string/")?;
+        (meta.kind == Kind::Secret && string_entry_name(id).is_ok()).then(|| id.to_owned())
+    }).collect();
+    reply["names"] = json!(names);
+    Ok(reply)
+}
+
+/// Return one signed, hybrid-only envelope. The caller handles private delivery.
+pub fn share_string(
+    vault: &mut Vault, roster: &Roster, me: &NodeKey, id: &str, peer: &str, actor: &Actor, now_ms: i64,
+) -> Result<Bundle, String> {
+    vault.authorize_admin(actor)?;
+    let name = string_entry_name(id)?;
+    fleet::valid_node(peer)?;
+    peer_master(roster, &roster.local_name)?;
+    me_in_roster(roster, me)?;
+    let to_key = peer_master(roster, peer)?;
+    if peer == roster.local_name || to_key == hex::encode(&me.public) {
+        return Err("share_to_self".into());
+    }
+    let registry = fleet::load(vault)?;
+    let pin = registry.pq_keys.get(peer).ok_or("peer_pq_key_unpinned")?;
+    if pin.node_key != to_key {
+        return Err("peer_pq_key_stale".into());
+    }
+    if vault.get_meta(&name).map(|m| m.kind) != Some(Kind::Secret) {
+        return Err("string_entry_unavailable".into());
+    }
+    let mut bundle = Bundle {
+        kind: BUNDLE_KIND.into(), op: OP_STRING.into(), target: id.into(),
+        from: roster.local_name.clone(), from_key: hex::encode(&me.public),
+        to: peer.into(), to_key: to_key.into(), at: now_ms, ..Bundle::default()
+    };
+    let value = vault.use_by_ref(&name, &Actor::Kernel)?;
+    check_string(&value)?;
+    seal_payload(&mut bundle, pin, &value)?;
+    bundle.sig = hex::encode(&me.sign(&bundle.signed_bytes())?);
+    if serde_json::to_vec(&bundle).map_err(|_| "bundle_encode")?.len() > MAX_BUNDLE {
+        return Err("bundle_unreadable:too_large".into());
+    }
+    vault.note("string-seal", actor, &format!("{name}>{peer}"), 0, "ok")?;
+    Ok(bundle)
+}
+
+/// Require an explicit expected entry and sender. Caller serializes vault mutations.
+pub fn import_string(
+    vault: &mut Vault, roster: &Roster, me: &NodeKey, id: &str, peer: &str, text: &str, actor: &Actor,
+) -> Result<(), String> {
+    vault.authorize_admin(actor)?;
+    let name = string_entry_name(id)?;
+    fleet::valid_node(peer)?;
+    peer_master(roster, &roster.local_name)?;
+    if text.len() > MAX_BUNDLE {
+        return Err("bundle_unreadable:too_large".into());
+    }
+    let bundle: Bundle = serde_json::from_str(text).map_err(|_| "bundle_unreadable")?;
+    if bundle.kind != BUNDLE_KIND || bundle.op != OP_STRING || bundle.target != id || bundle.from != peer
+        || peer == roster.local_name || bundle.from_key == bundle.to_key {
+        return Err("string_bundle_mismatch".into());
+    }
+    verify_header(roster, me, &bundle)?;
+    let mut registry = fleet::load(vault)?;
+    if registry.string_imports.get(id).is_some_and(|at| *at >= bundle.at) {
+        return Err("string_bundle_replay".into());
+    }
+    if vault.get_meta(&name).is_some() {
+        return Err("string_entry_exists".into());
+    }
+    let value = open_payload(me, &bundle)?;
+    check_string(&value)?;
+    // Consume first: a failed create requires a fresh share, never a replay after deletion.
+    registry.string_imports.insert(id.into(), bundle.at);
+    fleet::save(vault, &registry, actor)?;
+    let meta = vault.set(&name, Kind::Secret, &value, actor)?;
+    vault.note("string-import", actor, &format!("{name}<{peer}"), meta.version, "ok")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -769,6 +921,75 @@ mod tests {
     fn import_now(pair: &mut Pair, bundle: &Bundle, allow_v1: bool) -> Result<Imported, String> {
         let text = serde_json::to_string(bundle).unwrap();
         import(&mut pair.receiver, &pair.to, NodeKey::from_seed(pair.b), &text, allow_v1, &Actor::Kernel)
+    }
+
+    #[test]
+    fn string_stale_writer_cannot_replace_another_entry_or_fork_audit() {
+        let dir = temp("stale");
+        let mut first = vault(&dir);
+        let mut stale = vault(&dir);
+        let add = |id: &str| serde_json::json!({"action":"add","name":id,"value":PLANTED});
+        string_control(&mut first, &Actor::Kernel, &add("one")).unwrap();
+        assert_eq!(string_control(&mut stale, &Actor::Kernel, &add("two")).unwrap_err(), "vault_changed_reopen");
+        let current = vault(&dir);
+        assert!(current.value_matches("string/one", PLANTED.as_bytes()));
+        assert!(current.get_meta("string/two").is_none());
+        current.verify_audit().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn string_replica_is_create_only_and_consumed_after_delete() {
+        let mut p = pair("string");
+        let (a, b) = (NodeKey::from_seed(p.a).unwrap(), NodeKey::from_seed(p.b).unwrap());
+        let actor = Actor::Kernel;
+        let name = string_entry_name("sample").unwrap();
+        let value = format!("  {PLANTED}\nλ  ");
+        use serde_json::json;
+        let add = json!({"action":"add","name":"sample","value":value});
+        assert!(string_control(&mut p.sender, &Actor::Component("model".into()), &add).is_err());
+        let reply = string_control(&mut p.sender, &actor, &add).unwrap();
+        assert!(!reply.to_string().contains(PLANTED));
+        assert!(string_control(&mut p.sender, &actor, &add).is_err());
+        let send = |p: &mut Pair, who: &Actor| share_string(&mut p.sender, &p.from, &a, "sample", "openclaw", who, 10);
+        assert!(send(&mut p, &Actor::Component("model".into())).is_err());
+        p.from.signed = false;
+        assert!(send(&mut p, &actor).is_err());
+        p.from.signed = true;
+        let mut bundle = send(&mut p, &actor).unwrap();
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains(PLANTED));
+        assert!(import_now(&mut p, &bundle, true).is_err());
+        let receive = |p: &mut Pair, text: &str| import_string(&mut p.receiver, &p.to, &b, "sample", "avell", text, &actor);
+        assert!(import_string(&mut p.receiver, &p.to, &b, "sample", "avell", &text, &Actor::Component("model".into())).is_err());
+        assert!(import_string(&mut p.receiver, &p.to, &b, "other", "avell", &text, &actor).is_err());
+        p.to.signed = false;
+        assert!(receive(&mut p, &text).is_err());
+        p.to.signed = true;
+        bundle.ct.push_str("00");
+        assert!(receive(&mut p, &serde_json::to_string(&bundle).unwrap()).is_err());
+        resign(&mut bundle, p.a);
+        assert_eq!(receive(&mut p, &serde_json::to_string(&bundle).unwrap()).unwrap_err(), "bundle_tampered:aead");
+        p.receiver.set(&name, Kind::Secret, b"local", &actor).unwrap();
+        assert_eq!(receive(&mut p, &text).unwrap_err(), "string_entry_exists");
+        assert!(p.receiver.value_matches(&name, b"local"));
+        p.receiver.delete(&name, &actor).unwrap();
+        receive(&mut p, &text).unwrap();
+        assert!(p.receiver.value_matches(&name, value.as_bytes()));
+        let get = json!({"action":"get","name":"sample"});
+        let reply = string_control(&mut p.receiver, &actor, &get).unwrap();
+        assert_eq!(reply["names"], json!(["sample"]));
+        assert!(!reply.to_string().contains(PLANTED));
+        let update = json!({"action":"update","name":"sample","expected":1,"value":"x"});
+        string_control(&mut p.receiver, &actor, &update).unwrap();
+        assert!(string_control(&mut p.receiver, &actor, &update).is_err());
+        let delete = json!({"action":"delete","name":"sample","confirm":"sample"});
+        string_control(&mut p.receiver, &actor, &delete).unwrap();
+        assert_eq!(receive(&mut p, &text).unwrap_err(), "string_bundle_replay");
+        assert!(p.receiver.get_meta(&name).is_none());
+        for vault in [&p.sender, &p.receiver] {
+            assert!(!vault.audit_lines().join("\n").contains(PLANTED));
+        }
     }
 
     fn resign(bundle: &mut Bundle, seed: [u8; 32]) {

@@ -1,6 +1,5 @@
 //! Key slots (docs/VAULT.md "Key slots"): what has to be true so that a reboot cannot lock the vault for
-//! good. Every test uses its own temp vault directory and, for the keyring, a PRIVATE keyring in this test
-//! process (`keyring::private_ring`): never the user keyring a live vault uses, never `~/.wasm-agent/vault`.
+//! good. Each temp vault uses one random, expiring fixture entry in @u.
 //!
 //! The tpm2 rows run where `systemd-creds --user --with-key=host+tpm2` round-trips (avell, 14/12) and print
 //! `SKIP tpm2_absent:<why>` and return where it does not (a peer VM with no TPM) - the 77 pattern of a
@@ -19,11 +18,6 @@ fn temp(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir
-}
-
-fn ring(name: &str) -> i32 {
-    keyring::private_ring(&format!("wa-slot-test-{name}-{}", std::process::id()))
-        .expect("a private keyring for the test")
 }
 
 fn opts(dir: &Path, ring: i32, creds: &str) -> Options {
@@ -78,7 +72,8 @@ fn a_recovery_code_is_grouped_base32_with_a_checksum_and_reads_back_forgivingly(
 #[test]
 fn after_a_reboot_the_passphrase_slot_opens_and_reseeds_the_keyring() {
     let dir = temp("reboot-passphrase");
-    let ring = ring("reboot-passphrase");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
     let first = open(&opts(&dir, ring, NO_CREDS).with_passphrase("right horse")).expect("create");
     let kinds: Vec<&str> = first.slots().iter().map(|slot| slot.kind.as_str()).collect();
     assert_eq!(kinds, ["keyring", "passphrase"]);
@@ -86,7 +81,7 @@ fn after_a_reboot_the_passphrase_slot_opens_and_reseeds_the_keyring() {
     let sealed = first.for_namespace("vault").seal("k|1", b"value").expect("seal");
     drop(first);
 
-    assert!(keyring::forget(&dir, ring), "the simulated reboot dropped a key that existed");
+    assert!(keyring::forget(&dir, ring).unwrap(), "the simulated reboot dropped a key that existed");
 
     let locked = open(&opts(&dir, ring, NO_CREDS)).err().expect("no automatic slot: locked");
     assert!(
@@ -117,14 +112,15 @@ fn after_a_reboot_the_tpm2_slot_opens_with_no_human_and_reseeds_the_keyring() {
         return;
     }
     let dir = temp("reboot-tpm2");
-    let ring = ring("reboot-tpm2");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
     let first = open(&opts(&dir, ring, DEFAULT_CREDS_BIN)).expect("create");
     let kinds: Vec<&str> = first.slots().iter().map(|slot| slot.kind.as_str()).collect();
     assert_eq!(kinds, ["keyring", "tpm2"], "a new vault enrolls tpm2 where the host has one");
     let sealed = first.for_namespace("vault").seal("k|1", b"value").expect("seal");
     drop(first);
 
-    assert!(keyring::forget(&dir, ring));
+    assert!(keyring::forget(&dir, ring).unwrap());
     let inspected = Keystore::inspect(&opts(&dir, ring, DEFAULT_CREDS_BIN)).expect("inspect");
     assert_eq!(inspected.keyring_key, "lost");
     assert_eq!(inspected.tpm2, "available");
@@ -141,10 +137,10 @@ fn after_a_reboot_the_tpm2_slot_opens_with_no_human_and_reseeds_the_keyring() {
 #[test]
 fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
     let dir = temp("recovery");
-    let ring = ring("recovery");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
     let mut keystore = Keystore::open(&opts(&dir, ring, NO_CREDS)).expect("open");
-    keystore.ensure_root().expect("root");
-    let added = keystore.add_slot(SlotRequest::Recovery).expect("recovery slot");
+    let added = keystore.create_with_recovery().expect("recovery slot");
     let code = added.recovery_code.expect("the code, once").as_str().to_string();
     assert!(added.slot.id.starts_with("recovery-"));
     let keystore = std::sync::Arc::new(keystore);
@@ -156,7 +152,7 @@ fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
     let bare = code.replace('-', "");
     assert!(!disk.windows(bare.len()).any(|window| window == bare.as_bytes()));
 
-    assert!(keyring::forget(&dir, ring));
+    assert!(keyring::forget(&dir, ring).unwrap());
     let (other, _) = slots::generate_recovery().expect("another valid code");
     let wrong = open(&opts(&dir, ring, NO_CREDS).with_recovery_code(other.as_str())).err().expect("wrong");
     assert_eq!(wrong.reason(), "recovery_code_refused");
@@ -174,7 +170,8 @@ fn a_recovery_code_opens_after_a_reboot_and_a_wrong_one_is_refused_by_name() {
 #[test]
 fn the_last_durable_slot_and_the_primary_cannot_be_removed() {
     let dir = temp("remove");
-    let ring = ring("remove");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
     let mut keystore = Keystore::open(&opts(&dir, ring, NO_CREDS).with_passphrase("p1")).expect("open");
     keystore.ensure_root().expect("root");
     let passphrase = keystore.slots().into_iter().find(|slot| slot.kind == SlotKind::Passphrase).expect("p");
@@ -207,13 +204,26 @@ fn the_last_durable_slot_and_the_primary_cannot_be_removed() {
 #[test]
 fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
     let dir = temp("keyring-only");
-    let ring = ring("keyring-only");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
     let forced = Keystore::options_for_test(
         Options::new(&dir).with_protection(Protection::KernelKeyring),
         Some(ring),
         Some(NO_CREDS),
     );
-    let keystore = open(&forced).expect("create keyring-only");
+    for options in [&forced, &opts(&dir, ring, NO_CREDS)] {
+        let mut fresh = Keystore::open(options).expect("prepare");
+        let error = fresh.ensure_root().unwrap_err();
+        assert!(error.reason().starts_with("vault_creation_refused_no_durable_slot:"));
+        assert!(fresh.root().is_err());
+        assert!(keyring::read_existing(&dir, ring).unwrap().is_none());
+        assert!(!dir.join(ROOT_FILE).exists() && !dir.join(MANIFEST_FILE).exists());
+    }
+    // Simulate a pre-slots vault without permitting new volatile-only roots.
+    let legacy = Keystore::open(&forced).expect("prepare legacy");
+    let blob = legacy.wrap_root(&generate_root().unwrap(), &mut None).unwrap();
+    write_0600(&dir.join(ROOT_FILE), &blob).unwrap();
+    let keystore = open(&forced).expect("open legacy keyring-only");
     assert!(!dir.join(MANIFEST_FILE).exists(), "a forced protection writes the one legacy file");
     assert_eq!(
         keystore.forget_keyring_key().unwrap_err().reason().split(':').next(),
@@ -224,7 +234,7 @@ fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
     assert_eq!(healthy.durable, 0);
     drop(keystore);
 
-    assert!(keyring::forget(&dir, ring), "the reboot");
+    assert!(keyring::forget(&dir, ring).unwrap(), "the reboot");
     let inspected = Keystore::inspect(&forced).expect("inspect without opening");
     assert_eq!(inspected.keyring_key, "lost");
     assert!(inspected.slots[0].state.starts_with("lost"), "{}", inspected.slots[0].state);
@@ -238,7 +248,8 @@ fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
 #[test]
 fn no_secret_reaches_the_manifest_the_options_debug_or_the_notes() {
     let dir = temp("no-secret");
-    let ring = ring("no-secret");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
     let options = opts(&dir, ring, NO_CREDS).with_passphrase("very-secret-passphrase").with_recovery_code("AAAA");
     let printed = format!("{options:?}");
     assert!(!printed.contains("very-secret-passphrase") && !printed.contains("AAAA"), "{printed}");
