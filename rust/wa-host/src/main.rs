@@ -347,6 +347,12 @@ fn main() {
         std::process::exit(build_info::contains_command(&asked));
     }
 
+    // A virgin home must still be absent at init and contain only the pending identity
+    // at install. Ordinary startup creates memory.db and would invalidate both checks.
+    if matches!(args.as_slice(), [fleet, verb, ..] if fleet == "fleet" && verb == "first-enroll") {
+        std::process::exit(wa_mesh::fleetkey::run(&args).unwrap_or(2));
+    }
+
     // ONE DOCUMENT (console-stream-2, phase B): `wa:terminal` was removed - it had no consumer but its own fixture,
     // and it started a SECOND `wa-term` (`screen::document`) painting an invisible transcript. The console's own
     // wire (`screen.rs`, one `wa-term` per console) is the only terminal program this binary starts.

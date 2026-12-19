@@ -3466,7 +3466,8 @@
       "id": "wa-mesh",
       "kind": "native",
       "paths": [
-        "rust/wa-mesh/**"
+        "rust/wa-mesh/**",
+        "scripts/test-fleet-first-enroll.py"
       ],
       "wit": [
         "wit/mesh-transfer/",
