@@ -131,6 +131,11 @@ ok(view_lib.wants_live(env_of({ TERM = "xterm-256color" }), tty) == true, "a ter
 ok(view_lib.wants_live(env_of({ TERM = "xterm-256color" }), function() return false end) == false,
   "a pipe gets plain output even when TERM is set (wa chat | tee log)")
 ok(view_lib.wants_live(env_of({ ORCA_TERMINAL_HANDLE = "term_x" }), tty) == true, "Orca's terminal counts as one")
+local win_env = env_of({ OS = "Windows_NT" })
+ok(view_lib.wants_live(win_env, tty), "classic Windows console tries the shared editor without WT_SESSION")
+ok(not view_lib.wants_live(win_env, function() return false end), "Windows pipe stays plain")
+ok(not view_lib.wants_live(win_env, function() return nil end), "OS alone does not prove a console")
+ok(not view_lib.wants_live(env_of({ OS = "Windows_NT", WASM_AGENT_CLI_VIEW = "plain" }), tty), "Windows respects plain mode")
 ok(view_lib.wants_live(env_of({}), tty) == false, "no terminal means no escape sequences")
 ok(view_lib.wants_live(env_of({ TERM = "dumb" }), tty) == false, "a dumb terminal is not a terminal to paint")
 ok(view_lib.wants_live(env_of({ TERM = "xterm", NO_COLOR = "1" }), tty) == false, "NO_COLOR wins over everything")
@@ -510,6 +515,20 @@ blue_view:event({ type = "reasoning", text = "plain words to read" })
 local tint = view_lib.style("thinkingText")
 ok(not has(blue.text(), "\226\156\187") and not has(blue.text(), "Thinking\226\128\166"), "live: no mark, no title")
 ok(has(blue.text(), view_lib.style("dim") .. "plain words to read"), "and the thought in gray")
+
+for _, summary in ipairs({false, true}) do
+  for _, streamed in ipairs({false, true}) do
+    local sink = recorder()
+    local v = view_lib.new({out=sink.out, live=false, now=function() return 7 end, limit=80})
+    v:event({type="reasoning", text="Considering", subscription_summary=summary})
+    if streamed then
+      v:event({type="commentary_delta", pending_id="gap", text="Checking "})
+      v:event({type="commentary_delta", pending_id="gap", text="now"})
+    end
+    v:event({type="commentary", pending_id="gap", text="Checking now"})
+    ok(has(sink.text(), "Considering\n\nChecking now"), "one blank line before commentary: " .. string.format("%q", sink.text()))
+  end
+end
 
 -- ---- the commentary, as its own block, like the UI's ✦ commentary topic ----------------
 
@@ -1947,6 +1966,18 @@ do
   eq(shown(), replay, "streamed card matches replay without duplicate lines")
   rows = {}
   view:flow_end()
+  local stream = view_lib.new({ live = true, stdout = true, limit = 100, out = function() end })
+  stream.editor, stream.editor_ready, stream.screen = true, true, view_lib.screen_rows(24, true)
+  stream:flow("say", "| A | B |\n|:--:|--")
+  stream:flow("say", ":|\n| a | b |\n| c")
+  stream:flow("say", " | d |\n")
+  eq(shown(), markdown.render("| A | B |\n|:--:|--:|\n| a | b |\n| c | d |", { reflow = true }):match("^(.*)\n"),
+    "fixed-width split rows match aligned replay without the foot")
+  stream:flow("say", "| wider | z |")
+  stream:failed("run_cancelled")
+  local aligned = markdown.render("| A | B |\n|:--:|--:|\n| a | b |\n| c | d |\n| wider | z |", { reflow = true })
+  ok(has(shown(), aligned), "cancel reflows the partial final row with replay alignment")
+  rows = {}
   view:flow("say", "| A | B |\n|---|--")
   view:flow("say", "-|\n| x | y |\n| wid")
   ok(has(shown(), "x") and not has(shown(), "wid"), "first row before table end")

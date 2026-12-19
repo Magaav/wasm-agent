@@ -13,7 +13,6 @@ assert(json.decode(host.sql_exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMA
 local services=dofile('lua/core/services.lua')
 local checks=0
 local function check(value,label)checks=checks+1;if not value then error('GOVERNANCE SERVICE CHECK FAILED: '..label)end end
-local function sleep_ms(ms)local t=host.monotonic_ms();while host.monotonic_ms()-t<ms do end end
 local master={role='master'}
 local function control(action,extra)local a=extra or {};a.action=action;a.expected_revision=services.inventory().revision;return services.control(a,master)end
 
@@ -24,8 +23,9 @@ check(host.path_kind(policy_path)=='missing','this home starts with no policy fi
 
 -- Write the policy before anything asks a policy question: the layer loads once, on the first check.
 -- Loopback is allowed (the fixture dials it), the store write is deliberately absent.
+local fixtures={'svc-echo','svc-echo-v1'}
 local rules={}
-for _,name in ipairs({'svc-echo','svc-echo-v1'}) do
+for _,name in ipairs(fixtures) do
   rules[name]={capabilities={
     ['net.dial']={allow={'127.0.0.1:*','[::1]:*'},rate={per_minute=60,burst=120}},
     ['http.request']={allow={'127.0.0.1:*','[::1]:*'},rate={per_minute=60,burst=120}},
@@ -38,33 +38,44 @@ check(status.loaded==true and status.policy.components==2,'both fixtures are nam
 check(status.policy.rules==4,'two rules each ('..tostring(status.policy.rules)..')')
 
 -- The component capability is not in every host; its absence is a reported skip, never a pass.
-local installed={}
-if host.components then
-  local present={}
-  for _,c in ipairs(json.decode(host.components()) or {})do if c.ok then present[c.name]=true end end
-  for _,name in ipairs({'svc-echo','svc-echo-v1'})do if present[name] then installed[#installed+1]=name end end
+local installed,pins={},{}
+for _,c in ipairs(host.components and json.decode(host.components()) or {})do
+  if rules[c.name] then
+    assert(c.ok and c.sha256,c.name..': '..tostring(c.error))
+    pins[c.name]=c.sha256
+  end
 end
+for _,name in ipairs(fixtures)do if pins[name] then installed[#installed+1]=name end end
 if #installed==0 then print('node governance service checks: 0 (no service fixture installed; runtime checks skipped)') return end
+
+local function logs(name)
+  local reply=services.control({action='logs',name=name},master)
+  assert(reply.ok and reply.log,name..': '..tostring(reply.error))
+  return reply.log,reply.bytes or 0
+end
 
 for _,name in ipairs(installed)do
   -- The baseline, so "this service caused a refusal" is a delta and not a total that a previous run
   -- in the same component directory could have left behind.
   local denied_before=(json.decode(host.policy_status()).decisions or {}).deny or 0
   check(control('put',{definition={name=name,net={'127.0.0.1:9'},config={dial='http://127.0.0.1:9/note',refused='http://127.0.0.2:9/note'}}}).ok,'put: '..name)
+  local _,offset=logs(name)
   local enabled=control('enable',{name=name})
   check(enabled.ok and enabled.start.ok,'enable starts it: '..name..' '..tostring(enabled.error or (enabled.start and enabled.start.error)))
-  -- The 0.2 fixture parks in a timer between ticks; give both contracts time to reach the kv step and
-  -- then the dials (the refused one is where the grant and the policy meet).
+  assert(enabled.start.started and enabled.start.sha256==pins[name],'unexpected service instance: '..name)
+  -- Both guests emit their first heartbeat after the probes. Ignore prior runs in the same log.
   local log,deadline='',host.monotonic_ms()+20000
-  while host.monotonic_ms()<deadline do
-    log=services.control({action='logs',name=name},master).log or ''
-    if log:find('no_policy',1,true) and log:find('refused -13',1,true)
-       and (log:find('dial failed',1,true) or log:find('dial ok',1,true)) then break end
-    sleep_ms(100)
-  end
+  repeat
+    local text,size=logs(name)
+    if size<offset then offset=0 end -- rotated on start
+    log=text:sub(math.max(1,#text-(size-offset)+1))
+    if log:find('heartbeat\n',1,true) then break end
+    assert(host.monotonic_ms()<deadline,name..': no new heartbeat: '..log)
+    host.sleep('100')
+  until false
   -- The policy is live and the guest is told why: `no_policy` is the stable reason word.
   check(log:find('kv unavailable',1,true)~=nil,'the policy refused the kv write: '..name..' log='..log)
-  check(log:find('no_policy',1,true)~=nil,'the refusal carries its reason: '..name)
+  check(log:find('kv unavailable Error::Refused("no_policy")',1,true)~=nil,'the refusal carries its reason: '..name)
   -- The layers are in the documented order: the address the manifest never granted is refused by the
   -- manifest, before the policy is even asked.
   check(log:find('refused -13 (grant)',1,true)~=nil,'the ungranted address is still refused by the grant: '..name)
@@ -87,6 +98,11 @@ end
 
 -- Telemetry saw the calls: the runner's own guard is what records them, so a series per component
 -- proves the 0.2 host functions are instrumented (not only the 0.1 ones).
+local metrics=host.telemetry('prometheus')
+for _,name in ipairs(installed)do
+  local counter='host_call_total{component="'..name..'",capability="kv_set",status="error"} '
+  assert(metrics:find(counter..'1\n',1,true),'expected one refused kv_set: '..name)
+end
 local whole=json.decode(host.telemetry(''))
 check(type(whole.stats)=='table' and whole.stats.components>=1,'a running component left a series: '..json.encode(whole.stats))
 check(type(whole.store)=='table' and type(whole.store.quotas)=='table','the store report travels with it')

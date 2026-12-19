@@ -28,16 +28,34 @@ check(adapter.configured(),'native credential configures without Pi')
 check(provider.serves('gpt-6.1-sol')==true,'native owned catalogue serves chosen model')
 check(provider.serves('missing-model')==false,'unknown native model refused loudly')
 check(provider.budget('gpt-5.3-codex-spark').context==128000 and provider.budget('gpt-6.1-sol').context==272000,'owned per-model windows without Pi store')
-local limits=adapter.limits();check(limits.rolling.percent==23,'native limits use native auth')
 local panel=dofile('lua/core/status.lua')
+local function snapshot()
+ return table.concat(panel.session_lines('native-test',{cached=true,limits_marker=true,width=60}),"\n")
+end
+local http=host.http
+host.http=function()error('no request on cold snapshot')end
+local cold=snapshot()
+check(dofile('lua/core/redact.lua').text(cold)==cold,'marker survives chat redaction')
+local scope=cold:match('limits:openai%-sub:(%x+):null')
+check(scope and #scope==64 and not cold:find('fixture',1,true),cold)
+host.http=http
+local limits=adapter.limits();check(limits.rolling.percent==23,'native limits use native auth')
 local rendered=table.concat(panel.session_lines('native-test',{width=60}),"\n")
 check(rendered:find('5h') and rendered:find('23%%') and rendered:find('7d') and rendered:find('61%%') and rendered:find('ChatGPT') and rendered:find('Reasoning'),rendered)
-local cached=table.concat(panel.session_lines('native-test',{cached=true,limits_marker=true,width=60}),"\n")
-check(cached:find("23%%") and cached:find("61%%"),"mid-run snapshot holds quota windows")
+local cached=snapshot()
+check(cached:find(scope,1,true) and cached:find('"percent":23') and cached:find('"percent":61'),cached)
+local store=env.WASM_AGENT_OPENAI_SUB_STORE
+local first=read(store)
+local other=json.decode(first);other.account_id='other-account'
+assert(host.write_file(store,json.encode(other)))
+local switched=snapshot()
+check(switched:match('limits:openai%-sub:%x+:null') and not switched:find(scope,1,true) and not switched:find('other-account',1,true), switched)
+assert(host.write_file(store,first))
 local requests,round,events={},0,{}
 host.stream=function(raw)events[#events+1]=json.decode(raw)end
 local function wire(item,phase,tool,incomplete)
- return function(method,url,headers,body,line)
+ return function(method,url,headers,body,line,seconds,request_scope)
+  check(request_scope==scope,"native request matches cold snapshot account")
   check(method=='POST'and url:find('/codex/responses',1,true),'native endpoint directly')
   local request=json.decode(body);requests[#requests+1]=request;local h=json.decode(headers)
   check(h['chatgpt-account-id']=='fixture-account'and h.Authorization=='Bearer private-fixture','native credential seam used')

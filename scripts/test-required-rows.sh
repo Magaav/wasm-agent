@@ -78,6 +78,8 @@ ok
 # A SOURCE PATH NOTHING ACCOUNTS FOR. The name is built at run time ON PURPOSE: a test file that MENTIONS a path
 # accounts for it (a check runs whatever the request says), so a literal here would account for its own fixture.
 unaccounted="lua/core/zz_unaccounted_$$_module.lua"
+# Both default assertions below use the same path and unchanged tree. Keep
+# the real selector's report and exit status together rather than rescan it.
 unaccounted_report="$(wa_fast_required_rows "$unaccounted")"; unaccounted_status=$?
 report="$unaccounted_report"; status=$unaccounted_status
 [ "$status" = 3 ] || fail "a path nothing accounts for did not demand the whole suite (exit $status)"
@@ -112,7 +114,7 @@ report="$(wa_fast_required_rows scripts/test-no-such-row-here.lua)"; status=$?
 [ "$(kinds_of "$report")" = skip ] || fail "an unrunnable test file was not reported as skip: $report"
 grep -qF 'the full gate runs it' <<< "$report" || fail "the skip did not say why: $report"
 ok
-report="$(wa_fast_required_rows "$unaccounted")"; status=$?
+report="$unaccounted_report"; status=$unaccounted_status
 [ "$status" = 3 ] || fail "a source path nothing accounts for did not demand the whole suite (exit $status)"
 [ "$(kinds_of "$report")" = full ] || fail "a source path nothing accounts for was not reported as full: $report"
 ok
@@ -159,23 +161,34 @@ ok
 git ls-files > "$WORK/tracked" || fail "git ls-files failed in $ROOT"
 # Read the tracked inventory once, not once per pattern. Keep the runner's
 # exact Bash case semantics (including * crossing /) and git's output order.
-tracked=()
-while IFS= read -r file; do tracked+=("$file"); done < "$WORK/tracked"
-matching_files() {
+mapfile -t tracked < "$WORK/tracked"
+matching_files() { # append hits for this pattern to the current rule's targets
   local pat="$1" f
-  for f in "${tracked[@]}"; do case "$f" in $pat) printf '%s\n' "$f" ;; esac; done
+  for f in "${tracked[@]}"; do case "$f" in $pat) targets+=("$f") ;; esac; done
 }
-named_paths() { # <file> -> repo-relative paths it names that exist HERE
-  local p
-  grep -oE '\b(lua|rust|scripts|fixtures|policies|config|skills|components)/[A-Za-z0-9_@.+/-]+' "$1" 2>/dev/null \
-    | sed 's/[.,;:)]*$//' | sort -u | while IFS= read -r p; do [ -e "$p" ] && printf '%s\n' "$p"; done
+# The same row can appear in several rules. Cache only its existing named
+# paths, not the reachability verdict (which depends on the rule's targets).
+declare -A named_cache=()
+load_named_paths() { # <file> -> named array in this shell
+  local f="$1" p paths=
+  if [ -z "${named_cache[$f]+cached}" ]; then
+    while IFS= read -r p; do
+      [ ! -e "$p" ] || paths+="$p"$'\n'
+    done < <(grep -oE '\b(lua|rust|scripts|fixtures|policies|config|skills|components)/[A-Za-z0-9_@.+/-]+' "$f" 2>/dev/null \
+      | sed 's/[.,;:)]*$//' | sort -u)
+    named_cache[$f]=${paths%$'\n'}
+  fi
+  named=()
+  if [ -n "${named_cache[$f]}" ]; then
+    mapfile -t named <<< "${named_cache[$f]}"
+  fi
 }
 rules=0
 while IFS='|' read -r patterns link rows why; do
   [ -n "${patterns:-}" ] || continue
   rules=$((rules + 1))
   read -ra pats <<< "$patterns"
-  : > "$WORK/targets"
+  targets=()
   positives=0
   for pat in "${pats[@]}"; do
     case "$pat" in
@@ -186,9 +199,9 @@ while IFS='|' read -r patterns link rows why; do
         continue ;;
     esac
     positives=$((positives + 1))
-    hits="$(matching_files "$pat")"
-    [ -n "$hits" ] || fail "rule pattern '$pat' matches no tracked file, so the rule is stale"
-    printf '%s\n' "$hits" >> "$WORK/targets"
+    before=${#targets[@]}
+    matching_files "$pat"
+    [ "${#targets[@]}" -gt "$before" ] || fail "rule pattern '$pat' matches no tracked file, so the rule is stale"
   done
   [ "$positives" -gt 0 ] || fail "rule '$patterns' has no positive pattern"
   link_file=""
@@ -196,26 +209,33 @@ while IFS='|' read -r patterns link rows why; do
     via:*|mirror:*)
       link_file="${link#*:}"
       [ -e "$link_file" ] || fail "rule '$patterns' names a link file that does not exist: $link_file"
-      grep -qxF -- "$link_file" "$WORK/targets" || printf '%s\n' "$link_file" >> "$WORK/targets"
-      if [ "${link%%:*}" = via ]; then
-        # a CALLER CHAIN is proved: the link file must itself reach the area
-        found=0
-        while IFS= read -r n; do
-          grep -qxF -- "$n" "$WORK/targets" && found=1
-        done < <(named_paths "$link_file")
-        [ "$found" = 1 ] || fail "rule '$patterns': via:$link_file does not name any file of the area"
-      fi ;;
+      printf -v target_lines '%s\n' "${targets[@]}"
+      case $'\n'"$target_lines" in
+        *$'\n'"$link_file"$'\n'*) ;;
+        *) targets+=("$link_file") ;;
+      esac ;;
     '') ;;
     *) fail "rule '$patterns' has an unknown link '$link': use '' , via:<file> or mirror:<file>" ;;
   esac
+  printf '%s\n' "${targets[@]}" > "$WORK/targets"
+  if [ "${link%%:*}" = via ]; then
+    # A CALLER CHAIN is proved: the link must itself name an exact target.
+    load_named_paths "$link_file"
+    [ "${#named[@]}" -gt 0 ] && grep -qxF -f <(printf '%s\n' "${named[@]}") "$WORK/targets" \
+      || fail "rule '$patterns': via:$link_file does not name any file of the area"
+  fi
   [ "$rows" = '*' ] && continue
   read -ra rule_rows <<< "$rows"
   [ "${#rule_rows[@]}" -gt 0 ] || fail "rule '$patterns' names no row and does not demand the whole suite"
   for row in "${rule_rows[@]}"; do
-    grep -qxF -- "$row" <<< "$candidates" || fail "rule '$patterns' names $row, which this fast path does not run"
-    files=("$row")
-    while IFS= read -r n; do files+=("$n"); done < <(named_paths "$row")
-    [ "$(grep -lF -f "$WORK/targets" -- "${files[@]}" 2>/dev/null | wc -l)" -gt 0 ] \
+    case $'\n'"$candidates"$'\n' in
+      *$'\n'"$row"$'\n'*) ;;
+      *) fail "rule '$patterns' names $row, which this fast path does not run" ;;
+    esac
+    load_named_paths "$row"
+    # A matching file is evidence even if another named path is a directory
+    # (grep may report an error for it); keep using stdout, not grep's status.
+    [ -n "$(grep -lF -f "$WORK/targets" -- "$row" "${named[@]}" 2>/dev/null)" ] \
       || fail "rule '$patterns': $row does not reach the area by name, one hop, or its link file"
   done
 done < <(wa_fast_row_map)

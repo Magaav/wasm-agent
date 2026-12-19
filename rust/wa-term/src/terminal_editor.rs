@@ -255,6 +255,21 @@ enum Group { Typing, Paste }
 /// The most undo steps kept; older ones are dropped first.
 const UNDO_MAX: usize = 200;
 
+// Normalize printable VT keys before the draft and panel interpret shortcuts.
+fn slash_key(seq: &[u8]) -> bool {
+    matches!(seq, b"\x1bOo" | b"\x1b[47u" | b"\x1b[47;1u" | b"\x1b[27;1;47~")
+}
+
+// Keep an unknown CSI pending through its final byte without accumulating its
+// parameters. A fresh ESC resynchronizes even after an incomplete report.
+fn discard_long_control(seq: &mut Vec<u8>, byte: u8) -> bool {
+    if seq.len() <= 16 { return false; }
+    if byte == 0x1b { seq.truncate(1); }
+    else if (0x20..=0x3f).contains(&byte) { seq.truncate(16); }
+    else { seq.clear(); }
+    true
+}
+
 impl Editor {
     fn text(&self) -> String { self.chars.iter().collect() }
     fn replace(&mut self, text: &str) { self.chars = text.chars().collect(); self.cursor = self.chars.len(); }
@@ -692,6 +707,8 @@ impl Editor {
     fn feed_key(&mut self, byte: u8) -> Action {
         if !self.escape.is_empty() {
             self.escape.push(byte);
+            if discard_long_control(&mut self.escape, byte) { return Action::None; }
+            if slash_key(&self.escape) { self.escape.clear(); return self.feed_inner(b'/'); }
             // Every key the draft answers is a row of the table in `keymap`; this decoder only decides
             // when the bytes are one. An exact row performs its act, a prefix of a row waits for the
             // rest, and anything else is swallowed - an escape sequence nobody binds must never be
@@ -706,7 +723,7 @@ impl Editor {
             // ESC + one byte that begins no row is Alt+<key>: drop the ESC and keep the key.
             if self.escape.len() == 2 { self.escape.clear(); return self.feed_inner(byte); }
             // An escape sequence nobody binds: swallow it to its final byte, never insert it.
-            if self.escape.len() <= 16 && !(0x40..=0x7e).contains(&byte) { return Action::None; }
+            if !(0x40..=0x7e).contains(&byte) { return Action::None; }
             self.escape.clear();
             return Action::None;
         }
@@ -1352,13 +1369,14 @@ impl Panel {
     pub fn feed(&mut self, byte: u8) {
         if !self.escape.is_empty() {
             self.escape.push(byte);
+            if discard_long_control(&mut self.escape, byte) { return; }
+            if slash_key(&self.escape) { self.escape.clear(); self.feed(b'/'); return; }
             let sequence = self.escape.clone();
             // The page's keys are rows of the same table (`keymap`, surface Panel): an exact sequence is its act,
             // an unknown one is swallowed to its final byte and never typed into the field.
             if let Some(act) = keymap::panel_seq(&sequence) { self.escape.clear(); self.perform(act, byte); return; }
             if sequence.len() == 2 && !matches!(byte, b'[' | b'O') { self.escape.clear(); return; } // Alt+key: ignored
             if sequence.len() >= 3 && (0x40..=0x7e).contains(&byte) { self.escape.clear(); return; }
-            if sequence.len() > 16 { self.escape.clear(); }
             return;
         }
         if byte == 0x1b { self.escape.push(byte); return; } // the first byte of every sequence
@@ -1954,6 +1972,26 @@ mod tests {
             "and the box's divider came back down to row 23: {gone:?}");
     }
 
+    fn terminal_input_check(bytes: &[u8], expected: &str) {
+        let mut e = Editor::default();
+        type_bytes(&mut e, bytes);
+        let mut p = Panel::from_spec(&serde_json::json!({"title":"Name", "input":"line"}), 60, 30);
+        type_panel(&mut p, bytes);
+        assert_eq!(e.text(), expected);
+        assert_eq!(p.text.iter().collect::<String>(), expected);
+    }
+    #[test]
+    fn terminal_input_slash_forms() {
+        for key in [b"/".as_slice(), b"\x1bOo", b"\x1b[47u", b"\x1b[47;1u", b"\x1b[27;1;47~"] {
+            terminal_input_check(&[key, b"help"].concat(), "/help");
+        }
+    }
+    #[test]
+    fn terminal_input_long_control() {
+        for size in [18, 4096] {
+            terminal_input_check(format!("a\x1b[{};34R/b", "1".repeat(size)).as_bytes(), "a/b");
+        }
+    }
     fn type_bytes(editor: &mut Editor, bytes: &[u8]) -> Action {
         let mut action = Action::None;
         for &byte in bytes { action = editor.feed(byte); }
