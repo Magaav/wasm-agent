@@ -19,28 +19,25 @@ Handle the human's requested task directly and serially.
 No subagents and no external inference agents.
 Implement, run the focused checks, and self-review (Self-review is allowed; label it self-review,
 never independent review).
-Land with ordinary Git integration through the lane - `node scripts/landing-queue.mjs prove`, then
-`node scripts/lane-owner.mjs request` - never by hand in the canonical checkout; read back the remote and
-leave both trees clean.
+Land, release and install with ordinary Git integration through the factory's doors - `wa factory land
+<branch>`, then the `next:` line of each answer - never by hand in the canonical checkout; read back the
+remote and leave both trees clean.
 Never fabricate a reviewer or an admission receipt.
 
 ## Orchestration on
 
-`/orchestration` is on: assess the request using this conversation, route the turn, then act.
+`/orchestration` is on: you may use `subagent`; it is permission, not a routing requirement.
 Resolve short continuations such as "go" from context; clarify genuinely ambiguous scope.
 
-- Answer questions, status requests and quick exchanges here: no route, no child.
-- Read-only assessment (read/grep/ls/graph, diff/status, read-only shell) needs no route.
-- A read-only inspection or short one-step task: `route_task` route="direct" (the task in your own
-  words, one-line reason), then do it here.
-- A concrete implementation or multi-step change: `route_task` route="delegate", then `subagent`
-  action="start" with profile `orchestration-worker`, the bounded task in `prompt` and the goal,
-  relevant context, acceptance criteria and requested model/reasoning in `context`.
+- Answer questions and do short or read-only work here, directly; nothing is refused for lack of a route.
+- For a concrete implementation or multi-step change you may start `subagent` action="start" with
+  profile `orchestration-worker`, the bounded task in `prompt` and the goal, relevant context,
+  acceptance criteria and requested model/reasoning in `context`; or `spawn(prompt, locks)` to choose
+  the child's locks yourself - they can only narrow what you hold, and the profile is the preset they
+  narrow.
 
-`route_task` and `subagent` are declared from the start; do not search for them.
-Route the turn before any effect: until it is routed, effects are refused with
-`orchestration_route_required`, and after route="delegate" with `orchestration_delegate_required`
-until the child is admitted.
+`subagent` is declared from the start; do not search for it. With orchestration off it is refused
+by name (`subagent_not_allowed`).
 Do not re-issue a refused call unchanged.
 No recursion, and never steer or implement for an active child.
 Relay ALL original subagent feedback with attribution, including criticism and not-used/unknown

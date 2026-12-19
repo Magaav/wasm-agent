@@ -100,14 +100,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         "enable" | "disable" => s.enable(
             args.get(1).context("job enable|disable <id>")?,
             action == "enable",
-        )
-        .map(|value| {
-            // The supersede marker follows the store's own state now, not on the next watcher tick: a marker
-            // that only appears on a tick leaves a window in which a settle between `job enable` and that
-            // tick is announced twice (see `sync_completion_wake_marker`).
-            sync_completion_wake_marker(&s);
-            value
-        }),
+        ),
         // Removing a job is deliberate and irreversible from the store's side: the definition lives in
         // the tree, so a forgotten job comes back by shipping its template again - or not at all, which
         // is the point for a row whose template is gone.
@@ -176,41 +169,6 @@ pub fn cli(args: &[String]) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
-/// Write or remove the marker that tells the node's completion outbox that another path supersedes its
-/// child-return notice, from the job store's own enabled state.
-///
-/// Called from the watcher's tick *and* from the `job enable`/`job disable` verbs, so the documented
-/// enable path does not depend on the next tick: a marker that only appears on a tick leaves a window in
-/// which a settle is announced twice. Idempotent and cheap - it rewrites only when the set of superseding
-/// jobs actually changed.
-fn sync_completion_wake_marker(store: &wa_jobs::Store) {
-    let Ok(list) = store.list() else { return };
-    let Some(jobs) = list.as_array() else { return };
-    let mut by: Vec<String> = jobs
-        .iter()
-        .filter(|job| job["enabled"] == true)
-        .filter(|job| job["supersedes"].as_str() == Some("completion_wake"))
-        .filter_map(|job| job["id"].as_str().map(str::to_string))
-        .collect();
-    by.sort();
-    let marker = sentinel_dir().join("completion-wake-superseded");
-    let current: Option<Value> = std::fs::read_to_string(&marker)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok());
-    let current_by: Vec<String> = current
-        .as_ref()
-        .and_then(|value| value["by"].as_array().cloned())
-        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    if by.is_empty() {
-        if current.is_some() {
-            let _ = std::fs::remove_file(&marker);
-        }
-    } else if current_by != by {
-        let _ = wa_operation::atomic_json(&marker, &json!({"schema":1,"by":by,"at":now_epoch() as i64}));
-    }
-}
-
 pub struct Runner {
     observers: std::collections::HashMap<String, std::thread::JoinHandle<()>>,
 }
@@ -309,21 +267,6 @@ impl Runner {
                 _ => {}
             }
         }
-        // A job may declare that it supersedes another notification path. The one this exists for is the
-        // child-return notice the completion outbox sends: while a job that declares
-        // `"supersedes": "completion_wake"` is enabled, the marker below is present and
-        // `lua/core/completions.lua`'s `wa_completion_run` does not send its own wake - so one settled
-        // child produces one message, not two. The marker is derived from the job store's own enabled
-        // state, in the process that owns that store: it is a fact about the installation, not a second
-        // setting that can disagree with the job list. An absent marker means today's behaviour.
-        //
-        // `sync_completion_wake_marker` is called here *and* from the `enable`/`disable` CLI verbs, because
-        // a marker that only appears on the next tick leaves a window: a child settling between `job
-        // enable` and the tick is still announced twice. The documented enable path closes it; a toggle
-        // through the node's `/jobs` route (the Engine) does not run this binary, and its residual window is
-        // one watcher iteration - `std::thread::sleep(Duration::from_millis(200))` in `watch` (main.rs), so
-        // at most ~200 ms plus one tick's work. docs/JOBS.md states it.
-        sync_completion_wake_marker(&s);
         // Two explicit lanes. A deterministic `run` is claimed even while a person's turn is running -
         // the inbox ingest must not stop because somebody is chatting. An inference action (`wake` or
         // `subagent`) is only claimed when its own lane has capacity, so it can never push a person's turn
@@ -698,15 +641,11 @@ pub(crate) fn execute(store: &wa_jobs::Store, delivery: &Value) -> Result<String
 /// The wake's own blocks, in the order the orchestrator reads them, or nothing when the action carries no
 /// `prepare`.
 ///
-/// ONE function builds the instruction half of a wake, because there is one place a child's return is
-/// announced to the orchestrator. Today the block is `onSubagentReturn`'s: the measured child facts, the
-/// deploy verdict, and the operating instruction that verdict carries, all composed by
-/// `scripts/subagent-return-hook.mjs` with no model call. The child-return *notification* - today the
-/// `[Child completion notice]` wake that `lua/core/completions.lua`'s `wa_completion_run` assembles from
-/// its own outbox row, inside the node's interpreter - moves into this function when it leaves that
-/// outbox: it becomes one more block built from the same delivered event. It must not become a second
-/// message to the same conversation. Two wakes for one settled child are two turns, and the second one
-/// then has to spend its first sentence saying it is not the first.
+/// ONE function builds the instruction half of a wake (today `onSentinelReturn`'s prepared block). A child's
+/// return is NOT announced here: the completion outbox (`lua/core/completions.lua`) is the one owner of
+/// "tell the parent a child settled", deploy verdict included (operator decision 13/12/2026, which retired
+/// the `onSubagentReturn` hook and its supersede marker). A job must not become a second message about a
+/// settled child: two wakes for one settlement are two turns.
 fn wake_blocks(prepared: Option<&str>) -> String {
     match prepared {
         Some(block) if !block.trim().is_empty() => format!("{}\n\n", block.trim_end()),

@@ -34,6 +34,10 @@ function check(name, condition, detail = '') {
   console.log(`ok ${name}`);
 }
 
+const reuse = buildResult({results: 'pass\tlua\tcached\t0\t0\t0\t\t\thit\npass\tlua\tquick\t0\t0\t0\t\t'});
+check('only explicit ledger hits count as reused, even when a fresh row took zero ms',
+  reuse.checks[0].reused === true && !reuse.checks[1].reused);
+
 // A run shaped exactly like the one on this node: three passing rows, two failing rows (one of them a
 // machine/fork failure), a skipped section, a named skip inside a passing row, and a full env header.
 const result = buildResult({

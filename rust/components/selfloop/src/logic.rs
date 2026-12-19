@@ -17,6 +17,15 @@ use crate::exports::wa::selfloop::selfloop::{ProbeDecision, ProbeResult, TurnReq
 pub const MAX_REASON: usize = 500;
 /// `wake_prompt_too_long`.
 pub const MAX_PROMPT: usize = 8000;
+/// `wake_key_too_long`: the replace-by key, in bytes after trimming.
+pub const MAX_KEY: usize = 200;
+/// A row's replace-by key in SQL: its `wake_key`, or its reason for a row written before the column
+/// (and by writers that never set it, the node's re-arm). The native `KEY_SQL`.
+pub const KEY_SQL: &str = "(CASE WHEN wake_key<>'' THEN wake_key ELSE reason END)";
+/// The sentence beside the wake whose own turn is listing (native `M.CURRENT_NOTE`).
+pub const CURRENT_NOTE: &str = "ends with this turn";
+/// The view's prompt bound (native `PROMPT_VIEW`).
+pub const PROMPT_VIEW: usize = 400;
 /// `wake_probe_too_long`.
 pub const MAX_PROBE: usize = 20_000;
 /// `wake_on_too_many`.
@@ -144,12 +153,17 @@ pub fn entry_matches(entry: &str, topic: &str, session_id: Option<&str>, row_ses
 pub fn view(row: &Row, now: Option<f64>) -> Wake {
     let prompt = row.text("prompt");
     let due_at = row.number("due_at");
+    let stored_key = row.text("wake_key");
     Wake {
         id: row.text("id"),
         status: row.text("status"),
         reason: row.text("reason"),
-        prompt: slice(&prompt, 400),
+        prompt: slice(&prompt, PROMPT_VIEW),
         prompt_bytes: prompt.len() as u64,
+        prompt_cut: prompt.len() > PROMPT_VIEW,
+        key: if stored_key.is_empty() { row.text("reason") } else { stored_key },
+        current: false,
+        note: None,
         due_at,
         every_seconds: row.number("every_seconds"),
         on: decode_topics(&row.text("on_topics")),

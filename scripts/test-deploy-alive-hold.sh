@@ -9,10 +9,10 @@
 # then paused them again for a second release: two sessions paid two turns each for one install.
 #
 # This row reproduces that timeline on a real scratch node - a deploy that claims and is moved to done/ at once, then
-# COMPILES WITH NO MARKER for 60 s, then swaps - with the deploy's own running state (scripts/lib/deploy-alive.sh)
+# COMPILES WITH NO MARKER through the 30 s observation, then swaps - with the deploy's own running state (scripts/lib/deploy-alive.sh)
 # written by the deploy process itself, and counts every model request at the loopback stub:
 #
-#   (1) a Rust-like install, 60 s compile, three sessions mid-turn: ONE resume each, first line
+#   (1) a Rust-like install, checkpoint-controlled compile, three sessions mid-turn: ONE resume each, first line
 #       "[deploy] installed: ...", ZERO deliveries between the pause and the release;
 #   (2) the same install KILLED during the compile: ONE resume each, "[deploy] the update did not happen";
 #   (3) a scripts-only install (no compile at all): still ONE resume (no regression);
@@ -164,7 +164,12 @@ ROOT=$1; DATA=$2; COMMIT=$3; COMPILE=$4; TREE=$5; INSTALL=$6
 . "$ROOT/scripts/lib/deploy-signal.sh"
 wa_deploy_alive_write "$DATA" 1800 "$COMMIT" "stub deploy" || exit 1
 trap 'wa_deploy_alive_clear "$DATA"' EXIT
-sleep "$COMPILE"
+if [ "$COMPILE" = checkpoint ]; then
+  # Only the fixture can release this compile, after it has checked the hold.
+  while [ ! -f "$DATA/release-$COMMIT" ]; do sleep 0.1; done
+else
+  sleep "$COMPILE"
+fi
 wa_deploy_signal_write "$DATA" "old-tree" "$COMMIT" 1800 "stub upgrade" || exit 1
 sleep 4   # the installer waits for the node to go idle before the swap (upgrade.sh does)
 printf 'commit=%s\nlua_tree=%s\nat=%s\n' "$COMMIT" "$TREE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$INSTALL/installed.txt"
@@ -233,7 +238,7 @@ echo "deploy-alive-hold (node on $PORT, home $WORK/home)"
 TURNS=""
 
 # ===================================================================================== (1) a Rust-like install
-# Three sessions mid-turn, the request CLAIMED and moved to done/ at once (the sentinel detaches), a 60 s compile with
+# Three sessions mid-turn, the request CLAIMED and moved to done/ at once (the sentinel detaches), a checkpoint-controlled compile with
 # NO marker, then the marker and the swap. Every session: ONE pause request, ONE resume request, nothing in between.
 T0_COUNT=$(requests)
 for thread in alive-a1 alive-a2 alive-a3; do start_turn "$thread"; done
@@ -247,7 +252,7 @@ for thread in alive-a1 alive-a2 alive-a3; do
   wait_paused "$thread" 30 || { echo "  FAIL: $thread did not pause for the waiting request within 30 s"; tail -2 "$WORK/turn-$thread.txt"; exit 1; }
 done
 claim req-a
-start_deploy bbbb5555eeee6666 60 bbbb5555eeee6666
+start_deploy bbbb5555eeee6666 checkpoint bbbb5555eeee6666
 finish req-a
 wait_turns
 for thread in alive-a1 alive-a2 alive-a3; do paused "$thread" || { echo "  FAIL: $thread did not pause for the claimed request"; tail -2 "$WORK/turn-$thread.txt"; exit 1; }; done
@@ -266,6 +271,7 @@ mid_count=$(requests)
 echo "  ok: 30 s of the compile spent ZERO model requests with no request, no claimed request and no marker"
 
 just_before=$(requests)
+touch "$DATA/release-bbbb5555eeee6666"
 wait_requests "$((just_before + 3))" 60 || { echo "  FAIL: the release never resumed the three sessions"; tail -6 "$WORK/serve.log"; ledger "SELECT id, status FROM self_wakes;"; exit 1; }
 final_count=$(wait_settled "$((T0_COUNT + 6))" 60) || true
 [ "$final_count" = "$((T0_COUNT + 6))" ] || { echo "  FAIL: $((final_count - T0_COUNT)) requests in total, expected 6 (3 pauses + exactly ONE resume each)"; exit 1; }
@@ -300,7 +306,7 @@ request req-b cccc7777dddd8888
 # THE INCIDENT'S OWN FIRST PAUSE: the request WAITS for a moment before the sentinel claims it, and the sessions
 # reach their step boundary in that window and pause for it. (Claiming it first would let the pause happen only
 # because the fix's running state exists - which is not the sequence 21:15Z recorded.)
-sleep 4
+wait_paused killed-b1 30 || { echo "  FAIL: killed-b1 never paused for the waiting request"; exit 1; }
 claim req-b
 start_deploy cccc7777dddd8888 60 cccc7777dddd8888
 finish req-b
@@ -333,7 +339,7 @@ request req-c eeee9999aaaa0000
 # THE INCIDENT'S OWN FIRST PAUSE: the request WAITS for a moment before the sentinel claims it, and the sessions
 # reach their step boundary in that window and pause for it. (Claiming it first would let the pause happen only
 # because the fix's running state exists - which is not the sequence 21:15Z recorded.)
-sleep 4
+wait_paused scripts-c1 30 || { echo "  FAIL: scripts-c1 never paused for the waiting request"; exit 1; }
 claim req-c
 start_deploy eeee9999aaaa0000 0 eeee9999aaaa0000
 finish req-c
@@ -361,13 +367,13 @@ request req-d1 1234123412341234
 # THE INCIDENT'S OWN FIRST PAUSE: the request WAITS for a moment before the sentinel claims it, and the sessions
 # reach their step boundary in that window and pause for it. (Claiming it first would let the pause happen only
 # because the fix's running state exists - which is not the sequence 21:15Z recorded.)
-sleep 4
+wait_paused back-to-back-d1 30 || { echo "  FAIL: back-to-back-d1 never paused for the waiting request"; exit 1; }
 claim req-d1
-start_deploy 1234123412341234 30 1234123412341234
+start_deploy 1234123412341234 checkpoint 1234123412341234
 finish req-d1
 wait_turns
 paused "back-to-back-d1" || { echo "  FAIL: the session did not pause for the first request"; exit 1; }
-# the second request arrives and lives its whole 8 s sentinel life inside the first deploy's compile
+# the second request arrives and lives its whole sentinel cycle inside the first deploy's compile
 request req-d2 5678567856785678
 sleep 2
 claim req-d2
@@ -375,6 +381,8 @@ sleep 2
 finish req-d2
 hold_count=$(requests)
 [ "$hold_count" = "$((BEFORE + 1))" ] || { echo "  FAIL: the second request's cycle released the first's hold ($((hold_count - BEFORE - 1)) early request(s))"; exit 1; }
+[ -f "$ALIVE" ] && [ ! -f "$MARKER" ] || { echo "  FAIL: first deploy was not compiling at the overlap check"; exit 1; }
+touch "$DATA/release-1234123412341234"
 wait_requests "$((BEFORE + 2))" 90 || { echo "  FAIL: the first deploy's end never resumed the session"; exit 1; }
 sleep 3
 back_total=$(requests)

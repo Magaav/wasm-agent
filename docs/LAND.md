@@ -35,7 +35,7 @@ and `scripts/test-fast-rows.sh` (the narrowing's three rules).
 
 A LANDING is not a release. It merges onto main, regenerates the derived files, runs the tests the branch
 ITSELF added or changed, pushes, installs THIS node and reads the install record back, and measures main's
-health afterwards. No artifacts, no signature, no publish, no ring, and **no gate**: `wa release cut` is the
+health afterwards. No artifacts, no signature, no publish, no ring, and **no gate**: `wa factory release` is the
 command that runs the gate and makes the release.
 
 ```bash
@@ -192,6 +192,19 @@ as a Lua test's row (`wa_fast_core_checks`, `wa_fast_check_map`):
 A check the selection skips is printed by name (`fast: <name> NOT RUN: ...`) and is not counted as ran, passed or
 skipped - the same way a check `WA_FAST_CHECKS` does not name is not.
 
+### The precheck: the consistency rows first, about a minute
+
+Before the gate's checks start, the gate step runs `bash scripts/precheck.sh` in the merged tree: the rows listed in
+`scripts/precheck-rows.txt` - each one says that something pinned, generated or listed matches its source
+(component-pins, test-components-lock-follows-source, test-codemode-seam-bytes, refusal codes, prompt-docs,
+instructions, fast-rows, ...). They run through `scripts/fast.sh` with `WA_FAST_ALONE=1`, `WA_FAST_ROWS` and
+`WA_FAST_CHECKS`, so the ledger is the gate's own, and only the components those rows declare are built. A red row
+stops the gate at once - `gate_failed`-shaped, error `precheck_failed`, detail `failed at precheck: <the row's own
+FAIL line>`, the evidence in the gate's log; a green precheck hands over to the gate unchanged (its retry of only
+the failed rows included). Measured 10/12: a landing failed after 1487 s at gate 'fast' on three of these rows.
+`--no-precheck` skips it; a tree without the script runs none and says so; `--dry-run` prints it. A worker runs the
+same list on its own worktree before handing a branch back: `bash scripts/precheck.sh` (`--list` prints the rows).
+
 **A failing row is still re-run once alone** under the machine's highest weight, and a row that passes alone
 is reported `flaky under load: <name>` and **still stops the landing** - narrowing changes what runs, never
 what a failure means.
@@ -223,15 +236,15 @@ The report ends with a `## cost` table: the path taken, every step's seconds, th
 expected, and the average of the finished runs in the journal. A number nobody compares is a number nobody can
 improve; the point of the plan is that "~40 minutes every round" became a measurement per round, per path.
 
-## The release loop: `wa release cut`
+## The release loop: `wa factory release`
 
 A landing can end at main (`wa land --branches <b> --until main`: exit 0, result `stopped_at_until`, and the
 last lines say the landing is complete). A release is then its own command, cut from **origin/main's tip**:
 
-    wa release cut --dry-run      # the plan, and "signing: ready|not ready (<why>)", "publishing: ...", "ancestry: ..."
-    wa release cut                # gate (every check) -> artifacts -> sign -> ship -> publish -> deploy
-    wa release cut --no-deploy    # everything but the ring
-    wa release cut --run <id> --resume
+    wa factory release --dry-run      # the plan, and "signing: ready|not ready (<why>)", "publishing: ...", "ancestry: ..."
+    wa factory release                # gate (every check) -> artifacts -> sign -> ship -> publish -> deploy
+    wa factory release --no-deploy    # everything but the ring
+    wa factory release --run <id>     # continue that exact run, from the step that stopped
 
 It is this same machine with nothing to land (`wa land --release` is the same door): `collect` reads main's
 tip into a detached worktree, `review`, `merge`, `push` and `main` are recorded `skipped` ("nothing to land"),
@@ -239,10 +252,10 @@ the gate is never narrowed (a check that already passed on the same tree object 
 and the rest runs as in a landing. It pushes no landing branch and moves no main. Before the journal, the fetch
 and the build it asks three questions and refuses by name with the fix: can the signer reach the vault, is `gh`
 signed in where the publish runs, and does main contain the previous release from a full (not shallow) history.
-A bare `wa land --resume` never continues a release run, and a bare `wa release cut --resume` never continues a
-landing.
+A bare `wa land --resume` never continues a release run, and a bare `wa factory release` never continues a
+landing: the cut is named by `--run <id>`, and `--resume` is not a flag of `wa factory release` (`docs/FACTORY.md`).
 
-**The cut starts itself inside the release lane's own unit.** `wa release cut` on a node with systemd starts a
+**The cut starts itself inside the release lane's own unit.** `wa factory release` on a node with systemd starts a
 transient user unit (`wa-release-cut-<epoch>`) whose `EnvironmentFile=` is the lane's one file,
 `~/.wasm-agent/lane/release.env` - the only place the vault's admin URL and the token's path live - and whose
 `PATH` is discovered rather than guessed: the caller's own tool directories, `~/.cargo/bin` (cargo,

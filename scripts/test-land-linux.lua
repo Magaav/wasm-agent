@@ -1,6 +1,6 @@
--- `wa land` -- THE PUBLIC LINUX CHANNEL: the `linux` step of a release (`wa release cut`).
+-- `wa land` -- THE PUBLIC LINUX CHANNEL: the `linux` step of a release (`wa factory release`).
 --
--- WHY THIS ROW EXISTS (Fable, 22/11). `wa release cut` published `node-<sha12>` releases and nothing else, so
+-- WHY THIS ROW EXISTS (Fable, 22/11). `wa factory release` published `node-<sha12>` releases and nothing else, so
 -- `releases/index-linux.json` - the channel a machine with NO node installs from (`scripts/install.sh` ->
 -- `scripts/linux/bootstrap.sh`) - was never written by a cut. Measured 22/11: six node releases cut in one day,
 -- the channel's newest x86_64 entry 23 days old (`v0.1.0-alpha.13` at `d80d86bd`, 30/10), and the fresh-install
@@ -133,7 +133,7 @@ end
 -- -------- no signed node release, no channel entry: the entry would name bytes this machine would not ship
 fresh_fixture()
 local unsigned = refusal("linuxE", { signer = "local" }, "linux_unsigned_release", { signed = false, dir = "/nonexistent" })
-contains(tostring((unsigned or {}).next), "--resume", "and says how to continue")
+contains(tostring((unsigned or {}).next), "wa factory release --run linuxE", "and says how to continue (the verb asked again, --resume is retired)")
 
 -- -------- a triple this channel does not publish is refused before anything is built (the allow-list)
 fresh_fixture()
@@ -145,7 +145,7 @@ fresh_fixture()
 behaviour.channel_fails = "build"
 local build_failure = refusal("linuxB", { signer = "local" }, "linux_channel_build_failed")
 contains(tostring((build_failure or {}).observed), "build_failed", "the publisher's own words are the observation")
-contains(tostring((build_failure or {}).next), "--resume", "and the answer says how to continue")
+contains(tostring((build_failure or {}).next), "wa factory release --run linuxB", "and the answer says how to continue (the verb asked again, --resume is retired)")
 contains(tostring((build_failure or {}).detail), "unaffected", "and says the node release is not affected")
 fresh_fixture()
 behaviour.channel_fails = "stale"
@@ -297,6 +297,13 @@ contains(tostring((again_result or {}).detail), "already names", "because the ch
 eq(origin_main(), again_before, "and main did not move again")
 eq((again.journal.linux or {}).state, "already_present", "the journal says it was already published")
 
+behaviour.channel_fails = "components"
+local reuse_ok, reuse_error = land.impl.linux(channel_run("linuxReuseMissingComponents"), { signer = "local" })
+behaviour.channel_fails = ""
+eq(reuse_ok, false, "an existing index is not reusable if the released components fail verification")
+eq((reuse_error or {}).error, "linux_channel_component_release_incomplete", "the reuse refusal names the component gate")
+eq(origin_main(), again_before, "the reuse refusal leaves main unchanged")
+
 -- -------- the routed signer: the bundle is built here and the SUMS ARE SIGNED ON THE NODE (the same helper the
 -- `sign` step uses), so a cut with `--signer <node>` still publishes the channel.
 fresh_fixture()
@@ -373,6 +380,62 @@ local unverified = refused_mark(must("git -C " .. repo .. " rev-parse change/one
   { by_hand = true, who = "Victor", why = "by hand", evidence = hand_evidence }, "mark_not_verified")
 contains(tostring((unverified or {}).observed), "does not name",
   "an unverifiable claim says which targets the live channel does not name")
+
+
+-- ---------------------------------------------------------------- a channel index larger than the exec view
+--
+-- MEASURED 13/12 (release-20261213T115209Z-0df954a8): releases/index-linux.json on main reached ~26 KB, the host's
+-- bounded exec view (~24 KiB, head and tail) clipped `git show origin/main:<index>`, and the read-back answered
+-- "is not JSON" for a channel that WAS published - every release stopped at `linux`, and `wa land mark linux
+-- --by-hand` (the same reader) too. The reader must decode the WHOLE file, and a clip it cannot recover is named
+-- truncated, never "not JSON".
+fresh_fixture()
+local big_sha = head()
+local big = { schema = 1, releases = {} }
+for n = 1, 160 do
+  big.releases[#big.releases + 1] = { commit = string.format("%040x", n), target = "x86_64-unknown-linux-musl",
+    tag = "v0.0." .. n, url = "https://example.invalid/releases/download/v0.0." .. n .. "/wa-linux-x64-musl.tar.gz",
+    sha256 = string.rep(string.format("%x", n % 16), 64) }
+end
+big.releases[#big.releases + 1] = { commit = big_sha, target = "x86_64-unknown-linux-musl", tag = "v0.1.0" }
+local big_text = json.encode(big)
+ok(#big_text > 30000, "the fixture index is larger than the exec view (" .. #big_text .. " bytes)")
+must("mkdir -p " .. repo .. "/releases", "the releases directory")
+write_file(repo .. "/releases/index-linux.json", big_text)
+must("git -C " .. repo .. " add releases/index-linux.json && git -C " .. repo ..
+  " -c user.name=row -c user.email=row@invalid commit -q -m 'a big channel index' && git -C " .. repo ..
+  " push -q origin HEAD:refs/heads/main", "a >24 KB index on origin/main")
+-- the view itself is clipped on this host (or the row proves nothing about the clip, and says so)
+local raw_show = land.exec("git -C '" .. repo .. "' show 'origin/main:releases/index-linux.json'", repo, 120)
+ok(raw_show.stdout_truncated == true and #tostring(raw_show.stdout or "") < #big_text,
+  "the host's exec view of the index is clipped (" .. #tostring(raw_show.stdout or "") .. " of " .. #big_text .. " bytes)")
+local big_doc, big_why, big_read = land.origin_main_index(repo)
+ok(type(big_doc) == "table", "a >24 KB index decodes through the reader (" .. tostring(big_why) .. ")")
+eq(#((big_doc or {}).releases or {}), 161, "with every entry")
+eq(#tostring(big_read or ""), #big_text, "and the whole text, byte for byte in length")
+-- the same clip with no full copy on disk is TRUNCATED, never "not JSON"
+local saved_show = land.exec
+land.exec = function(command, cwd, timeout)
+  if command:find(" show ", 1, true) and command:find("index%-linux%.json") then
+    return { code = 0, stdout = big_text:sub(1, 8192) .. "\n[5000 bytes elided by the host]\n" .. big_text:sub(-16384),
+      stderr = "", stdout_truncated = true, stdout_path = repo .. "/no-such-retained-stdout" }
+  end
+  return saved_show(command, cwd, timeout)
+end
+local clipped_doc, clipped_why = land.origin_main_index(repo)
+land.exec = saved_show
+eq(clipped_doc, nil, "a clipped view without its full copy is not decoded")
+contains(tostring(clipped_why), "truncated", "and the reader names it truncated")
+ok(not tostring(clipped_why):find("not JSON", 1, true), "never 'not JSON' (" .. tostring(clipped_why) .. ")")
+-- and the by-hand mark, the second reader, verifies against the big index (the fresh fixture took the evidence)
+must("mkdir -p '" .. hand_dir .. "/evidence'", "the run's evidence directory")
+write_file(hand_evidence, "published by hand; the index outgrew the exec view\n")
+scratch_journal(big_sha)
+local big_marked, big_answer = land.mark("release-byhand", "linux", hand_evidence,
+  { by_hand = true, who = "Victor", why = "the index outgrew the exec view", evidence = hand_evidence,
+    linux_targets = "x86_64-unknown-linux-musl" })
+eq(big_marked, true, "wa land mark linux --by-hand reads a >24 KB index (" ..
+  tostring((not big_marked) and ((big_answer or {}).error or "") .. ": " .. tostring((big_answer or {}).observed or "") or "ok") .. ")")
 
 R.stop_vault()
 print(string.format("land-linux ok (%d checks)", R.count()))

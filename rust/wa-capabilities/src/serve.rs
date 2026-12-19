@@ -619,6 +619,11 @@ pub fn install_relay_context(cancel: Option<Arc<AtomicBool>>, deadline_ms: Optio
                 sockets: Arc::new(Mutex::new(Vec::new())),
                 owner,
                 provenance: crate::subagents::Provenance::Child,
+                // A RELAYED CALL CARRIES NO CHILD SPEC, so there is no grant to read: the relay protocol
+                // (install_relay_context's arguments) names a cancel flag, a deadline and an owner, and
+                // nothing about locks. A relayed shell is therefore refused the node build lock by name
+                // rather than queueing on a grant nobody wrote down - the default, not a special case.
+                build_lock: false,
             });
         }
         None => {
@@ -647,6 +652,9 @@ fn set_current_run_io(
             // This thread is serving a run of a session - the class of process that owns the
             // integration decision, and the one `.githooks/pre-commit` lets move `main`.
             provenance: crate::subagents::Provenance::Orchestrator,
+            // A run of a session is not a child: the `build` lock restricts a child, and this thread
+            // builds exactly as a session always did.
+            build_lock: false,
         }),
         None => crate::subagents::leave_task(),
     }
@@ -3926,6 +3934,25 @@ fn mesh_clear_in_lua(lua: &Core) {
     }
 }
 
+// Keep the ticket check aligned with wa_node_call's admission for a signed handle.
+// The inner body remains untouched and Lua still verifies its signature and target.
+fn mesh_ticket_capability(request: &serde_json::Value) -> Option<&str> {
+    match request.get("capability") {
+        Some(capability) => capability.as_str(),
+        None if request.get("route").and_then(|route| route.as_str()) == Some("handle") => Some("bash"),
+        None => None,
+    }
+}
+
+#[test]
+fn signed_handle_requires_bash_ticket() {
+    use serde_json::json;
+    assert_eq!(mesh_ticket_capability(&json!({"route":"handle"})), Some("bash"));
+    assert_eq!(mesh_ticket_capability(&json!({"route":"handle", "capability":"read"})), Some("read"));
+    assert_eq!(mesh_ticket_capability(&json!({"route":"handle", "capability":false})), None);
+    assert_eq!(mesh_ticket_capability(&json!({"route":"other"})), None);
+}
+
 /// The mesh listener's local hop: run a call the roster already admitted. The ticket is the proof, and
 /// it is single-use; a request without one is not answered at all.
 fn mesh_admitted(lua: &Core, node_headers: &[(String, String)], body: &str) -> Reply {
@@ -3935,10 +3962,8 @@ fn mesh_admitted(lua: &Core, node_headers: &[(String, String)], body: &str) -> R
         None => return (403, "application/json", b"{\"error\":\"not_mesh_ticket\"}".to_vec()),
     };
     // The body must be the request the ticket was minted for.
-    let named = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.get("capability").and_then(|capability| capability.as_str()).map(str::to_string));
-    if named.as_deref() != Some(ticket.capability.as_str()) {
+    let request = serde_json::from_str::<serde_json::Value>(body).ok();
+    if request.as_ref().and_then(mesh_ticket_capability) != Some(ticket.capability.as_str()) {
         return (403, "application/json", b"{\"error\":\"not_mesh_ticket\"}".to_vec());
     }
     let admission = serde_json::json!({

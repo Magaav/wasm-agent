@@ -37,8 +37,9 @@ end
 -- 1. The direct-call list is exact and every entry says why. A silent addition fails here.
 -- `run` joined 28/11 (3adb5a5d7): it is the same door as `codemode`, and a script that called it opened the
 -- component a second time.
+-- `subagent` left 08/12 (phase 4): its fact is lua/core/tool_policy.lua - callable in a top-level script.
 local expected={'codemode','email_send','integrate','node_update','resume_session','run','session_debug',
- 'session_fixture','session_worktree','subagent','tool_call','tool_search','wave_autoflush'}
+ 'session_fixture','session_worktree','tool_call','tool_search','wave_autoflush'}
 local actual={};for name in pairs(codemode.DIRECT_ONLY or {})do actual[#actual+1]=name end;table.sort(actual)
 check(table.concat(actual,',')==table.concat(expected,','),
  'direct-call list is exactly the reviewed set, got: '..table.concat(actual,','))
@@ -61,10 +62,15 @@ check(reach.all>=reach.total,'ALL_TOOLS covers the catalogue: '..json.encode(rea
 
 -- 3. A direct-call name refuses with its stated reason - never a TypeError, never a silent dispatch.
 local fenced=ask('const names='..json.encode(actual)..'; const out={};'
- ..' for(const n of names){ try{ const r=await tools[n]({}); out[n]=(r&&r.error)||("NO_ERROR:"+typeof r); }'
+ ..' for(const n of names){ try{ const r=await tools[n]({}); out[n]=(r&&(r.error||r.state))||("NO_ERROR:"+typeof r); }'
  ..' catch(e){ out[n]="THROW:"+String((e&&e.message)||e); } } return out;','direct-call refusals')
 for _,name in ipairs(actual)do
- if known[name] then
+ local requestable=dofile('lua/core/approve.lua').REQUESTABLE[name]
+ if known[name] and requestable then
+  -- Item 29 (operator 14/12): a requestable direct-call tool runs nothing in a script and files one
+  -- operator request instead (scripts/test-node-update-request.lua pins the whole path).
+  check(fenced[name]=='waiting_operator','a requestable direct-call tool files a request: '..name..' -> '..tostring(fenced[name]))
+ elseif known[name] then
   local text=tostring(fenced[name] or '')
   -- The guest surfaces a refusal either as the returned value or as a thrown error carrying the same
   -- object; both are the route. What must never appear is "does not exist" - the TypeError this
@@ -144,8 +150,9 @@ same('write outside the bound root',tools.dispatch(bound,'write',{path=escape,co
  nested('return await tools.write({path:'..json.encode(escape)..',content:"x"});','binding',bound))
 check(host.read_file(escape)==nil,'neither view wrote outside the bound root')
 -- (c) a managed-node rule: an unknown peer refuses identically.
-same('remote to an unknown node',tools.dispatch(memory,'remote',{node='nowhere',capability='read',path='/x'},'master',ctx),
- nested('return await tools.remote({node:"nowhere",capability:"read",path:"/x"});','peer'))
+-- P3: a call on a peer is the tool's own call with the node (tools.at(node).<tool>), the same refusal either way.
+same('a read on an unknown node',tools.dispatch(memory,'read',{path='/x'},'master',ctx,nil,nil,{node='nowhere'}),
+ nested('return await tools.at("nowhere").read({path:"/x"});','peer'))
 -- (d) a role rule: a guest is refused code mode itself, before any script can be a bypass.
 local guest=tools.dispatch(memory,'codemode',{code='return 1'},'guest',{session_id=sid,user_id='guest',role='guest'})
 check(tostring(guest.error):find('forbidden_for_role:guest',1,true)~=nil,

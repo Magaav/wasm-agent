@@ -33,6 +33,9 @@ local json = dofile("lua/vendor/json.lua")
 local platform = dofile("lua/core/platform.lua")
 local paths = dofile("lua/core/paths.lua")
 local release = dofile("lua/core/release.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 -- The pins store (lua/core/pins.lua): the one record of "this node was put here on purpose".
 local pins = dofile("lua/core/pins.lua")
 local hooks = dofile("lua/core/hooks.lua")
@@ -109,7 +112,7 @@ end
 local function watcher_probe(binary)
   local result = shell(quote(binary) .. " preflight")
   if not result or result.code ~= 0 then return nil, result and trim(result.stderr or result.stdout) or "preflight unavailable" end
-  local ok, probe = pcall(json.decode, result.stdout or "")
+  local ok, probe = pcall(json.decode, exec_stdout.full(result) or "")
   if not ok or type(probe) ~= "table" or probe.schema ~= 1 or probe.ownership ~= "watcher_lifetime_lock" or
      not probe.capabilities or not probe.capabilities.health_free or not probe.capabilities.atomic_deploy_dedupe then
     return nil, "sentinel lacks verified health-free preflight and atomic deploy admission"
@@ -1220,8 +1223,22 @@ function M.check(options)
   return answer
 end
 
+-- THE PHASE LINES (factory-boring item 18, 13/12). `wa update --detach` printed nothing for a 14-19 min pre-update
+-- backup; wrapped in `timeout` it died and had queued nothing, and nothing said which phase it was in. Every phase
+-- of the slow path says one line through `options.progress(line)` as it starts: the backup, one line per store
+-- ("backup: store N of M (<file>)"), the ask, and "queued request <id>". No callback, no lines (a window, a peer).
+function M.backup_module() return dofile("lua/core/backup.lua") end
+
+-- <request path> -> its id: the file name without `.json`, the key of done/<id>.json and failed/<id>.json.
+function M.request_id(path)
+  return (tostring(path or ""):gsub("^.*[/\\]", ""):gsub("%.json$", ""))
+end
+
 function M.run(options)
   options = options or {}
+  local function say(line)
+    if type(options.progress) == "function" then pcall(options.progress, line) end
+  end
   -- A CHILD SHELL DOES NOT INSTALL. A worker session merges and reports; only a coordinator request
   -- installs (measured 24/11: a child that ran `wa update` replaced the node).
   --
@@ -1322,21 +1339,23 @@ function M.run(options)
     end
     facts = M.facts(options)
   end
-  -- A commit the caller names (a remote master asking for one exact landed commit, `remote_update`).
-  -- Asked here, after every other precondition and immediately before the request is written, because
-  -- "install X" must not become "install whatever the tree happens to be at": the answer says which
-  -- commit the gate will build, and a tree that moved in between is a refusal, not a different install.
-  if options.expected_commit and tostring(options.expected_commit) ~= '' then
-    local head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
-    if head == '' or head:sub(1, #tostring(options.expected_commit)) ~= tostring(options.expected_commit) then
-      return {
-        ok = false, status = "source_moved", error = "source_moved", tree = facts.tree,
-        observed = "the tree is at " .. (head ~= "" and head:sub(1, 12) or "an unknown commit") .. " and the request names " ..
-          tostring(options.expected_commit):sub(1, 12) .. "; nothing was queued.",
-        message = "the runtime source moved before the deploy request was written, so nothing was queued.",
-        next = "ask again: the install must name the commit the gate will build",
-        installed_commit = facts.installed_commit, candidate = facts.candidate,
-      }
+  -- An exact request must name HEAD before any hook or backup side effects.
+  local expected = tostring(options.expected_commit or '')
+  local function source_moved(head, target)
+    return {
+      ok = false, status = "source_moved", error = "source_moved", tree = facts.tree,
+      observed = "the tree is at " .. (head ~= "" and head:sub(1, 12) or "an unknown commit") .. " and the request names " ..
+        target:sub(1, 12) .. "; nothing was queued.",
+      message = "the runtime source moved before the deploy request was written, so nothing was queued.",
+      next = "ask again: the install must name the commit the gate will build",
+      installed_commit = facts.installed_commit, candidate = facts.candidate,
+    }
+  end
+  local exact_head
+  if expected ~= '' then
+    exact_head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
+    if exact_head == '' or exact_head:sub(1, #expected) ~= expected then
+      return source_moved(exact_head, expected)
     end
   end
   local verdict = decorate(M.verdict(facts, options), facts)
@@ -1344,30 +1363,14 @@ function M.run(options)
     return verdict
   end
 
-  -- The new binary migrates the schema when it starts, and an older one refuses a migrated database:
-  -- take a checked snapshot of every store first, or do not deploy. (MEMORY.md used to ask the
-  -- operator to remember this.)
-  if not options.skip_backup then
-    local backed, snapshot = pcall(function() return dofile("lua/core/backup.lua").run("pre-update") end)
-    if not backed then
-      verdict.ok, verdict.queued, verdict.status = false, nil, "backup_failed"
-      verdict.error = "backup_failed"
-      verdict.observed = tostring(snapshot)
-      verdict.message = "the pre-update backup failed (" .. tostring(snapshot) .. "), so nothing was queued."
-      verdict.next = "free disk space or repair the store named above, then ask again; nothing was deployed"
-      return verdict
-    end
-    verdict.backup = snapshot.dir
-    -- A store the backup stepped over is named in the verdict, never hidden and never a refusal: the
-    -- code graph is derived (rebuilt from the tree), so a graph store that could not be copied - because
-    -- an index held its lock, or because it is damaged - must not block a deploy (`lua/core/backup.lua`).
-    if type(snapshot.skipped) == "table" and #snapshot.skipped > 0 then
-      verdict.backup_skipped = {}
-      for _, skip in ipairs(snapshot.skipped) do
-        verdict.backup_skipped[#verdict.backup_skipped + 1] = { source = skip.source, reason = skip.reason }
-      end
-      verdict.backup_skipped_message = "the pre-update backup stepped over " .. #snapshot.skipped
-        .. " derived store(s); each is named with its reason, and nothing that cannot be rebuilt was skipped."
+  -- Local facts carry Git's abbreviated HEAD. Pin the matching full HEAD before
+  -- the hook, without changing its payload or requiring a commit on paths with no Git facts.
+  local approved_head = exact_head
+  local observed_commit = facts.tree_commit
+  if not approved_head and observed_commit and observed_commit ~= '' then
+    approved_head = trim(git(facts.tree, 'rev-parse HEAD') or '')
+    if approved_head:sub(1, #observed_commit) ~= observed_commit then
+      return source_moved(approved_head, observed_commit)
     end
   end
 
@@ -1394,24 +1397,67 @@ function M.run(options)
   -- `remote_update.lua` is reachable only through that capability, and the refusal for a child shell
   -- is unchanged.
   if options.signed_request then command = "WASM_AGENT_PROVENANCE= " .. command end
-  -- `PreDeploy`: the request is about to be written into the sentinel's drop-box, which is the last
-  -- moment a refusal costs nothing (the backup is taken, nothing is installed). A hook cannot verify
-  -- the install and is not asked to; it can say "not from this machine, not now".
-  local pre_deploy = hooks.fire('PreDeploy', { commit = facts.commit, reason = reason,
+  -- Run the veto once, before the costly backup. Sentinel still owns final atomic admission.
+  local pre_deploy = hooks.fire('PreDeploy', { commit = exact_head or facts.tree_commit, reason = reason,
     installed_commit = facts.installed_commit, sentinel = facts.sentinel },
     { session_id = session_id, cwd = facts.tree })
   if pre_deploy.blocked then
     verdict.ok, verdict.queued, verdict.status = false, nil, "hook_refused"
     verdict.error = "deploy_refused_by_hook"
     verdict.observed = tostring(pre_deploy.blocked_by) .. ': ' .. tostring(pre_deploy.reason)
-    verdict.message = "a configured hook refused the deploy request, so nothing was queued."
+    verdict.message = "a configured hook refused the deploy request, so nothing was backed up or queued."
     verdict.next = "change the hook, or deploy by hand: " .. command
     return verdict
   end
+
+  -- The new binary migrates the schema when it starts, and an older one refuses a migrated database:
+  -- take a checked snapshot of every store first, or do not deploy. (MEMORY.md used to ask the
+  -- operator to remember this.)
+  if not options.skip_backup then
+    say("backup: taking the pre-update backup of this node's stores")
+    local backed, snapshot = pcall(function()
+      return M.backup_module().run("pre-update", { progress = function(index, total, source)
+        say(string.format("backup: store %d of %d (%s)", index, total, (tostring(source):gsub("^.*[/\\]", ""))))
+      end })
+    end)
+    if not backed then
+      verdict.ok, verdict.queued, verdict.status = false, nil, "backup_failed"
+      verdict.error = "backup_failed"
+      verdict.observed = tostring(snapshot)
+      verdict.message = "the pre-update backup failed (" .. tostring(snapshot) .. "), so nothing was queued."
+      verdict.next = "free disk space or repair the store named above, then ask again; nothing was deployed"
+      return verdict
+    end
+    verdict.backup = snapshot.dir
+    say("backup: done, " .. #(snapshot.stores or {}) .. " store(s) in " .. tostring(snapshot.dir))
+    -- A store the backup stepped over is named in the verdict, never hidden and never a refusal: the
+    -- code graph is derived (rebuilt from the tree), so a graph store that could not be copied - because
+    -- an index held its lock, or because it is damaged - must not block a deploy (`lua/core/backup.lua`).
+    if type(snapshot.skipped) == "table" and #snapshot.skipped > 0 then
+      verdict.backup_skipped = {}
+      for _, skip in ipairs(snapshot.skipped) do
+        verdict.backup_skipped[#verdict.backup_skipped + 1] = { source = skip.source, reason = skip.reason }
+      end
+      verdict.backup_skipped_message = "the pre-update backup stepped over " .. #snapshot.skipped
+        .. " derived store(s); each is named with its reason, and nothing that cannot be rebuilt was skipped."
+    end
+  end
+
   -- The box as it was before the call: a request file that appears during it is this call's request,
   -- whether or not the sentinel says so on stdout (measured on `work`, 11/11: exit 0, no line, and the
   -- refusal that followed could not say why).
   local box_before = M.request_box(facts)
+  say("asking the sentinel to queue the deploy")
+  if approved_head then
+    local head = trim(git(facts.tree or '', 'rev-parse HEAD') or '')
+    if head ~= approved_head then
+      local refused = source_moved(head, approved_head)
+      refused.backup = verdict.backup
+      refused.backup_skipped = verdict.backup_skipped
+      refused.backup_skipped_message = verdict.backup_skipped_message
+      return refused
+    end
+  end
   local result = shell(command)
   if not result then
     verdict.ok, verdict.queued, verdict.status = false, nil, "sentinel_unreachable"
@@ -1489,6 +1535,7 @@ function M.run(options)
     return verdict
   end
   verdict.sentinel = trim(first_line(output))
+  say("queued request " .. M.request_id(verdict.request))
   -- The stop file was checked before the request was written, so this is the race it cannot close: a
   -- stop that appeared in between. The request is on disk and will be performed by whoever starts the
   -- watcher next - say so rather than let it look like a deploy in flight.
@@ -1531,7 +1578,7 @@ function M.reservation_released(prior,retirement)
   if type(prior)~='table' then return false end
   if prior.phase=='verified' then return true end
   if prior.phase~='aborted_preinstall' or type(retirement)~='table' or retirement.code~=0 then return false end
-  local ok,value=pcall(json.decode,retirement.stdout or '')
+  local ok,value=pcall(json.decode,exec_stdout.full(retirement) or '')
   return ok and type(value)=='table' and value.released==true and value.id==prior.id and value.phase=='aborted_preinstall'
 end
 function M.request_bound(scope)

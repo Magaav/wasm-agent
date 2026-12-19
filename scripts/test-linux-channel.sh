@@ -18,7 +18,7 @@
 #
 # WHAT IT DOES NOT COVER: the bundle itself. `scripts/release-linux.sh` is the fixture's own stand-in here (it
 # would otherwise compile the whole node twice), so the cargo/zig build is not exercised by this suite - it is
-# exercised by the next real `wa release cut`, and by `scripts/release-linux.sh --local` by hand. The signing
+# exercised by the next real `wa factory release`, and by `scripts/release-linux.sh --local` by hand. The signing
 # key is the committed fixture key (tests/fixtures/release-sign/keys.txt), never the vault's.
 #
 # Hermetic by construction: its own HOME, its own git repository, its own gh. No network, no vault, no cargo,
@@ -88,7 +88,35 @@ printf 'local M = {}\nM.PRODUCT_VERSION = "0.1.0"\nreturn M\n' > "$repo/lua/core
 cp "$ROOT/scripts/publish-linux-channel.sh" "$ROOT/scripts/check-linux-channel-fresh.sh" "$repo/scripts/"
 # The verifier is the REAL one: a signature is worth what the verifier says it is, so the fixture judges the
 # publisher's chain with the same code a node installs with.
-cp "$ROOT/scripts/lib/release-signing.sh" "$repo/scripts/lib/"
+cp "$ROOT/scripts/lib/release-signing.sh" "$ROOT/scripts/lib/release-completeness.sh" "$repo/scripts/lib/"
+cp "$ROOT/scripts/stage-windows-client.py" "$ROOT/scripts/install-windows.ps1" "$repo/scripts/"
+cp "$ROOT/scripts/lib/release-latest.sh" "$repo/scripts/lib/"
+cat > "$repo/scripts/publish-windows.sh" <<'WINDOWS'
+set -eu
+[ "$1" = --tree ] && [ "$3" = --commit ] && [ "$5" = --version ] && [ "$7" = --build-only ] && [ "$#" = 7 ]
+[ "$6" = "${EXPECTED_TAG#v}-${4:0:12}" ]
+digest=$(python3 - "$HOME/candidate.zip" "${WINDOWS_COMMIT_OVERRIDE:-$4}" <<'PYZIP'
+import hashlib, json, pathlib, sys, zipfile
+path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
+names = ['wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
+         'WebView2Loader.dll', 'ui/index.html', 'LICENSE']
+with zipfile.ZipFile(path, 'w') as package:
+    records = []
+    for name in names:
+        data = name.encode()
+        package.writestr(name, data)
+        records.append(dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    package.writestr('manifest.json', json.dumps(dict(schema=1, source_commit=commit,
+                     target='x86_64-pc-windows-gnu', files=records)))
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+path.with_suffix('.zip.sha256').write_text(f'{digest}  {path.name}\n')
+print(digest)
+PYZIP
+)
+printf 'windows-channel\tbuilt\t%s\t%s\t%s\n' "$6" "$digest" "$HOME/candidate.zip"
+WINDOWS
+wa_fake_gh_seed_components "$repo" "$FAKE_GH_STATE" || exit 1
+component_dir=$(printf '%s\n' "$FAKE_GH_STATE"/components-*)
 chmod +x "$repo/scripts/publish-linux-channel.sh" "$repo/scripts/check-linux-channel-fresh.sh"
 # The builder stand-in: the real script's contract (one bundle directory + one archive + a bundle.manifest that
 # names the commit, the triple and local_only=0), and the failure modes the publisher must survive by name.
@@ -123,6 +151,8 @@ printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\narch=%s\nn
   "$recorded_commit" "$recorded_triple" "$arch" "${WA_TEST_BUILD_LOCAL:-0}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   "$(sha256sum "$stage/files.sha256" | cut -d' ' -f1)" > "$stage/bundle.manifest"
 tar -C "$out" -czf "$out/$name.tar.gz" "$name" || exit 1
+# Gzip permits zero padding; ensure the two lengths differ for the swap case.
+[ "$arch" != arm64 ] || dd if=/dev/zero bs=1024 count=1 status=none >> "$out/$name.tar.gz" || exit 1
 echo "release-linux: bundle $out/$name.tar.gz"
 BUILD
 chmod +x "$repo/scripts/release-linux.sh"
@@ -221,6 +251,31 @@ out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" 2>&1); rc=$?
 [ "$rc" = 1 ] && grep -q 'source_dirty' <<<"$out" && [ "$(index_now)" = "$before" ] && ok 'a dirty tree is refused before anything is built (source_dirty)' || bad 'source_dirty' "$out"
 git -C "$repo" checkout -- HISTORY >/dev/null 2>&1
 
+# Missing descriptor: fake gh reports a successful partial download. None of
+# the publish, deferred-upload or existing-index paths may accept it.
+mv "$component_dir/fixture.json" "$T/descriptor" || exit 1
+for mode in normal deferred reuse; do
+  args=()
+  case "$mode" in
+    deferred)
+      out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --no-publish 2>&1) \
+        || bad 'offline preparation with incomplete components' "$out"
+      args=(--upload-only) ;;
+    reuse) args=(--verify-components-only) ;;
+  esac
+  out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" "${args[@]}" 2>&1); rc=$?
+  [ "$rc" = 1 ] && grep -q 'component_release_missing: .*fixture.json' <<<"$out" \
+    && grep -q 'component_release_incomplete' <<<"$out" && [ "$(index_now)" = "$before" ] \
+    && [ ! -e "$FAKE_GH_STATE/v0.1.0" ] \
+    && ok "$mode: incomplete components refuse without upload or index write" || bad "$mode component gate" "$out"
+done
+mv "$T/descriptor" "$component_dir/fixture.json" || exit 1
+for fault in wrong_size prefix_size swapped_sizes; do
+  out=$(FAKE_GH_FAIL=$fault bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag v0.1.0-$fault 2>&1); rc=$?
+  [ "$rc" = 1 ] && grep -q 'publish_not_readback' <<<"$out" && [ "$(index_now)" = "$before" ] \
+    && ok "$fault: readback rejected and index unchanged" || bad "$fault readback" "$out"
+done
+
 # WA_TEST_BUILD_FAIL: nothing uploaded, index untouched
 out=$(WA_TEST_BUILD_FAIL=1 bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" 2>&1); rc=$?
 [ "$rc" = 1 ] && grep -q 'build_failed' <<<"$out" && [ "$(index_now)" = "$before" ] && ok 'a failed build is named (build_failed) and writes no entry' || bad 'build_failed' "$out"
@@ -312,6 +367,42 @@ kept=$(grep -c '"tag"' "$repo/releases/index-linux.json")
 out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" 2>&1); rc=$?
 after=$(grep -c '"tag"' "$repo/releases/index-linux.json")
 [ "$rc" = 0 ] && [ "$after" = "$kept" ] && ok 'a second cut of the same commit replaces its entries instead of duplicating them' || bad 'idempotent rerun' "$out"
+
+# An existing version tag cannot bypass the gate or clobber signed assets.
+release_before=$(sha256sum "$FAKE_GH_STATE/v0.1.0/"*)
+before=$(index_now)
+mv "$component_dir/fixture.json" "$T/descriptor" || exit 1
+out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" 2>&1); rc=$?
+[ "$rc" = 1 ] && grep -q 'component_release_incomplete' <<<"$out" \
+  && [ "$(index_now)" = "$before" ] && [ "$(sha256sum "$FAKE_GH_STATE/v0.1.0/"*)" = "$release_before" ] \
+  && ok 'resume: incomplete components leave the existing release and index untouched' || bad 'resume component gate' "$out"
+mv "$T/descriptor" "$component_dir/fixture.json" || exit 1
+out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --verify-components-only 2>&1); rc=$?
+[ "$rc" = 0 ] && grep -q '^verified components-' <<<"$out" && [ "$(index_now)" = "$before" ] \
+  && ok 'reuse: complete components verify without rewriting the index' || bad 'reuse success' "$out"
+
+# The real Windows stager and actual publication order, with no network or cross-build.
+for fault in candidate tag missing_client corrupt_client ok; do
+  export EXPECTED_TAG=v0.2.0
+  rm -rf "$FAKE_GH_STATE/$EXPECTED_TAG" "$FAKE_GH_STATE/$EXPECTED_TAG.commit" "$FAKE_GH_STATE/latest"
+  before=$(index_now)
+  case "$fault" in
+    candidate) export WINDOWS_COMMIT_OVERRIDE=$OLD; expected=windows_client_stage_failed ;;
+    tag) mkdir "$FAKE_GH_STATE/$EXPECTED_TAG"; echo "$OLD" > "$FAKE_GH_STATE/$EXPECTED_TAG.commit"; expected=release_commit_mismatch ;;
+    *) expected=publish_not_readback ;;
+  esac
+  out=$(FAKE_GH_FAIL=$fault bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" --latest-client 2>&1); rc=$?
+  unset WINDOWS_COMMIT_OVERRIDE
+  if [ "$fault" = ok ]; then
+    [ "$rc" = 0 ] && [ "$(cat "$FAKE_GH_STATE/latest")" = "$EXPECTED_TAG" ] \
+      && [ "$(cat "$FAKE_GH_STATE/$EXPECTED_TAG.commit")" = "$NEW" ] \
+      && ok 'same-commit Windows and Linux assets uploaded and verified before promotion' || bad 'combined publication' "$out"
+  else
+    [ "$rc" = 1 ] && grep -q "$expected" <<<"$out" && [ ! -e "$FAKE_GH_STATE/latest" ] \
+      && [ "$(index_now)" = "$before" ] \
+      && ok "combined publication refuses $fault before promotion" || bad "combined refusal: $fault" "$out"
+  fi
+done
 
 [ "${failed:-0}" = 0 ] && printf '\nlinux-channel: %d checks passed\n' "$pass" && exit 0
 printf '\nlinux-channel: %d passed, %d FAILED\n' "$pass" "$failed" >&2

@@ -5104,7 +5104,7 @@ function renderControls() {
   for (const provider of providers) {
     const option = document.createElement("option");
     option.value = provider.id;
-    option.textContent = provider.configured ? provider.label : provider.label + " (no key)";
+    option.textContent = provider.configured ? provider.label : provider.label + (provider.id === "openai-sub" ? " (sign in)" : " (no key)");
     if (provider.id === settings.provider) option.selected = true;
     providerSelect.append(option);
   }

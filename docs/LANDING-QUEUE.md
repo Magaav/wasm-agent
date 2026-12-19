@@ -1,5 +1,47 @@
 # The landing queue
 
+## First change from a new session
+
+Use a separate worktree and a unique branch per independent change. Fetch before
+starting work. A second node needs its own checkout and access to the branch commits.
+
+On one node, concurrent callers share the running proof by branch and commit.
+Polling an active proof reads local progress without fetching or scanning the queue.
+Even `--again` waits for the running proof to finish. A failed fetch or unreadable
+queue blocks a new proof. Use `--check` for an offline merge preview.
+
+A retry keeps the required plan against main. Each passing row can enter the
+ledger before the rest of the proof finishes. The next run verifies its recorded
+inputs again. Missing evidence or a changed input requires fresh execution.
+Failures leave a marker under the worktree Git directory in `wa-fast-reds`.
+The next run prioritizes selected failed Lua rows after the environment probe.
+Marked Lua rows and contract checks bypass older greens until a fresh pass is
+stored. A concurrent failure keeps its own marker. The result JSON identifies
+each reused row with `reused: true`. Counts cover only the current run.
+
+```sh
+git fetch origin
+git worktree add -b change/my-fix ../my-fix origin/main
+cd ../my-fix
+# Edit, run focused tests, review the diff and commit with your Agent trailer.
+wa factory land change/my-fix --check
+```
+
+The preview checks committed work against the local origin/main snapshot. It
+doesn't fetch, start a proof, approve a request or publish anything. A clean
+preview says only that Git can merge the commits. It prints the two commit IDs
+and merge tree so another session can compare its inputs.
+
+Run `wa factory land change/my-fix` to start the proof. Repeat the same command
+to read progress. Follow the printed next command after reviewing its effect.
+Reserve `--again` for an ended proof that needs another attempt. Only use
+`--approve` after reading the diff. The lane verifies the current main.
+
+Keep dependent changes on one branch until their shared base lands. Two agents
+editing the same generated catalog should combine the source changes first and
+regenerate once. The proof launch lock is local to a shared factory directory.
+It cannot coordinate separate nodes with independent storage.
+
 One lander at a time on the canonical checkout, FIFO, with a lease, a refusal for a tree nobody owns,
 and a retest decided by what the upstream move actually changed.
 
@@ -387,6 +429,11 @@ landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d
                (plan narrow 1 row(s)); the proof is for that tree, so a landing of this branch merges and
                pushes only (round 1 of 3)
 ```
+
+Proof records keep the original ship-check plan in `planned_scope` and the observed scope in
+`actual_scope`. If fast reports `NOT NARROWED`, the Lua scope is `full`, not the requested
+narrow scope. The record and `history --proves` show the fallback reason. This does not imply
+that every contract check ran: check requests and first-red behavior are unchanged.
 
 - **Every file the branch changes is PARSED first, in seconds** (`scripts/parse-check.mjs`, the one owner of
   that list): the added and modified files of `origin/main...<branch>`, read from the branch's commit and never from

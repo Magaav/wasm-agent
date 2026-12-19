@@ -331,7 +331,7 @@ pub fn retryable(reason: &str) -> bool {
         "reply_source_not_indexed",
         "reply_source_own",
         "reply_source_unsupported",
-        "reply_source_not_plain_text",
+        "reply_source_not_quotable",
     ];
     !PERMANENT.iter().any(|code| reason == *code || reason.starts_with(&format!("{code}:")))
 }

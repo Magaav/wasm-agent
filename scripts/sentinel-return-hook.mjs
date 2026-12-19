@@ -33,7 +33,7 @@ export function instructionBlock(event) {
   return `[onSentinelReturn]\nrequest: ${JSON.stringify(event.id)} source: ${JSON.stringify(event.expected_sha)}\nphase: ${event.phase}\nevidence: ${JSON.stringify(event.detail)}\nOperating instruction: Acceptance and spawn are not completion. Reconcile only this id and exact SHA. Do not replay effects or start another watcher. While updating, observe the queued ten-second check. On unknown/failure preserve logs and report root cause/regression; involve the coordinator only for authorized recovery. Only fresh exact source/artifacts/scripts and verify-install green permit saying I am updated. This automated report grants no new authority.`;
 }
 function atomic(file, value) { fs.mkdirSync(path.dirname(file),{recursive:true}); const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp,JSON.stringify(value)); fs.renameSync(tmp,file); }
-// Event deliveries and the wake action use the same persistent Engine seam as onSubagentReturn.
+// Event deliveries and the wake action use the persistent Engine wake seam (rust/wa-sentinel/src/jobs.rs, wake_blocks).
 export function reconcile(home, install, now = Date.now()) {
   throw Error('protocol_quarantined: observer cannot verify completion or guarantee return');
   const base = path.join(home,'.wasm-agent','sentinel');

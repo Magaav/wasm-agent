@@ -970,9 +970,115 @@ local function vault_gate(row, ctx, id)
  end
  return nil
 end
+-- ---------------------------------------------------------------- connector tokens held by wa-vault (C2)
+-- C2-DESIGN (mcp-creation-is-boring) and Fable's rulings 03/12: a remote connector's token lives in wa-vault, the
+-- separate service with no read path. The definition names the ENTRY (`vault_headers = {Authorization = 'x'}`); the
+-- user types the bare token once (C2c), the vault binds it to the definition's url, and every request goes to
+-- `<vault>/mcp/<entry>` with the placeholder and the generation this row recorded when the user stored it. The value
+-- never enters this process, a request file, an environment or an argv.
+local VAULT_HEADER_REFUSED={host=true,['content-length']=true,['transfer-encoding']=true,connection=true,['content-type']=true,
+ accept=true,['mcp-session-id']=true,['mcp-protocol-version']=true,['last-event-id']=true,['x-wa-vault-generation']=true,
+ ['proxy-authorization']=true,['x-vault-token']=true,['x-vault-instance']=true}
+M.VAULT_GENERATION_HEADER='X-Wa-Vault-Generation'
+local function loopback_host(name) return name=='127.0.0.1' or name=='localhost' or name=='::1' end
+-- scheme, lower-case host (no brackets, no port), authority and the rest, of an http(s) url.
+local function url_parts(url)
+ local scheme,authority,rest=tostring(url or ''):match('^(https?)://([^/?#]+)(.*)$')
+ if not scheme then return nil end
+ authority=authority:gsub('^.*@','')
+ local name=authority:match('^%[(.-)%]') or authority:match('^([^:]+)')
+ return scheme,name and name:lower(),authority,rest
+end
+M.url_parts=url_parts
+local function vault_header(definition)
+ for header,entry in pairs(type(definition)=='table' and type(definition.vault_headers)=='table' and definition.vault_headers or {})do return header,entry end
+end
+M.vault_header=vault_header
+function M.vault_headers_problem(def)
+ if def.transport~='http' then return 'mcp_vault_headers_require_http' end
+ if type(def.vault_headers)~='table' then return 'invalid_mcp_vault_headers' end
+ local count=0
+ for header,entry in pairs(def.vault_headers)do
+  count=count+1
+  if type(header)~='string' or #header>64 or not header:match('^[A-Za-z0-9-]+$') or VAULT_HEADER_REFUSED[header:lower()] then return 'invalid_mcp_vault_headers' end
+  if type(entry)~='string' or #entry>64 or not entry:match('^[A-Za-z0-9][A-Za-z0-9_.-]*$') then return 'invalid_mcp_vault_headers' end
+  for key in pairs(type(def.headers)=='table' and def.headers or {})do
+   if type(key)=='string' and key:lower()==header:lower() then return 'mcp_vault_header_also_in_headers' end
+  end
+ end
+ if count~=1 then return 'mcp_vault_headers_take_one_header' end
+ -- Ruling 7: the upstream a token is bound to is https; plain http only to loopback (tests).
+ local scheme,name=url_parts(def.url)
+ if scheme~='https' and not (scheme=='http' and loopback_host(name)) then return 'mcp_vault_headers_require_https' end
+ return nil
+end
+-- This host's own IPv4 addresses (the LOCAL /32 rows of the kernel's routing trie), for ruling 3. Linux only; anywhere
+-- else the set is empty and only loopback or https is accepted.
+function M.own_addresses()
+ local ok,text=pcall(host.read_file,'/proc/net/fib_trie')
+ local own={}
+ if not ok or type(text)~='string' then return own end
+ local last
+ for line in text:gmatch('[^\n]+')do
+  local address=line:match('|%-%-%s+(%d+%.%d+%.%d+%.%d+)%s*$')
+  if address then last=address elseif last and line:find('/32 host LOCAL',1,true) then own[last]=true end
+ end
+ return own
+end
+-- RULING 3: a token is sent to the vault only over loopback, https, or to an address of THIS host. Answers the vault's
+-- base url, or nil and 'unset' | 'plain' | 'bad'.
+function M.vault_base(raw)
+ if type(raw)~='string' or raw=='' then return nil,'unset' end
+ local scheme,name=url_parts(raw)
+ if not scheme or not name then return nil,'bad' end
+ if scheme=='https' or loopback_host(name) or M.own_addresses()[name] then return (raw:gsub('/+$','')) end
+ return nil,'plain'
+end
+-- THE REQUEST A vault_headers CONNECTOR SENDS (the client reads `server.vault`; REPORT.md of mission
+-- connector-token-via-vault specifies its side). A COPY of the definition: the registry row is never changed here.
+-- nil and a preflight failure when nothing may be sent: no vault, a vault over plain network http, or no token stored
+-- from this node for this entry and this url.
+function M.vault_route(server)
+ if type(server)~='table' or server.transport~='http' or type(server.vault_headers)~='table' then return server,nil end
+ local header,entry=vault_header(server)
+ local vault=dofile('lua/core/vault.lua')
+ local raw=vault.url()
+ local base,why=M.vault_base(raw)
+ if not base then
+  if why=='plain' or why=='bad' then return nil,{error='mcp_vault_plain_http',cause=tostring(raw)} end
+  return nil,{error='mcp_vault_unset'}
+ end
+ local ok,store=pcall(load_store)
+ local row=ok and type(store)=='table' and store.servers[server.id] or nil
+ local token=type(row)=='table' and row.vault_token or nil
+ if type(token)~='table' or token.generation==nil then return nil,{error='mcp_vault_token_missing',cause='never_stored'} end
+ if token.entry~=entry or token.header~=header then return nil,{error='mcp_vault_token_missing',cause='entry_changed'} end
+ if token.upstream~=server.url then return nil,{error='mcp_vault_token_missing',cause='upstream_changed'} end
+ local copy={};for key,value in pairs(server)do copy[key]=value end
+ copy.vault_headers=nil
+ copy.url=base..'/mcp/'..entry..(server.url:match('(%?[^#]*)') or '')
+ copy.vault={url=copy.url,base=base,entry=entry,header=header,placeholder=vault.PLACEHOLDER,
+  generation_header=M.VAULT_GENERATION_HEADER,generation=tostring(token.generation),upstream=server.url}
+ return copy,nil
+end
+-- The user's ask stored a token (C2c): the row records WHICH one - the entry's generation and set_at as the vault
+-- answered the store - so a token placed later by anything else is visible (ruling 2). Never a value.
+function M.record_vault_token(id,stored)
+ if type(stored)~='table' or stored.generation==nil then return fail('mcp_vault_store_unconfirmed') end
+ local ok,store,raw=pcall(load_store)
+ if not ok then return fail(tostring(store)) end
+ return mutate(raw,function(current)
+  local row=current.servers[id]
+  if type(row)~='table' then return fail('unknown_mcp_server') end
+  local header,entry=vault_header(row.definition)
+  if not entry then return fail('mcp_definition_names_no_vault_header') end
+  row.vault_token={entry=entry,header=header,upstream=row.definition.url,generation=stored.generation,set_at=stored.set_at}
+  return {ok=true,entry=entry,generation=stored.generation,set_at=stored.set_at}
+ end)
+end
 function M.validate(def)
  if type(def)~='table' or not valid_id(def.id) then return 'invalid_mcp_id' end
- local allowed={id=true,name=true,transport=true,program=true,args=true,cwd=true,url=true,env=true,headers=true,secret_env=true,vault_env=true,timeout_seconds=true,tools=true,component=true,file_env=true,net=true,config=true,native=true}
+ local allowed={id=true,name=true,transport=true,program=true,args=true,cwd=true,url=true,env=true,headers=true,secret_env=true,vault_env=true,vault_headers=true,timeout_seconds=true,tools=true,component=true,file_env=true,net=true,config=true,native=true}
  for key in pairs(def)do if not allowed[key]then return 'unsupported_mcp_definition_field:'..tostring(key) end end
  if def.name~=nil and (type(def.name)~='string' or #def.name>200)then return 'invalid_mcp_name' end
  if def.transport=='stdio' then
@@ -1016,6 +1122,9 @@ function M.validate(def)
    if type(key)~='string' or not key:match('^[A-Za-z_][A-Za-z0-9_]*$') or type(entry)~='string' or not entry:match('^[%w._-]+$') then return 'invalid_mcp_vault_env' end
   end
  end
+ -- `vault_headers` ({Header: entry}, http only): the header is set by wa-vault, which holds the token under
+ -- that entry and sends it only to the upstream bound when the user stored it (C2, rulings 3/4/7).
+ if def.vault_headers~=nil then local problem=M.vault_headers_problem(def);if problem then return problem end end
  if def.secret_env~=nil then
   if not dense(def.secret_env,64) then return 'invalid_mcp_secret_env_tags' end
   for _,key in ipairs(def.secret_env)do if not def.env or not def.env[key] then return 'invalid_mcp_secret_env_tags' end end
@@ -1139,7 +1248,7 @@ local function invoke_native(input)
 end
 M.invoke_native=invoke_native
 M.invoke_component=invoke_component
-function M.invoke(input,ctx)
+local function invoke_process(input,ctx)
  ctx=ctx or {}
  if input.server and input.server.transport=='native' then return invoke_native(input) end
  if input.server and input.server.transport=='component' then return invoke_component(input) end
@@ -1205,6 +1314,32 @@ function M.invoke(input,ctx)
  answer.operation_id=id;answer.request=request
  return answer
 end
+-- How a vault-routed answer failed, from the vault's own codes (the client reports a wa_vault body as
+-- `wa_vault:<code>`, see REPORT.md's client spec) or, from a client that predates that, the bare HTTP status.
+local VAULT_FAILURE={['wa_vault:vault_credential_absent']='absent',['wa_vault:vault_stale_generation']='stale',
+ ['wa_vault:vault_no_route']='old',['wa_vault:vault_generation_required']='client',['wa_vault:vault_upstream_unreachable']='upstream',
+ ['wa_vault:vault_upstream_encoded']='upstream',mcp_http_409='stale',mcp_http_428='client'}
+function M.vault_failure(code) return VAULT_FAILURE[tostring(code or '')] end
+function M.invoke(input,ctx)
+ if type(input)=='table' and type(input.server)=='table' and input.server.vault_headers~=nil then
+  local routed,refusal=M.vault_route(input.server)
+  if not routed then
+   refusal.ok=false;refusal.phase='preflight';refusal.tool_call_issued=false;refusal.outcome='not_submitted'
+   return refusal
+  end
+  input.server=routed
+  local answer=invoke_process(input,ctx)
+  -- RULING 2: the vault refused because the entry's generation is not the one this row recorded. The sentence names
+  -- when the other token was placed, so the answer carries the vault's set_at (presence only, never a value).
+  if type(answer)=='table' and answer.ok==false and M.vault_failure(answer.error)=='stale' then
+   local entries=dofile('lua/core/vault.lua').mcp_entries()
+   local live=type(entries)=='table' and entries[routed.vault.entry] or nil
+   if type(live)=='table' then answer.vault_set_at=live.set_at;answer.vault_generation=live.generation end
+  end
+  return answer
+ end
+ return invoke_process(input,ctx)
+end
 function M.close_read_sessions()return read_sessions.close() end
 -- WHY A CONNECTOR IS NOT CONNECTED, AND WHAT TO DO (Victor 03/12: "creating a mcp should be boring ... a reliable
 -- /mcp creation"; avell's Colmeio Cloud sat as "not reachable" for a day while its real fault was a missing
@@ -1244,6 +1379,60 @@ local function missing_references(definition)
  return missing
 end
 M.missing_references=missing_references
+local function stamp(ms)
+ local seconds=tonumber(ms);if not seconds then return 'at an unknown time' end
+ seconds=math.floor(seconds>1e11 and seconds/1000 or seconds)
+ local ok,text=pcall(os.date,'%Y-%m-%d %H:%M',seconds)
+ return ok and text or tostring(ms)
+end
+-- THE WORDS OF A CONNECTOR WHOSE TOKEN wa-vault HOLDS (C2-DESIGN section 5, rulings 2 and 3). nil when the answer is
+-- not one of them, and the ordinary reasons below apply.
+local function vault_reason(definition,row,answer,id)
+ local _,entry=vault_header(definition)
+ local login='/mcp '..id..' login'
+ local code=tostring(answer.error or '')
+ local cause=answer.cause and tostring(answer.cause) or nil
+ local vurl=dofile('lua/core/vault.lua').url() or 'WASM_AGENT_VAULT_URL'
+ local _,upstream=url_parts(definition.url);upstream=upstream or endpoint(definition)
+ local kind=M.vault_failure(code)
+ if code=='mcp_vault_unset' then
+  return {word='vault down',why='vault down: this process has no wa-vault (WASM_AGENT_VAULT_URL is unset); nothing was asked or sent',next='set WASM_AGENT_VAULT_URL for this node, then '..login}
+ end
+ if code=='mcp_vault_plain_http' then
+  return {word='vault refused',why='the vault at '..tostring(cause or vurl)..' is reached over plain http on the network; a token is not sent there',next='reach the vault over loopback or https, then '..login}
+ end
+ if code=='mcp_vault_token_missing' then
+  local token=type(row)=='table' and type(row.vault_token)=='table' and row.vault_token or {}
+  local why=cause=='upstream_changed' and ('its url changed after '..tostring(entry)..' was stored for '..tostring(token.upstream)..', and a stored token never follows a url')
+   or ('needs token '..tostring(entry)..': none was stored for it from this node')
+  return {word='needs token',why=why..'; nothing was sent to '..upstream,next=login}
+ end
+ if kind=='absent' then
+  return {word='needs token',why='needs token '..tostring(entry)..': wa-vault at '..vurl..' holds no such entry; nothing was sent to '..upstream,next=login}
+ end
+ if kind=='stale' then
+  return {word='token changed',why='token changed outside wa ('..stamp(answer.vault_set_at)..'): wa-vault holds a different '..tostring(entry)..' than the one stored from this node, so no call was sent',next='replace it: '..login}
+ end
+ if kind=='old' then
+  return {word='vault too old',why='vault too old for connector tokens: wa-vault at '..vurl..' has no /mcp route; nothing was sent',next='update the wa-vault service, then '..login}
+ end
+ if kind=='client' then
+  return {word='client too old',why='this node\'s MCP client does not name the token generation yet, so wa-vault sent nothing to '..upstream,next='update this node, then /mcp '..id..' probe'}
+ end
+ if kind=='upstream' then
+  return {word='not reachable',why='wa-vault could not reach '..upstream..' for '..tostring(entry)..(cause and (' ('..cause..')') or ''),next='/mcp '..id..' probe'}
+ end
+ local status=code:match('^mcp_http_(40[13])$')
+ if status then
+  return {word='token refused',why='token refused: '..upstream..' answered '..status..' to '..tostring(entry),next='replace it: '..login}
+ end
+ -- The client talks to nobody but the vault on this path, so a connection that failed is the vault's.
+ if code=='fetch failed' or code:find('ECONNREFUSED',1,true) or (cause and cause:find('ECONNREFUSED',1,true)) then
+  return {word='vault down',why='vault down: wa-vault at '..vurl..' did not answer ('..(cause or code)..'); nothing was asked or sent',next='start the wa-vault service, then /mcp '..id..' probe'}
+ end
+ return nil
+end
+M.vault_reason=vault_reason
 function M.reason(row)
  if type(row)~='table' then return nil end
  local definition=type(row.definition)=='table' and row.definition or {}
@@ -1256,6 +1445,8 @@ function M.reason(row)
  if row.enabled==true and type(probe)=='table' and probe.ok==true then
   local call=row.last_call
   if type(call)=='table' and call.ok==false and call.error then
+   local vault=type(definition.vault_headers)=='table' and vault_reason(definition,row,call,id) or nil
+   if vault then return vault end
    return {word='call failed',why='its last call answered '..tostring(call.error),next=probe_cmd}
   end
   return nil
@@ -1271,14 +1462,27 @@ function M.reason(row)
  local code=tostring(probe.error or 'probe_failed')
  local cause=probe.cause and tostring(probe.cause) or nil
  local where=definition.transport=='http' and endpoint(definition) or tostring(definition.program or '?')
+ if type(definition.vault_headers)=='table' then
+  local vault=vault_reason(definition,row,probe,id)
+  if vault then return vault end
+ end
  if code=='missing_environment_reference' then
   local missing=missing_references(definition)
   local named=(cause and cause:match('^missing:(.+)$')) or (missing[1] and missing[1].variable)
+  -- WHICH PROCESS LACKS IT (13/12, avell): each `wa` process reads ~/.wasm-agent/env ONCE, when it starts, so a
+  -- variable added later reaches a restarted node and never an open chat. Measured: /mcp said "needs token" in two
+  -- open chats while the node held the header, and the old sentence sent the reader to restart wa-serve - the one
+  -- process that already had it. The sentence names the process that answered and the step that reaches it.
+  local node=rawget(_G,'__wa_process_role')=='node'
+  local process=node and 'the node\'s process (wa serve)' or 'this chat\'s process'
+  local variable=named or 'the variable'
   local what
-  for _,item in ipairs(missing)do if item.variable==named then what=item.field..' '..item.key..' reads '..item.variable..', which this node\'s process does not have' end end
-  what=what or ((named and (named..' is not in this node\'s process environment')) or 'a variable it reads is not in this node\'s process environment')
-  return {word='needs token',why=what..'; nothing was sent to '..where,
-   next='store the credential under that name in the environment wa-serve starts with, restart it, then '..probe_cmd}
+  for _,item in ipairs(missing)do if item.variable==named then what=item.field..' '..item.key..' reads '..item.variable..', which '..process..' does not have' end end
+  what=what or (variable..' is not in the environment of '..process)
+  local next_step=node
+   and ('add '..variable..' to ~/.wasm-agent/env, restart wa serve (it reads that file once, at start), then '..probe_cmd)
+   or ('a chat reads ~/.wasm-agent/env once, when it starts: if '..variable..' was added after this chat started, start a fresh chat; otherwise add it there first. Then '..probe_cmd)
+  return {word='needs token',why=what..'; nothing was sent to '..where,next=next_step}
  end
  -- The far end refused a credential: the same words `mcp_command.credential_refused` reads (401, 403,
  -- unauthorized, login, credential, token expired), so the row's word and its reason cannot disagree.
@@ -1611,8 +1815,9 @@ end
 --     answered it, which is also what marks the ctx a person's - is_person). Anything else asking for 'read' - a
 --     model, a peer, a pipe, a script, a ctx with no mark - is refused before anything is written. readOnlyHint
 --     grants nothing.
---   * token: the vault entry an http connector's token lives under. Storing one is C2's flow, so an add that
---     names one answers state needs_token and writes nothing.
+--   * token: the vault entry an http connector's token lives under (C2c). The connector is written OFF with
+--     vault_headers = {[header or Authorization] = token}, nothing is sent anywhere, and the answer is needs_token
+--     with the destination host: the user enters the value once at their own chat (/mcp <id> login), never here.
 --   * A name already in the registry is refused ("<name> exists; remove it first or pick another name"): add
 --     never overwrites a connector someone approved.
 --   * A STEM COLLISION is refused: the plain name mcp_<id>_<tool> must stay one connector's, so the hash never
@@ -1622,7 +1827,7 @@ end
 --   * A server that does not answer is kept DISABLED with M.reason's sentence (exactly as a put), so /mcp shows
 --     why and the next step is a probe.
 -- The answer is one sentence a model reads: "<id>: on, N tools (write-gated)".
-local ADD_FIELDS={id=true,name=true,url=true,command=true,token=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
+local ADD_FIELDS={id=true,name=true,url=true,command=true,token=true,header=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
 local function sorted_names(map)local list={};for key in pairs(map)do list[#list+1]=key end;table.sort(list);return list end
 local function stem_owner(store,id,approved)
  local mine={}
@@ -1670,7 +1875,21 @@ function M.add(args,ctx)
  if #reads>0 and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
  if args.token~=nil then
   if type(args.token)~='string' or not args.token:match('^[%w._-]+$') or #args.token>128 then return refused('invalid_mcp_token_name','token names the vault entry the token is kept under (letters, digits, . _ -), never the value.',{id=id}) end
-  return refused('mcp_needs_token',id..' needs token '..args.token..': storing a connector token is not available on this node yet, so nothing was added.',{id=id,state='needs_token',token={name=args.token}})
+  if def.transport~='http' then return refused('mcp_vault_headers_require_http','a token is kept by wa-vault for an http connector only; '..id..' was not added.',{id=id}) end
+  local header=args.header or 'Authorization'
+  if type(header)~='string' then return refused('invalid_mcp_vault_headers','header is a header name, such as Authorization.',{id=id}) end
+  def.vault_headers={[header]=args.token}
+  local bad=M.validate(def);if bad then return refused(bad,'the connector was not added: '..bad..'.',{id=id}) end
+  local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end
+  if store.servers[id] then return exists_refusal(id) end
+  if wanted then def.tools=wanted end
+  local put=M.control({action='put',definition=def,expected_revision=store.revision},ctx)
+  if type(put)~='table' or put.ok~=true then return put end
+  local _,destination,authority=url_parts(def.url)
+  -- WHO TYPES THE VALUE (rulings 4 and 7): the user, once, at an interactive chat - never this door, never a model.
+  return {ok=true,id=id,state='needs_token',asked='user',outcome='not_submitted',tool_call_issued=false,
+   token={name=args.token,header=header,destination_host=authority or destination},next='/mcp '..id..' login',
+   note=id..' was added, off, and needs token '..args.token..' for '..tostring(authority or destination)..': the user enters it once with /mcp '..id..' login (the value never passes through this chat); nothing was sent.'}
  end
  if M.names_vault(def) then
   return refused('mcp_vault_env_requires_operator',id..' names a vault entry, so the operator starts it at their own terminal; add does not.',{id=id,state='needs_operator',outcome='not_submitted',tool_call_issued=false})
@@ -1729,6 +1948,36 @@ function M.add(args,ctx)
  local gate=read_count==0 and 'write-gated' or (read_count..' read, '..(#names-read_count)..' write-gated')
  return {ok=true,id=id,state='on',tools=plain,revision=after.revision,
   note=('%s: on, %d tool%s (%s)'):format(id,#names,#names==1 and '' or 's',gate)}
+end
+-- AFTER THE USER STORED A TOKEN (C2c): probe through the vault, approve what it lists when nothing is approved yet
+-- (every tool 'write', as add does), and turn it on. One sentence back: "<id>: listed, N tools, on", or the reason.
+function M.token_stored(id,ctx)
+ ctx=ctx or {}
+ local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end
+ local row=store.servers[id];if type(row)~='table' then return fail('unknown_mcp_server',{id=id}) end
+ local probe=M.control({action='probe',id=id,expected_revision=store.revision},ctx)
+ if type(probe)~='table' or probe.ok~=true then
+  local reason=M.reason(load_store().servers[id]) or {}
+  return fail(type(probe)=='table' and probe.error or 'mcp_probe_failed',{id=id,state_word=reason.word,why=reason.detail or reason.why,next=reason.next,
+   note=id..': stored, not connected - '..tostring(reason.why or (type(probe)=='table' and probe.error) or 'the probe failed')..'. Next: '..tostring(reason.next or ('/mcp '..id..' probe'))})
+ end
+ local listed=0;local discovered={}
+ for _,tool in ipairs(probe.tools or {})do if type(tool.name)=='string' then discovered[tool.name]=true;listed=listed+1 end end
+ if next(type(row.definition.tools)=='table' and row.definition.tools or {})==nil and listed>0 then
+  local _,raw=load_store()
+  local saved=mutate(raw,function(current)
+   local now=current.servers[id];if not now then return fail('unknown_mcp_server') end
+   local approved={};for name in pairs(discovered)do approved[name]='write' end
+   now.definition.tools=approved;now.revision=(now.revision or 0)+1;return {ok=true}
+  end)
+  if not saved.ok then return saved end
+ end
+ local on=M.control({action='enable',id=id,expected_revision=load_store().revision},ctx)
+ if type(on)~='table' or on.ok~=true then
+  return fail(type(on)=='table' and on.error or 'mcp_enable_failed',{id=id,state='off',tools_discovered=listed,
+   note=id..': stored and listed '..listed..' tool'..(listed==1 and '' or 's')..', but not turned on ('..tostring(type(on)=='table' and on.error)..')'})
+ end
+ return {ok=true,id=id,state='on',tools_discovered=listed,note=('%s: listed, %d tool%s, on'):format(id,listed,listed==1 and '' or 's')}
 end
 function M.whatsapp_family(id)
  return type(id)=='string' and (id=='whatsapp' or id:sub(1,9)=='whatsapp_')

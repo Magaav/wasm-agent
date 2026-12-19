@@ -249,19 +249,54 @@ inline transcript's side of the same bar is in `transcript.rs` (`the_bars_column
 `every_row_of_the_track_writes_its_glyph_at_the_columns_own_position`) plus its routing test in
 `wa-capabilities/src/host.rs` (`a_press_on_the_bar_scrolls_it_and_starts_no_selection`).
 
-## Wiring it to the process (not done yet)
+## How the node runs it: one program per console
 
-The console is a library with no caller yet: the host's reader thread (`console_reader` in
-`rust/wa-capabilities/src/host.rs`) is what owns the keys, the editor and the frames, and that file is
-on this change's do-not-touch list. The integration is small and mechanical, and the seam was built for
-it:
+`wa` does not link `rust/wa-term`. It runs the `wa-term` PROGRAM found beside its own executable (there is no
+override) and speaks `wa-term-proto` to it: one JSON line per call on the program's stdin, one reply line on its
+stdout (`rust/wa-capabilities/src/screen.rs`). The program owns the transcript, the input box, the panels, the
+keymap, the selection and the opening; the node keeps the terminal itself - raw mode, the key reader thread
+(`console_reader` in `rust/wa-capabilities/src/host.rs`) and the write of every frame (`tty::write_now`, one
+synchronized update on a terminal).
 
-1. In `console_reader`, after `selection::take`, hand `keys` to `Console::feed` instead of walking
-   bytes into `transcript`/`Editor`; feed `handled.forwarded` to the editor as today.
-2. Replace `transcript.write` / `transcript.page` / hold / sync with `Console::write` / `feed`, and
-   `layout_frame`'s transcript half with `Console::frame(&mut editor, width, height)`.
-3. On start, `Guard::arm(mode)` and `install_panic_restore(mode)`; on teardown (`restore_input`),
-   `Guard::leave`. Nothing else of the inline path changes: the box, the status line, the ticker, the
-   menus and the rebuild row keep their rows.
-4. Expose the mode to Lua so `wa chat --inline` and the footer hint can see it (one more `host.*`
-   capability; the decision itself is already `Settings::mode`).
+- **One program per console session.** The console's `Screen` starts it on its first call and keeps it for the
+  session; nothing else in the binary starts one. `wa:terminal` built a second client (`screen::document`) and so a
+  second program painting an invisible transcript; it had no consumer but its own fixture and was removed on
+  14/12 (console-stream-2). Row: `scripts/test-one-wa-term.py` counts the `wa-term` processes under a console.
+- **One pair.** The handshake compares protocol numbers (`wa-term-proto` `PROTOCOL`). A program of another
+  protocol is refused by name, once - `term_protocol_mismatch` with both numbers - followed by one line that says
+  to install `wa` and `wa-term` from one build, and the console goes on with plain lines
+  (`scripts/test-term-pair-mismatch.py`). Every installer carries the pair; `scripts/fleet-install.sh`, which
+  installs `wa` alone, refuses a `wa` whose `term_protocol=` (`wa --build-info`) differs from the `wa-term` beside
+  it (`scripts/test-install-guards.sh`).
+- **The wire goes both ways (protocol 3, 14/12).** The node's hello names a wire. On the default, `stream`, every
+  call carries a `seq`; a call whose answer nobody reads (a write, a block, `clean`'s `dirty false`) is queued for a
+  writer thread and NOT waited for - the Lua turn never blocks on the program for a write - and the program
+  acknowledges those in batches (`ack`, once it has read everything sent so far). A reader thread drains the
+  program's stdout whatever the turn is doing, so a full pipe in either direction is never a deadlock
+  (`term_remote` `a_full_pipe_both_ways_does_not_deadlock`). The program SPEAKS FIRST when only time changed the
+  screen: a notice whose two seconds are up (`notice_expired`) and a spawned-agents strip that would slide
+  (`editor_tick`). Its clock only LOOKS - it changes nothing - and the node answers the event with the one real call
+  (`expire_notice`, `editor_tick`) under its console lock, so nothing changes between two calls of one frame. The
+  program also carries `code` (the last block is a code block) on every answer and ack. That replaced the node's
+  8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code` on every idle wait): an idle console went from
+  20.8 wire calls a second to 1.4 (measured, console-stream-2 REPORT.md). `dirty` is read after the calls already
+  sent are applied, so a write still in the pipe is never taken for "nothing to draw".
+- **Transient bands after multiline Enter.** Start just one chat with `WA_FRAME_TRACE=1 wa chat`;
+  omit the variable on the next launch to disable (default). Independent of wire tracing. First layout
+  creates `<home>/.wasm-agent/term-frame-<pid>.trace` exclusively (no overwrite; open failure disables).
+  Remove after inspection. At most 512 layout records per process, not triggered by input. `at_us` is
+  monotonic from trace start; `layout_us` measures assembly, not tty flush or desktop presentation.
+  Geometry includes editor height and previous/requested scroll bottoms (top 1; zero means no output).
+  `invalidate` means layout forced a redraw for a region change. `changed` is the transcript repaint
+  range, not a content diff. `blank` estimates whitespace-only rows among the first 256, before overlays,
+  excluding separate scrollbar writes. Ranges are inclusive, one-based; `-` none, `?` unrecognized paint.
+  No text, keys, paths, prompts or hashes. Timing and layout can still reveal activity; tracing adds I/O.
+- **The old wire for one release.** While the file `<home>/.wasm-agent/term-wire.reply` EXISTS when a console starts,
+  it speaks the `reply` wire instead - one call, one answer, in turn, and the poll - exactly the path of protocol
+  2. `touch` it and restart the chat to switch a bad stream wire off; remove it to come back. A file, like
+  `term-wire.trace`: there is no environment switch. A `wa-term` of protocol 2 is refused by name on either wire
+  (`term_protocol_mismatch`, both numbers).
+- **The fullscreen console has no caller yet.** `scroll::Console`, `Guard::arm` and `install_panic_restore` are
+  built and tested, but nothing selects `Mode::Fullscreen` for the transcript - the node uses the alternate screen
+  only for the opening. Wiring it is now the program's work (`Session` in `rust/wa-term/src/session.rs`, behind a
+  wire method), not the node's `console_reader`, which no longer holds the transcript.

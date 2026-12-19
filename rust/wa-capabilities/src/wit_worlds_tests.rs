@@ -8,13 +8,6 @@
 //! Nothing here implements a host yet: the worlds exist so that a component can import them, and the host side is
 //! the next slice (`ready-terminal-worlds.md`).
 
-mod terminal_world {
-    wasmtime::component::bindgen!({
-        world: "terminal-client",
-        path: "../../wit/terminal",
-    });
-}
-
 mod process_world {
     wasmtime::component::bindgen!({
         world: "process-client",

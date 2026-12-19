@@ -1438,37 +1438,36 @@ follows the three layers:
 
 See `docs/MEMORY.md`, "The memory seam", for the manifest shape, the flags and the gap in the journal.
 
-### `wa:process` and `wa:terminal` as granted worlds (28/11, worker wasm-agent)
+### `wa:process` as a granted world (28/11, worker wasm-agent); `wa:terminal` removed (14/12)
 
-The terminal-and-operations brief asked for two surfaces to stop being crates the host calls in-process. Both are
-worlds now, and both live where every other granted world lives - one home, no new crate:
+The terminal-and-operations brief asked for two surfaces to stop being crates the host calls in-process. Both became
+worlds on 28/11; one remains:
 
 | world | host | what it serves |
 | --- | --- | --- |
 | `wa:process@0.1.0` | `rust/wa-kernel-runtime/src/process_world.rs` | a child process: `spawn`, `wait` (a `future` that settles once), `stdout`/`stderr` as streams, `stop` |
-| `wa:terminal@0.1.0` | `rust/wa-kernel-runtime/src/terminal_host.rs` | the DOCUMENT the node paints: `write`, `block`, `code-block`, `head`, `rewrite`, `pin-toggle`, `dirty` |
 
-Each module exposes `link(&mut linker)`, called from `service_components_v2.rs` beside `vision_host::link` and the
+The module exposes `link(&mut linker)`, called from `service_components_v2.rs` beside `vision_host::link` and the
 rest. The provider is injected, because the kernel runtime owns the world while the node owns the thing behind it:
-`wa-host` installs `terminal_host::install(screen::document(None))` and `process_world::install(SupervisorRunner)`
-at startup (the same place it hands the runtime its policy and facts). A node that installs nothing answers with a
-NAME - `terminal_document_absent`, `process_runner_absent` - rather than an empty terminal or a silently idle child,
-and a row holds each promise.
+`wa-host` installs `process_world::install(SupervisorRunner)` at startup (the same place it hands the runtime its
+policy and facts). A node that installs nothing answers with a NAME - `process_runner_absent` - rather than a
+silently idle child, and a row holds that promise.
 
-Two decisions worth keeping:
+**`wa:terminal@0.1.0` was removed on 14/12 (console-stream-2, phase B).** It served the DOCUMENT the node paints
+(`write`, `block`, `code-block`, `head`, `rewrite`, `pin-toggle`, `dirty`) from `terminal_host.rs`, backed by
+`screen::document`, which built its OWN wire client - so the first component to paint through it started a SECOND
+`wa-term` for the same session and painted into a transcript nobody saw. That broke the one owner of the wire
+(law 17), and the world had no consumer but its fixture (`test-terminal-document`), so it went with the fixture
+and `wit/terminal`. The one owner of the terminal wire is the console's `Screen` (`rust/wa-capabilities/src/
+screen.rs`): one `wa-term` per console session (`docs/TERMINAL.md`, row `scripts/test-one-wa-term.py`). A world
+for turn events, if a consumer ever needs one, is served from that wire, never from a second client.
 
-- **the terminal world is a document, not a pty.** The first draft modelled `open`/`write`/`resize`/`events`, but
-  `wa-term`'s own dispatcher (`rust/wa-term/src/session.rs`) answers `write`, `block`, `code_block`, `head`,
-  `rewrite`, `pin_toggle` - a document - and no provider could have honoured the pty shape. A pty is the operations
-  runner's job and is `wa:process`'s subject (law 17, one owner each).
-- **the wire is owned by one thread.** The node's terminal client is thread-local (`Remote` holds a `RefCell`), so
-  `channel_document` CREATES it on a worker thread and every call crosses an mpsc channel. The seam stays `Send`
-  without lock-wrapping the client or relaxing `Send` on the world.
+A decision worth keeping from the terminal world: **a terminal world is a document, not a pty.** `wa-term`'s own
+dispatcher (`rust/wa-term/src/session.rs`) answers a document, and no provider could have honoured a pty shape; a
+pty is the operations runner's job and `wa:process`'s subject (law 17, one owner each).
 
-Rows: `process_world` 7 (wait settles with the exit; grant refused without the runner; grant accepted with it; quoting
-round-trip; record content; stream order; a real fixture guest linking), `terminal_host` 5 (verbs answer in the
-program's terms; the adapter speaks the program's method names; one owner of the wire; the runner grants the
-interface; a missing document is refused by name).
+Rows: `process_world` 7 (wait settles with the exit; grant refused without the runner; grant accepted with it;
+quoting round-trip; record content; stream order; a real fixture guest linking).
 
 Lessons that cost rounds and are worth not repeating: a `component-model-async` store REFUSES `Linker::instantiate`
 (use `instantiate_async` with a `block_on`); a `wasip2` guest imports `wasi:cli`/`wasi:io/poll` even when it never

@@ -7,12 +7,12 @@ const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(WA_|W
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn,label){for(let i=0;i<200;i++){if(await fn())return;await sleep(100);}throw Error(label);}
 async function port(){return new Promise(r=>{const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});}
-let child,mock,wakes=0,delegated=false,runawayDelegated=false,runawayNotice='',supersededDelegated=false,afterSupersededDelegated=false;
+let child,mock,wakes=0,notices=[],delegated=false,runawayDelegated=false,runawayNotice='',supersededDelegated=false,afterSupersededDelegated=false;
 (async()=>{try{
  mock=http.createServer((req,res)=>{let body='';req.on('data',c=>body+=c);req.on('end',()=>{
   const b=JSON.parse(body),last=b.messages.filter(m=>m.role==='user').at(-1)?.content || '';
   let message={content:'finished',role:'assistant'},finish='stop';
-  if(String(last).includes('[Child completion notice]')) {wakes++;if(String(last).includes('"error":"runaway_guard"')) runawayNotice=String(last);message.content='completion reviewed';}
+  if(String(last).includes('[Child completion notice]')) {wakes++;notices.push(String(last));if(String(last).includes('"error":"runaway_guard"')) runawayNotice=String(last);message.content='completion reviewed';}
   else if(b.messages.some(m=>m.role==='system' && String(m.content).includes('You are a subagent')) && String(JSON.stringify(b.messages)).includes('RUNAWAY-CHILD')) {finish='tool_calls';message={role:'assistant',content:'',tool_calls:[{id:'runaway-loop',type:'function',function:{name:'ls',arguments:'{"path":"."}'}}]};}
   else if(String(last)==='delegate runaway once' && !runawayDelegated) {runawayDelegated=true;finish='tool_calls';message={role:'assistant',content:'',tool_calls:[{id:'runaway-delegate',type:'function',function:{name:'subagent',arguments:JSON.stringify({action:'start',profile:'explore',prompt:'RUNAWAY-CHILD',idempotency_key:'runaway-completion-fixture',title:'runaway-child'})}}]};}
   else if(String(last)==='delegate once' && !delegated) {delegated=true;finish='tool_calls';message={role:'assistant',content:'',tool_calls:[{id:'delegate',type:'function',function:{name:'subagent',arguments:JSON.stringify({action:'start',profile:'explore',prompt:'child work',idempotency_key:'completion-fixture'})}}]};}
@@ -55,24 +55,29 @@ let child,mock,wakes=0,delegated=false,runawayDelegated=false,runawayNotice='',s
    'the wake carries the settlement packet: '+runawayNotice.slice(0,600));
  const tasks=await get('/subagents',{action:'list'}),failed=tasks.subagents.find(t=>t.title==='runaway-child');
  assert(failed && failed.state==='failed' && failed.error==='runaway_guard','runaway child state: '+JSON.stringify(failed));
- // The hook's supersede path, which is what stops one settle from producing two wakes. The sentinel writes
- // `<config>/sentinel/completion-wake-superseded` from the enabled `onSubagentReturn` job (a definition that
- // declares "supersedes": "completion_wake"), and this outbox then does not send its own notice: the hook's
- // wake carries the same measured facts and the deploy instruction. Without the marker, unchanged - which
- // is what the four wakes above were counted under.
+ // ONE OWNER (operator decision 13/12/2026): the outbox is the only path that tells a parent a child settled,
+ // and it carries the deploy verdict the retired onSubagentReturn hook used to compute. Every notice prints that
+ // verdict, measured once at settlement - one of the three values, and "no install impact" only beside its
+ // measurement.
+ for(const text of notices){
+  const m=/Deploy verdict \(measured once at settlement[^)]*\): (deploy required|no install impact|cannot be computed)/.exec(text);
+  assert(m,'the notice prints the deploy verdict: '+text.slice(0,900));
+  if(m[1]==='no install impact') assert(/no install impact \(measured: \d+ changed path/.test(text),'"no install impact" only beside its measurement');
+  assert(/"deploy":\{[^}]*"verdict":"/.test(text),'the packet stores the verdict it printed');
+ }
+ // The retired supersede marker is dead: a stale file left by an old sentinel no longer swallows the notice.
+ // One settle still produces exactly one delivery.
  const marker=path.join(home,'.wasm-agent','sentinel','completion-wake-superseded');
  fs.mkdirSync(path.dirname(marker),{recursive:true});
  fs.writeFileSync(marker,JSON.stringify({schema:1,by:['onSubagentReturn'],at:0}));
  await get('/chat',{text:'delegate superseded once',thread:'completion-superseded-parent'});
- await until(async()=>{const t=(await get('/subagents',{action:'list'})).subagents.find(x=>x.title==='superseded-child');return t&&t.state==='completed';},'superseded child settles');
+ await until(()=>wakes===3,'a stale marker does not suppress the outbox notice');
  await sleep(2500);
- assert.equal(wakes,2,'a superseded settle sends no outbox wake');
- const supersededChild=(await get('/subagents',{action:'list'})).subagents.find(t=>t.title==='superseded-child');
- const supersededStatus=await get('/subagents',{action:'status',id:supersededChild.subagent_id});
- assert(supersededStatus.completion && supersededStatus.completion.state==='superseded',
-   'the completion row records the supersession instead of a wake: '+JSON.stringify(supersededStatus.completion));
+ assert.equal(wakes,3,'one settle, exactly one delivery, with a stale marker present');
+ const markedChild=(await get('/subagents',{action:'list'})).subagents.find(t=>t.title==='superseded-child');
+ const markedStatus=await get('/subagents',{action:'status',id:markedChild.subagent_id});
+ assert(!markedStatus.completion || markedStatus.completion.state!=='superseded','no completion row is superseded any more: '+JSON.stringify(markedStatus.completion));
+ assert(/Deploy verdict/.test(notices.at(-1)),'and that notice carries the verdict');
  fs.rmSync(marker,{force:true});
- await get('/chat',{text:'delegate after supersede once',thread:'completion-after-parent'});
- await until(()=>wakes===3,'the outbox wake resumes when the marker is gone');
- console.log('completion wake ok (real scheduler, mock inference, deduplication, one failed-child notice, no recursive child, the hook supersedes the notice while its marker is present)');
+ console.log('completion wake ok (real scheduler, mock inference, deduplication, one failed-child notice, no recursive child, every notice carries the measured deploy verdict, a stale supersede marker suppresses nothing)');
  }finally{if(child){child.kill();await new Promise(r=>child.once('exit',r));}if(mock){mock.closeAllConnections();await new Promise(r=>mock.close(r));}console.log('evidence: '+home);}})().catch(e=>{console.error(e);process.exitCode=1;});

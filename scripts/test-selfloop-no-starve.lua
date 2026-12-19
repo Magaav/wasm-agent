@@ -108,20 +108,44 @@ local function runner(module, tag)
       "a wake is scheduled (" .. tostring(reason) .. "): " .. json.encode(answer))
     return answer.wake.id
   end
-  local function row_of(id) return rows("SELECT * FROM self_wakes WHERE id=?", { id })[1] end
-  local function still_pending(ids, label)
+  -- Take one snapshot after the tick, before the fixture schedules or claims anything else.
+  local function snapshot()
+    local by_id = {}
+    for _, row in ipairs(rows("SELECT id,status,due_at FROM self_wakes WHERE session_id LIKE ?", { base .. "%" })) do
+      by_id[row.id] = row
+    end
+    return by_id
+  end
+  local function still_pending(by_id, ids, label, due)
     for _, id in ipairs(ids) do
-      local row = row_of(id)
+      local row = by_id[id]
       check(row ~= nil, label .. ": the row " .. tostring(id) .. " still exists")
       eq(row.status, "pending", label .. ": the row " .. tostring(id) .. " is still pending")
+      if due then eq(tonumber(row.due_at), due, label .. ": a pending row keeps its own time") end
     end
   end
   return { base = base, state = state, dispatch = dispatch, reset = reset, session = session,
-    schedule = schedule, row_of = row_of, still_pending = still_pending }
+    schedule = schedule, snapshot = snapshot, still_pending = still_pending }
 end
 
-local function run_all(module, tag)
+local function run_all(module, tag, plans)
   local r = runner(module, tag)
+  -- No console holds or probes in these fixtures: each planned row must reach dispatch in order.
+  local function tick(seconds)
+    local before = #r.state.ids
+    local result = module.tick({ now = T0 + seconds, dispatch = r.dispatch })
+    if plans then
+      assert(#plans == 1, "expected one selfloop plan per ungated tick")
+      local plan = table.remove(plans)
+      assert(plan.ok and plan.op == "plan" and plan.result, "expected a successful selfloop plan reply")
+      local due = plan.result.due or {}
+      assert(#due == #r.state.ids - before, "plan and dispatch counts differ")
+      for i, row in ipairs(due) do
+        assert(row.id == r.state.ids[before + i], "plan and dispatch IDs differ at slot " .. i)
+      end
+    end
+    return result
+  end
   local dispatched
 
   -- ---- held: a parked session's overdue rows, ahead of one free row ----------------------------
@@ -133,16 +157,14 @@ local function run_all(module, tag)
   check(parked and parked.ok, "the session is parked (a real self_wake_pauses row): " .. json.encode(parked))
   local free_sid, free_ctx = r.session("free")
   local free_id = r.schedule(free_ctx, 20, "the free row")
-  dispatched = module.tick({ now = T0 + 60, dispatch = r.dispatch })
+  dispatched = tick(60)
   eq(dispatched.dispatched, 1, "held: one tick dispatches the free row")
   eq(#r.state.ids, 1, "held: exactly one row was handed to the scheduler")
   eq(r.state.ids[1], free_id, "held: and it is the free row, not a row of the parked session")
   eq(dispatched.paused, SEED, "held: the tick reports the parked session's overdue rows as held")
-  r.still_pending(held_ids, "held")
-  for _, id in ipairs(held_ids) do
-    eq(tonumber(r.row_of(id).due_at), T0 + 10, "held: a held row keeps its own time")
-  end
-  check(r.row_of(free_id).status ~= "pending", "held: the dispatched row is claimed, not left pending")
+  local held = r.snapshot()
+  r.still_pending(held, held_ids, "held", T0 + 10)
+  check(held[free_id].status ~= "pending", "held: the dispatched row is claimed, not left pending")
 
   -- ---- not-due: a backoff that has not elapsed (a pin) -----------------------------------------
   r.reset()
@@ -151,13 +173,10 @@ local function run_all(module, tag)
   for i = 1, SEED do future_ids[#future_ids + 1] = r.schedule(future_ctx, 300, "not due yet " .. i) end
   local _, free2_ctx = r.session("free2")
   local free2 = r.schedule(free2_ctx, 20, "the free row among not-due rows")
-  dispatched = module.tick({ now = T0 + 60, dispatch = r.dispatch })
+  dispatched = tick(60)
   eq(dispatched.dispatched, 1, "not-due: one tick dispatches the free row")
   eq(r.state.ids[1], free2, "not-due: and it is the free row")
-  r.still_pending(future_ids, "not-due")
-  for _, id in ipairs(future_ids) do
-    eq(tonumber(r.row_of(id).due_at), T0 + 300, "not-due: a row whose backoff has not elapsed keeps its time")
-  end
+  r.still_pending(r.snapshot(), future_ids, "not-due", T0 + 300)
 
   -- ---- claimed: another process has the row (a pin) --------------------------------------------
   r.reset()
@@ -171,12 +190,13 @@ local function run_all(module, tag)
   eq(claimed, SEED, "claimed: every seeded row is claimed the way another process claims it")
   local _, free3_ctx = r.session("free3")
   local free3 = r.schedule(free3_ctx, 20, "the free row among claimed rows")
-  dispatched = module.tick({ now = T0 + 60, dispatch = r.dispatch })
+  dispatched = tick(60)
   eq(dispatched.dispatched, 1, "claimed: one tick dispatches the free row")
   eq(r.state.ids[1], free3, "claimed: and it is the free row")
   eq(dispatched.reconciled, 0, "claimed: a fresh claim is not reconciled as an interrupted dispatch")
+  local busy = r.snapshot()
   for _, id in ipairs(busy_ids) do
-    eq(r.row_of(id).status, "dispatching", "claimed: the other process's row is untouched")
+    eq(busy[id].status, "dispatching", "claimed: the other process's row is untouched")
   end
 
   -- ---- deploy: the gate, and the promise that nothing is stranded by it ------------------------
@@ -192,15 +212,20 @@ local function run_all(module, tag)
   eq(dispatched.dispatched, 0, "deploy: no turn starts while the installer's marker is there")
   eq(dispatched.deploy_waiting, 1, "deploy: and the tick says so, by name")
   eq(#r.state.ids, 0, "deploy: nothing reached the scheduler")
-  r.still_pending(dep_ids, "deploy")
-  eq(r.row_of(free4).status, "pending", "deploy: the free row was not consumed by the gate")
+  local gated = r.snapshot()
+  r.still_pending(gated, dep_ids, "deploy")
+  eq(gated[free4].status, "pending", "deploy: the free row was not consumed by the gate")
   remove_marker()
   marker_absent("deploy: the marker is gone")
-  for _ = 1, 3 do module.tick({ now = T0 + 60, dispatch = r.dispatch }) end
+  for _ = 1, 3 do tick(60) end
   eq(#r.state.ids, SEED + 1, "deploy: after the gate lifts every row is dispatched exactly once")
-  local saw_free = false
-  for _, id in ipairs(r.state.ids) do if id == free4 then saw_free = true end end
-  check(saw_free, "deploy: the free row is among them")
+  local expected = { [free4] = true }
+  for _, id in ipairs(dep_ids) do expected[id] = true end
+  for _, id in ipairs(r.state.ids) do
+    assert(expected[id], "deploy: duplicate or unexpected dispatch " .. tostring(id))
+    expected[id] = nil
+  end
+  check(not next(expected), "deploy: every waiting row and the free row reached dispatch")
 
   -- ---- mix: every slot shape at once, 9 each, ahead of one free row -----------------------------
   r.reset()
@@ -214,7 +239,7 @@ local function run_all(module, tag)
   for i = 1, SEED do r.schedule(mixfuture_ctx, 500, "mix not due " .. i) end
   local _, mixfree_ctx = r.session("mixfree")
   local mixfree = r.schedule(mixfree_ctx, 400, "the one free row")
-  dispatched = module.tick({ now = T0 + 400, dispatch = r.dispatch })
+  dispatched = tick(400)
   eq(dispatched.dispatched, 1, "mix: one tick dispatches the single free row, whatever is in front of it")
   eq(r.state.ids[1], mixfree, "mix: and it is that row")
   eq(dispatched.paused, SEED, "mix: the parked session's rows are counted held")
@@ -247,16 +272,21 @@ if type(host.selfloop) == "function" then
 end
 
 if reachable then
-  local logged, real_log = {}, host.log
-  host.log = function(line) logged[#logged + 1] = tostring(line) end
-  local called, failure = pcall(function() run_all(instance(true), "component") end)
-  host.log = real_log
-  if not called then error(failure, 0) end
-  local fell_back = {}
-  for _, line in ipairs(logged) do
-    if tostring(line):find("served natively", 1, true) then fell_back[#fell_back + 1] = tostring(line) end
+  -- A silent bypass never logs a fallback. Observe real replies without changing what tick receives.
+  local real_call, real_log = host.selfloop, host.log
+  local plans, fallback = {}, nil
+  host.selfloop = function(raw)
+    local reply = real_call(raw)
+    if decode(raw).op == "plan" then plans[#plans + 1] = decode(reply) end
+    return reply
   end
-  check(#fell_back == 0, "the component answered every call (no native fallback): " .. tostring(fell_back[1]))
+  host.log = function(line)
+    if tostring(line):find("served natively", 1, true) then fallback = tostring(line) end
+  end
+  local called, failure = pcall(function() run_all(instance(true), "component", plans) end)
+  host.selfloop, host.log = real_call, real_log
+  if not called then error(failure, 0) end
+  check(not fallback, "the component answered every call (no native fallback): " .. tostring(fallback))
 elseif (os.getenv("WA_SELFLOOP_COMPONENT_WASM") or "") ~= "" then
   error("the runner promised the selfloop component (WA_SELFLOOP_COMPONENT_WASM="
     .. tostring(os.getenv("WA_SELFLOOP_COMPONENT_WASM")) .. ") and it did not answer")

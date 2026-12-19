@@ -54,7 +54,7 @@ trap 'test_release_vault_stop 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "$R"' EX
 . "$ROOT/scripts/lib/lua-tree.sh"
 . "$ROOT/scripts/lib/release-signing.sh"
 export WA_RELEASE_KEYS="$TEST_RELEASE_VAULT_KEYS"
-TRIPLE="x86_64-unknown-linux-gnu"
+TRIPLE="x86_64-unknown-linux-musl"
 
 elf() { # <machine-hex> <path...>: a real ELF header of that machine - the release gate reads a binary's shape
   local machine="$1"; shift
@@ -192,6 +192,7 @@ cover_release() { # <dir> <cover commit> [extra manifest lines...] -> the direct
   # that carries only the suffixed files answers term_program_missing before the cover rule below is read.
   cp -f "$dir/wa-term-$TRIPLE-$short" "$dir/wa-term"
   cp -f "$dir/wa-operations-supervisor-$TRIPLE-$short" "$dir/wa-operations-supervisor"
+  cp -f "$dir/wa-sentinel-$TRIPLE-$short" "$dir/wa-sentinel"   # item 23b: every member beside the candidate
   {
     printf 'schema=wasm-agent-node-binaries/1\n'
     printf 'source_commit=%s\n' "$commit"
@@ -304,7 +305,7 @@ ok "$(says "$out" 'cover_commit_pointless' && echo 1 || echo 0)" 'a cover that n
 out="$(door "$CHANNEL" "$C_LUA" --cover-commit "$C_BASE" --lua-inputs "$LUA_DIGEST")"; rc=$?
 ok "$([ "$rc" != 0 ] && echo 1 || echo 0)" "a cover whose embedded Lua differs from the target's is refused through the door too (rc $rc)" "$(printf '%s' "$out" | tail -2)"
 ok "$(says "$out" 'taking the cover node-' && echo 1 || echo 0)" 'the door fetched the cover it was told to fetch'
-ok "$(says "$out" 'release_cover_lua_mismatch' && echo 1 || echo 0)" 'and the disagreement is refused by name - the release and the stated override crossed the boundary'
+ok "$(says "$out" 'release_cover_lua_mismatch' && echo 1 || echo 0)" 'and the disagreement is refused by name - the release and the stated override crossed the boundary' "$out"
 ok "$(says "$out" "$BASE_DIGEST" && echo 1 || echo 0)" 'with the Lua tree those bytes embed'
 ok "$(says "$out" "$LUA_DIGEST" && echo 1 || echo 0)" 'and the Lua tree the target commit has'
 

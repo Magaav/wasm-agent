@@ -1071,6 +1071,27 @@ mod tests {
         std::fs::remove_dir_all(paths.policy.parent().unwrap()).ok();
     }
 
+    /// THE WHATSAPP SERVICE MAY OPEN THE ONE DIRECTORY ITS MANIFEST DECLARES (10/12). The WASI runner asks
+    /// `wasi.filesystem` once per preopen (`docs/WASI-INTERFACES.md`, tier B), and the shipped policy named
+    /// every other capability of `wa-whatsapp` but not this one: the first update of openclaw to a host that
+    /// enforces it left the component refusing to start (`wasi_import_import_not_granted:wasi:filesystem/
+    /// types@0.2.12`) and WhatsApp receive was down ~18 min. The manifest declares exactly `/downloads`.
+    /// (This test lives here, not in wa-grant-policy: a component's source digest covers that crate's files,
+    /// so a test there marks a pinned component stale - scripts/test-components-lock-follows-source.lua.)
+    #[test]
+    fn the_shipped_default_policy_lets_the_whatsapp_service_open_its_declared_downloads_dir() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies/default.json");
+        let paths = temp_paths("default-fs");
+        std::fs::copy(&source, &paths.policy).unwrap();
+        let policy = NodePolicy::open(paths.clone());
+        let now = 1_760_000_000_000u64;
+        assert_eq!(policy.check_at("wa-whatsapp", "wasi.filesystem", Some("/downloads"), now), Decision::Allow,
+            "wa-whatsapp's declared /downloads preopen is refused by the shipped policy");
+        assert_ne!(policy.check_at("wa-whatsapp", "wasi.filesystem", Some("/etc"), now), Decision::Allow,
+            "a directory the manifest does not declare stays refused");
+        std::fs::remove_dir_all(paths.policy.parent().unwrap()).ok();
+    }
+
     /// The shipped default policy, checked against the calls the components in this tree actually
     /// make. This is the upgrade test with teeth: the deploy installs `policies/default.json` on the
     /// first node that has none (`docs/GRANT-POLICY.md`, "The shipped default"), so it must keep

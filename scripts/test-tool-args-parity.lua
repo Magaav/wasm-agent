@@ -1,19 +1,15 @@
 -- Parity by construction: a field a tool DECLARES must reach the executor on the peer path too
 -- (mission tool-args-honest-and-same-on-peers, item 3).
 --
--- A peer call is mostly the local call already: `wa_peer_dispatch` (lua/core/server.lua) ends in
--- `toolslib.dispatch`, the same function a local call reaches, so there is nothing to keep in step. The one
--- exception was bash with `budget_ms` (adoption), a second implementation that forwarded command, cwd and
--- timeout_seconds and DROPPED every other field - the class of bug this mission was opened for. The fix
--- forwards the caller's arguments through the operation start schema instead of re-picking them, so a field
--- added later either travels or the call is refused by name.
+-- A peer call is the local call: `wa_peer_dispatch` (lua/core/server.lua) ends in `toolslib.dispatch`, the
+-- same function a local call reaches. The one exception was bash with `budget_ms` (adoption), a second
+-- implementation that re-picked the fields it forwarded - the class of bug this mission was opened for. Mission
+-- peer-is-local P1 deleted it: a peer bash takes the local handle path with the call's own arguments.
 --
 -- This row enumerates the WHOLE catalogue, so a field added to ANY tool later is covered without editing it:
---   1. every catalogued tool, every declared property: the peer path delivers it to a dispatch (the same
---      capability for an ordinary call, `operation start` for adopted bash) and answers no field refusal;
---   2. the values arrive unchanged, so it is the same executor with the same arguments;
---   3. a positive control that the guard can FAIL: the operation schema is asked without `stdin` and adopted
---      bash with stdin must then be refused by name rather than run without its input.
+--   1. every catalogued tool, every declared property: the peer path delivers it to a dispatch of the same
+--      capability and answers no field refusal;
+--   2. the values arrive unchanged, so it is the same executor with the same arguments - bash included.
 --
 -- Hermetic: own scratch home, and the dispatch it measures is a stub, so nothing it enumerates runs.
 local guard = dofile('scripts/lib/test-home-guard.lua')
@@ -102,53 +98,28 @@ if #refused_fields > 0 then
   print('note: refused before the executor at the mesh boundary (a boundary, not a dropped field): ' .. table.concat(refused_fields, ', '))
 end
 
--- 2. ADOPTED bash (budget_ms): every declared field of bash must reach the supervised operation.
+-- 2. A PEER bash: every declared field of bash reaches the dispatch the local call meets, unchanged. Since
+-- mission peer-is-local P1 there is no adoption wrapper to drop or refuse a field: wa_peer_dispatch hands the
+-- call to the local handle path (lua/core/codemode_pending.lua invoke), whose bash executor dispatches `bash`
+-- with the call's own arguments (scripts/test-peer-is-local.lua compares the answers byte for byte).
 local bash_fields = {}
 for field in pairs((tools.parameters('bash', 'master') or {}).properties or {}) do bash_fields[#bash_fields + 1] = field end
 table.sort(bash_fields)
 check(#bash_fields >= 4, 'bash declares its fields: ' .. table.concat(bash_fields, ','))
 for _, field in ipairs(bash_fields) do
   seen = {}
-  local args = { command = 'printf parity', budget_ms = 5000 }
+  local args = { command = 'printf parity' }
   if field == 'timeout_seconds' then args[field] = 30
   elseif field == 'cwd' then args[field] = 'probe-cwd'
   elseif field == 'stdin' then args[field] = 'hello'
   elseif field ~= 'command' then args[field] = 'probe' end
-  local answer = wa_peer_dispatch('bash', args, caller, author)
+  wa_peer_dispatch('bash', args, caller, author)
   local start = seen[1] or {}
-  check(start.name == 'operation' and type(start.args) == 'table' and start.args.action == 'start',
-    'adopted bash starts one supervised operation: ' .. json.encode(start):sub(1, 200))
-  check(start.args and start.args[field] ~= nil,
-    'adopted bash carries ' .. field .. ' into the operation start: ' .. json.encode(start.args or {}):sub(1, 200))
-  check(tostring(type(answer) == 'table' and answer.error or ''):find('not_adoptable', 1, true) == nil,
-    'adopted bash accepts ' .. field .. ': ' .. json.encode(answer):sub(1, 160))
+  check(start.name == 'bash' and type(start.args) == 'table',
+    'a peer bash is dispatched as bash: ' .. json.encode(start):sub(1, 200))
+  check(start.args and json.encode(start.args[field]) == json.encode(args[field]),
+    'a peer bash carries ' .. field .. ' as sent: ' .. json.encode(start.args or {}):sub(1, 200))
 end
--- budget_ms itself is the caller's word and never becomes a field of the operation.
-local budget_start
-do
-  seen = {}
-  wa_peer_dispatch('bash', { command = 'printf parity', budget_ms = 5000 }, caller, author)
-  budget_start = seen[1] and seen[1].args or {}
-end
-check(budget_start.budget_ms == nil, 'budget_ms is consumed by adoption, not forwarded as an operation field')
-
--- 3. The guard can fail (proves the checks above are not vacuous): an operation schema without `stdin`, and
---    adopted bash with stdin, must be REFUSED by name - never run without the input it was given.
-local real_parameters = tools.parameters
-tools.parameters = function(name, role)
-  local parameters = real_parameters(name, role)
-  if name ~= 'operation' or type(parameters) ~= 'table' or type(parameters.properties) ~= 'table' then return parameters end
-  local copy = { type = 'object', properties = {} }
-  for key, value in pairs(parameters.properties) do if key ~= 'stdin' then copy.properties[key] = value end end
-  return copy
-end
-seen = {}
-local refused = wa_peer_dispatch('bash', { command = 'cat', stdin = 'hello', budget_ms = 5000 }, caller, author)
-tools.parameters = real_parameters
-check(type(refused) == 'table' and refused.error == 'peer_bash_field_not_adoptable' and refused.field == 'stdin',
-  'a field adoption cannot carry is refused by name: ' .. json.encode(refused):sub(1, 240))
-check(#seen == 0, 'and nothing was started for it (no dispatch was made)')
-
 
 -- 4. THE ROUTING WORDS NEVER REACH THE PEER (regression of 23/11: the code-mode pending path re-dispatched
 -- `operation` with `capability` and `node` still attached, which the validator then refused by name - the
@@ -164,14 +135,14 @@ do
   end
   local real_find = nodes.find
   nodes.find = function(sel) return { node_id = 'parity-peer', name = 'parity-peer', online = true } end
-  for _, case in ipairs({ { 'operation', { action = 'await', id = 'op-1', wait_ms = 10 } },
-      { 'bash', { command = 'true' } }, { 'grep', { pattern = 'x', path = '/r' } } }) do
+  -- P3: the call on a peer is the tool's own call with the node (the retired remote's routing words are gone;
+  -- `operation` is retired by name, P2).
+  for _, case in ipairs({ { 'bash', { command = 'true' } }, { 'grep', { pattern = 'x', path = '/r' } } }) do
     crossed = {}
-    local answer = real_dispatch(memory, 'remote', { node = 'parity-peer', capability = case[1],
-      args = case[2] }, 'master', { user_id = 'master' })
+    local answer = real_dispatch(memory, case[1], case[2], 'master', { user_id = 'master' }, nil, nil, { node = 'parity-peer' })
     local sent = crossed[1] and crossed[1].args or {}
     check(crossed[1] ~= nil and crossed[1].capability == case[1],
-      'a remote ' .. case[1] .. ' crosses as its own capability: ' .. json.encode(crossed[1] or {}):sub(1, 160))
+      'a peer ' .. case[1] .. ' crosses as its own capability: ' .. json.encode(crossed[1] or {}):sub(1, 160))
     check(sent.node == nil and sent.capability == nil,
       'and never carries the routing words: ' .. json.encode(sent):sub(1, 200))
     for key, value in pairs(case[2]) do

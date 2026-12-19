@@ -5,10 +5,9 @@
 # HOME/DB". The row that started it exported WASM_AGENT_HOME and not HOME.
 #
 # WHAT THIS ROW PINS, in the operator's words: a sentinel with WASM_AGENT_HOME=X never opens anything under
-# $HOME/.wasm-agent. It gives the sentinel three places to write and asks which of them changed:
+# $HOME/.wasm-agent. It compares two temporary directories before and after the status call:
 #   * the SCRATCH home (WASM_AGENT_HOME) - the only one it may use;
-#   * the DECOY home (HOME) - a temp directory, so a mistake cannot reach the operator;
-#   * the REAL $HOME/.wasm-agent - fingerprinted before and after, because that is the thing the P0 is about.
+#   * the DECOY home (HOME) - a temp directory, so a mistake cannot reach the operator.
 #
 # MEASURED while writing it: with both variables set, the installed sentinel created its whole
 # `.wasm-agent/sentinel/{requests,done,failed,claimed,withdrawn}` tree under the SCRATCH home and left HOME and the real
@@ -23,7 +22,6 @@ FAIL() { echo "sentinel-home: $*"; exit 1; }
 
 REAL_HOME=${HOME:-}
 [ -n "$REAL_HOME" ] || FAIL 'no HOME to protect'
-REAL_STORE="$REAL_HOME/.wasm-agent"
 
 SENTINEL=${WA_SENTINEL_BIN:-}
 if [ -z "$SENTINEL" ] || [ ! -x "$SENTINEL" ]; then
@@ -51,7 +49,6 @@ fingerprint() { ( cd "$1" 2>/dev/null && find . -printf '%p %s\n' 2>/dev/null | 
 
 before_decoy=$(fingerprint "$DECOY")
 before_scratch=$(fingerprint "$SCRATCH")
-before_real=$(fingerprint "$REAL_STORE")
 
 out=$(HOME="$DECOY" WASM_AGENT_HOME="$SCRATCH" timeout 60 "$SENTINEL" status 2>&1)
 rc=$?
@@ -59,7 +56,6 @@ rc=$?
 
 after_decoy=$(fingerprint "$DECOY")
 after_scratch=$(fingerprint "$SCRATCH")
-after_real=$(fingerprint "$REAL_STORE")
 
 # 1) WHAT IT SAYS IT USED IS THE DECISIVE FACT, and it is not racy: the sentinel reports `home=<dir>` on its status
 # line. MEASURED: fingerprinting the operator's real store to prove it was untouched does not work - that store is LIVE,

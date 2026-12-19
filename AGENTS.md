@@ -15,18 +15,19 @@ Sentinel.
 
 - Work on a short-lived `change/<name>` branch cut from `origin/main`; `git pull` before
   editing. Keep the `Agent:` trailer and prove `git merge-tree --write-tree origin/main HEAD`.
-- **Land through the lane**, proved first: `node scripts/landing-queue.mjs prove --branch change/<name>
-  --worktree <dir> --owner <session id>`, then `node scripts/lane-owner.mjs request --session <session id>
-  --branch change/<name>`; read back `origin/main`. A session never merges or pushes. `lane-owner.mjs
-  status` names the holder and a STOP; a change to the lane's or the installer's own files waits for a
-  person's `queue.mjs approve`. The proof is judged against what main already FAILS (never against zero).
+- **Land through the factory's doors**: commit on the branch, run `wa factory land change/<name>`, then
+  the `next:` line each answer ends with (`wa factory release`, `wa factory deploy`). A door does the one
+  step that is due and never waits; `wa factory next` names what is due. A session never merges or pushes;
+  a change to the lane's or the installer's own files waits for `--approve`, a top-level session's
+  self-review. The proof is judged against what main already FAILS (never against zero).
   Procedure: `skills/git-orchestrator/SKILL.md`; state: `docs/LANDING-QUEUE.md`.
 - Use ordinary Git integration. Self-review is allowed;
   self-review must be labelled self-review, never independent review.
   Do not fabricate a factory receipt or disable remote protection; remote protection is the
   boundary that cannot be skipped, hooks are a convenience.
 - **Day to day: the fast path.** `bash scripts/fast.sh` (minutes) must pass before you integrate;
-  report what it SKIPPED. The full gate (`scripts/test.sh`) is nightly and for releases, never a landing
+  report what it SKIPPED. Before handing back, `bash scripts/precheck.sh` (~1 min): the pin, generated
+  and list rows the gate runs first. The full gate (`scripts/test.sh`) is nightly and for releases, never a landing
   gate. Test-component contract, what a SKIP means, and a new test's home: `skills/fast-path/SKILL.md`.
 - **Cleanup**: back up dirty drafts, rejected code and evidence before retiring verified obsolete
   work. Unknown effects remain unresolved: never manufacture settlement or replay them. Report
@@ -54,8 +55,8 @@ linked worktree on its own branch that owns its tree. Lanes, the merge lane and 
   The Cargo manifest is `rust/Cargo.toml` (pass `--manifest-path` or run from `rust/`).
 - **Prompt docs are generated.** After changing the tool catalogue, bootstrap set or prompt
   layers, run `scripts/sync-prompt-docs.lua`; the pre-commit hook refuses stale blocks.
-- **Install through Sentinel; never replace yourself in-turn.** Queue `wa-sentinel request upgrade`
-  (node/UI) or `request deploy` (Sentinel) with a session continuation. Restore a stopped watcher via the checked node-side `-RestoreOnly` task path,
+- **Install through Sentinel; never replace yourself in-turn.** `wa factory deploy` asks it for this
+  node and reads the outcome (`wa-sentinel request deploy` underneath). Restore a stopped watcher via the checked node-side `-RestoreOnly` task path,
   even with a bound workspace. Never strip run markers, elevate, hand-copy binaries or treat watcher
   readiness as a verified install (`skills/self-update/SKILL.md`).
 - **Never restart or replace the window.** It is a client and reloads itself; a dead-looking

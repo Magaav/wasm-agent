@@ -183,7 +183,12 @@ wa_build_pid_holds() { # <pid> [start]
 wa_build_hold_write() { # <target> [what] -> prints the pid it recorded
   local target=$1 what=${2:-build} dirh entry other pid start mine
   mine=${BASHPID:-$$}
-  [ -d "$target" ] || return 1
+  [ -n "$target" ] || return 1
+  # A COLD DIR IS HELD TOO (10/12, measured twice): the release cut names its own dir, the build cap had
+  # evicted it while idle, and this writer returned 1 on a missing dir - so the publish built unheld, and a
+  # worker's fast.sh cap deleted release-cut mid-compile ("couldn't create a temp dir") on both attempts.
+  # The holder is about to build here, so the dir is created and held before the first byte is written.
+  mkdir -p "$target" 2>/dev/null || return 1
   dirh=$(wa_build_hold_dir "$target")
   mkdir -p "$dirh" 2>/dev/null || return 1
   entry=$dirh/$mine
@@ -319,6 +324,20 @@ wa_build_protected() { # <dir>
     printf "health's tree: %s" "$(wa_build_health_tree)"
     return 0
   fi
+  # Release worktrees are temporary. Keep only the two fixed release targets
+  # for the same recent-use window as a live checkout. Clearing the last build
+  # hold updates the target directory mtime. Older targets are evictable.
+  case "$base" in
+    release-cut|release-engine)
+      stamp=$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null || echo 0)
+      hours=${WASM_AGENT_BUILD_RECENT_HOURS:-24}
+      age=$(( $(date +%s) - stamp ))
+      if [ "$age" -ge 0 ] && [ "$age" -lt "$(awk -v h="$hours" 'BEGIN{ printf "%d", (h+0)*3600 }')" ]; then
+        printf 'release build used %sh ago (within %sh, WASM_AGENT_BUILD_RECENT_HOURS)' "$((age / 3600))" "$hours"
+        return 0
+      fi
+      ;;
+  esac
   tree=''
   [ -f "$dir/tree" ] && tree=$(cat "$dir/tree" 2>/dev/null)
   if [ -z "$tree" ] || [ ! -d "$tree" ] || [ ! -e "$tree/.git" ]; then
@@ -370,7 +389,7 @@ wa_build_deletable() { # <path> <kind: island|buildcache|tree-target|child>
     island)
       parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || return 1
       [ "$parent" = "$(cd "$root" 2>/dev/null && pwd -P)" ] || return 1
-      [ "$base" = target ] && return 1
+      case "$base" in target|store|build.lock) return 1 ;; esac
       ;;
     buildcache)
       [ "$base" = build-cache ] || return 1
@@ -493,7 +512,7 @@ wa_build_known_trees() {
 # Deletes every target dir that is not the one build root's children, and prints the reclaim to stderr.
 # Cheap when there is nothing to do (one `[ -e ]` per candidate tree). Never deletes source, never a
 # git object, never the cargo registry: the candidates are `target`/`target-*` directories under a
-# checkout of this repo, children of `<root>/build` that are not `target`, and `<root>/build-cache`.
+# checkout of this repo, obsolete children of `<root>/build`, and `<root>/build-cache`.
 # Prints the bytes reclaimed on stdout.
 wa_build_sweep() { # [--quiet]
   local quiet=${1:-} tree legacy total=0 count=0 bytes root home common
@@ -501,12 +520,12 @@ wa_build_sweep() { # [--quiet]
   # HOME says, so a scratch-home build test deleted the rust/target of the tree running the full gate.
   [ "${WA_BUILD_SWEEP:-1}" = 0 ] && { printf '0'; return 0; }
   root=$(wa_build_root)
-  # 1. islands an older layout wrote: children of <root>/build other than `target`.
+  # 1. islands an older layout wrote: preserve the shared store (wa_build_store_put owns eviction).
   for legacy in "$root"/*; do
     [ -e "$legacy" ] || [ -L "$legacy" ] || continue
     # The node's build lock lives here (rule 2 (heat)) and is NOT build output: it is the one file that
     # must outlive every sweep, or a queued build loses the lock it is waiting on.
-    case "$(basename "$legacy")" in target|build.lock) continue ;; esac
+    case "$(basename "$legacy")" in target|store|build.lock) continue ;; esac
     bytes=$(wa_build_delete "$legacy" island) || continue
     total=$((total + bytes)); count=$((count + 1))
   done
@@ -831,15 +850,16 @@ wa_build_seed() { # <target> [--quiet]
       ;;
   esac
   candidate=$(WA_BUILD_SEED_IDENTITY="$identity" wa_build_seed_candidate "$target")
-  [ -n "$candidate" ] || return 0
+  if [ -z "$candidate" ]; then wa_build_seed_deps "$target" "$tree" "$quiet"; return 0; fi
   stage="$target.seed-$$"
   rm -rf -- "$stage" 2>/dev/null || true
   if ! cp -a --reflink=always "$candidate" "$stage" 2>/dev/null; then
     rm -rf -- "$stage" 2>/dev/null || true
     if [ "$quiet" != --quiet ]; then
-      printf 'onebuild: reflink is not supported on this filesystem, so %s starts cold instead of being seeded from %s (never a full copy)\n' \
+      printf 'onebuild: reflink is not supported on this filesystem, so %s is not seeded whole from %s (never a full copy)\n' \
         "$(basename "$target")" "$(basename "$candidate")" >&2
     fi
+    wa_build_seed_deps "$target" "$tree" "$quiet"
     return 0
   fi
   # The copy carries the origin's markers, and they are the origin's facts, not this child's.
@@ -856,6 +876,73 @@ wa_build_seed() { # <target> [--quiet]
   if [ "$quiet" != --quiet ]; then
     printf 'onebuild: seeded %s from %s (%s, cp -a --reflink=always: the same source, so cargo rebuilds only what differs)\n' \
       "$(basename "$target")" "$(basename "$candidate")" "$(wa_build_human "$bytes")" >&2
+  fi
+  return 0
+}
+
+# ---- rule 1b (seeding the dependencies): a NEW tree at ANOTHER commit still reuses what no tree owns -------
+
+# WHY. Rule 1 seeds only from a sibling of the SAME source, and only by reflink, so on ext4 or overlayfs (most CI
+# runners and cloud machines) and for every new branch, a new tree compiled all 389 crates from cold. Measured
+# 11/12 on a 4-core ext4 machine: a lane's precheck spent 400 to 440 s of its 511 to 914 s on that build, in all
+# five lanes. 333 of the 389 crates come from the registry and are the same bytes in every tree.
+#
+# WHAT IS COPIED. Only the artifacts of crates cargo fetched (a registry or git source). Every LOCAL crate, the
+# workspace members and any path dependency, is left out, so cargo compiles each of them from THIS tree's source:
+# no artifact that could carry another tree's code is copied, and the mtime trap rule 1's identity check guards
+# against has nothing to act on (a registry crate's source is the same file in ~/.cargo for every tree). Cargo's
+# own fingerprints still decide whether a copied dependency is current (another Cargo.lock rebuilds it).
+# Measured 11/12: seeded this way, a new tree built in 172 s and compiled 56 crates, the local ones.
+#
+# THE COST ON DISK is the bytes the cold build would have written into this child anyway; with reflink they are
+# shared. A sibling being built into right now is not a source, as in rule 1. WA_BUILD_SEED=0 turns both off.
+wa_build_seed_deps() { # <target> <tree> [--quiet]
+  local target=$1 tree=$2 quiet=${3:-} mine candidate used best='' best_used=0 stage locals profile sub n=0
+  [ -f "$tree/rust/Cargo.toml" ] && command -v cargo >/dev/null 2>&1 && command -v node >/dev/null 2>&1 || return 0
+  mine=$(wa_build_toolchain) || return 0
+  for candidate in "$(wa_build_target_root)"/*; do
+    [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ "$candidate" != "$target" ] || continue
+    case "$candidate" in *.seed-*) continue ;; esac
+    [ "$(cat "$candidate/toolchain" 2>/dev/null)" = "$mine" ] || continue
+    [ -d "$candidate/release" ] || [ -d "$candidate/debug" ] || continue
+    wa_build_held "$candidate" && continue
+    used=$(wa_build_used_at "$candidate")
+    if [ "$used" -gt "$best_used" ]; then best=$candidate; best_used=$used; fi
+  done
+  [ -n "$best" ] || return 0
+  # Every local crate's package and target names, as cargo writes them in file names (- becomes _).
+  locals=$(cd "$tree/rust" && cargo metadata --offline --format-version 1 2>/dev/null | node -e '
+    let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+      const out = new Set();
+      for (const p of JSON.parse(s).packages) if (p.source == null) {
+        out.add(p.name.replace(/-/g, "_")); for (const t of p.targets) out.add(t.name.replace(/-/g, "_"));
+      }
+      process.stdout.write([...out].join("\n") + "\n");
+    });') || locals=''
+  # No list of local crates means no way to leave them out: then nothing is copied.
+  [ -n "$locals" ] || return 0
+  stage="$target.seed-$$"
+  rm -rf -- "$stage" 2>/dev/null || true
+  for profile in release debug; do
+    for sub in deps build .fingerprint; do
+      [ -d "$best/$profile/$sub" ] || continue
+      mkdir -p "$stage/$profile/$sub" || { rm -rf -- "$stage"; return 0; }
+      # lib<crate>-<hash>.rlib, <crate>-<hash>.d, <package>-<hash>/: the crate is the name before the last '-'.
+      ( cd "$best/$profile/$sub" && ls -A ) | awk -v locals="$locals" '
+        BEGIN { k = split(locals, l, "\n"); for (i = 1; i <= k; i++) if (l[i] != "") own[l[i]] = 1 }
+        { stem = $0; sub(/\..*$/, "", stem); sub(/-[^-]*$/, "", stem); gsub(/-/, "_", stem); bare = stem; sub(/^lib/, "", bare)
+          # Left out when EITHER reading names a local crate: a wrong guess costs one copied crate, never a stale one.
+          if (!(stem in own) && !(bare in own)) printf "%s%c", $0, 0 }' \
+        | ( cd "$best/$profile/$sub" && xargs -0 -r cp -a --reflink=auto -t "$stage/$profile/$sub" ) \
+        || { rm -rf -- "$stage"; return 0; }
+      n=$((n + $(ls -A "$stage/$profile/$sub" | wc -l)))
+    done
+  done
+  rm -f -- "$stage/tree" "$stage/toolchain" "$stage/identity" "$stage/.wa-build.lock" 2>/dev/null || true
+  if [ -e "$target" ] || ! mv -- "$stage" "$target" 2>/dev/null; then rm -rf -- "$stage" 2>/dev/null || true; return 0; fi
+  if [ "$quiet" != --quiet ]; then
+    printf 'onebuild: seeded %s with the fetched crates of %s (%s entries, %s; local crates left out, so cargo builds them from this tree)\n' \
+      "$(basename "$target")" "$(basename "$best")" "$n" "$(wa_build_human "$(wa_build_bytes "$target")")" >&2
   fi
   return 0
 }
@@ -907,6 +994,17 @@ wa_build_jobs() {
 # No flock(1) on this host means no queueing, not no build: the command runs and says so.
 wa_build_host_lock() {
   local lock status
+  # A CHILD'S `build` GRANT, AND WHAT IT BUYS (docs/EVOLUTION-PLAN.md section 1, the law): the node-wide
+  # build lock is still the lock - a granted child QUEUES below like every other build. A child that was NOT
+  # granted it is refused BY NAME here instead of queueing on a permission nobody gave it. The marker comes
+  # from the child's own shell, stamped from the spec its parent wrote (rust/wa-operations-runner:
+  # WASM_AGENT_BUILD_LOCK is `queue` for a granted child, `refuse` for one that was not, empty for a
+  # session's own run, which is not restricted by this lock at all). Nothing here is a bypass and nothing
+  # here is silent: the build does not happen, and the sentence says why.
+  if [ "${WASM_AGENT_BUILD_LOCK:-}" = refuse ]; then
+    printf 'build_lock_not_granted: this session is a child and its parent did not grant the build lock, so it may not queue for the node-wide build lock; nothing was built. Hand the work off instead (wa factory land <branch> proves it in the lane).\n' >&2
+    return 3
+  fi
   if [ "${WA_BUILD_HOST_LOCK_HELD:-}" = 1 ]; then "$@"; return $?; fi
   if ! command -v flock >/dev/null 2>&1; then
     printf 'onebuild: flock is not available, so this build is not queued behind other builds\n' >&2
@@ -925,6 +1023,15 @@ wa_build_host_lock() {
     # The WAIT is measured here, between the start and the acquisition, never around the build: a build
     # that took 150 s once reported 'waited 149.8s', which credits compile time to the queue.
     lock_waited=$(( $(wa_build_now_ms) - lock_started ))
+    # A GRANTED CHILD ALWAYS SAYS IT QUEUED (docs/EVOLUTION-PLAN.md section 1): the grant's whole meaning is
+    # that it queues behind the node's build lock, so the fact is reported whatever the wait measured. The
+    # 2 s threshold below stays for an ordinary build, where a sub-second wait is noise; for a child the
+    # queue IS the behaviour under test (scripts/test-spawn-locks.lua), and a fixture's timing must not be
+    # able to make a correct queue look like none at all.
+    if [ "${WASM_AGENT_BUILD_LOCK:-}" = queue ] && [ "$lock_waited" -le 2000 ]; then
+      printf 'onebuild: waited %ss for the node build lock (a granted child queues behind every build on this node)
+'         "$(awk -v ms="$lock_waited" 'BEGIN{printf "%.1f", ms/1000}')" >&2
+    fi
     if [ "$lock_waited" -gt 2000 ]; then
       printf 'onebuild: waited %ss for the node build lock (another build on this node was running; one heavy build at a time)\n' \
         "$(awk -v ms="$lock_waited" 'BEGIN{printf "%.1f", ms/1000}')" >&2
@@ -1090,6 +1197,71 @@ wa_build_delete_path() { # <dir>
 
 # A script may run this file instead of sourcing it, which keeps every rule in one place and lets a
 # test drive the exact code a build runs.
+
+# ---- the store: ONE BUILD PER COMPILED-INPUT DIGEST (07/12) ---------------------------------------------
+#
+# Every other cache this node has is per TREE: a target dir named after the worktree, a component set under the
+# worktree's git dir. That is warm for a tree that is used twice and a guaranteed miss for a new one - and this
+# factory makes a new worktree for every change. MEASURED 07/12 on avell, a branch that changed two script files:
+# 211 s compiling the host and 140 s compiling thirteen components ("136 unit(s) compiled"), of a 476 s proof.
+#
+# So what a build PRODUCES is kept under what it was built FROM: the digest of the tree's compiled inputs
+# (scripts/lib/node-binaries.sh, wa_compiled_inputs_digest - the one definition a deploy and a release already
+# compare), the toolchain, and whatever else the caller says the bytes depend on. A tree with that key reads the
+# build instead of repeating it, whichever worktree, proof, health run or release made it first.
+#
+# FAIL CLOSED: a tree with an uncommitted or untracked compiled input has no key (HEAD's digest is not that tree),
+# and a caller with no key builds exactly as it did before. A store entry is complete or absent: it is written
+# beside its final name and renamed into place, and a reader only believes a directory that carries .complete.
+wa_build_store_root() { printf '%s/store' "$(wa_build_root)"; }
+
+# <tree> <kind> [what else the bytes depend on...] -> 24 hex. Returns 1, printing nothing, when the tree cannot be keyed.
+wa_build_store_key() {
+  local tree=${1:-} kind=${2:-} line path digest
+  [ -n "$tree" ] && [ -n "$kind" ] || return 1
+  shift 2
+  if ! command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
+    . "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/node-binaries.sh" 2>/dev/null || return 1
+  fi
+  git -C "$tree" rev-parse --verify -q 'HEAD^{commit}' >/dev/null 2>&1 || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    path=${line:3}; path=${path##* -> }; path=${path#\"}; path=${path%\"}
+    if wa_compiled_input "$path"; then return 1; fi
+  done < <(git -C "$tree" status --porcelain 2>/dev/null)
+  digest=$(wa_compiled_inputs_digest "$tree" HEAD 2>/dev/null) || return 1
+  [ -n "$digest" ] || return 1
+  printf '%s\n%s\n%s\n%s\n%s\n' 'wasm-agent-build-store/1' "$kind" "$digest" "$(rustc -V 2>/dev/null || echo no-rustc)" "$*" \
+    | wa_node_sha256_stdin | cut -c1-24
+}
+
+# <key> <kind> -> the directory of a COMPLETE entry (its bytes are under set/), or 1.
+wa_build_store_get() {
+  local dir
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
+  dir="$(wa_build_store_root)/$2/$1"
+  [ -f "$dir/.complete" ] && [ -d "$dir/set" ] || return 1
+  touch "$dir/.complete" 2>/dev/null || true
+  printf '%s' "$dir"
+}
+
+# <key> <kind> <source dir> [note] -> copy <source dir> into the store as set/. 0 when the entry is there afterwards
+# (written now, or by somebody else first). Keeps the newest WA_BUILD_STORE_KEEP entries of the kind (default 6).
+wa_build_store_put() {
+  local key=${1:-} kind=${2:-} source=${3:-} note=${4:-} root dir tmp old keep
+  [ -n "$key" ] && [ -n "$kind" ] && [ -d "$source" ] || return 1
+  root="$(wa_build_store_root)/$kind"; dir="$root/$key"
+  [ -f "$dir/.complete" ] && return 0
+  mkdir -p "$root" || return 1
+  tmp="$root/.tmp.$key.$$"; rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+  if ! cp -a --reflink=auto "$source" "$tmp/set" 2>/dev/null && ! cp -a "$source" "$tmp/set" 2>/dev/null; then rm -rf "$tmp"; return 1; fi
+  printf 'key=%s\nkind=%s\nat=%s\nnote=%s\n' "$key" "$kind" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$note" > "$tmp/.complete" || { rm -rf "$tmp"; return 1; }
+  if ! mv -T "$tmp" "$dir" 2>/dev/null; then rm -rf "$tmp"; [ -f "$dir/.complete" ]; return; fi
+  keep=${WA_BUILD_STORE_KEEP:-6}; case "$keep" in ''|*[!0-9]*) keep=6 ;; esac
+  ls -1dt "$root"/*/ 2>/dev/null | tail -n +"$((keep + 1))" | while IFS= read -r old; do rm -rf "${old%/}"; done
+  return 0
+}
+
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
   case "${1:-}" in
     target) shift; wa_build_target "$1" ;;

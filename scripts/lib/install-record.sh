@@ -377,6 +377,52 @@ wa_running_first_install() {
 
 # ---- may this replace that? ------------------------------------------------------------------------
 
+# wa_ancestry_reuse <repository> <target-commit> <running-commit>
+#   -> 0 the candidate (a build of <target>) is ALSO the build of the commit being installed (HEAD of
+#        <repository>), which contains the running commit: WA_ANCESTRY_REUSED names that commit and
+#        WA_ANCESTRY_WHY says which rule answered (the compiled-inputs digest, or the tree fallback)
+#   -> 1 it is not, or the rows' switch WA_ANCESTRY_NO_REUSE took the question away; nothing is set
+# ONE OWNER OF THE REUSE QUESTION (07/12, law 17). It lived inline in wa_ancestry_verdict, below an early
+# return for "the target is the running commit" - so a KEPT binary (the Lua fast path: the candidate is the
+# installed program, target == running) was never asked, was never restamped, and scripts/upgrade.sh refused
+# every Lua-only deploy as refused(parts_other_commit). Both places ask here now.
+wa_ancestry_reuse() {
+  local repository="${1:-}" target="${2:-}" running="${3:-}"
+  [ -z "${WA_ANCESTRY_NO_REUSE:-}" ] || return 1
+  local installing reused_digest installing_digest
+  installing="$(git -C "$repository" rev-parse HEAD 2>/dev/null)"
+  if [ -n "$installing" ] && [ "$installing" != "$target" ] \
+     && git -C "$repository" merge-base --is-ancestor "$running" "$installing" 2>/dev/null; then
+    # the digest functions live in scripts/lib/node-binaries.sh; source it lazily so a guard called from a script
+    # that does not carry them still asks the same question instead of guessing a different one.
+    if ! command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
+      _wa_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/node-binaries.sh"
+      [ -f "$_wa_lib" ] && . "$_wa_lib"
+    fi
+    if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
+      # THE COMPILED KEY, and named as the remaining asymmetry (2026-12-03): a reused build is judged for
+      # a node that STAGES lua-core, so the embedded half is not what decides here; the release COVER and
+      # rule 1 (wa_binary_keep_digest) own the embedded half for the nodes that need it.
+      reused_digest="$(wa_compiled_inputs_digest "$repository" "$target" 2>/dev/null | tr -d '[:space:]')"
+      installing_digest="$(wa_compiled_inputs_digest "$repository" "$installing" 2>/dev/null | tr -d '[:space:]')"
+      if [ -n "$reused_digest" ] && [ "$reused_digest" = "$installing_digest" ]; then
+        WA_ANCESTRY_REUSED="$installing"
+        WA_ANCESTRY_WHY="the candidate is a build of ${target:0:12} and its binary inputs are this commit's (${installing:0:12}, digest ${reused_digest:0:12}), which contains the running commit ${running:0:12} - a reused build, nothing the binary consumes changed"
+        return 0
+      fi
+    fi
+    # The fallback for a tree that carries no digest tool: identical TREES make the same binary. It cannot help a
+    # scripts-only landing (different tree, same compiled inputs) - that case needs the digest above - and it is
+    # named in the reason so a reader knows which rule answered.
+    if [ "$(git -C "$repository" rev-parse "${target}^{tree}" 2>/dev/null)" = "$(git -C "$repository" rev-parse "${installing}^{tree}" 2>/dev/null)" ]; then
+      WA_ANCESTRY_REUSED="$installing"
+      WA_ANCESTRY_WHY="the candidate is a build of ${target:0:12}, whose TREE is this tree's tree (${installing:0:12}), and this tree contains the running commit ${running:0:12} - a reused build (tree rule: no digest tool answered)"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 # wa_ancestry_verdict <repository|""> <target-commit|""> <running-commit> <target-binary|""> [running-binary|""]
 #   -> 0 the target contains the running commit (or nothing is running, or the same commit again)
 #   -> 1 the target does NOT contain it: replacing would lose committed work
@@ -403,6 +449,13 @@ wa_ancestry_verdict() {
     return 2
   fi
   if [ -n "$target" ] && [ "$running" = "$target" ]; then
+    # A KEPT BINARY IS ASKED BEFORE THIS ANSWERS (07/12): the candidate is the running program, and the tree being
+    # installed may be a later commit with the same compiled inputs - a reused build, which must be restamped or
+    # the parts check in scripts/upgrade.sh refuses the install. When it is not one, the answer below stands.
+    if [ -n "$repository" ] && git -C "$repository" rev-parse --git-dir >/dev/null 2>&1 \
+       && wa_ancestry_reuse "$repository" "$target" "$running"; then
+      return 0
+    fi
     WA_ANCESTRY_WHY="the target is the running commit"
     return 0
   fi
@@ -427,39 +480,8 @@ wa_ancestry_verdict() {
     # Nothing here can be widened by an operator: every input is read out of git and the tree. WA_ANCESTRY_NO_REUSE
     # is the ROWS' switch and it only NARROWS: set, it takes this path out of the question so a row can prove the
     # refusal still happens without it. Nothing in the product sets it, and no operator override reaches this function.
-    if [ -z "${WA_ANCESTRY_NO_REUSE:-}" ]; then
-      local installing reused_digest installing_digest
-      installing="$(git -C "$repository" rev-parse HEAD 2>/dev/null)"
-      if [ -n "$installing" ] && [ "$installing" != "$target" ] \
-         && git -C "$repository" merge-base --is-ancestor "$running" "$installing" 2>/dev/null; then
-        # the digest functions live in scripts/lib/node-binaries.sh; source it lazily so a guard called from a script
-        # that does not carry them still asks the same question instead of guessing a different one.
-        if ! command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-          _wa_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/node-binaries.sh"
-          [ -f "$_wa_lib" ] && . "$_wa_lib"
-        fi
-        if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-          # THE COMPILED KEY, and named as the remaining asymmetry (2026-12-03): a reused build is judged for
-          # a node that STAGES lua-core, so the embedded half is not what decides here; the release COVER and
-          # rule 1 (wa_binary_keep_digest) own the embedded half for the nodes that need it.
-          reused_digest="$(wa_compiled_inputs_digest "$repository" "$target" 2>/dev/null | tr -d '[:space:]')"
-          installing_digest="$(wa_compiled_inputs_digest "$repository" "$installing" 2>/dev/null | tr -d '[:space:]')"
-          if [ -n "$reused_digest" ] && [ "$reused_digest" = "$installing_digest" ]; then
-            WA_ANCESTRY_REUSED="$installing"
-            WA_ANCESTRY_WHY="the candidate is a build of ${target:0:12} and its binary inputs are this commit's (${installing:0:12}, digest ${reused_digest:0:12}), which contains the running commit ${running:0:12} - a reused build, nothing the binary consumes changed"
-            return 0
-          fi
-        fi
-        # The fallback for a tree that carries no digest tool: identical TREES make the same binary. It cannot help a
-        # scripts-only landing (different tree, same compiled inputs) - that case needs the digest above - and it is
-        # named in the reason so a reader knows which rule answered.
-        if [ "$(git -C "$repository" rev-parse "${target}^{tree}" 2>/dev/null)" = "$(git -C "$repository" rev-parse "${installing}^{tree}" 2>/dev/null)" ]; then
-          WA_ANCESTRY_REUSED="$installing"
-          WA_ANCESTRY_WHY="the candidate is a build of ${target:0:12}, whose TREE is this tree's tree (${installing:0:12}), and this tree contains the running commit ${running:0:12} - a reused build (tree rule: no digest tool answered)"
-          return 0
-        fi
-      fi
-    fi
+    # THE REUSE QUESTION, asked of its one owner (wa_ancestry_reuse above).
+    if wa_ancestry_reuse "$repository" "$target" "$running"; then return 0; fi
     # (a) Ask the RUNNING binary, before any git answer can stand in the way. It carries its own ancestry and
     #     can answer one question: does the running build contain the target commit? If it does - and the two
     #     commits differ - then the target cannot contain the running build (no commit is its own ancestor), so

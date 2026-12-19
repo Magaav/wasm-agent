@@ -139,4 +139,12 @@ check(sg.check('bash', {command = "sort -m '~/.wasm-agent/secrets/k'"}) ~= nil,
 check(sg.check('bash', {command = "git log; sort -m '~/.wasm-agent/secrets/k'"}) ~= nil,
   'and a git command earlier in the line does not make a later -m a message')
 
+-- Fleet SSH recovery (14/12) is used THROUGH the guard, not around it: `wa ssh <node> -- <cmd>` names no secret
+-- root - the key stays sealed in the vault and reaches ssh only through a per-run agent - so a master's bash
+-- runs it, and the fleet metadata commands likewise.
+check(sg.check('bash', {command = 'wa ssh nextcloud -- uptime'}) == nil, 'wa ssh through bash is not a secret read')
+check(sg.check('bash', {command = 'wa vault fleet list'}) == nil, 'wa vault fleet list is metadata, not a read')
+check(sg.check('bash', {command = 'wa ssh nextcloud -- cat ~/.wasm-agent/secrets/k'}) ~= nil,
+  'a wa ssh command line that names a secret root is still refused')
+
 print(string.format('secret guard ok (%d checks)', checks))

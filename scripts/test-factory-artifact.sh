@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/factory-artifact.sh on a fixture repo, after "one release path" (04/12): health RECORDS the tips it judged
 # green - a `requested` row, the commits a release may be cut from - and NOTHING here builds or publishes: `build`
-# refuses by name, points at the one entry (`wa release cut --commit <sha>`), writes no row and runs no publisher.
+# refuses by name, points at the one entry (`wa factory release --commit <sha>`), writes no row and runs no publisher.
 # Seconds; no network.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,7 +36,7 @@ ok '[ "$(A_ request "$A")" = "factory-artifact: requested ${A:0:12}" ]' 'a row t
 before=$(sha256sum "$ROWS" | cut -d' ' -f1)
 A_ build > "$T/out" 2> "$T/err"; rc=$?
 ok '[ "$rc" = 2 ] && grep -q "refused(one_release_path)" "$T/err"' 'build is refused by name: nothing here builds or publishes'
-ok 'grep -q "wa release cut --commit" "$T/err"' 'and the refusal names the one entry'
+ok 'grep -q "wa factory release --commit" "$T/err"' 'and the refusal names the one entry'
 ok '[ "$(sha256sum "$ROWS" | cut -d" " -f1)" = "$before" ] && [ ! -e "$T/published" ]' 'no row is written and no publisher runs'
 A_ nonsense > /dev/null 2> "$T/err"; rc=$?
 ok '[ "$rc" = 2 ] && grep -q "usage:" "$T/err"' 'an unknown verb is usage, exit 2'

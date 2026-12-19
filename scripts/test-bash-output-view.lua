@@ -36,9 +36,11 @@ local function check(value, label) assert(value, label); checks = checks + 1 end
 local sid = memory.start_session('', 'bash output view', { user_id = 'master' })
 local ctx = { session_id = sid, user_id = 'master', role = 'master' }
 local function dispatch(name, params) return tools.dispatch(memory, name, params, 'master', ctx) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(params) return tools.supervise(memory, params, 'master', ctx) end
 -- ONE REAL RUN BLOCK: the route a model's script takes, and the value the script itself received.
 local function script(command)
-  local code = 'text(JSON.stringify(await tools.bash({command:' .. json.encode(command) .. '})));'
+  local code = 'text(JSON.stringify(await tools.bash({command:' .. json.encode(command) .. ', nothrow:true})));'
   local result = tools.dispatch(memory, 'codemode', { code = code }, 'master', ctx)
   check(type(result) == 'table' and result.ok == true,
     'the run block ran: ' .. tostring(type(result) == 'table' and (result.error or json.encode(result)) or result):sub(1, 600))
@@ -110,10 +112,12 @@ for _, call in ipairs({ { name = 'the script', run = script, bytes = true, stder
   -- 5. The hint: only now, and the call it names works.
   check(type(long.output_hint) == 'string', call.name .. ': a truncated answer carries the hint')
   check(not has(long.output_hint, 'output=true'), call.name .. ': which no longer names an argument bash does not take')
-  local id, stream, offset = long.output_hint:match('operation {action="read", id="([^"]+)", stream="(%a+)", offset=(%d+)}')
+  -- The one spelling a script reads on with (bash contract step 5): read(op, {stream, offset}); its page is
+  -- operation read's (lua/core/codemode_pending.lua M.read), which is what answers below.
+  local id, stream, offset = long.output_hint:match('read%("([^"]+)", {stream:"(%a+)", offset:(%d+)}%)')
   check(id ~= nil and stream == 'stdout', call.name .. ': it names a call, with an id and a stream: ' .. long.output_hint)
   check(id == long.operation_id, call.name .. ': the id is this command\'s own: ' .. tostring(id) .. ' vs ' .. tostring(long.operation_id))
-  local page = dispatch('operation', { action = 'read', id = id, stream = stream, offset = tonumber(offset), limit = 64 })
+  local page = supervise({ action = 'read', id = id, stream = stream, offset = tonumber(offset), limit = 64 })
   check(type(page) == 'table' and type(page.content) == 'string' and #page.content > 0,
     call.name .. ': and the call it names answers: ' .. show(page))
   check(tonumber(offset) == head, call.name .. ': from the byte where the beginning stops (' .. offset .. ' vs ' .. head .. ')')

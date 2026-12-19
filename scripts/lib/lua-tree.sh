@@ -139,3 +139,26 @@ wa_lua_tree_identity() { # <tree dir> (a directory that holds manifest.txt)
   inputs="$(wa_lua_tree_manifest_value "$manifest" lua_inputs)"
   printf '%s|%s' "$commit" "$inputs"
 }
+
+# <repo> <dir> <commit> <capability digest> -> the tree a binary runs instead of its compiled-in copy, written
+# into <dir> (replaced): every shipped path, the manifest the BINARY verifies (header + one `<sha256>  <path>`
+# row per file) and the identity rows the ROLLBACK reads. 0 when it is complete; 3 when the tree cannot say what
+# it is (no lua_inputs digest); 1 for anything else, a missing shipped path included.
+# THE ONE STAGER (07/12): scripts/deploy.sh's Lua fast path and a proof that keeps a binary across a Lua-only
+# change (scripts/lib/fast-binary.sh) both call this. It reads the files on disk, so the caller answers for the
+# tree holding still (a deploy stages from its pin and compares HEAD before and after; a proof refuses a dirty tree).
+wa_lua_tree_stage() { # <repo> <dir> <commit> <capabilities>
+  local root="${1:-}" dir="${2:-}" commit="${3:-}" capabilities="${4:-}" f lua_inputs=""
+  [ -n "$root" ] && [ -n "$dir" ] || return 1
+  rm -rf "$dir" && mkdir -p "$dir" || return 1
+  {
+    wa_lua_tree_manifest_header "$commit" "$capabilities" || return 1
+    wa_lua_tree_files "$root" | while read -r f; do
+      mkdir -p "$dir/$(dirname "$f")" && cp "$root/$f" "$dir/$f" || exit 1
+      printf '%s  %s\n' "$(sha256sum < "$root/$f" | awk '{print $1}')" "$f"
+    done
+  } > "$dir/manifest.txt" || return 1
+  lua_inputs="$(wa_lua_tree_digest_from_manifest "$dir/manifest.txt" 2>/dev/null)" || lua_inputs=""
+  [ -n "$lua_inputs" ] || return 3
+  wa_lua_tree_manifest_identity "$dir/manifest.txt" "$commit" "$lua_inputs" || return 1
+}

@@ -97,6 +97,13 @@ export function createQueueFixture({part}) {
   delete ENV.WA_MISSION;
   delete ENV.WASM_AGENT_IN_TURN;
   delete ENV.WA_LANDING_QUEUE_DIR;
+  // A fresh fixture starts its own queue. The parent lander may have exhausted
+  // its five re-execs before starting main health. Keep its depth out of this queue.
+  delete ENV.WA_LANDING_REEXEC_DEPTH;
+  delete ENV.WA_LANDING_NO_REEXEC;
+  // A FIXTURE NEVER NOTES A REAL SESSION (session-control C): a prove or an act by another session tells the starter with
+  // `wa session note`; here that binary is `true` unless a case names its own stub.
+  ENV.WA_FACTORY_NOTE_BIN = 'true';
 
   // THE FIXTURE IS THE LANE (Fable 26/11): `land` now needs the lane token, so this row's home holds one - what a real
   // lane's home holds - instead of the runner's own ~/.wasm-agent. The worker cases below take it away or override it,

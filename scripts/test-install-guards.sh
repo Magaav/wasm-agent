@@ -99,9 +99,9 @@ fi
 H40="$(printf 'a%.0s' $(seq 1 40))"
 # A stub standing in for a node binary: it reports a build, answers --contains with an exit code, and answers the
 # installer's Lua probe with "ok" so the one case that installs reaches its record step.
-stub() { # <path> <commit> <dirty> <contains-exit>
+stub() { # <path> <commit> <dirty> <contains-exit> [<terminal protocol it states>]
   { echo '#!/bin/sh'; echo 'case "$1" in';
-    echo "  --build-info) printf 'version=9.9.9\\ncommit=$2\\ntree=$H40\\ndirty=$3\\nsource=git\\nbuilt_epoch=1\\nancestors=3\\nancestors_complete=true\\n' ;;";
+    echo "  --build-info) printf 'version=9.9.9\\ncommit=$2\\ntree=$H40\\ndirty=$3\\nsource=git\\nbuilt_epoch=1\\nancestors=3\\nancestors_complete=true\\n${5:+term_protocol=$5\\n}' ;;";
     echo "  --contains) exit $4 ;;";
     echo "  --version) echo 'wasm-agent 9.9.9' ;;";
     echo '  *) echo ok ;;'; echo 'esac'; } > "$1"
@@ -192,6 +192,42 @@ shows "...and recorded who/why/when" "$FLEET_OUT" "force_requested reason=the ol
 shows "the install record carries the override" "$(cat "$D/installed.txt" 2>/dev/null)" "ancestry=override"
 shows "...with the reason" "$(cat "$D/installed.txt" 2>/dev/null)" "ancestry_override=the older release is what this node must run"
 shows "...and the commit the artifact reports" "$(cat "$D/installed.txt" 2>/dev/null)" "commit=$(printf '2%.0s' $(seq 1 40))"
+
+echo "test-install-guards: fleet-install.sh - wa and wa-term stay one pair (console-stream-2, phase A)"
+# fleet-install.sh installs `wa` alone. A wa-term already beside the target that speaks another protocol would
+# leave every console on the node refusing its terminal (term_protocol_mismatch). A stand-in program answers any
+# hello with its own number, as rust/wa-term/src/bin/wa-term.rs does.
+fake_term() { # <path> <protocol>
+  printf '#!/bin/sh\nread line\nprintf %s\n' "'{\"v\":$2,\"ok\":{\"protocol\":$2,\"program\":\"wa-term\"},\"dirty\":false}\n'" > "$1"
+  chmod +x "$1"
+}
+PAIR_RUNNING="$(printf '7%.0s' $(seq 1 40))"
+stub "$WORK/artifact-term2" "$(printf '8%.0s' $(seq 1 40))" false 0 2
+stub "$WORK/artifact-term-silent" "$(printf '9%.0s' $(seq 1 40))" false 0
+P1="$WORK/pair-mismatch"; mkdir -p "$P1"; stub "$P1/wa" "$PAIR_RUNNING" false 0; fake_term "$P1/wa-term" 1
+before="$(sha256sum < "$P1/wa")"
+fleet "$P1" "$WORK/artifact-term2" --reason "an ordinary fleet install"
+[ "$FLEET_RC" != 0 ] && ok "a wa of protocol 2 beside a wa-term of protocol 1 is refused (exit $FLEET_RC)" || bad "fleet-install left a wa of protocol 2 beside a wa-term of protocol 1"
+shows "...by name" "$FLEET_OUT" "term_protocol_mismatch"
+shows "...with both numbers" "$FLEET_OUT" "speaks terminal protocol 2 and the wa-term beside"
+shows "...the installed one too" "$FLEET_OUT" "speaks 1"
+shows "...and says what to do" "$FLEET_OUT" "wa update"
+same "...and nothing was replaced" "$(sha256sum < "$P1/wa")" "$before"
+fleet "$P1" "$WORK/artifact-term2" --force --reason "the wa-term follows in the next step"
+same "--force --reason still goes on -> 0" "$FLEET_RC" "0"
+shows "...and says the override out loud" "$FLEET_OUT" "OVERRIDE, recorded"
+P2="$WORK/pair-match"; mkdir -p "$P2"; stub "$P2/wa" "$PAIR_RUNNING" false 0; fake_term "$P2/wa-term" 2
+fleet "$P2" "$WORK/artifact-term2" --reason "an ordinary fleet install"
+same "a wa of protocol 2 beside a wa-term of protocol 2 installs -> 0" "$FLEET_RC" "0"
+shows "...and says the pair matches" "$FLEET_OUT" "pair ok: this artifact and $P2/wa-term both speak terminal protocol 2"
+P3="$WORK/pair-unknown"; mkdir -p "$P3"; stub "$P3/wa" "$PAIR_RUNNING" false 0; fake_term "$P3/wa-term" 2
+fleet "$P3" "$WORK/artifact-term-silent" --reason "an ordinary fleet install"
+[ "$FLEET_RC" != 0 ] && ok "an artifact that does not state its protocol, beside an installed wa-term, is refused (exit $FLEET_RC)" || bad "fleet-install installed a wa that cannot say it matches the wa-term beside it"
+shows "...by name" "$FLEET_OUT" "term_pair_unknown"
+P4="$WORK/pair-none"; mkdir -p "$P4"; stub "$P4/wa" "$PAIR_RUNNING" false 0
+fleet "$P4" "$WORK/artifact-term2" --reason "an ordinary fleet install"
+same "with no wa-term beside the target there is no pair to break -> 0" "$FLEET_RC" "0"
+shows "...and it says consoles draw plain lines until one is installed" "$FLEET_OUT" "no wa-term beside"
 
 echo "test-install-guards: fleet-install.sh - the node's OWN pin refuses the install"
 # A pin in the coordinator's store gates requests made through that coordinator; an install started HERE read

@@ -14,7 +14,7 @@
 #   export FAKE_GH_STATE="$T/gh"        # one directory per tag, holding the uploaded assets
 #
 # FAKE_GH_FAIL picks the way it misbehaves: `auth` (signed out), `publish`/`create`/`upload` (the upload is
-# refused), `readback` (the archive is dropped after a "successful" upload, so the effect is not there).
+# refused), `readback` (archive dropped), or a listing fault (`wrong_size`, `prefix_size`, `swapped_sizes`).
 wa_fake_gh_install() { # <bin-dir>
   local bin=${1:?wa_fake_gh_install needs the directory to write the fake into}
   mkdir -p "$bin" || return 1
@@ -25,6 +25,21 @@ STATE="${FAKE_GH_STATE:?}"
 FAIL="${FAKE_GH_FAIL:-}"
 verb=$1; shift || exit 1
 if [ "$verb" = auth ]; then [ "$FAIL" = auth ] && exit 1; exit 0; fi
+if [ "$verb" = api ]; then
+  case "$1" in
+    */releases/latest)
+      [ -f "$STATE/latest" ] && cat "$STATE/latest" && exit 0
+      echo 'HTTP 404' >&2; exit 1 ;;
+    */commits/*) cat "$STATE/${1##*/}.commit"; exit $? ;;
+    */releases/tags/*)
+      python3 - "$STATE/${1##*/}" <<'PYAPI'
+import hashlib, json, pathlib, sys
+print(json.dumps({'assets': [{'name': p.name, 'digest': 'sha256:' + hashlib.sha256(p.read_bytes()).hexdigest()}
+                             for p in pathlib.Path(sys.argv[1]).iterdir() if p.is_file()]}))
+PYAPI
+      exit $? ;;
+  esac
+fi
 [ "$verb" = release ] || exit 1
 sub=$1; shift || exit 1
 tag=$1; shift || exit 1
@@ -35,11 +50,25 @@ case "$sub" in
       *" --json "*)
         printf '{"assets":['
         first=1
+        archives=("$STATE/$tag"/*.tar.gz)
         for f in "$STATE/$tag"/*; do
           [ -f "$f" ] || continue
           [ "$first" = 1 ] || printf ','
           first=0
-          printf '{"name":"%s","size":%s}' "$(basename "$f")" "$(wc -c < "$f" | tr -d ' ')"
+          size=$(wc -c < "$f" | tr -d ' ')
+          if [[ "$f" = *.tar.gz ]]; then
+            case "$FAIL" in
+              wrong_size) size=$((size + 1)) ;;
+              prefix_size) size="${size}0" ;;
+              swapped_sizes)
+                if [ "${#archives[@]}" = 2 ]; then
+                  other=${archives[0]}
+                  [ "$f" != "$other" ] || other=${archives[1]}
+                  size=$(wc -c < "$other" | tr -d ' ')
+                fi ;;
+            esac
+          fi
+          printf '{"name":"%s","size":%s}' "$(basename "$f")" "$size"
         done
         printf ']}\n' ;;
       *) printf 'title:\t%s\ntag:\t%s\n' "$tag" "$tag" ;;
@@ -50,19 +79,31 @@ case "$sub" in
     mkdir -p "$STATE/$tag"
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --repo|--target|--title|--notes) shift 2 ;;
+        --target) printf "%s\n" "$2" > "$STATE/$tag.commit"; shift 2 ;;
+        --repo|--title|--notes) shift 2 ;;
         --*) shift ;;
         *) if [ -f "$1" ]; then cp -f "$1" "$STATE/$tag/$(basename "$1")"; fi; shift ;;
       esac
     done
+    case "$FAIL" in
+      missing_client) rm -f "$STATE/$tag/install-windows.ps1" ;;
+      corrupt_client) printf X | dd of="$STATE/$tag/wa-windows-x64.zip" conv=notrunc status=none ;;
+    esac
     [ "$FAIL" = readback ] && rm -f "$STATE/$tag"/*.tar.gz
     exit 0 ;;
+  edit)
+    [[ " $* " == *" --latest "* && " $* " == *" --prerelease=false "* ]] || exit 1
+    for name in install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256 SHA256SUMS SHA256SUMS.sig; do
+      [ -f "$STATE/$tag/$name" ] || exit 1
+    done
+    [ "$(find "$STATE/$tag" -name '*.tar.gz' | wc -l)" = 2 ] || exit 1
+    printf '%s\n' "$tag" > "$STATE/latest" ;;
   download)
     [ -d "$STATE/$tag" ] || exit 1
-    pattern=; dir=.
+    patterns=(); dir=.
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --pattern) pattern=$2; shift 2 ;;
+        --pattern) patterns+=("$2"); shift 2 ;;
         --dir) dir=$2; shift 2 ;;
         --repo) shift 2 ;;
         *) shift ;;
@@ -71,11 +112,27 @@ case "$sub" in
     mkdir -p "$dir"; found=1
     for f in "$STATE/$tag"/*; do
       [ -e "$f" ] || continue
-      case "$(basename "$f")" in $pattern) cp -f "$f" "$dir/"; found=0 ;; esac
+      for pattern in "${patterns[@]}"; do
+        case "${f##*/}" in $pattern) cp -f "$f" "$dir/" || exit 1; found=0; break ;; esac
+      done
     done
     exit $found ;;
   *) exit 1 ;;
 esac
 GH
   chmod +x "$bin/gh"
+}
+
+# Seed a release and the matching lock in a fixture tree before it commits.
+wa_fake_gh_seed_components() {
+  local tree=$1 state=$2 scratch sha release
+  scratch=$(mktemp -d "$state/components.XXXXXX") || return 1
+  printf 'fixture wasm\n' > "$scratch/fixture.wasm" || return 1
+  printf '{}\n' > "$scratch/fixture.json" || return 1
+  sha=$(sha256sum "$scratch/fixture.wasm") || return 1
+  printf 'fixture %s %s\n' "${sha%% *}" "$(wc -c < "$scratch/fixture.wasm")" > "$scratch/components.lock" || return 1
+  cp "$scratch/components.lock" "$tree/components.lock" || return 1
+  sha=$(sha256sum "$tree/components.lock") || return 1
+  release="$state/components-${sha:0:12}"
+  mkdir -p "$release" && mv "$scratch"/* "$release/" && rmdir "$scratch"
 }

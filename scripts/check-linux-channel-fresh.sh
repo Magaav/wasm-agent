@@ -3,7 +3,7 @@
 #
 # WHY (measured by Fable, 22/11 ~17:30Z). The fresh-install proof failed: the public installer
 # (`scripts/install.sh` -> `scripts/linux/bootstrap.sh` -> `releases/index-linux.json`) is a channel of its
-# own, and nothing in `wa release cut` had ever written to it. Six `node-<sha12>` releases were cut on 22/11
+# own, and nothing in `wa factory release` had ever written to it. Six `node-<sha12>` releases were cut on 22/11
 # alone and the channel's newest x86_64 entry was still `v0.1.0-alpha.13` at `d80d86bd` (30/10): 23 days old.
 # The install did not fail on the day the channel went stale - it failed when a file that entry fetches moved
 # (`core_lib_unreachable`: 404 on `scripts/lib/release-signing.sh` at d80d86bd) - so the lag is silent until it
@@ -37,7 +37,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 unknown() { printf 'unknown: %s\n' "$*"; echo "next: nothing was decided here; a channel that cannot be read must not read as a published one"; exit 2; }
-stale()   { printf 'stale: %s\n' "$*"; echo 'next: publish the channel for the newest release - the linux step of "wa release cut" does it (scripts/publish-linux-channel.sh --commit <sha>); the lag stays silent until an install fetches a file the old entry names and that file has moved'; exit 1; }
+stale()   { printf 'stale: %s\n' "$*"; echo 'next: publish the channel for the newest release - the linux step of "wa factory release" does it (scripts/publish-linux-channel.sh --commit <sha>); the lag stays silent until an install fetches a file the old entry names and that file has moved'; exit 1; }
 fresh()   { printf 'fresh: %s\n' "$*"; exit 0; }
 
 [ -f "$index" ] || unknown "index_missing: $index does not exist, so this machine cannot read the channel at all"

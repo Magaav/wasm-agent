@@ -338,8 +338,9 @@ function M.run(argument, opts)
     return answer
   end
 
-  -- Sign in: store the connector's credential as a vault key and probe again. Offered only where the
-  -- definition names the key (`secret_env`); a connector with no such key says so rather than pretending.
+  -- Sign in: the connector's token, through the ONE ask (lua/core/mcp_token.lua): a secret page in this chat, the value
+  -- straight to wa-vault, then probe and on. keys.lua is not the store for /mcp login any more (Fable's ruling 8, 03/12);
+  -- a connector whose credential is an environment reference keeps it there, and this says so instead of asking.
   if verb == 'login' or verb == 'signin' then
     local detail = command.inspect(ctx, key, opts)
     if not detail.ok then
@@ -347,41 +348,13 @@ function M.run(argument, opts)
       return detail
     end
     local entry = detail.connector
-    local names = entry.secret_env or {}
-    if #names == 0 then
-      emit(string.format('  %s names no vault key in its definition: there is nothing to sign in with here.',
-        tostring(entry.key)))
-      return { ok = false, error = 'connector_has_no_vault_key', connector = entry.key }
+    if entry.scope ~= 'local' then
+      emit('  ' .. tostring(entry.key) .. ' runs on ' .. tostring(entry.where) .. ': its token is entered there, with /mcp ' .. tostring(entry.key) .. ' login')
+      return { ok = false, error = 'connector_login_remote', connector = entry.key }
     end
-    local name = tostring(names[1])
-    local page = balloon.page({
-      title = 'Sign in to ' .. tostring(entry.key),
-      lines = {
-        'The credential is stored as the vault key ' .. name .. ' (0600).',
-        'The connector reads it at the next probe; this terminal never keeps it.',
-      },
-      input = 'secret', placeholder = 'paste the credential',
-    })
-    local value = nil
-    if io and io.ask then
-      value = io.ask(page)
-    else
-      emit(balloon.text({ page }))
-    end
-    if not value or value == '' then
-      emit('  nothing stored: Esc leaves the connector as it was')
-      return { ok = false, error = 'cancelled', connector = entry.key }
-    end
-    local stored = dofile('lua/core/keys.lua').set(name, value)
-    value = nil
-    if not stored.ok then
-      emit('  vault: ' .. tostring(stored.error) .. (stored.note and (' - ' .. tostring(stored.note)) or ''))
-      return { ok = false, error = stored.error, connector = entry.key }
-    end
-    emit('  stored ' .. name .. ' in ' .. tostring(stored.path) .. ' (0600)')
-    local answer = command.probe(ctx, entry.key, {})
-    emit(answer.ok and ('  ' .. tostring(entry.key) .. ' reconnected with the new credential - choose Turn on when it passed')
-      or ('  probed again: ' .. refusal(answer)))
+    local answer = dofile('lua/core/mcp_token.lua').ask(ctx, io, entry.id or entry.key, { asked_by = 'you' })
+    emit('  ' .. tostring(answer.note or answer.error))
+    if answer.ok ~= true and answer.next and not tostring(answer.note or ''):find('Next:', 1, true) then emit('  next: ' .. tostring(answer.next)) end
     return answer
   end
 

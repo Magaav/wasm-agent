@@ -26,6 +26,13 @@ fn home() -> String {
     std::env::var("HOME").unwrap_or_else(|_| ".".into())
 }
 
+/// Where the relay client leaves its last attach/detach (relay_client.rs, record_link): beside this node's key,
+/// so a node whose key is elsewhere (WASM_AGENT_NODE_KEY) keeps its link record with it. lua/core/nodes.lua
+/// (M.relay_link) is the one reader and derives the same place.
+pub(crate) fn relay_link_path() -> PathBuf {
+    key_path().with_file_name("relay-link.json")
+}
+
 fn key_path() -> PathBuf {
     if let Ok(path) = std::env::var("WASM_AGENT_NODE_KEY") {
         if !path.is_empty() {

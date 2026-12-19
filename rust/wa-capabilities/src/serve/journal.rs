@@ -36,7 +36,8 @@ impl Journal {
         lease.busy_timeout(std::time::Duration::from_millis(0)).map_err(|e| e.to_string())?;
         lease.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
             .map_err(|e| format!("run_journal_already_owned: {e}"))?;
-        let db = Connection::open(std::path::PathBuf::from(format!("{}.run-journal.sqlite",path.display()))).map_err(|e| e.to_string())?;
+        // ONE NAME for this file, owned by the reader a console uses (crate::run_journal_read::file_path).
+        let db = Connection::open(crate::run_journal_read::file_path(path)).map_err(|e| e.to_string())?;
         // The run journal is written by every lane of `serve` at once, so it is a store like any
         // other: one busy timeout, WAL, `synchronous=FULL` from `rust/wa-sqlite`. It had the journal
         // mode and not the wait, which is how a lane's first write after a busy second one failed.
@@ -51,6 +52,17 @@ impl Journal {
                 PRIMARY KEY(run_id, seq));
             UPDATE admissions SET state=CASE WHEN state='queued' THEN 'not_started' ELSE 'unknown' END,
                 updated_at=unixepoch() WHERE state IN ('queued','running');")
+            .map_err(|e| e.to_string())?;
+        // WHO WRITES THIS JOURNAL, as another process can check it (console-stream, second reader 13/12): a
+        // console following one of these runs asks whether this process is still the one that wrote it, so a run
+        // left `running` by a node that died is let go at once instead of after a console-side clock. Written
+        // under the lease, so the row always names the node that holds it; the stamp is empty where the platform
+        // cannot say, and a reader then answers `unknown`, never `alive`.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS journal_owner (id INTEGER PRIMARY KEY CHECK (id=1),
+                pid INTEGER NOT NULL, stamp TEXT NOT NULL, opened_at INTEGER NOT NULL DEFAULT (unixepoch()));")
+            .map_err(|e| e.to_string())?;
+        db.execute("INSERT OR REPLACE INTO journal_owner(id, pid, stamp, opened_at) VALUES (1, ?, ?, unixepoch())",
+            params![std::process::id(), crate::run_journal_read::process_stamp(std::process::id()).unwrap_or_default()])
             .map_err(|e| e.to_string())?;
         // Admissions/events are original execution evidence, including for claims and operations
         // outside this store. A terminal label or age cannot prove nobody still needs that evidence.
@@ -205,6 +217,43 @@ impl Drop for Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_console_reads_what_the_node_journal_wrote() {
+        // console-stream end state 7: a console in ANOTHER process follows a node run through
+        // crate::run_journal_read, read-only. This row holds the two to one schema: written by the real
+        // Journal (the node's lease held), read back through a second, read-only connection.
+        let root = std::env::temp_dir().join(format!("wa-run-journal-follow-{}-{}", std::process::id(), crate::serve::now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("memory.db");
+        let journal = Journal::open(&path).unwrap();
+        let run = journal.admit("master", "session-1").unwrap();
+        journal.state(run, "running", false).unwrap();
+        journal.event(run, r#"{"type":"delta","text":"before"}"#).unwrap();
+        journal.event(run, r#"{"type":"checkpoint","seq":3}"#).unwrap();
+        journal.event(run, r#"{"type":"delta","text":"live"}"#).unwrap();
+        let other = journal.admit("master", "session-2").unwrap();
+        journal.state(other, "running", false).unwrap();
+        let file = crate::run_journal_read::file_path(&path);
+        let runs = crate::run_journal_read::runs(&file, "session-1").unwrap();
+        // The node's own stamp, read by another connection: this process holds the lease, so it is alive.
+        let expected = if crate::run_journal_read::process_stamp(std::process::id()).is_some() { "alive" } else { "unknown" };
+        assert_eq!(runs["node"], expected, "the writer left a stamp a console can check");
+        let listed: Vec<u64> = runs["runs"].as_array().unwrap().iter().map(|r| r["run_id"].as_u64().unwrap()).collect();
+        assert_eq!(listed, vec![run], "only this session's run");
+        assert_eq!(runs["runs"][0]["state"], "running");
+        // First sight by a console that drew ledger row 3 (the checkpoint's): it starts after that checkpoint.
+        let page = crate::run_journal_read::events(&file, "session-1", run as i64, 0, 100, Some(3)).unwrap();
+        assert_eq!(page["start_seq"], 2);
+        assert_eq!(crate::run_journal_read::events(&file, "session-2", run as i64, 0, 100, None).unwrap_err(),
+            "run_journal_not_this_session");
+        let texts: Vec<String> = page["events"].as_array().unwrap().iter().map(|e| e["payload"].as_str().unwrap().to_string()).collect();
+        assert_eq!(texts, vec![r#"{"type":"delta","text":"live"}"#.to_string()], "after the checkpoint, byte for byte");
+        journal.state(run, "completed", false).unwrap();
+        let ended = crate::run_journal_read::runs(&file, "session-1").unwrap();
+        assert_eq!(ended["runs"][0]["state"], "completed", "a recent end is still listed, so the follower sees it");
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn high_identity_is_exact_and_owner_scoped() {
         let root=std::env::temp_dir().join(format!("wa-high-run-{}-{}",std::process::id(),crate::serve::now_ms()));

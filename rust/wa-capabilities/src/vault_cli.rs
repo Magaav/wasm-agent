@@ -32,7 +32,26 @@ use std::path::PathBuf;
 /// Run `wa vault ...` as the node runs it. `Some(code)` when the arguments were a vault command
 /// (whatever its outcome), so the caller can exit with it and never fall through to the Lua CLI.
 pub fn run_node(args: &[String]) -> Option<i32> {
+    bind_roster_source();
     wa_vault::cli::run(args)
+}
+
+/// Run `wa ssh <node> [-- <cmd>]` as the node runs it (fleet recovery, `wa_vault::ssh`).
+pub fn run_ssh(args: &[String]) -> Option<i32> {
+    bind_roster_source();
+    wa_vault::cli::run_ssh(args)
+}
+
+/// The fleet commands read this node's and its peers' roles from `wa nodes --json` - the same verified
+/// source `wa nodes` prints. The node binary answers that itself, so it names itself (unless the operator
+/// set the variable), instead of trusting whichever `wa` is first on PATH.
+fn bind_roster_source() {
+    let set = std::env::var_os(wa_vault::fleet::NODES_BIN_ENV).is_some_and(|value| !value.is_empty());
+    if !set {
+        if let Ok(exe) = std::env::current_exe() {
+            std::env::set_var(wa_vault::fleet::NODES_BIN_ENV, exe);
+        }
+    }
 }
 
 /// The vault directory this node uses: `WASM_AGENT_VAULT_DIR`, else `<home>/.wasm-agent/vault`.

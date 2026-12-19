@@ -28,6 +28,9 @@
 //   node scripts/landing-queue.mjs release --id <n> [--result landed|abandoned] [--evidence <text>]
 //   node scripts/landing-queue.mjs reconcile --id <n> --evidence <text> [--force]
 //   node scripts/landing-queue.mjs classify --from <rev> --to <rev> [--repo <dir>] [--json]
+//   node scripts/landing-queue.mjs who [--branch <name>] [--json]   (who proved, who approved, who acted: one line per branch)
+//   node scripts/landing-queue.mjs act --branch <name> --action approved|queued --by <session id> [--id <request>] [--sha <sha>] [--json]
+//                                          (a door's act, recorded; the starter of the branch's proof is told, best-effort)
 //   node scripts/landing-queue.mjs baseline [--command "<cmd>"] [--commit <rev>] [--record <log>] [--exit-code <n>]
 //                                          [--measure] [--source <label>] [--repo <dir>] [--json]
 //   node scripts/landing-queue.mjs history [--limit <n>] [--json] [--repo <dir>]
@@ -40,6 +43,8 @@
 //
 // Exit codes: 0 the command's own success; 75 refused (named, terminal - a refusal is never retried
 // by itself); 76 the queue or the repository could not answer.
+import {MERGE_DRIVERS} from './lib/merge-drivers.mjs';
+import {QUEUE_ROOTS, codeClosure, treeReader, commitReader} from './lib/queue-code.mjs';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -54,15 +59,19 @@ import {
   queuePosition, waitingRows, classOf, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
   baselineOf, recordBaseline, checkCommandKey, recoverUnpushed, writeHolder, clearHolder, gitCommonDir,
   ORCHESTRATOR_SEAT, SEAT_BEAT_SECONDS, SEAT_HOLD_MAX, seatMalformed, claimSeat, beatSeat, endSeat,
+  TRAIN_MAX, TRAIN_ALONE_WHY, LANDING_PATH, changedPaths, touchesTrainAlone, touchesLandingPath,
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
 import {sessionContext} from './lib/lane-guard.mjs';
+import {waAncestor as waAncestorOf, LANE_MARKERS} from './lib/lane-guard.mjs';
+import {flakyList, forgive, runAloneWith} from './lib/proof-forgive.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
+import {proveSlots, proveEnvironment} from './lib/prove-budget.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 import {proofRecordLine, proofRecords, parseProofLog, buildProofRecord, ownRowsNotJudged,
-  proofWindows, proofStatusLine, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
+  proofWindows, proofStatusLine, doorProofRows, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
 // THE QUEUE'S OWN TOOLCHAIN (30/11, #180): the per-landing publish failed cargo_missing because the caller's PATH
@@ -250,6 +259,8 @@ function commandStatus(options) {
   const state = {
     lease_seconds: leaseSeconds,
     worker_proofs: workerProofs,
+    // WHO PROVED, WHO APPROVED, WHO ACTED (session-control C): one entry per branch acted on in 24 h, newest first.
+    who: recentWho(db),
     proofs,
     canonical,
     queue_dir: dir,
@@ -286,8 +297,8 @@ function commandStatus(options) {
     const off = offLeaseStatus(db, items);
     // THE LEASE MUST NEVER IDLE WHILE SHIPS WAIT (Fable 01/12).
     if (!holder) {
-      const waitingRows = db.prepare("SELECT COUNT(*) n FROM queue WHERE state='waiting'").get().n;
-      const n = waitingRows + off.waiting;
+      const waitingNow = db.prepare("SELECT COUNT(*) n FROM queue WHERE state='waiting'").get().n;
+      const n = waitingNow + off.waiting;
       const lastEnd = db.prepare('SELECT MAX(ended_at) t FROM queue').get().t;
       if (n > 0 && lastEnd) { const idle = Math.max(0, now() - lastEnd); lines.push(`lease idle ${idle} s while ${n} wait (lease or off-lease)${idle > 60 ? ' - RED' : ''}`); }
     }
@@ -390,24 +401,13 @@ async function commandAcquire(options) {
 // compares the blobs of the code it loaded with origin/main's, and when they differ it re-executes from a SNAPSHOT of
 // origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
 // its row (--resume-row: same id, same place).
-// parse-check.mjs is IMPORTED by prove (the worker's parse gate): a snapshot of the queue's code without it could not
-// start, and a change to it is a change to the queue's rules - the same reason door-slots.mjs is listed here.
-const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
-  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
-  // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
-  // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
-  'scripts/lib/door-slots.mjs',
-  // proof-records.mjs is IMPORTED by this file (the queue judges the proof record's windows and rows), so a snapshot
-  // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
-  // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
-  'scripts/lib/proof-records.mjs',
-  // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
-  // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
-  // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
-  'scripts/lib/lane-guard.mjs'];
-// sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
-const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
+// THE SNAPSHOT'S FILES ARE DERIVED, NOT LISTED (law 22, 15/12): QUEUE_CODE is the closure of every file the queue's
+// code imports or reads by a path anchored at its own location (scripts/lib/queue-code.mjs owns the rule), so a new
+// import or a new read joins the snapshot with no edit here. A hand list stood here and missed a new file four times
+// (02/12 proof-records.mjs, 11/12 prove-budget.mjs, 15/12 proof-forgive.mjs and node-binaries.sh): each time the
+// snapshot could not start and a 20+ minute proof found it. scripts/test-queue-code-closure.mjs is the row.
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const QUEUE_CODE = codeClosure(QUEUE_ROOTS, treeReader(SELF_ROOT));
 const blobOf = text => crypto.createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
 const LOADED_CODE = (() => {
   try { return QUEUE_CODE.map(p => blobOf(fs.readFileSync(path.join(SELF_ROOT, p)))).join(','); } catch { return null; }
@@ -431,7 +431,8 @@ function reexecFromMain({canonical, dir, db, id, tip, log}) {
   if (!fs.existsSync(path.join(snap, 'scripts', 'landing-queue.mjs'))) {
     const tmp = `${snap}.tmp-${process.pid}`;
     fs.rmSync(tmp, {recursive: true, force: true}); fs.mkdirSync(tmp, {recursive: true});
-    const present = [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].filter(p => git(canonical, ['cat-file', '-e', `${tip}:${p}`]).status === 0);
+    // main's OWN closure, read from main's commit: the files main's code imports and reads, not the ones this process has.
+    const present = codeClosure(QUEUE_ROOTS, commitReader(canonical, tip));
     const arc = spawnSync('bash', ['-c', 'git -C "$1" archive "$2" -- "${@:4}" | tar -x -C "$3"', 'x', canonical, tip, tmp, ...present], {encoding: 'utf8'});
     if (arc.status !== 0) { log(`#${id} could not snapshot origin/main ${tip.slice(0, 12)}'s queue code (${String(arc.stderr).trim()}); staying`); codeCheckedAt = tip; return null; }
     fs.rmSync(snap, {recursive: true, force: true}); fs.renameSync(tmp, snap);
@@ -1063,6 +1064,35 @@ function load1() {
 }
 
 // extend(): asked EACH time the timeout fires; a number of ms > 0 lets the run go on that much longer, 0 stops it.
+// A PROOF IS JUDGED WHERE HEALTH IS JUDGED: OUTSIDE ANY wa PROCESS TREE (factory-unjam, 15/12). Measured: the wa
+// orchestrator proved change/land-free@98f113446 with `mission.sh prove` from its own turn, so the ship check ran
+// under `wa serve` with WASM_AGENT_IN_TURN=1, and install-guards and update-two-truths were red twice ("upgrade:
+// refused inside a turn running on the node it would replace", scripts/lib/turn-guard.sh) while main-health had both
+// green on the same base - 28 minutes and a slot for a verdict about where the proof ran, not about the branch. So a
+// prove started under a wa ancestor runs its ship check as a transient user unit (systemd-run --user --pipe --wait:
+// same stdio, same exit code, the parent chain is systemd's), with the turn and session markers removed - the
+// environment main-health has. A host without systemd-run runs it in place and says so.
+// WA_PROVE_UNDER_WA=1 is the row's seam (a test cannot manufacture a `wa serve` ancestor).
+export const TURN_MARKERS = ['WASM_AGENT_IN_TURN', ...LANE_MARKERS];
+function outsideWa({command, env, cwd, say: tell = () => {}}) {
+  const ancestor = process.env.WA_PROVE_UNDER_WA === '1' ? 'wa (WA_PROVE_UNDER_WA)'
+    : (waAncestorOf(process.pid, {node: true}) || (String(env.WASM_AGENT_IN_TURN || '') === '1' ? 'a turn (WASM_AGENT_IN_TURN=1)' : null));
+  if (!ancestor) return {command, env};
+  const clean = {...env};
+  for (const marker of TURN_MARKERS) delete clean[marker];
+  const probe = spawnSync('systemd-run', ['--user', '--quiet', '--version'], {encoding: 'utf8', env: clean});
+  if (probe.error || probe.status !== 0) {
+    tell('prove: this run is under ' + ancestor + ' and systemd-run --user is not available, so the ship check runs in place; rows that refuse inside a turn will be red here and green in main-health');
+    return {command, env: clean};
+  }
+  const names = Object.keys(clean).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  const wrapped = ['systemd-run', '--user', '--pipe', '--wait', '--collect', '--quiet', '--working-directory=' + cwd,
+    ...names.map(name => '--setenv=' + name), 'bash', '-c', command].map(shellQuote).join(' ');
+  tell('prove: this run is under ' + ancestor + '; the ship check runs outside it (systemd-run --user), without ' + TURN_MARKERS.join(', ') + ', as main-health does');
+  return {command: wrapped, env: clean};
+}
+function shellQuote(text) { return "'" + String(text).replace(/'/g, "'\\''") + "'"; }
+
 function captureCommand({cwd, command, log, env = process.env, echo = true, timeoutMs = 0, extend = null}) {
   return new Promise(resolve => {
     const child = spawn(command, {shell: true, cwd, env, detached: timeoutMs > 0});
@@ -1241,8 +1271,17 @@ function hostBinary(canonical) {
   return 'wa';
 }
 
-// main -> merged -> main, on the same rows, seconds apart.
-async function recheckNewFailures({id, canonical, upstream, baseDigest, command, baseline, names, dir, db, say}) {
+// main -> merged -> main, on the same rows, seconds apart, each in the tree that HOLDS that state.
+//
+// WHERE EACH LEG RUNS (the golden-path landing's regression, 12/12). The merge this landing judges is made in the LANE
+// (laneTree), and the canonical checkout stays on main for the whole run. This function used to measure the merged leg by
+// checking the merged commit out of the canonical tree; once the merge moved to the lane, that leg ran on MAIN's tree,
+// where a row the branch ADDS does not exist - and a row a tree does not have cannot fail there (runLuaRow). A brand-new
+// failing row was therefore reported as "passed on the merged tree when measured alone, so transient", nothing was
+// charged, and change/broken LANDED: a red branch reported success to its caller. So the merged leg is measured where the
+// merge lives - the lane, never moved and never checked out - and main's two legs in a throwaway worktree detached at
+// the base, made and removed here. The canonical checkout is not touched at all.
+async function recheckNewFailures({id, canonical, lane, merged, upstream, baseDigest, command, baseline, names, dir, db, say}) {
   const wanted = names.filter(name => /^lua scripts\/[^ ]+\.lua$/.test(name));
   const outsideLua = names.filter(name => !/^lua scripts\/[^ ]+\.lua$/.test(name));
   const result = {reproduced: [], unstable: [], transient: [], outside_lua: outsideLua};
@@ -1250,30 +1289,54 @@ async function recheckNewFailures({id, canonical, upstream, baseDigest, command,
   const rows = wanted.map(name => name.slice(4));
   const binary = hostBinary(canonical);
   say(`#${id} ${rows.length} new row(s); measuring them on main, merged, main (A-B-A) before calling them the branch's`);
-  const detached = what => {
-    const out = git(canonical, ['checkout', '--quiet', '--detach', what]);
-    if (out.status !== 0) {
-      throw new QueueError(`recheck_unavailable: cannot put ${canonical} at ${what.slice(0, 12)} to re-check ${rows.join(' ')}: ${String(out.stderr || '').trim().split('\n').slice(-2).join(' | ')}. Nothing was pushed.`,
-        75, 'recheck_unavailable');
-    }
-  };
-  const backToMain = () => {
-    const out = git(canonical, ['checkout', '--quiet', 'main']);
-    if (out.status !== 0) {
-      throw new QueueError(`recheck_checkout_stuck: could not put ${canonical} back on main after the re-check: ${String(out.stderr || '').trim().split('\n').slice(-2).join(' | ')}. Nothing was pushed; the checkout is at ${upstream.slice(0, 12)}, detached, and a person must put it back on main.`,
-        76, 'recheck_checkout_stuck');
-    }
-  };
+  // THE MERGED LEG IS MEASURED WHERE THE MERGE IS (see above): the lane's working tree, read back first, so a leg that
+  // would judge some other tree refuses instead of answering. A leg that cannot be measured is unproven, never a pass.
+  const laneHead = resolveCommit(lane, 'HEAD');
+  if (laneHead !== merged) {
+    throw new QueueError(`recheck_unavailable: the lane ${lane} is at ${String(laneHead).slice(0, 12)}, not at the merged tree ${String(merged).slice(0, 12)} this row was checked on, so the merged leg cannot be measured where it lives. Nothing was pushed.`,
+      75, 'recheck_unavailable');
+  }
+  // A leg judged on a row the tree has edited is not the merged tree's answer, so the rows themselves are read back
+  // clean (a check that leaves an artifact elsewhere in the lane is reported, never refused: the tree it measured is
+  // still the tree the check saw).
+  const editedRows = String(git(lane, ['status', '--porcelain=v1', '--untracked-files=normal', '--', ...rows]).stdout || '')
+    .split('\n').map(line => line.trim()).filter(Boolean);
+  if (editedRows.length) {
+    throw new QueueError(`recheck_unavailable: the lane ${lane} has uncommitted change(s) in the row(s) to re-check: ${editedRows.join(', ')}. The merged leg would judge something other than the merged tree. Nothing was pushed.`,
+      75, 'recheck_unavailable');
+  }
+  const laneDirt = canonicalDirt(lane);
+  if (laneDirt.dirty) say(`#${id} the lane has ${laneDirt.count} uncommitted change(s) after the check (${describeDirt(laneDirt)}); the named rows are clean, so they are measured as the merged tree has them`);
+  // Main's two legs get a tree of their own: a throwaway worktree of this repository, detached at the base, never the
+  // canonical checkout (which this landing does not move) and never the lane (which holds the merge).
+  const holderDir = path.join(gitCommonDir(canonical), 'wa-factory');
+  let holder = null;
+  let mainTree = null;
   let onMainFirst, onMerged, onMainAgain;
   try {
-    detached(upstream);
-    onMainFirst = runLuaRows({binary, cwd: canonical, rows, log: path.join(dir, `recheck-a1-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)}`});
-    backToMain();
-    onMerged = runLuaRows({binary, cwd: canonical, rows, log: path.join(dir, `recheck-b-${Date.now()}.log`), label: 'merged tree'});
-    detached(upstream);
-    onMainAgain = runLuaRows({binary, cwd: canonical, rows, log: path.join(dir, `recheck-a2-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)} again`});
+    try {
+      fs.mkdirSync(holderDir, {recursive: true});
+      holder = fs.mkdtempSync(path.join(holderDir, 'recheck-'));
+      mainTree = path.join(holder, 'tree');
+    } catch (error) {
+      throw new QueueError(`recheck_unavailable: cannot make a tree beside the lane to re-check ${rows.join(' ')} on main ${upstream.slice(0, 12)}: ${String(error && error.message || error)}. Nothing was pushed.`,
+        75, 'recheck_unavailable');
+    }
+    const add = git(canonical, ['worktree', 'add', '--detach', '-q', mainTree, upstream]);
+    if (add.status !== 0) {
+      throw new QueueError(`recheck_unavailable: cannot put a clean tree at ${upstream.slice(0, 12)} to re-check ${rows.join(' ')}: ${String(add.stderr || add.stdout || '').trim().split('\n').slice(-2).join(' | ')}. Nothing was pushed.`,
+        75, 'recheck_unavailable');
+    }
+    if (resolveCommit(mainTree, 'HEAD') !== upstream) {
+      throw new QueueError(`recheck_unavailable: the measurement tree ${mainTree} is at ${String(resolveCommit(mainTree, 'HEAD')).slice(0, 12)}, not at main ${upstream.slice(0, 12)}, so a re-check there would judge the wrong tree. Nothing was pushed.`,
+        75, 'recheck_unavailable');
+    }
+    onMainFirst = runLuaRows({binary, cwd: mainTree, rows, log: path.join(dir, `recheck-a1-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)}`});
+    onMerged = runLuaRows({binary, cwd: lane, rows, log: path.join(dir, `recheck-b-${merged.slice(0, 12)}.log`), label: `merged tree ${merged.slice(0, 12)}`});
+    onMainAgain = runLuaRows({binary, cwd: mainTree, rows, log: path.join(dir, `recheck-a2-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)} again`});
   } finally {
-    backToMain();
+    if (mainTree) git(canonical, ['worktree', 'remove', '--force', mainTree]);
+    if (holder) { try { fs.rmSync(holder, {recursive: true, force: true}); } catch { /* windows may hold a handle */ } }
   }
   result.unstable = rows.filter(row => !onMainFirst.get(row) || !onMainAgain.get(row))
     .map(row => `lua ${row}`);
@@ -1469,13 +1532,18 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
   // forced: a ship stopped at the holder's bound comes back here (Fable 01/12): nothing slower than the bound runs on
   // the lease, and nothing is unlandable - it is proven off the lease whatever its plan says.
   const forced = Boolean(options.offLeaseForced);
-  const tip = resolveCommit(canonical, options.branch);
-  if (!tip) return {action: 'skipped'};
   // JOB 3 (lease-is-seconds): a proof covers the TREE this branch would produce on the main it would land on, never a
   // tip by itself. Main moves between a proof and its landing, the tree changes, and then - and only then - is the ship
   // proven again, for what moved since the base it was proven on.
   const state = provenTree(db, canonical, options.branch);
-  if (!forced && state.proof) {
+  const {tip} = state;
+  if (!tip) return {action: 'skipped'};
+  // Forced means the checks exceeded the lease bound, not that a green door proof expired.
+  // A full door plan would otherwise run a second time on the off-lease line. Match the fresh
+  // candidate's proof, not just the last green for this branch (main may have moved again).
+  const doorProven = state.proof?.command === SHIP_CHECK && state.proven?.at === 'door'
+    && state.proven.tip === tip && state.proven.merged === state.proof.tree && state.proven.digest === state.digest;
+  if (state.proof && (!forced || doorProven)) {
     say(`off the lease: ${options.branch} would produce ${String(state.tree).slice(0, 12)} on ${state.base.slice(0, 12)}, already proven by ${state.proof.verified_by} ${age(state.proof.verified_at)} ago (${state.proof.command})`);
     return {action: 'proven-before'};
   }
@@ -1505,21 +1573,21 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
   try {
     spawnSync('git', ['-C', canonical, 'fetch', '-q', 'origin', 'main'], {encoding: 'utf8'});
     const base = resolveCommit(canonical, 'origin/main');
-    const git = (...args) => spawnSync('git', ['-C', tree, ...args], {encoding: 'utf8'});
+    const gitIn = (...args) => spawnSync('git', ['-C', tree, ...args], {encoding: 'utf8'});
     if (spawnSync('git', ['-C', tree, 'rev-parse', '--git-dir'], {encoding: 'utf8'}).status !== 0) {
       fs.rmSync(tree, {recursive: true, force: true});
       spawnSync('git', ['-C', canonical, 'worktree', 'prune'], {encoding: 'utf8'});
       if (spawnSync('git', ['-C', canonical, 'worktree', 'add', '--detach', '-q', tree, base], {encoding: 'utf8'}).status !== 0) return {action: 'skipped', why: 'no worktree'};
     }
-    git('merge', '--abort'); git('checkout', '-q', '--detach', '--force', base); git('clean', '-qfd');
-    const merge = git('-c', 'user.name=Victor', '-c', 'user.email=vic.scar@gmail.com', 'merge', '--no-ff', '--no-edit', '-q', tip);
-    if (merge.status !== 0) { git('merge', '--abort'); return {action: 'skipped', why: 'does not merge (the queue will say so)'}; }
-    const merged = git('rev-parse', 'HEAD').stdout.trim();
+    gitIn('merge', '--abort'); gitIn('checkout', '-q', '--detach', '--force', base); gitIn('clean', '-qfd');
+    const merge = gitIn('-c', 'user.name=Victor', '-c', 'user.email=vic.scar@gmail.com', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '--no-edit', '-q', tip);
+    if (merge.status !== 0) { gitIn('merge', '--abort'); return {action: 'skipped', why: 'does not merge (the queue will say so)'}; }
+    const merged = gitIn('rev-parse', 'HEAD').stdout.trim();
     // A FIXED DIR IS PINNED BEFORE IT IS TRUSTED (law 4, Fable 01/12): clean, HEAD read back, and what it serves
     // recorded in the worktree's OWN git dir (never in the tree, which must read clean).
-    const serves = path.join(git('rev-parse', '--absolute-git-dir').stdout.trim(), 'wa-serves');
+    const serves = path.join(gitIn('rev-parse', '--absolute-git-dir').stdout.trim(), 'wa-serves');
     fs.writeFileSync(serves, `${merged}\n`);
-    const pinned = () => git('rev-parse', 'HEAD').stdout.trim() === merged && git('status', '--porcelain', '--untracked-files=no').stdout.trim() === ''
+    const pinned = () => gitIn('rev-parse', 'HEAD').stdout.trim() === merged && gitIn('status', '--porcelain', '--untracked-files=no').stdout.trim() === ''
       && fs.readFileSync(serves, 'utf8').trim() === merged;
     if (!pinned()) return {action: 'unknown', why: 'the off-lease tree did not read back as the merge it was set to'};
     // ONLY WHAT MOVED (job 3): the diff is measured from the tree this branch was last proven on, so a proof after an
@@ -1534,7 +1602,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', env});
     const planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || '';
     // A landing-path ship rides alone and holds the lease, so it arrives PROVEN, whatever its plan (Fable 01/12, #262).
-    const alone = touchesTrainAlone(canonical, base, options.branch);
+    const alone = touchesLandingPath(canonical, base, options.branch);
     if (!forced && !alone && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
     say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
@@ -1550,17 +1618,17 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
       env: {...env, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
     const took = Math.round((Date.now() - started) / 1000);
     // ONE LINE PER PROOF, ANY END (job 1): the off-lease proof is a proof, and it says so where the other ones do.
-    const proofOf = fields => ({mission: '', branch: options.branch, sha: merged, base, diff_base: prior, started_at: startedAt,
-      ended_at: now(), logFacts: parseProofLog(readFileText(log)), phases: readFileJson(phasesFile),
+    const proofRecord = fields => ({mission: '', branch: options.branch, sha: merged, base, diff_base: prior, started_at: startedAt,
+      ended_at: now(), planned_scope: planLine, logFacts: parseProofLog(readFileText(log)), phases: readFileJson(phasesFile),
       result: readFileJson(resultFile), log, ...fields});
     // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
     if (captured.code === 0 && !pinned()) {
       say(`off the lease: green, but the tree no longer reads back as ${merged.slice(0, 12)} - unknown, no proof recorded; the landing runs its own checks`);
-      finishProof(items, proofOf({verdict: 'died', why: 'the tree no longer reads back as ' + merged.slice(0, 12) + ' after the run'}));
+      finishProof(items, proofRecord({verdict: 'died', why: 'the tree no longer reads back as ' + merged.slice(0, 12) + ' after the run'}));
       return {action: 'unknown', why: 'tree moved under the run'};
     }
     if (captured.code === 0) {
-      finishProof(items, proofOf({verdict: 'green'}));
+      finishProof(items, proofRecord({verdict: 'green'}));
       const digestRetest = treeDigest(canonical, merged).retest;
       recordProof(db, {digest: digestRetest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `offlease ${log}; exit 0 in ${took}s`});
       logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest: digestRetest, seconds: took, forced}));
@@ -1568,11 +1636,11 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
       return {action: 'proven', merged, seconds: took};
     }
     if (captured.code === 1) {
-      finishProof(items, proofOf({verdict: 'red'}));
+      finishProof(items, proofRecord({verdict: 'red'}));
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log}));
       throw new QueueError(`checks_failed: off the lease, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued, merged or pushed. Log ${log}`, 75, 'checks_failed');
     }
-    finishProof(items, proofOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code'}));
+    finishProof(items, proofRecord({verdict: 'died', why: SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code'}));
     say(`off the lease: ${SHIP_CHECK} exited ${captured.code} (the machine, not the code); the landing runs its own checks`);
     return {action: 'unknown', code: captured.code};
   } finally { releaseLease(slot.lease); }
@@ -1596,7 +1664,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
 //   b. run scripts/ship-check.sh for the branch's plan in that tree, at low priority (scripts/lib/low-priority.sh), so
 //      health's suite and the lease holder keep the cores;
 //   c. red: the failing rows are handed back (each one named); rounds of it are counted and the status line says
-//      "needs a human" when a branch has spent three;
+//      "needs a human" when the session proving it has spent three (another session's prove is a fresh review);
 //   d. green: the proof is recorded for the MERGED TREE (its sha, and the retest digest its checks can read), so the
 //      landing that follows finds it and the lease does the merge and the push only (job 2).
 //
@@ -1631,7 +1699,7 @@ export function provenTree(db, canonical, branch) {
   const tip = resolveCommit(canonical, branch);
   const proven = lastProvenFact(db, branch);
   if (!base || !tip) return {base, tip, tree: null, digest: null, proof: null, proven, conflict: false};
-  const tree = candidateTree(canonical, base, branch);
+  const tree = candidateTree(canonical, base, tip);
   if (!tree) return {base, tip, tree: null, digest: null, proof: null, proven, conflict: false};
   if (typeof tree === 'object') return {base, tip, tree: null, digest: null, proof: null, proven, conflict: true};
   const digest = treeDigest(canonical, tree).retest;
@@ -1640,12 +1708,12 @@ export function provenTree(db, canonical, branch) {
 
 // Job 3's other half: the tree to diff FROM when a ship that was proven has to be proven again because main moved.
 // Null when there is nothing to re-prove (never proven, already covered, or the same tree).
-export function reproveFrom(db, canonical, branch, merged) {
+export function reproveFrom(db, canonical, branch, merged, digest = null) {
   if (!merged) return null;
   const proven = lastProvenFact(db, branch);
   if (!proven || !proven.merged) return null;
   if (proven.merged === merged) return null;
-  try { if (proofOf(db, treeDigest(canonical, merged).retest)) return null; } catch { return null; }
+  try { if (proofOf(db, digest ?? treeDigest(canonical, merged).retest)) return null; } catch { return null; }
   return proven.merged;
 }
 
@@ -1662,11 +1730,13 @@ export function workerProofStatus(db) {
     const at = Number(fact.at || 0);
     const red = row.action === 'worker-refused' || row.action === 'worker-conflict';
     if (at >= since) { if (row.action === 'worker-proven') proven += 1; else if (red) rounds += 1; }
-    const entry = branches.get(fact.branch) || {branch: fact.branch, rounds: 0, names: [], green: false, last: null, tree: null};
+    const entry = branches.get(fact.branch) || {branch: fact.branch, rounds: 0, by_rounds: {}, names: [], green: false, last: null, tree: null};
     if (!entry.green) {
       if (row.action === 'worker-proven') { entry.green = true; entry.tree = fact.merged || null; }
       else if (red) {
         entry.rounds += 1;
+        // WHO SPENT THEM (session-control C): the rounds per prover, so another session's prove is a fresh review.
+        entry.by_rounds[fact.by || 'unknown'] = (entry.by_rounds[fact.by || 'unknown'] || 0) + 1;
         entry.last = row.action;
         if (Array.isArray(fact.names) && fact.names.length) entry.names = fact.names;
         entry.tree = fact.merged || entry.tree;
@@ -1684,10 +1754,116 @@ export function workerProofStatus(db) {
 }
 
 // One row per round, so the count is a record and not a memory: what ran, on which tree, and what it said.
-function recordProveRound(db, row) {
+// -> {rounds, mine, by_rounds, others, needs_human}: the branch's red rounds since its last green, and this prover's own.
+// A PROVER SPENDS ITS OWN ROUNDS (session-control C, Victor 16/12). Measured 16/12: "RED (round 3 of 3) - NEEDS A
+// HUMAN: this branch has spent its rounds" stopped a session ~30 min for a test-only fix; the label asked for a fresh
+// review, and a prove by ANOTHER session is one. So "needs a human" counts the asking session's rounds: another
+// session's prove runs as its round 1 and says whose rounds came before. Nothing here refuses a prove - it never did.
+// The same prove is an ACT on the branch: when another session started its current proof, the starter is told (noteStarter).
+function recordProveRound(db, row, tell = () => {}) {
+  const before = branchWho(db, row.branch);
   logRow(db, 0, row.action, JSON.stringify({...row, at: now()}));
-  return workerProofStatus(db).branches.find(entry => entry.branch === row.branch)?.rounds || 1;
+  if (before && before.started_by && row.by && before.started_by !== row.by) {
+    const line = noteLine(noteStarter({starter: before.started_by, actor: row.by, verb: 're-proved', branch: row.branch}));
+    if (line) tell('prove ' + row.branch + ': ' + line);
+  }
+  const entry = workerProofStatus(db).branches.find(e => e.branch === row.branch);
+  const byRounds = entry ? entry.by_rounds : {};
+  const mine = entry ? (byRounds[row.by || 'unknown'] || 0) || 1 : 1;
+  const others = Object.entries(byRounds).filter(([by]) => by !== (row.by || 'unknown')).map(([by, n]) => ({by, rounds: n}));
+  return {rounds: entry ? entry.rounds : 1, mine, by_rounds: byRounds, others, needs_human: mine >= PROVE_ROUNDS_MAX()};
 }
+
+// The two labels a red round can carry. Spent: whose rounds they were, and that another session or a human may prove it
+// again. Fresh: this prover's rounds are its own, and the rounds before it were another session's.
+const whoSpent = spend => Object.keys(spend.by_rounds).map(shortWho).join(', ') || 'unknown';
+function roundsSpentLabel(spend) {
+  return ' - NEEDS A HUMAN: this branch has spent its rounds; rounds spent by ' + whoSpent(spend) + ': another session or a human may prove it again';
+}
+function freshReviewLabel(spend) {
+  const before = spend.others.reduce((n, o) => n + o.rounds, 0);
+  return before ? ' (a fresh review: ' + before + ' round(s) before it were spent by ' + spend.others.map(o => shortWho(o.by)).join(', ') + ')' : '';
+}
+
+// ---- who proved, who approved, who acted (session-control C, Victor 16/12: "just informative") ------------------
+//
+// Measured 16/12: session 19fbb350 approved and landed (#638) a proof session 7b270076 had started, and 7b270076
+// learned it only by reading 19fbb350's transcript - both had committed toward the same fixture. The queue's log table
+// already names the prover of every round (the worker-* rows' `by`) and the session of every landing (its queue row's
+// owner); a session's act through the door (approved, queued) is one row more, 'factory-act' (`landing-queue.mjs act`).
+// This reads them into ONE line per branch - `wa factory land` and `wa factory status` print it. It refuses nothing
+// (laws 14-16): the line and the note inform, and a note that cannot be posted is a line, never a failed step.
+const WHO_WORKER = {'worker-proven': 'proved (green)', 'worker-refused': 'proved (red)', 'worker-conflict': 'proved (conflict)', 'worker-unknown': 'proved (no verdict)'};
+export const ACT_VERBS = new Set(['approved', 'queued']);
+export const shortWho = id => {
+  const s = String(id || '');
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s) ? s.slice(0, 8) : (s || '-');
+};
+export function agoText(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return s + ' s ago';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 48 * 3600) return (s / 3600).toFixed(1) + ' h ago';
+  return Math.floor(s / 86400) + ' d ago';
+}
+export function whoLine(who, at = now()) {
+  const last = who.last;
+  return 'proof started by ' + shortWho(who.started_by) + ' \u00b7 approved by ' + shortWho(who.approved_by)
+    + ' \u00b7 last ' + (last ? shortWho(last.by) + ' ' + last.verb + ' ' + agoText(at - last.at) : '-');
+}
+// Every branch's who, from ONE read of the log, newest row first. started_by is the prover of the branch's newest round
+// (the current proof), approved_by the newest approval made through the door, last the newest of either or a landing.
+export function whoByBranch(db, {at = now(), limit = 4000} = {}) {
+  const rows = db.prepare(`SELECT l.id, l.at, l.queue_id, l.action, l.detail, q.owner, q.branch AS queue_branch
+    FROM log l LEFT JOIN queue q ON q.id = l.queue_id
+    WHERE l.action IN ('worker-proven','worker-refused','worker-conflict','worker-unknown','factory-act','landed')
+    ORDER BY l.id DESC LIMIT ?`).all(limit);
+  const map = new Map();
+  for (const row of rows) {
+    let fact = {};
+    if (row.action !== 'landed') { try { fact = JSON.parse(row.detail) || {}; } catch { continue; } }
+    const branch = row.action === 'landed' ? row.queue_branch : fact.branch;
+    if (!branch) continue;
+    const who = map.get(branch) || {branch, started_by: undefined, approved_by: null, approved_at: null, last: null};
+    const act = row.action === 'landed' ? {by: row.owner || null, verb: 'landed', at: Number(row.at), id: row.queue_id}
+      : row.action === 'factory-act' ? {by: fact.by || null, verb: String(fact.verb || 'acted'), at: Number(fact.at || row.at), id: fact.id || null}
+      : {by: fact.by || null, verb: WHO_WORKER[row.action], at: Number(fact.at || row.at)};
+    if (!who.last) who.last = act;
+    if (WHO_WORKER[row.action] && who.started_by === undefined) who.started_by = fact.by || null;
+    if (row.action === 'factory-act' && fact.verb === 'approved' && !who.approved_by) { who.approved_by = fact.by || null; who.approved_at = act.at; }
+    map.set(branch, who);
+  }
+  for (const who of map.values()) {
+    if (who.started_by === undefined) who.started_by = null;
+    who.line = whoLine(who, at);
+  }
+  return map;
+}
+export function branchWho(db, branch, opts) { return whoByBranch(db, opts).get(branch) || null; }
+// The branches anyone acted on in the last day, newest first (`status --json` .who, the factory screen's who lines).
+export function recentWho(db, {at = now(), since = 86400, limit = 10} = {}) {
+  return [...whoByBranch(db, {at}).values()].filter(w => w.last && at - w.last.at <= since)
+    .sort((a, b) => b.last.at - a.last.at).slice(0, limit);
+}
+
+// THE STARTER IS TOLD, ONCE PER ACT (job 2): `wa session note <starter> "<actor> <verb> <branch> (#<id>)" --by <actor>
+// --label Factory`. The verb is change/session-note's (A1): until it is on main `wa` answers "unknown command", and that
+// is a line here, never a failed step. WA_FACTORY_NOTE_BIN names the binary (the fixtures' stub); otherwise `wa`.
+export function noteStarter({starter, actor, verb, branch, id, env = process.env}) {
+  if (!starter || !actor || starter === actor) return {posted: false, skipped: true};
+  const text = actor + ' ' + verb + ' ' + branch + (id ? ' (#' + id + ')' : '');
+  let ran;
+  try {
+    ran = spawnSync(env.WA_FACTORY_NOTE_BIN || 'wa', ['session', 'note', starter, text, '--by', actor, '--label', 'Factory'],
+      {encoding: 'utf8', timeout: 20000, env, stdio: ['ignore', 'pipe', 'pipe']});
+  } catch (error) { ran = {status: null, error}; }
+  if (ran.status === 0 && !ran.error) return {posted: true, to: starter, text};
+  const said = String(ran.stderr || ran.stdout || '').trim().split('\n')[0].slice(0, 160);
+  return {posted: false, to: starter, text, why: ran.error ? ran.error.message : 'exit ' + ran.status + (said ? ': ' + said : '')};
+}
+export const noteLine = note => (!note || note.skipped) ? null
+  : note.posted ? 'note to ' + shortWho(note.to) + ': ' + note.text
+  : 'note to ' + shortWho(note.to) + ' NOT posted (' + note.why + '): best-effort, nothing else changed';
 
 // ---- one line per proof (mission every-proof-leaves-a-record, 02/12) --------------------------------------------
 //
@@ -1821,10 +1997,9 @@ function repoIdentity(canonical) {
 }
 
 // A BOUND ON CONCURRENT PROVES (amendment 2). Five workers ending together meant five ship checks (some whole plans,
-// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default 2)
+// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default: about a fifth of the cores, lib/prove-budget.mjs)
 // as a lease in <git dir>/wa-factory - the same primitive the off-lease line uses - and its base tree is the slot's
 // own (ship-base-work-<slot>). A prove that finds both taken waits, and says whose work it is waiting for.
-const proveSlots = () => Math.max(1, Number(process.env.WA_PROVE_SLOTS || 2) || 2);
 const proveSlotDir = items => path.join(items, 'prove-slots');
 const proveSlotFile = (items, slot) => path.join(proveSlotDir(items), `slot-${slot}.json`);
 
@@ -1960,7 +2135,21 @@ async function commandProve(options) {
   for (const died of reclaimProveStarts(items)) quiet('prove ' + (died.branch || 'unknown') + ': a proof started at ' + new Date(died.started_at * 1000).toISOString() + ' never ended (' + died.why + '); recorded');
   // A SLOT BEFORE THE WORK (amendment 2): the node proves WA_PROVE_SLOTS branches at a time, and a prove that has to
   // wait says whose work it is waiting for.
-  const slot = await takeProveSlot(items, branch);
+  // ONE PROOF PER BRANCH AT A TIME (factory-unjam, 15/12). Measured: two sessions proved change/land-free together
+  // (pids 808735 and 3119031, 33 min apart), each took a slot of five, and both then queued on the same suite and
+  // component locks inside the one worktree they shared - two slots spent for one answer. A second prove of a branch
+  // is refused by name while the first is alive (a kernel-held lease, so a dead prover frees it at once).
+  const branchLease = 'prove-branch-' + proveSlug(branch);
+  fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+  if (!tryLease(items, branchLease)) {
+    const who = readFileJson(path.join(items, 'prove-branches', proveSlug(branch) + '.json')) || {};
+    throw new QueueError('prove_running: ' + branch + ' is already being proven' + (who.pid ? ' by pid ' + who.pid + (who.owner ? ' for ' + who.owner : '') + ' since ' + new Date(Number(who.since || 0) * 1000).toISOString() : '')
+      + '; its verdict will be in `landing-queue.mjs history`. Wait for it instead of proving the same branch twice. Nothing was merged or proven.', 75, 'prove_running');
+  }
+  fs.mkdirSync(path.join(items, 'prove-branches'), {recursive: true});
+  try { fs.writeFileSync(path.join(items, 'prove-branches', proveSlug(branch) + '.json'), JSON.stringify({branch, pid: process.pid, owner: owner.id, since: now()})); } catch {}
+  const slot = await takeProveSlot(items, branch).catch((error) => { releaseLease(branchLease); throw error; });
+  if (!slot) releaseLease(branchLease);
   if (!slot) throw new QueueError('prove_no_slot: ' + branch + ' waited 4 h for one of ' + proveSlots() + ' prove slots on ' + canonical + '; nothing was merged, proven, enqueued or pushed (the holders are in ' + proveSlotDir(items) + ')', 75, 'prove_no_slot');
   try {
     // THE MAIN IT WOULD LAND ON (job 1a): fetched here, and merged INTO THE BRANCH, so the tree that is proven is the
@@ -1984,20 +2173,43 @@ async function commandProve(options) {
     const contains = spawnSync('git', ['-C', worktree.path, 'merge-base', '--is-ancestor', base, tip], {encoding: 'utf8'});
     if (contains.status !== 0) {
       const merge = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
-        'merge', '--no-ff', '--no-edit', '-q', '-m', 'merge origin/main (' + base.slice(0, 12) + ') into ' + branch, base], {encoding: 'utf8'});
+        '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '--no-edit', '-q', '-m', 'merge origin/main (' + base.slice(0, 12) + ') into ' + branch, base], {encoding: 'utf8'});
       if (merge.status !== 0) {
         const conflicts = String(spawnSync('git', ['-C', worktree.path, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout || '').trim().split('\n').filter(Boolean);
         spawnSync('git', ['-C', worktree.path, 'merge', '--abort'], {encoding: 'utf8'});
         // AN END WITH NO VERDICT ON ANY ROW (job 1): the merge never happened, so the record says exactly that.
         finishProof(items, {...proofFacts, sha: tip, ended_at: now(), verdict: 'red', why: 'merge conflict, no row ran',
           logFacts: {...parseProofLog(''), red: conflicts.slice(0, 5)}});
-        const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts});
+        const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts, by: owner.id}, quiet).mine;
         const not = conflicts.length ? conflicts.join(', ') : 'see git status';
         throw new QueueError('prove_conflict: origin/main ' + base.slice(0, 12) + ' does not merge into ' + branch + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ').'
           + '\n  Yours to resolve, in ' + worktree.path + ': ' + not
           + '\n  The merge was aborted and nothing was proven, enqueued, merged into main or pushed.', 75, 'prove_conflict');
       }
-      head = gitOk(worktree.path, ['rev-parse', 'HEAD']).trim();
+    }
+    // DERIVED FILES FOLLOW THE TREE THAT IS PROVEN (factory-root 15/12, law 22): main's change and the branch's are each
+    // correct alone, and a generated file (lua/core/refusal_codes.lua, the wit deps) can be stale only on the merged
+    // tree - 8 proofs on 15/12 went red on exactly that. scripts/regenerate.sh is the one owner of "what is derived".
+    // It runs on EVERY proof, not only after a merge: measured 15/12, the item-29 branch (5fbd70d1b) and
+    // bash-fails-loudly (03759fa20) were stale on their OWN codes, or had merged main by hand, so no merge happened here
+    // and test-refusal-contract went red after a full proof, each fixed by hand with gen-refusal-codes --write. What it
+    // wrote goes into the merge commit when this proof made one (as lua/core/land.lua M.regenerate does at the
+    // landing), else into one commit of its own on the branch - the same class of write as the merge commit.
+    const madeMerge = contains.status !== 0;
+    const regen = fs.existsSync(path.join(worktree.path, 'scripts', 'regenerate.sh'))
+      ? spawnSync('bash', ['scripts/regenerate.sh', '--quiet'], {cwd: worktree.path, encoding: 'utf8', timeout: 600000})
+      : {status: 0, stdout: ''};
+    const regenChanged = String(regen.stdout || '').split('\n').map(l => /^regenerate: changed (\S+)$/.exec(l)).filter(Boolean).map(m => m[1]);
+    if (regen.status !== 0) quiet('prove ' + branch + ': regenerate' + (madeMerge ? ' after the merge' : '') + ' FAILED (exit ' + regen.status + '): ' + String(regen.stdout || regen.stderr || '').trim().split('\n').slice(-3).join(' | ') + ' - the proof goes on and its rows name it');
+    else if (regenChanged.length) {
+      spawnSync('git', ['-C', worktree.path, 'add', '--', ...regenChanged], {encoding: 'utf8'});
+      const write = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
+        'commit', '-q', ...(madeMerge ? ['--amend', '--no-edit'] : ['-m', 'regenerate derived files: ' + regenChanged.join(', ') + ' (scripts/regenerate.sh, run by prove)'])], {encoding: 'utf8'});
+      quiet('prove ' + branch + ': regenerated' + (madeMerge ? ' after the merge' : '') + ': ' + regenChanged.join(', ')
+        + (write.status === 0 ? (madeMerge ? ' (in the merge commit)' : ' (in a commit of its own)') : ' (commit FAILED: ' + String(write.stderr || '').trim() + ')'));
+    }
+    head = gitOk(worktree.path, ['rev-parse', 'HEAD']).trim();
+    if (contains.status !== 0) {
       // The merge is a commit like any other: it carries the repository's identity, author and committer.
       quiet('prove ' + branch + ': merged origin/main ' + base.slice(0, 12) + ' into the branch at ' + head.slice(0, 12) + ' as ' + identity.name + ' <' + identity.email + '> (job 1a)');
     }
@@ -2005,7 +2217,8 @@ async function commandProve(options) {
     // ITS OWN BASE TREE, PER SLOT (amendment 01/12 16:00Z, and amendment 2): a red proof re-runs its names on main in a
     // tree no other slot writes, so a worker's proof never waits on the door's, the off-lease line's or another
     // proof's base lock.
-    const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base, WA_SHIP_BASE_NAME: 'ship-base-work-' + slot.slot};
+    const env = proveEnvironment(checksEnvironment(canonical), base, slot.slot,
+      Math.max(1, proveSlotHolders(items, proveSlots()).length));
     const planRun = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
     const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
     const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
@@ -2020,14 +2233,15 @@ async function commandProve(options) {
     // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
     quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority (prove slot ' + slot.slot + ' of ' + proveSlots() + ')');
     const started = Date.now();
-    const captured = await captureCommand({cwd: worktree.path, command: LOW_CMD(SHIP_CHECK), log,
+    const placed = outsideWa({command: LOW_CMD(SHIP_CHECK), cwd: worktree.path, say: quiet,
       env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
+    const captured = await captureCommand({cwd: worktree.path, command: placed.command, log, env: placed.env});
     const took = Math.round((Date.now() - started) / 1000);
     // WHAT THE RUN SAID, READ BACK ONCE (job 1): the log's own lines, the check's phase seconds and the runner's result.
     const logFacts = parseProofLog(readFileText(log));
     const runPhases = readFileJson(phasesFile);
     const runResult = readFileJson(resultFile);
-    const recordOf = fields => ({...proofFacts, sha: head, diff_base: base, ended_at: now(), logFacts, phases: runPhases,
+    const recordOf = fields => ({...proofFacts, sha: head, diff_base: base, ended_at: now(), planned_scope: planLine, logFacts, phases: runPhases,
       result: runResult, log, ...fields});
     const after = {head: gitOk(worktree.path, ['rev-parse', 'HEAD']).trim(), clean: gitOk(worktree.path, ['status', '--porcelain']).trim() === ''};
     if (captured.code === 0 && (!after.clean || after.head !== head)) {
@@ -2056,10 +2270,11 @@ async function commandProve(options) {
         finishProof(items, recordOf({verdict: 'red', why: 'own row not judged', own_row: notJudged,
           not_judged: notJudgedNames, flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true),
           logFacts: {...logFacts, red: notJudged}}));
-        const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged});
-        const needsHuman = rounds >= PROVE_ROUNDS_MAX();
+        const spend = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged}, quiet);
+        const rounds = spend.mine;
+        const needsHuman = spend.needs_human;
         const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED: own row not judged (' + notJudged.join(', ') + ') in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')'
-          + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - a row your own diff adds or touches was classified "already red on main" or "flaky", so nothing judged it: run it alone and make it green');
+          + (needsHuman ? roundsSpentLabel(spend) : ' - a row your own diff adds or touches was classified "already red on main" or "flaky", so nothing judged it: run it alone and make it green' + freshReviewLabel(spend));
         quiet(line);
         return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: notJudged, own_row: notJudged, slot: slot.slot, log}, options, line);
       }
@@ -2067,18 +2282,42 @@ async function commandProve(options) {
         flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true)}));
       const digest = treeDigest(canonical, head).retest;
       recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
-      const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
+      const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest}, quiet).mine;
       const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); the proof is for that tree, so a landing of this branch merges and pushes only (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
       quiet('  log ' + log);
       return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, slot: slot.slot, log, owned_by: owner.id}, options, line);
     }
     if (captured.code === 1) {
       const names = readShipFailed(failedFile);
+      // A FLAKY ROW IS JUDGED ALONE BEFORE IT IS CHARGED (land-free item 5, scripts/lib/proof-forgive.mjs): when EVERY
+      // red row is on the flaky list the factory screen reads, each one is re-run alone on this tree and charged only if
+      // it is red alone and the branch touches its module. All forgiven: the proof is green, and names each one.
+      const flaky = flakyList(readFileText(path.join(items, 'items.tsv')), now());
+      if (names.length && names.every(n => flaky.has(n.name))) {
+        const changed = String(gitOk(worktree.path, ['diff', '--name-only', base]) || '').trim().split('\n').filter(Boolean);
+        const map = readFileJson(path.join(worktree.path, 'factory', 'module-map.json')) || {modules: []};
+        const aloneDir = path.join(dir, 'prove-alone', String(process.pid));
+        const judged = forgive({names, flaky, changed, map, runAlone: runAloneWith({repo: canonical, tree: path.join(aloneDir, 'tree'), commit: head,
+          work: path.join(aloneDir, 'work'), log: path.join(aloneDir, 'alone.log'), scriptsRoot: SELF_ROOT})});
+        for (const f of judged.forgiven) quiet('prove ' + branch + ': forgiven ' + f.name + ': ' + f.why);
+        for (const c of judged.charged) quiet('prove ' + branch + ': charged ' + c.name + ': ' + c.why);
+        if (!judged.charged.length) {
+          finishProof(items, recordOf({verdict: 'green', not_judged: [], forgiven: judged.forgiven}));
+          const digest = treeDigest(canonical, head).retest;
+          recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 1 in ' + took + 's, every red row forgiven: ' + judged.forgiven.map(f => f.name).join(', ')});
+          const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest}, quiet).mine;
+          const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); '
+            + judged.forgiven.length + ' flaky row(s) forgiven by name: ' + judged.forgiven.map(f => f.name).join(', ') + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
+          quiet('  log ' + log);
+          return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, slot: slot.slot, log, owned_by: owner.id, forgiven: judged.forgiven}, options, line);
+        }
+      }
       finishProof(items, recordOf({verdict: 'red'}));
-      const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
+      const spend = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id}, quiet);
+      const rounds = spend.mine;
       const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
-      const needsHuman = rounds >= PROVE_ROUNDS_MAX();
-      const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')' + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - fix the rows below and prove again');
+      const needsHuman = spend.needs_human;
+      const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')' + (needsHuman ? roundsSpentLabel(spend) : ' - fix the rows below and prove again' + freshReviewLabel(spend));
       quiet(rows);
       return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), slot: slot.slot, log}, options, line);
     }
@@ -2087,37 +2326,53 @@ async function commandProve(options) {
     // names the check's own line instead of calling every exit 3 "the machine".
     const envLine = (logFacts.environment_line || '') || ((logFacts.environment || []).length ? 'environment differs from main-health: ' + logFacts.environment.join(' ') : '');
     finishProof(items, recordOf({verdict: 'died', not_judged: [], why: envLine || (SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code')}));
-    recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
+    recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id}, quiet);
     const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
     quiet(line);
     return {ok: false, exit: 75, branch, tree: head, base, seconds: took, exit_code: captured.code, slot: slot.slot, log};
-  } finally { releaseProveSlot(slot); }
+  } finally { releaseProveSlot(slot); releaseLease(branchLease); }
 }
 
 
 // ---- the train's helpers ------------------------------------------------------------------------------------------
-const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
-// What rides alone: the landing path itself, the ship check's selection, and the sentinel - a change to how the train
-// is judged or how a node is replaced is judged on its own.
-const TRAIN_ALONE = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
-const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
+// TRAIN_MAX, TRAIN_ALONE, LANDING_PATH, changedPaths and touchesTrainAlone live in scripts/lib/landing-queue.mjs: the lane runner
+// (scripts/q-runner.mjs) hands this queue every request that can ride by the SAME rule the holder takes riders by.
 // THE LANDING PATH, PRINTED FOR THE CHECK TABLE (amendment 02/12 10:04Z, mission contract-checks-are-rows): the
-// checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the code whose
-// change makes a waiter re-exec), QUEUE_CODE_EXTRA (what that code needs to start) and TRAIN_ALONE (what rides
+// checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the derived
+// closure of the code a snapshot starts with, whose change makes a waiter re-exec) and LANDING_PATH (what rides
 // alone, above) - so `wa_fast_check_map` (scripts/lib/fast-rows.sh) asks for them here instead of keeping a second,
-// hand-written copy of what the landing path is. TRAIN_ALONE is a rule over changed paths and not a list, so it is
+// hand-written copy of what the landing path is. LANDING_PATH is a rule over changed paths and not a list, so it is
 // matched against the files this tree HAS: a new file under a prefix the rule covers is printed the day it is
 // committed, and the rule itself still judges a changed path at landing time.
 function landingPaths(root = SELF_ROOT) {
-  const paths = new Set([...QUEUE_CODE, ...QUEUE_CODE_EXTRA]);
+  const paths = new Set(QUEUE_CODE);
   const listing = git(root, ['ls-files']);
   if (listing.status === 0) {
-    for (const p of String(listing.stdout || '').split('\n')) if (p && TRAIN_ALONE.test(p)) paths.add(p);
+    for (const p of String(listing.stdout || '').split('\n')) if (p && LANDING_PATH.test(p)) paths.add(p);
   }
   return [...paths].sort();
 }
-function touchesTrainAlone(canonical, upstream, branch) {
-  try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
+// THE TRAIN IS HANDED OVER, NOT FOUND (13/12: #177 and #178 queued 1 s apart and landed one at a time). The lane runner
+// starts every request that can ride at once and names the others with --train-with; each passes the static door (one
+// at a time) before it queues, so the holder can reach this point before its siblings are 'waiting'. It waits for them
+// here, bounded (WA_LANDING_TRAIN_GATHER_S, default 180 s): a sibling has arrived once it has a row of its own -
+// waiting, or already ended (refused at the door, say). Past the bound it goes without the late ones, which keep their
+// place and land after it.
+async function gatherRiders(db, {id, branches, handoffAt}) {
+  if (!branches.length) return;
+  const holder = db.prepare('SELECT created_at FROM queue WHERE id=?').get(id);
+  // A sibling can finish while this member is still proving at the static door.
+  const entered = holder?.created_at || now();
+  const since = Number.isSafeInteger(handoffAt) && handoffAt > 0 && handoffAt <= entered
+    ? handoffAt : entered - 120;
+  const boundS = Number(process.env.WA_LANDING_TRAIN_GATHER_S || 180);
+  const arrived = b => Boolean(db.prepare('SELECT 1 FROM queue WHERE branch=? AND id<>? AND created_at>=? LIMIT 1').get(b, id, since));
+  let late = branches.filter(b => !arrived(b));
+  if (!late.length) return;
+  say(`#${id} train: waiting up to ${boundS}s for ${late.join(', ')} (handed over with this landing, not queued yet)`);
+  const deadline = Date.now() + boundS * 1000;
+  while (late.length && Date.now() < deadline) { await sleep(250); late = late.filter(b => !arrived(b)); }
+  if (late.length) say(`#${id} train: ${late.join(', ')} did not queue within ${boundS}s; the train goes without them`);
 }
 // The failing names a check run recorded (ship-check's WA_SHIP_FAILED: "section<TAB>name" per line).
 function readShipFailed(file) {
@@ -2223,21 +2478,21 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);
     // ONE LINE PER PROOF, ANY END (job 1): the door proof is a proof too.
-    const proofOf = fields => ({mission: '', branch: options.branch, sha: merged, base: resolveCommit(canonical, 'origin/main'),
-      diff_base: diffBase, started_at: startedAt, ended_at: now(), logFacts: parseProofLog(readFileText(log)),
+    const proofRecord = fields => ({mission: '', branch: options.branch, sha: merged, base: resolveCommit(canonical, 'origin/main'),
+      diff_base: diffBase, started_at: startedAt, ended_at: now(), planned_scope: planLine, logFacts: parseProofLog(readFileText(log)),
       phases: readFileJson(phasesFile), result: readFileJson(resultFile), log, ...fields});
     if (run.status === 0) {
-      finishProof(items, proofOf({verdict: 'green'}));
+      finishProof(items, proofRecord({verdict: 'green'}));
       const digest = treeDigest(canonical, merged).retest;
       recordProof(db, {digest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `door ${log}; exit 0 in ${took}s`});
       logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest, seconds: took, forced: false, at: 'door'}));
       say(`static door: its own plan green in ${took}s; it goes to the lease proven`);
     } else if (run.status === 1) {
-      finishProof(items, proofOf({verdict: 'red'}));
+      finishProof(items, proofRecord({verdict: 'red'}));
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
       throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
     } else {
-      finishProof(items, proofOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + run.status + ': the machine, not the code'}));
+      finishProof(items, proofRecord({verdict: 'died', why: SHIP_CHECK + ' exited ' + run.status + ': the machine, not the code'}));
       say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
     }
   } finally { releaseDoorSlot(slot); }
@@ -2263,11 +2518,17 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
     git(tree, ['merge', '--abort']);
     git(tree, ['reset', '-q', '--hard', 'origin/main']);
     git(tree, ['clean', '-q', '-fd']);
-    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
+    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
     if (m.status !== 0) { git(tree, ['merge', '--abort']); return null; }   // the landing names a conflict itself
     const res = hasChecks ? runStaticChecks(tree) : {failed: [], ran: [], seconds: 0};
+    // --plan can materialise a base worktree and build the engine, all while holding the shared
+    // static tree. An ordinary hit needs no plan; offLeaseProof and the lease check their own
+    // candidates. Forced re-entry still needs routing when the proof wasn't made at the door.
+    const merged = !res.failed.length && db ? resolveCommit(tree, 'HEAD') : null;
+    const digest = merged ? treeDigest(canonical, merged).retest : null;
+    let already = digest ? proofOf(db, digest) : null;
     let planLine = null;
-    if (options.ship && !res.failed.length && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
+    if (options.ship && merged && (!already || options.offLeaseForced) && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
       const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', timeout: 120000,
         env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
       planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || null;
@@ -2281,10 +2542,10 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
       // lease-is-seconds - a ship that WAS proven and whose proof no longer covers the tree this merge produces (main
       // moved under it). That re-proof runs here, off the lease, and for what moved only. A tree that already has a
       // proof is never run again: the proof is the record.
-      const merged = resolveCommit(tree, 'HEAD');
-      const already = db && merged ? proofOf(db, treeDigest(canonical, merged).retest) : null;
-      const staleFrom = db && merged ? reproveFrom(db, canonical, options.branch, merged) : null;
-      if (!already && planLine && db && (options.offLeaseForced || staleFrom || (!planLine.startsWith('plan full') && touchesTrainAlone(canonical, resolveCommit(canonical, 'origin/main'), options.branch)))) {
+      // A worker may have finished during --plan.
+      if (!already && digest) already = proofOf(db, digest);
+      const staleFrom = !already && merged ? reproveFrom(db, canonical, options.branch, merged, digest) : null;
+      if (!already && planLine && db && (options.offLeaseForced || staleFrom || (!planLine.startsWith('plan full') && touchesLandingPath(canonical, resolveCommit(canonical, 'origin/main'), options.branch)))) {
         out.proof = {merged, tip: resolveCommit(canonical, options.branch), planLine, diffBase: staleFrom || null, why: staleFrom ? 'was proven, and main moved since' : options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'};
       } else if (already) {
         say(`static door: ${options.branch} on ${merged.slice(0, 12)} is already proven (${already.verified_by}); no proof run`);
@@ -2310,7 +2571,7 @@ async function commandLand(options) {
   // own fixtures name a stub command under WA_LANDING_FIXTURE=1, and nothing else may.
   if (options.checks && process.env.WA_LANDING_FIXTURE !== '1') {
     throw new QueueError(`ship_checks_fixed: a ship runs ${SHIP_CHECK} (the rows and checks its diff reaches); --checks is refused on land. `
-      + 'The full suite runs beside the train (main-health) and at release (wa release cut); preflight --checks still runs anything on a branch.', 75, 'usage');
+      + 'The full suite runs beside the train (main-health) and at release (wa factory release); preflight --checks still runs anything on a branch.', 75, 'usage');
   }
   options.ship = !options.checks;
   if (options.ship) options.checks = SHIP_CHECK;
@@ -2319,7 +2580,9 @@ async function commandLand(options) {
   // --dry-run merges and pushes nothing, so it stays open to everyone (and is how a worker checks its own branch).
   if (!options.dryRun) requireTheLane('land', options);
   const {repo, canonical, dir, db} = open(options);
-  const owner = resolveOwner(options);
+  // THE LANE OWNS AN ADMITTED REQUEST TO THE END (land-free): --lane-admitted counts only past requireTheLane (the
+  // lane's unit, with its token), never on a dry run, and it skips nothing but the owner's liveness.
+  const owner = resolveOwner({...options, laneAdmitted: options.dryRun ? null : (options.laneAdmitted || null)});
   options.ownerResolved = owner;
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
@@ -2340,6 +2603,8 @@ async function commandLand(options) {
   // #176 abandoned on baseline_unavailable with checks that never ran, and #177's acquire pushed it 13 s later.
   let startedAt = null;
   let pushed = false;
+  // THE LANE TREE (EVOLUTION-PLAN section 4): the fixed worktree this landing merges, builds and proves in.
+  let lane = null;
   // WHERE A LANDING'S SECONDS GO (Fable 30/11: "report where those 300 s go"): each phase's seconds since the
   // last mark, logged as one 'phases' row on every outcome, so wa factory status can show the split.
   const phases = {};
@@ -2499,19 +2764,28 @@ async function commandLand(options) {
       finish('refused', why);
       throw new QueueError(why, 75, 'component_not_reproducible');
     }
-    const containing = git(canonical, ['merge-base', '--is-ancestor', options.branch, 'HEAD']);
+    // THE LANE, NOT THE OPERATOR'S CHECKOUT (EVOLUTION-PLAN section 4): one fixed worktree, reset to this base, and
+    // every effect of the landing - the merge, the train, the rows, the checks, the push - happens in it, so a session
+    // that moves the canonical checkout cannot kill the run.
+    lane = laneTree(canonical, headAt, {db, say: line => say(`#${id} ${line}`)});
+    if (resolveCommit(lane, 'origin/main') !== upstream) {
+      const nowMain = resolveCommit(lane, 'origin/main');
+      finish('refused', `lane_base_moved: the lane finished a dead lander's push and origin/main is now ${String(nowMain).slice(0, 12)}, not the ${upstream.slice(0, 12)} this row classified against; it keeps its place and goes again`);
+      throw new QueueError(`lane_base_moved: origin/main is ${String(nowMain).slice(0, 12)} after the lane's recovery, not ${upstream.slice(0, 12)}; nothing was merged for ${options.branch}`, 75, 'lane_base_moved');
+    }
+    const containing = git(lane, ['merge-base', '--is-ancestor', options.branch, 'HEAD']);
     let merged = headAt;
     if (containing.status === 0) {
       say(`#${id} ${options.branch} is already contained in main at ${headAt.slice(0, 12)}; nothing to merge`);
     } else {
       const subject = gitOk(canonical, ['log', '-1', '--format=%s', options.branch]).trim();
-      const merge = git(canonical, ['merge', '--no-ff', '-m', `merge(${options.branch}): ${subject}`, options.branch]);
+      const merge = git(lane, ['-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '-m', `merge(${options.branch}): ${subject}`, options.branch]);
       if (merge.status !== 0) {
-        git(canonical, ['merge', '--abort']);
+        git(lane, ['merge', '--abort']);
         finish('refused', `merge_failed: ${String(merge.stderr || merge.stdout || '').trim().split('\n').slice(-3).join(' | ')}`);
         throw new QueueError(`merge_failed: ${options.branch} onto ${upstream.slice(0, 12)}: ${String(merge.stderr || merge.stdout || '').trim().split('\n').slice(-3).join(' | ')}; the merge was aborted and main is unchanged`, 75, 'merge_failed');
       }
-      merged = resolveCommit(canonical, 'HEAD');
+      merged = resolveCommit(lane, 'HEAD');
       // The fact the push check reads (Fable 01/12): every merge the queue makes is recorded by sha, so a merge of a
       // row that never landed is recognised whatever its subject says.
       logRow(db, id, 'merged', merged);
@@ -2527,10 +2801,10 @@ async function commandLand(options) {
     // (its proof is for its own tree), a deploy pin, a dry run.
     // STATIC CHECKS FIRST ON THE LEASE: a fact the tree states is learned in seconds, not after the suite.
     if (merged !== headAt && process.env.WA_LANDING_STATIC_DOOR !== 'lease-off') {
-      const st = runStaticChecks(canonical);
+      const st = runStaticChecks(lane);
       if (st.failed.length) {
         mark('checks');
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         const line = st.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
         finish('refused', `static_failed on the lease (${st.seconds}s, before any suite): ${line}; rolled back (${rollback.line})`, {code: 'static_failed'});
         throw new QueueError(`static_failed: ${options.branch} on ${merged.slice(0, 12)}: ${line}; nothing was pushed (${rollback.line}).`, 75, 'static_failed');
@@ -2539,35 +2813,63 @@ async function commandLand(options) {
     const train = [];
     const holderMerge = merged;
     const holderClass = (db.prepare('SELECT class FROM queue WHERE id=?').get(id) || {}).class || 'feature';
-    const trainAllowed = process.env.WA_LANDING_TRAIN !== '0' && (options.ship || process.env.WA_LANDING_TRAIN === '1')
-      && !options.offLeaseForced && merged !== headAt && !touchesTrainAlone(canonical, upstream, options.branch)
-      && !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch)));
+    // PROVEN BRANCHES RIDE (golden path 12/12). Every factory branch is proven off the lease before it queues, and a
+    // proven row used to be barred from holding or riding a train - so the train never fired: 1 of the last 299
+    // landings came within 60 s of another, the median gap was 19.5 min, and parallel workers still landed one at a
+    // time. A proof is for the branch's own tree; the train runs its checks once on the MERGED tree anyway, so a proven
+    // row loses nothing by riding. WA_LANDING_TRAIN_PROVEN=0 restores the old rule.
+    const provenRide = process.env.WA_LANDING_TRAIN_PROVEN !== '0';
+    // THE TRAIN IS ON BY DEFAULT, AND ITS ONE SWITCH IS OFF (13/12): WA_LANDING_TRAIN=0 turns it off. A ship's check
+    // judges every rider's change, so a ship holds a train with no setting at all - the lane (q-runner --lander
+    // landing-queue) lands ships and needs nothing in its unit. A holder that named its own --checks would make that
+    // narrowed command the only check its riders get, so it holds a train only where WA_LANDING_TRAIN=1 asks (the
+    // fixtures). EVERY LANDING SAYS ITS DECISION on a `train-decision:` line - holding, alone: why, or off: why - and
+    // the lane runner logs it per landing.
+    const trainOff = process.env.WA_LANDING_TRAIN === '0' ? 'WA_LANDING_TRAIN=0'
+      : !(options.ship || process.env.WA_LANDING_TRAIN === '1') ? 'this landing names its own --checks (a train needs the ship check, or WA_LANDING_TRAIN=1)'
+      : options.offLeaseForced ? 'a forced re-entry past the holder bound is judged on its own tree'
+      : merged === headAt ? 'nothing was merged'
+      : '';
+    const aloneWhy = trainOff ? '' : touchesTrainAlone(canonical, upstream, options.branch) ? TRAIN_ALONE_WHY
+      : (!provenRide && options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch))) ? 'proven off the lease and WA_LANDING_TRAIN_PROVEN=0'
+      : '';
+    const trainAllowed = !trainOff && !aloneWhy;
+    if (trainOff) say(`#${id} train-decision: off: ${trainOff}`);
+    else if (aloneWhy) say(`#${id} train-decision: alone: ${aloneWhy}`);
     if (trainAllowed) {
+      await gatherRiders(db, {id, handoffAt: Number(options.trainHandoffAt), branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
+      const skipped = [];
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
         if (train.length >= TRAIN_MAX - 1) break;
         const tip = resolveCommit(canonical, rider.branch);
-        if (!tip || touchesTrainAlone(canonical, upstream, rider.branch) || offLeaseProvenFor(db, rider.branch, tip)) continue;
+        if (!tip) { skipped.push(`#${rider.id} ${rider.branch}: no tip`); continue; }
+        if (touchesTrainAlone(canonical, upstream, rider.branch)) { skipped.push(`#${rider.id} ${rider.branch}: ${TRAIN_ALONE_WHY}`); continue; }
+        if (!provenRide && offLeaseProvenFor(db, rider.branch, tip)) { skipped.push(`#${rider.id} ${rider.branch}: proven off the lease`); continue; }
         // Taken atomically: a row its lander withdrew a moment ago is not taken.
         if (db.prepare(`UPDATE queue SET state='riding', train=? WHERE id=? AND state='waiting'`).run(id, rider.id).changes !== 1) continue;
         const subject = gitOk(canonical, ['log', '-1', '--format=%s', rider.branch]).trim();
-        const m = git(canonical, ['merge', '--no-ff', '-m', `merge(${rider.branch}): ${subject}`, rider.branch]);
+        const m = git(lane, ['-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '-m', `merge(${rider.branch}): ${subject}`, rider.branch]);
         if (m.status !== 0) {
-          git(canonical, ['merge', '--abort']);
+          git(lane, ['merge', '--abort']);
           db.prepare(`UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'`).run(rider.id);
           say(`#${id} train: #${rider.id} ${rider.branch} does not merge onto the train; it keeps its place`);
+          skipped.push(`#${rider.id} ${rider.branch}: does not merge onto the train`);
           continue;
         }
-        const sha = resolveCommit(canonical, 'HEAD');
+        const sha = resolveCommit(lane, 'HEAD');
         logRow(db, rider.id, 'merged', sha);
         logRow(db, rider.id, 'riding', JSON.stringify({train: id, merge: sha}));
         train.push({id: rider.id, branch: rider.branch, tip, merge: sha});
       }
       if (train.length) {
-        merged = resolveCommit(canonical, 'HEAD');
+        merged = resolveCommit(lane, 'HEAD');
         rerun = true;
         say(`#${id} train: ${train.length} more on this landing (${train.map(t => `#${t.id} ${t.branch}`).join(', ')}); the checks run once on ${merged.slice(0, 12)}`);
         logRow(db, id, 'train', JSON.stringify({riders: train.map(t => ({id: t.id, branch: t.branch, merge: t.merge}))}));
+        say(`#${id} train-decision: holding ${train.map(t => `#${t.id} ${t.branch}`).join(', ')}${skipped.length ? `; not riding: ${skipped.join('; ')}` : ''}`);
+      } else {
+        say(`#${id} train-decision: alone: ${skipped.length ? `no waiting ${holderClass} landing could ride (${skipped.join('; ')})` : `no other ${holderClass} landing was waiting`}`);
       }
       mark('train');
     }
@@ -2596,7 +2898,7 @@ async function commandLand(options) {
       const watchdog = [path.join(SELF_ROOT, 'scripts', 'no-progress-watchdog.sh'), path.join(canonical, 'scripts', 'no-progress-watchdog.sh')].find(p => fs.existsSync(p));
       const sq = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
       let captured = await captureCommand({
-        cwd: canonical, command: watchdog ? `bash ${sq(watchdog)} --name checks -- bash -c ${sq(options.checks)}` : options.checks, env: checksEnvironment(canonical, shipEnv),
+        cwd: lane, command: watchdog ? `bash ${sq(watchdog)} --name checks -- bash -c ${sq(options.checks)}` : options.checks, env: checksEnvironment(lane, shipEnv),
         log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000,
         // THE BOUND MUST NOT MEASURE LOAD (law 7, Fable 01/12): past the bound with load1 at or above OVERRUN_LOAD the
         // run goes on, one bound at a time, and the row says it was slow under load; below it, it is an overrun.
@@ -2611,7 +2913,7 @@ async function commandLand(options) {
       try { const sp = JSON.parse(fs.readFileSync(phasesFile, 'utf8')); for (const [k, v] of Object.entries(sp)) phases[`ship_${k}`] = Number(v) || 0; fs.rmSync(phasesFile, {force: true}); } catch {}
       if (captured.overrun) {
         mark('checks');
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         finish('refused', captured.stalled ? `checks_overrun: the checks made no progress (STALLED: no output, no CPU, no lock wait for WA_STALL_S) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}` : `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
         throw new QueueError(`checks_overrun: ${options.checks} ran past its bound of ${boundS}s on ${merged.slice(0, 12)} and was stopped. Not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}), nothing was pushed, and the next row is granted. The log so far is ${captured.log}.`, 75, 'checks_overrun');
       }
@@ -2632,7 +2934,7 @@ async function commandLand(options) {
         say(`#${id} the failures are the machine, not the tree (${outcome.why}); retrying ${options.checks} once, serially`);
         const retryStarted = Date.now();
         captured = await captureCommand({
-          cwd: canonical, command: options.checks, env: checksEnvironment(canonical, {WA_FAST_JOBS: '1', WA_FAST_SERIAL: '1'}),
+          cwd: lane, command: options.checks, env: checksEnvironment(lane, {WA_FAST_JOBS: '1', WA_FAST_SERIAL: '1'}),
           log: path.join(dir, `checks-${merged.slice(0, 12)}-retry.log`),
         });
         took = Math.round((Date.now() - retryStarted) / 1000);
@@ -2645,7 +2947,7 @@ async function commandLand(options) {
         // "A name main does not fail" is not the branch's fault by itself on a machine whose failures
         // move between runs: re-check the new names on main's own tree, and charge only what
         // reproduces on the merged tree and passes on main.
-        const recheck = await recheckNewFailures({id, canonical, upstream, baseDigest: treeDigest(canonical, upstream).retest,
+        const recheck = await recheckNewFailures({id, canonical, lane, merged, upstream, baseDigest: treeDigest(canonical, upstream).retest,
           command: options.checks, baseline, names: outcome.new_failures || [], dir, db, say});
         // One name once: a crate's FAIL line can be both a strict section's and outside the Lua recheck (29/11:
         // 'rust wa-capabilities, rust wa-capabilities').
@@ -2691,24 +2993,24 @@ async function commandLand(options) {
           for (const t of train) db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id);
           say(`#${id} train red: ${names.length ? names.map(n => n.name).join(', ') : 'no failing name recorded'} ${suspect ? `reads what this row (${options.branch}) changed` : 'points at no single rider'}; every rider goes back to its place and this row is judged alone`);
         }
-        git(canonical, ['reset', '-q', '--hard', holderMerge]);
+        git(lane, ['reset', '-q', '--hard', holderMerge]);
         train.length = 0;
         for (const t of keep) {
           const subject = gitOk(canonical, ['log', '-1', '--format=%s', t.branch]).trim();
-          const m = git(canonical, ['merge', '--no-ff', '-m', `merge(${t.branch}): ${subject}`, t.branch]);
-          if (m.status !== 0) { git(canonical, ['merge', '--abort']); db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id); continue; }
-          const sha = resolveCommit(canonical, 'HEAD');
+          const m = git(lane, ['-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '-m', `merge(${t.branch}): ${subject}`, t.branch]);
+          if (m.status !== 0) { git(lane, ['merge', '--abort']); db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id); continue; }
+          const sha = resolveCommit(lane, 'HEAD');
           logRow(db, t.id, 'merged', sha);
           train.push({...t, merge: sha});
         }
-        merged = resolveCommit(canonical, 'HEAD');
+        merged = resolveCommit(lane, 'HEAD');
         fs.rmSync(failedFile, {force: true});
         say(`#${id} train: running ${options.checks} again on ${merged.slice(0, 12)} (${train.length} rider(s))`);
-        captured = await captureCommand({cwd: canonical, command: options.checks, env: checksEnvironment(canonical, shipEnv),
+        captured = await captureCommand({cwd: lane, command: options.checks, env: checksEnvironment(lane, shipEnv),
           log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000});
         if (captured.overrun) {
           mark('checks');
-          const rollback = proveRollback(canonical, dir, db, id, headAt);
+          const rollback = proveRollback(lane, dir, db, id, headAt);
           finish('refused', `checks_overrun: the train re-run passed its bound of ${boundS}s on ${merged.slice(0, 12)}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
           throw new QueueError(`checks_overrun: the train re-run passed its bound of ${boundS}s on ${merged.slice(0, 12)}; nothing was pushed (${rollback.line}).`, 75, 'checks_overrun');
         }
@@ -2723,7 +3025,7 @@ async function commandLand(options) {
       fs.rmSync(failedFile, {force: true});
       if (outcome.verdict !== 'pass') {
         mark('checks');
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         const detail = describeRun(judged.run);
         if (outcome.verdict === 'environment') {
           finish('refused', `environment_blocked: the checks could not run on ${merged.slice(0, 12)} (unchanged after a serial retry): ${outcome.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
@@ -2755,12 +3057,12 @@ async function commandLand(options) {
     if (merged === headAt) {
       say(`#${id} deploy gate skipped: main did not move (${merged.slice(0, 12)} is already origin/main)`);
     } else {
-      gate = deployGate({root: canonical, commit: merged, dir, say: line => say(`#${id} ${line}`)});
+      gate = deployGate({root: lane, commit: merged, dir, say: line => say(`#${id} ${line}`)});
       for (const check of gate.checks) {
         say(`#${id} deploy gate ${check.state === 'ok' ? 'ok' : check.state.toUpperCase()}: ${check.name} - ${check.detail}`);
       }
       if (!gate.ok) {
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         finish('refused', `undeployable: ${gate.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
         throw new QueueError(`undeployable: a deploy of this tree cannot work, and a landing is what makes a commit installable.\n${gate.why}\n`
           + `  These are the deploy's own preconditions (scripts/lib/deploy-gate.mjs): ${gate.checks.map(check => `${check.name}=${check.state}`).join(', ')}.\n`
@@ -2779,6 +3081,14 @@ async function commandLand(options) {
     // (or nothing, when the branch was already contained) - never a merge some other landing left in the tree - and
     // origin/main is still the base this landing merged onto.
     const remoteNow = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];
+    // AN EMPTY ANSWER IS THE REMOTE, NOT A MOVED MAIN (land-free; #206, a GitHub outage: `git ls-remote` silent 20 s). It
+    // was read as "origin/main moved to  while this landing held the lease" - an empty sha - and rejected `other`, for
+    // good. It is named for what it is, so the lane re-queues the same sha (lib/lane-lease.mjs rejectionClass).
+    if (!remoteNow) {
+      const rollback = proveRollback(lane, dir, db, id, headAt);
+      finish('refused', `remote_unreachable: git ls-remote origin answered nothing; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
+      throw new QueueError(`remote_unreachable: git ls-remote origin answered nothing before the push. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'remote_unreachable');
+    }
     const line = gitOk(canonical, ['rev-list', '--first-parent', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean);
     // A train's first-parent line is exactly its own merges: the holder's, then each rider's.
     const ours = new Set([holderMerge, ...train.map(t => t.merge)].filter(sha => sha !== headAt));
@@ -2807,7 +3117,7 @@ async function commandLand(options) {
         ? `origin/main moved to ${String(remoteNow).slice(0, 12)} while this landing held the lease (its base is ${upstream.slice(0, 12)})`
         : !ownOnly ? `the pushed range ${upstream.slice(0, 12)}..${merged.slice(0, 12)} has ${line.length} first-parent commit(s), not only this landing's merge`
         : `the pushed range carries ${foreign.length} other landing merge(s) that origin/main does not have: ${foreign.map(entry => entry.slice(0, 12) + entry.slice(40, 140)).join('; ')} - ${options.branch} was cut from a canonical main a landing was holding; rebuild it from origin/main`;
-      const rollback = proveRollback(canonical, dir, db, id, headAt);
+      const rollback = proveRollback(lane, dir, db, id, headAt);
       finish('refused', `push_range_foreign: ${why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
       throw new QueueError(`push_range_foreign: ${why}. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'push_range_foreign');
     }
@@ -2815,7 +3125,8 @@ async function commandLand(options) {
     // Each rider has its own record of the same decision.
     logRow(db, id, 'push-decided', merged);
     for (const t of train) logRow(db, t.id, 'push-decided', merged);
-    const push = git(canonical, ['push', 'origin', 'main']);
+    // THE PUSH IS THE LANE'S, BY AN EXPLICIT REFSPEC: the lane holds the merged tree; main is the one ref it advances.
+    const push = git(lane, ['push', 'origin', `${merged}:refs/heads/main`]);
     if (push.status !== 0) {
       finish('refused', `push_failed: ${String(push.stderr || '').trim().split('\n').slice(-3).join(' | ')}`);
       throw new QueueError(`push_failed: ${String(push.stderr || '').trim().split('\n').slice(-3).join(' | ')}; the merge is local only (main is unchanged on origin)`, 75, 'push_failed');
@@ -2826,6 +3137,24 @@ async function commandLand(options) {
       throw new QueueError(`readback_mismatch: pushed ${merged.slice(0, 12)} but origin/main reads ${readback.slice(0, 12)}`, 76, 'readback_mismatch');
     }
     pushed = true;
+    // THE OPERATOR'S CHECKOUT IS CATCH-UP, NOT THE LANDING (EVOLUTION-PLAN section 4): the lane landed and pushed, and
+    // the canonical checkout is fast-forwarded to it only when it is clean and on main - a move that publishes nothing
+    // and merges nothing. A tree a session is using is named, never moved.
+    {
+      const canonicalRef = gitOk(canonical, ['symbolic-ref', '--short', '-q', 'HEAD']).trim();
+      const canonicalDirtNow = canonicalDirt(canonical);
+      const canonicalHead = resolveCommit(canonical, 'HEAD');
+      if (canonicalHead === merged) {
+        // already there (a landing that did not move main, or a lander that ran on the canonical tree)
+      } else if (canonicalRef !== 'main' || canonicalDirtNow.dirty) {
+        say(`#${id} canonical ${canonical} left at ${String(canonicalHead).slice(0, 12)} (${canonicalRef === 'main' ? `${canonicalDirtNow.count} uncommitted change(s)` : `HEAD on '${canonicalRef || 'detached'}'`}): the landing was the lane's; origin/main is ${merged.slice(0, 12)}`);
+      } else {
+        const catchUp = git(canonical, ['merge', '--ff-only', merged]);
+        say(catchUp.status === 0
+          ? `#${id} canonical ${canonical} fast-forwarded to ${merged.slice(0, 12)} (clean and on main; the landing itself was the lane's)`
+          : `#${id} canonical ${canonical} was NOT fast-forwarded (${String(catchUp.stderr || catchUp.stdout || '').trim().split('\n').slice(-1)[0]}); origin/main is ${merged.slice(0, 12)}`);
+      }
+    }
     for (const t of train) {
       const why = `${t.branch} landed at ${merged.slice(0, 12)} on train #${id} (its merge ${t.merge.slice(0, 12)})`;
       db.prepare("UPDATE queue SET state='landed', reason=?, ended_at=? WHERE id=? AND state='riding'").run(why, now(), t.id);
@@ -2865,17 +3194,69 @@ async function commandLand(options) {
       // A merge that was not pushed is not a landing: the canonical tree goes back to where this landing
       // started, and the merge stays reachable on a ref (nothing anybody saw is destroyed).
       let rollback = '';
-      const head = resolveCommit(canonical, 'HEAD');
+      const head = resolveCommit(lane || canonical, 'HEAD');
       if (!pushed && startedAt && head && head !== startedAt) {
         const keep = `refs/wa/abandoned/${head.slice(0, 12)}`;
         const kept = git(canonical, ['update-ref', keep, head]).status === 0;
-        const proof = proveRollback(canonical, dir, db, id, startedAt);
+        const proof = proveRollback(lane || canonical, dir, db, id, startedAt);
         rollback = `; rolled back to ${startedAt.slice(0, 12)} (${proof.line}${kept ? `, merge kept on ${keep}` : ''})`;
       }
       finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}${rollback}`);
     }
     throw error;
   }
+}
+
+// ---- the lane tree: one fixed worktree a landing owns -----------------------------------------------------------
+//
+// EVOLUTION-PLAN section 4, and the failure it names: a proof used to run in the node's own canonical checkout (on this
+// node /home/victor/wasm-agent/checkout), and it died with "the tree moved under the run" whenever a session or the
+// operator moved that tree. The lane fixes that with ONE worktree at a fixed path under the repository's common git dir
+// - inside the repository, never the operator's checkout - that no session owns and nobody moves, and that every
+// landing resets to the base it merges onto before it merges. <git common dir>/wa-factory/lane-tree; a caller may name
+// another path with WA_LANDING_LANE_TREE (the lane row does, to judge its own lane).
+//
+// It is CREATED DETACHED AND READ BACK (law 4, Fable 01/12): HEAD is the base and the tree is clean, or the landing
+// refuses with lane_not_pinned rather than merging into a tree that cannot say what it is. Nothing in this function
+// touches the canonical checkout except to read its worktree list and its object store.
+function laneTree(canonical, base, {db = null, say = () => {}} = {}) {
+  const lane = path.resolve(process.env.WA_LANDING_LANE_TREE || path.join(gitCommonDir(canonical), 'wa-factory', 'lane-tree'));
+  const listed = () => gitOk(canonical, ['worktree', 'list', '--porcelain']).split(/\n\n+/)
+    .map(block => (block.split('\n').find(line => line.startsWith('worktree ')) || '').slice('worktree '.length).trim())
+    .filter(Boolean);
+  const registered = listed().includes(lane) && git(lane, ['rev-parse', '--git-dir']).status === 0;
+  if (!registered) {
+    fs.rmSync(lane, {recursive: true, force: true});
+    git(canonical, ['worktree', 'prune']);
+    const add = git(canonical, ['worktree', 'add', '--detach', '-q', lane, base]);
+    if (add.status !== 0) {
+      throw new QueueError(`lane_unavailable: cannot create the lane worktree ${lane} at ${base.slice(0, 12)}: ${String(add.stderr || add.stdout || '').trim().split('\n').slice(-2).join(' | ')}; nothing was merged`, 76, 'lane_unavailable');
+    }
+    say(`the lane tree ${lane} was created at ${base.slice(0, 12)} (one fixed tree, no session owns it)`);
+  } else if (db) {
+    // WHAT A DEAD LANDER LEFT IN IT, decided by the queue's own recovery rule (recoverUnpushed): a merge whose row
+    // recorded the push decision is pushed and read back; anything else is kept on a rescue ref and put back. A refusal
+    // here never blocks the queue - the lane is nobody's tree, so its residue is named and kept, never held.
+    const residue = resolveCommit(lane, 'HEAD');
+    if (residue && residue !== resolveCommit(canonical, 'origin/main')) {
+      const recovered = recoverUnpushed({canonical: lane, db, apply: true, say});
+      say(`the lane held ${residue.slice(0, 12)} from an earlier landing: ${recovered.action}${recovered.reason ? ` - ${recovered.reason}` : ''}`);
+      if (recovered.action === 'refused' || recovered.action === 'none' || recovered.action === 'would_roll_back') {
+        const keep = `refs/wa/lane/${residue.slice(0, 12)}`;
+        if (git(lane, ['update-ref', keep, residue]).status === 0) say(`the lane's ${residue.slice(0, 12)} is kept on ${keep}`);
+      }
+    }
+  }
+  // PINNED BEFORE IT IS TRUSTED: detached at exactly the base, nothing uncommitted, read back.
+  git(lane, ['merge', '--abort']);
+  git(lane, ['reset', '-q', '--hard', base]);
+  git(lane, ['clean', '-qfd']);
+  const head = resolveCommit(lane, 'HEAD');
+  const dirt = canonicalDirt(lane);
+  if (head !== base || dirt.dirty) {
+    throw new QueueError(`lane_not_pinned: the lane tree ${lane} is at ${String(head).slice(0, 12)}${dirt.dirty ? ` with ${dirt.count} uncommitted change(s)` : ''}, not at ${base.slice(0, 12)} clean; nothing was merged`, 76, 'lane_not_pinned');
+  }
+  return lane;
 }
 
 // A REFUSAL PROVES ITS ROLLBACK (Fable 01/12). "rolled back to <base>" was a sentence: the reset's status went only into
@@ -3155,6 +3536,38 @@ async function commandBaseline(options) {
 }
 
 // ---- history ------------------------------------------------------------------------------------
+// WHO PROVED, WHO APPROVED, WHO ACTED (session-control C): the one line per branch, read from the log - never a verdict.
+function commandWho(options) {
+  const {db} = open(options);
+  if (options.branch) {
+    const branch = String(options.branch).replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+    const who = branchWho(db, branch);
+    return emit(who || {branch, line: null}, options, who ? who.line : 'no proof or act is recorded for ' + branch);
+  }
+  const list = recentWho(db);
+  return emit(list, options, list.length ? list.map(w => w.branch + ': ' + w.line).join('\n') : 'no proof or act in 24 h');
+}
+
+// A SESSION'S ACT THROUGH THE DOOR (`wa factory land` approving or queueing a branch): one 'factory-act' row, and the
+// starter of the branch's current proof is told when it is another session (noteStarter). Informative only: it
+// authorises nothing and refuses nothing but its usage, and a note that is not posted never changes its exit.
+function commandAct(options) {
+  const verb = String(options.action || '');
+  if (!options.branch || !ACT_VERBS.has(verb) || !options.by) {
+    throw new QueueError('usage: act --branch <name> --action ' + [...ACT_VERBS].join('|') + ' --by <session id> [--id <request id>] [--sha <sha>]', 75, 'usage');
+  }
+  const {db} = open(options);
+  const branch = String(options.branch).replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+  const by = String(options.by);
+  const id = options.id ? String(options.id).replace(/^#/, '') : null;
+  const before = branchWho(db, branch);
+  const row = logRow(db, 0, 'factory-act', JSON.stringify({branch, by, verb, id, sha: options.sha || null, at: now()}));
+  const note = noteStarter({starter: before && before.started_by, actor: by, verb, branch, id});
+  const who = branchWho(db, branch);
+  const noteText = noteLine(note);
+  return emit({branch, row, who, note, note_line: noteText}, options, [who.line, noteText].filter(Boolean).join('\n'));
+}
+
 function commandHistory(options) {
   // THE PROOF RECORDS, AS A TABLE (job 2: "one command that prints the last N records as a table" - the existing verb,
   // not a new script). Same rows the status line counts, one proof per line, newest first.
@@ -3163,7 +3576,7 @@ function commandHistory(options) {
     const itemsDir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
     reclaimProveStarts(itemsDir);
     const records = proofTableRows(proofRecords(readFileText(proofRecordsFile(itemsDir))), Number(options.limit || 10));
-    if (options.json) return emit(records, options);
+    if (options.json) return emit(options.doorSha ? doorProofRows(records, options.doorSha) : records, options);
     say(PROOF_TABLE_HEADER);
     for (const record of records) say(proofTableLine(record));
     if (!records.length) say('(no proof records yet)');
@@ -3211,11 +3624,11 @@ async function commandSubmit(options) {
 // `landing-paths`: every path whose change is a change to the landing path, one per line, and nothing else - it
 // decides nothing, lands nothing and opens no database. Its one caller is the check table that has to answer to the
 // same paths (scripts/lib/fast-rows.sh, wa_fast_queue_paths).
-// `landing-paths --code` prints only the queue's OWN CODE (QUEUE_CODE + QUEUE_CODE_EXTRA): those are the files whose
-// imports and spawns the check table also follows, and the rule over changed paths (TRAIN_ALONE) is not a reason to
+// `landing-paths --code` prints only the queue's OWN CODE (QUEUE_CODE, the derived closure): those are the files whose
+// imports and spawns the check table also follows, and the rule over changed paths (LANDING_PATH) is not a reason to
 // read every hub script it covers.
 function commandLandingPaths(options) {
-  const list = options.code ? [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].sort() : landingPaths(options.repo || SELF_ROOT);
+  const list = options.code ? [...QUEUE_CODE] : landingPaths(options.repo || SELF_ROOT);
   process.stdout.write(list.join('\n') + '\n');
   return {exit: 0};
 }
@@ -3303,9 +3716,11 @@ async function main() {
   else if (command === 'classify') result = commandClassify(options);
   else if (command === 'baseline') result = commandBaseline(options);
   else if (command === 'history') result = commandHistory(options);
+  else if (command === 'who') result = commandWho(options);
+  else if (command === 'act') result = commandAct(options);
   else if (command === 'landing-paths') result = commandLandingPaths(options);
   else if (command === 'seat') result = await commandSeat(options);
-  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths|seat [options]', 75, 'usage');
+  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|who|act|landing-paths|seat [options]', 75, 'usage');
   if (result && result.exit) process.exitCode = result.exit;
   // A preflight that ran the checks and found them red is the check's own result, not a refusal: exit 1
   // so a caller can tell it from `0 recorded` and from the named refusals (75) and lane errors (76).

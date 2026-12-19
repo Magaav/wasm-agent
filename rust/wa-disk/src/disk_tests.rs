@@ -141,6 +141,52 @@ fn retention_deletes_an_old_settled_record_and_keeps_an_unsettled_one() {
     assert!(!verdict("op-unknown").0, "an operation with no state is never deleted");
 }
 
+/// factory-boring item 17: the scratch root beside the store (`<home>/.wa-scratch`) is reclaimed by the SAME
+/// retention rules - an old dir goes; a young one, a pinned one, a symlink and one a live run holds the lock of stay.
+#[cfg(unix)]
+#[test]
+fn the_scratch_root_beside_the_store_is_reclaimed_by_the_same_retention() {
+    use std::os::unix::io::AsRawFd;
+    let home = scratch("scratch-root");
+    let root = home.join(".wasm-agent");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = home.join(SCRATCH_DIR);
+    let old = dir.join("wa-fast-old");
+    let young = dir.join("wa-fast-young");
+    let held = dir.join("wa-fast-held");
+    let pinned_dir = dir.join("wa-test-pinned");
+    write(&old.join("big"), &"s".repeat(8192));
+    write(&young.join("f"), "y");
+    write(&held.join("lock"), "");
+    write(&pinned_dir.join(".wa-pin"), "kept on purpose\n");
+    let outside = home.join("elsewhere");
+    write(&outside.join("precious"), "p");
+    std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+    for path in [&old, &held, &pinned_dir] {
+        age(path, 10 * 86_400);
+    }
+    let holder = std::fs::OpenOptions::new().append(true).open(held.join("lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0, "the fixture holds the lock");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let groups = plan_with_cap(&root, 7, now, u64::MAX).expect("plan");
+    let group = groups.iter().find(|group| group.name == "scratch").expect("a scratch group");
+    let verdict = |path: &Path| group.entries.iter().find(|entry| entry.path == path).map(|e| (e.delete, e.reason.clone())).expect("listed");
+    assert!(verdict(&old).0, "an old scratch dir goes: {:?}", verdict(&old));
+    assert!(!verdict(&young).0, "a young one stays");
+    assert_eq!(verdict(&held), (false, "a live run holds its lock".to_string()));
+    assert!(!verdict(&pinned_dir).0 && verdict(&pinned_dir).1.contains("pinned"), "a pinned one stays: {:?}", verdict(&pinned_dir));
+    assert!(!verdict(&dir.join("link")).0, "a symlink is never followed");
+    let answer = clean(&root, &CleanOptions { days: 7, now, dry_run: false }).expect("clean");
+    assert!(!old.exists(), "the old scratch dir was reclaimed: {answer}");
+    assert!(young.is_dir() && held.is_dir() && pinned_dir.is_dir(), "the kept ones are there");
+    assert!(outside.join("precious").is_file(), "nothing behind the symlink was touched");
+    drop(holder);
+    // The run that held it is gone (the kernel released its lock): the dir is reclaimable like any other.
+    let groups = plan_with_cap(&root, 7, now, u64::MAX).expect("plan");
+    let group = groups.iter().find(|group| group.name == "scratch").unwrap();
+    assert!(group.entries.iter().any(|entry| entry.path == held && entry.delete), "a released lock is not a live run");
+}
+
 #[test]
 fn a_landed_clean_worktree_is_deleted_and_a_dirty_one_is_kept() {
     let root = scratch("worktrees");
@@ -333,6 +379,9 @@ fn an_island_from_the_layout_this_replaced_goes_before_a_build_uses_new_space() 
     // The 13/11 evidence: 73 build dirs, 196 GB, none ever deleted. An `build/<tree>-<hash>` island is
     // not the one build root, so it is space a build must reclaim rather than keep.
     let root = scratch("legacy-island");
+    let cached = root.join("build/store/components/key/set/test.wasm");
+    write(&cached, "cached");
+    write(&root.join("build/build.lock"), "lock");
     let legacy = root.join("build").join("graphdb-baseline-0123456789ab");
     std::fs::create_dir_all(legacy.join("target")).unwrap();
     write(&legacy.join("target/file.rlib"), &"x".repeat(1024));
@@ -355,6 +404,8 @@ fn an_island_from_the_layout_this_replaced_goes_before_a_build_uses_new_space() 
     write(&source, "[workspace]\n");
     clean(&root, &CleanOptions { days: 7, dry_run: false, now: now_epoch() }).expect("clean");
     assert!(!legacy.exists(), "the legacy island is gone");
+    assert!(cached.is_file(), "the shared build store survives cleanup");
+    assert!(root.join("build/build.lock").is_file(), "the build lock survives cleanup");
     assert!(live.is_dir(), "the cell in use is still there");
     assert!(source.is_file(), "no source is ever touched");
     let _ = std::fs::remove_dir_all(&root);
@@ -433,5 +484,163 @@ fn an_unmeasurable_disk_is_reported_as_unknown_and_never_as_healthy() {
     assert_eq!(answer["checked"], json!(true));
     assert_eq!(answer["trigger"], json!("test"));
     assert_eq!(answer["cleaned"], json!(false), "under the cap, nothing is cleaned");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---- 09/12 incident: les-65edca07c804 (pins ignored by the build group) and les-b31ac33fa1bc (live
+// session trees removed). Each test is the incident in miniature.
+
+#[test]
+fn a_pinned_build_cell_survives_the_cap_and_a_landed_tree_twin() {
+    let root = scratch("pinned-build");
+    let pinned_cell = live_cell(&root, "tree-pinned", 4096);
+    let other_cell = live_cell(&root, "tree-other", 4096);
+    age(&pinned_cell, 3600);
+    age(&other_cell, 60);
+    let island = root.join("build").join("old-island");
+    write(&island.join("f"), &"i".repeat(512));
+    std::fs::create_dir_all(root.join("clean")).unwrap();
+    write(&pins_file(&root), &format!("{}\n{}\n", pinned_cell.display(), island.display()));
+
+    // A cap of 1 byte: every build cell is over it, the oldest (the pinned one) first.
+    let groups = plan_with_cap(&root, 7, now_epoch(), 1).expect("plan");
+    let build = groups.iter().find(|group| group.name == "build").expect("build group");
+    let entry = |path: &Path| build.entries.iter().find(|entry| entry.path == path).expect("in the plan");
+    assert!(!entry(&pinned_cell).delete, "a pin outranks the cap: {}", entry(&pinned_cell).reason);
+    assert!(entry(&pinned_cell).reason.contains("pinned"), "the plan names the pin: {}", entry(&pinned_cell).reason);
+    assert!(!entry(&island).delete, "a pinned legacy island stays: {}", entry(&island).reason);
+    assert!(entry(&other_cell).delete, "the unpinned cell still goes for space: {}", entry(&other_cell).reason);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_worktree_a_live_session_or_process_works_in_is_kept() {
+    let root = scratch("live-trees");
+    let repo = repo_with_worktrees(&root, &["bound", "named", "ended"]);
+    let worktrees = root.join("worktrees");
+    // All three are merged and clean: the landed rule alone would take every one.
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", &tip]);
+    // A session-named tree under the root, the shape lua/core/workspaces.lua writes.
+    let session = "7ef0cefc-e4f9-43ac-a321-e2dce3a14066";
+    let named = root.join(format!("wa-worktree-{session}"));
+    std::fs::rename(worktrees.join("named"), &named).unwrap();
+    git(&repo, &["worktree", "repair", named.to_str().unwrap()]);
+
+    let db = root.join("memory.db");
+    let sql = format!(
+        "CREATE TABLE sessions(id TEXT, worktree TEXT, ended_at REAL);\
+         CREATE TABLE runs(session_id TEXT, ended_at REAL);\
+         INSERT INTO sessions VALUES('live-1', '{}', NULL);\
+         INSERT INTO sessions VALUES('{session}', '', 1.0);\
+         INSERT INTO runs VALUES('{session}', NULL);\
+         INSERT INTO sessions VALUES('gone', '{}', 1.0);",
+        worktrees.join("bound").display(),
+        worktrees.join("ended").display()
+    );
+    let made = std::process::Command::new("sqlite3").arg(&db).arg(&sql).status();
+    if !matches!(made, Ok(status) if status.success()) {
+        eprintln!("sqlite3 is not on PATH: the live-session rule cannot be exercised here");
+        return;
+    }
+
+    let groups = plan(&root, 7, now_epoch()).expect("plan");
+    let trees = groups.iter().find(|group| group.name == "worktrees").expect("worktrees group");
+    let verdict = |path: &Path| {
+        let entry = trees.entries.iter().find(|entry| entry.path == path).expect("in the plan");
+        (entry.delete, entry.reason.clone())
+    };
+    let (gone, why) = verdict(&worktrees.join("bound"));
+    assert!(!gone && why.contains("live session"), "a tree bound to a live session stays: {why}");
+    let (gone, why) = verdict(&named);
+    assert!(!gone && why.contains(session), "a session's own tree stays while it has an open run: {why}");
+    let (gone, why) = verdict(&worktrees.join("ended"));
+    assert!(gone, "a landed tree whose session ended still goes: {why}");
+
+    // A store that exists and cannot be read keeps every tree, and says why.
+    std::fs::write(&db, b"not a database").unwrap();
+    let groups = plan(&root, 7, now_epoch()).expect("plan");
+    let trees = groups.iter().find(|group| group.name == "worktrees").unwrap();
+    for entry in &trees.entries {
+        assert!(!entry.delete, "unknown liveness keeps {}: {}", entry.path.display(), entry.reason);
+        assert!(entry.reason.contains("liveness unproven"), "got {}", entry.reason);
+    }
+
+    // A running process whose working directory is inside a tree keeps it.
+    std::fs::remove_file(&db).unwrap();
+    let held = worktrees.join("ended");
+    let mut child = std::process::Command::new("sleep").arg("30").current_dir(&held).spawn().expect("sleep");
+    let groups = plan(&root, 7, now_epoch()).expect("plan");
+    let _ = child.kill();
+    let _ = child.wait();
+    let trees = groups.iter().find(|group| group.name == "worktrees").unwrap();
+    let entry = trees.entries.iter().find(|entry| entry.path == held).unwrap();
+    if cfg!(target_os = "linux") {
+        assert!(!entry.delete && entry.reason.contains("in use"), "a tree a process works in stays: {}", entry.reason);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn a_build_cell_taken_with_its_tree_is_counted_once() {
+    let root = scratch("count-once");
+    let repo = repo_with_worktrees(&root, &["done"]);
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", &tip]);
+    let tree = root.join("worktrees").join("done");
+    let Some(island) = build_island_in(&root.join("build"), &tree) else { return };
+    write(&island.join("big"), &"b".repeat(8192));
+    write(&island.join(ISLAND_MARKER), &tree.to_string_lossy());
+    let result = clean(&root, &CleanOptions { days: 7, dry_run: false, now: now_epoch() }).expect("clean");
+    assert!(!island.exists(), "the island goes with its tree: {result}");
+    assert!(result["refused"].as_array().map(|r| r.is_empty()).unwrap_or(false), "no 'No such file' refusals: {result}");
+    let freed = result["freed_bytes"].as_u64().unwrap_or(0);
+    assert!(freed < 8192 * 2, "the island's bytes are counted once, not twice: {freed}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+
+/// factory-boring item 24 (13/12): an install's build dir vanished mid-build. A build dir another process holds
+/// (a file open in it, or its working directory) is never deleted - not as an island, not for its tree, not to fit
+/// the cap.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_dir_another_process_holds_is_never_deleted() {
+    let root = scratch("held-build");
+    let held_dir = root.join("build").join("target").join("deploy-0123456789ab");
+    std::fs::create_dir_all(held_dir.join("release")).unwrap();
+    write(&held_dir.join("release/.cargo-lock"), &"x".repeat(4096));
+    write(&held_dir.join(ISLAND_MARKER), "/nowhere/that/existed/tree");
+    let island = root.join("build").join("old-island-0123456789ab");
+    std::fs::create_dir_all(&island).unwrap();
+    write(&island.join("file"), "x");
+    // A process holds a FILE in the build dir (cwd elsewhere): exactly what cargo/rustc do with a target dir.
+    let lock = held_dir.join("release/.cargo-lock");
+    let mut holder = std::process::Command::new("sh")
+        .arg("-c").arg("exec 3<\"$1\"; exec sleep 30").arg("sh").arg(&lock)
+        .current_dir(&root)
+        .spawn().expect("holder");
+    let mut seen = false;
+    for _ in 0..50 {
+        if held_paths().iter().any(|(pid, path)| *pid == holder.id() && path.starts_with(&held_dir)) { seen = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(seen, "the holder's open file is visible in /proc");
+    let groups = plan_with_cap(&root, 7, now_epoch(), 0).expect("plan");
+    let builds = groups.iter().find(|group| group.name == "build").expect("build group");
+    let row = builds.entries.iter().find(|entry| entry.path == held_dir).expect("the held dir is in the plan");
+    assert!(!row.delete, "a held build dir is kept, even over a 0-byte cap with its tree gone: {}", row.reason);
+    assert!(row.reason.contains("held: process"), "and says who holds it: {}", row.reason);
+    clean(&root, &CleanOptions { days: 7, dry_run: false, now: now_epoch() }).expect("clean");
+    assert!(held_dir.is_dir(), "a real clean leaves the held build dir in place");
+    let _ = holder.kill();
+    let _ = holder.wait();
+    // Released: the same dir is judged as before (its tree is gone, so it goes).
+    let groups = plan_with_cap(&root, 7, now_epoch(), 0).expect("plan");
+    let builds = groups.iter().find(|group| group.name == "build").expect("build group");
+    assert!(builds.entries.iter().find(|entry| entry.path == held_dir).map(|e| e.delete).unwrap_or(false),
+        "once nothing holds it, the dir is judged by its tree again");
     let _ = std::fs::remove_dir_all(&root);
 }

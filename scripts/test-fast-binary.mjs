@@ -43,10 +43,11 @@ function run(command, args, options = {}) {
 
 // A stub node that answers the identity probe like the real binary does: `host.runtime_info()` is one
 // JSON object on stdout, then `quickjs=1` when the code-mode assets are embedded.
-function stubBinary(path, { commit, sha, codemode = "1" }) {
+function stubBinary(path, { commit, sha, codemode = "1", luaTree = null }) {
   mkdirSync(dirname(path), { recursive: true });
+  // `luaTree`: what this binary answers to --lua-tree, the way the real one names the tree it verified.
   writeFileSync(path, `#!/bin/sh
-printf '{"version":"0.1.0","binary_sha256":"${sha}${"0".repeat(64)}","build_source_commit":"${commit}","build_source_tree":"","build_wave_generation":"","process_id":1,"boot_id":"b","os":"linux","arch":"x86_64"}\\n'
+${luaTree ? `if [ "$1" = --lua-tree ]; then echo "${luaTree}"; exit 0; fi\n` : ""}printf '{"version":"0.1.0","binary_sha256":"${sha}${"0".repeat(64)}","build_source_commit":"${commit}","build_source_tree":"","build_wave_generation":"","process_id":1,"boot_id":"b","os":"linux","arch":"x86_64"}\\n'
 echo "quickjs=${codemode}"
 `);
   chmodSync(path, 0o755);
@@ -75,6 +76,8 @@ function fixture({ treeCommit = "a".repeat(40), staleTreeBinary = null, treeBina
     '}\n');
   // ...and the one library that owns the digest both the fast path and the release path compare.
   writeFileSync(join(repo, "scripts", "lib", "node-binaries.sh"), readFileSync(join(dirname(LIB), "node-binaries.sh")));
+  // ...and the one stager: a plan that keeps a binary across a Lua-only change asks it which files a staged tree carries.
+  writeFileSync(join(repo, "scripts", "lib", "lua-tree.sh"), readFileSync(join(dirname(LIB), "lua-tree.sh")));
   run("git", ["init", "-q", repo]);
   run("git", ["-C", repo, "config", "user.email", "fixture@example.invalid"]);
   run("git", ["-C", repo, "config", "user.name", "fixture"]);
@@ -196,16 +199,47 @@ try {
     // The binary is at HEAD now only in stamp; HEAD moved, so rebuild the stub against the old commit.
     stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: built, sha: "b" });
     const lua = plan(repo);
-    check(lua.verdict === "stale" && lua.action === "refuse",
-      `a Lua-only change since the build is NOT reused, got ${lua.verdict}/${lua.action} (${lua.why})`);
-    check(lua.why.includes("lua/core/agent.lua") && /embedded/.test(lua.why),
-      `and the reason names the embedded input that changed: ${lua.why}`);
-    // A change the binary neither compiles nor embeds is still reusable, and the banner says so.
+    // 07/12, the third answer: the binary is KEPT, and the Lua it would embed is staged beside it and verified by
+    // the binary itself - neither reused blind (30/11) nor paid for with a build (03/12: 144-211 s on a new branch).
+    check(lua.verdict === "staged" && lua.action === "stage",
+      `a Lua-only change since the build is STAGED beside the kept binary, got ${lua.verdict}/${lua.action} (${lua.why})`);
+    check(/COMPILED inputs/.test(lua.why) && /staged beside it and verified by the binary/.test(lua.why) && /\b1 Lua file/.test(lua.why),
+      `and the banner says the Lua is staged and verified, not compiled in, and how many files: ${lua.why}`);
+    // A change the binary neither compiles nor embeds, on top of it, changes nothing about that answer.
     writeFileSync(join(repo, "docs-only.md"), "notes\n");
     run("git", ["-C", repo, "add", "docs-only.md"]); run("git", ["-C", repo, "commit", "-qm", "docs"]);
     const docs = plan(repo, { WA_FAST_SKIP_BUILD: "1" });
-    check(docs.verdict === "stale",
-      `a docs-only change still leaves the Lua change in the diff, so it stays stale: ${docs.verdict}`);
+    check(docs.verdict === "staged" && docs.action === "stage",
+      `a docs change on top of the Lua change is still staged, and staging is not a build: ${docs.verdict}/${docs.action}`);
+    // FAIL CLOSED 1: a module the diff DELETED. The staged tree no longer carries it, and the binary would still
+    // find its compiled-in copy - so only a build is this tree.
+    writeFileSync(join(repo, "lua", "core", "extra.lua"), "-- a second module\n");
+    run("git", ["-C", repo, "add", "lua/core/extra.lua"]); run("git", ["-C", repo, "commit", "-qm", "add a module"]);
+    const withExtra = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: withExtra, sha: "b" });
+    run("git", ["-C", repo, "rm", "-q", "lua/core/extra.lua"]); run("git", ["-C", repo, "commit", "-qm", "delete a module"]);
+    const deleted = plan(repo);
+    check(deleted.verdict === "stale" && deleted.action === "refuse",
+      `a DELETED embedded module is not staged around, got ${deleted.verdict}/${deleted.action} (${deleted.why})`);
+    check(deleted.why.includes("lua/core/extra.lua") && /embedded/.test(deleted.why),
+      `and the reason names the embedded input that changed: ${deleted.why}`);
+    // FAIL CLOSED 2: a compiled input beside the Lua change. Nothing is staged around a different program.
+    const beforeRust = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: beforeRust, sha: "b" });
+    writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- Lua and Rust together\n");
+    writeFileSync(join(repo, "rust", "wa-host", "extra.rs"), "// a compiled input\n");
+    run("git", ["-C", repo, "add", "-A"]); run("git", ["-C", repo, "commit", "-qm", "lua and rust"]);
+    const both = plan(repo);
+    check(both.verdict === "stale" && both.action === "refuse",
+      `a compiled input beside the Lua change is a different program, got ${both.verdict}/${both.action} (${both.why})`);
+    // FAIL CLOSED 3: uncommitted Lua. The staged tree would be the edits, the commit graded would not.
+    stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: beforeRust, sha: "b" });
+    run("git", ["-C", repo, "reset", "-q", "--hard", beforeRust]);
+    writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- committed\n"); run("git", ["-C", repo, "commit", "-qam", "lua"]);
+    writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- edited, not committed\n");
+    const dirtyLua = plan(repo);
+    check(dirtyLua.verdict === "stale" && dirtyLua.action === "refuse",
+      `uncommitted Lua is never staged, got ${dirtyLua.verdict}/${dirtyLua.action} (${dirtyLua.why})`);
   }
 
   // 2c. The control: a build whose inputs ARE the tree's is reused, across commits.
@@ -220,6 +254,38 @@ try {
       `a build of the same inputs is reused, got ${same.verdict}/${same.action} (${same.why})`);
     check(/COMPILED AND EMBEDDED inputs/.test(same.why),
       `and the banner says the key covers both halves: ${same.why}`);
+  }
+
+  // 2d. THE NESTED SHAPE (07/12): a run that staged hands its rows the binary BY NAME and the tree by WA_LUA_TREE.
+  //     A row that resolves again must reach the run's own answer - from what the BINARY says about the tree,
+  //     never from the name alone. Measured on this branch's first proof: 2 of 251 checks red, both this.
+  {
+    const { dir, repo } = fixture({ treeBinary: false });
+    const built = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- a Lua change\n");
+    run("git", ["-C", repo, "commit", "-qam", "lua only"]);
+    const short = run("git", ["-C", repo, "rev-parse", "--short", "HEAD"]).stdout.trim();
+    const named = join(dir, "pinned", "wa");
+    const staged = join(dir, "staged", "lua-core");
+    mkdirSync(staged, { recursive: true });
+    writeFileSync(join(staged, "manifest.txt"), `capabilities ${"a".repeat(64)}\ncommit ${short}\n`);
+    stubBinary(named, { commit: built, sha: "b", luaTree: `installed lua tree: commit ${short} (1 files) at ${staged}` });
+    const nested = plan(repo, { WA_BIN: named, WA_LUA_TREE: staged });
+    check(nested.verdict === "explicit" && nested.action === "use",
+      `a named binary with this tree's Lua staged and verified is used, got ${nested.verdict}/${nested.action} (${nested.why})`);
+    check(/staged at/.test(nested.why) && /verified by the binary/.test(nested.why),
+      `and the banner says where the tree is and who verified it: ${nested.why}`);
+    const bare = plan(repo, { WA_BIN: named, WA_LUA_TREE: "" });
+    check(bare.verdict === "not_this_tree" && bare.action === "refuse",
+      `the same name with no staged tree is refused as before, got ${bare.verdict}/${bare.action}`);
+    stubBinary(named, { commit: built, sha: "b", luaTree: "compiled-in lua core (hash mismatch lua/core/agent.lua)" });
+    const unverified = plan(repo, { WA_BIN: named, WA_LUA_TREE: staged });
+    check(unverified.verdict === "not_this_tree" && unverified.action === "refuse",
+      `a staged tree the binary does NOT verify is refused, got ${unverified.verdict}/${unverified.action}`);
+    stubBinary(named, { commit: built, sha: "b", luaTree: `installed lua tree: commit 0000000 (1 files) at ${staged}` });
+    const other = plan(repo, { WA_BIN: named, WA_LUA_TREE: staged });
+    check(other.verdict === "not_this_tree" && other.action === "refuse",
+      `a staged tree of ANOTHER commit is refused, got ${other.verdict}/${other.action}`);
   }
 
   // 3. No tree binary at all: the installed one is not silently used; it is refused, not chosen.
@@ -307,12 +373,116 @@ try {
     check(result.bin === join(named, "release", "wa"), `the named directory's binary runs, got ${result.bin}`);
   }
 
+  // 8. MAIN'S KEPT BUILD (golden path 12/12, scripts/lib/main-build.sh). A fresh worktree has no binary of its own and
+  //    the installed one is another commit's: it used to build. Health keeps main's binary by commit; when that commit
+  //    is an ancestor and its compiled inputs are this tree's, the plan uses it - same verdicts, no cargo.
+  {
+    const { dir, repo } = fixture({ treeBinary: false });
+    writeFileSync(join(repo, "scripts", "lib", "main-build.sh"), readFileSync(join(dirname(LIB), "main-build.sh")));
+    run("git", ["-C", repo, "add", "-A"]);
+    run("git", ["-C", repo, "commit", "-qm", "main"]);
+    const mainCommit = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    const home = join(dir, "home");
+    const keptCompanion = (c, name) => { writeFileSync(join(home, ".wasm-agent", "main-kept", c, name), "#!/bin/sh\n"); chmodSync(join(home, ".wasm-agent", "main-kept", c, name), 0o755); };
+    const keptTerm = (c) => { keptCompanion(c, "wa-term"); keptCompanion(c, "wa-operations-supervisor"); };
+    stubBinary(join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    keptTerm(mainCommit);
+    // The branch: a change the binary neither compiles nor embeds.
+    writeFileSync(join(repo, "scripts", "branch-note.sh"), "echo branch\n");
+    run("git", ["-C", repo, "add", "-A"]);
+    run("git", ["-C", repo, "commit", "-qm", "branch"]);
+    const env = { PATH: `${join(dir, "installed")}:${process.env.PATH}`, WASM_AGENT_HOME: home, WA_FAST_SKIP_BUILD: "" };
+    const result = plan(repo, env);
+    check(result.source === "main-kept", `a tree with no binary reuses main's kept build, got source=${result.source} (${result.why})`);
+    check(result.action === "use" && result.verdict === "fresh", `judged fresh by its stamp and used, got ${result.action}/${result.verdict}`);
+    check(result.bin === join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), `the kept binary runs, got ${result.bin}`);
+    check(/main's kept build/.test(result.why), `the banner says it is main's kept build: ${result.why}`);
+    // The pair: a kept wa with no wa-term beside it is never used (every chat row draws through it).
+    rmSync(join(home, ".wasm-agent", "main-kept", mainCommit, "wa-term"), { force: true });
+    const noTerm = plan(repo, env);
+    check(noTerm.source !== "main-kept", `a kept wa without its wa-term is not used, got source=${noTerm.source}`);
+    keptTerm(mainCommit);
+    // Nor without its operations supervisor: every host.exec runs through it (13/12, operations_supervisor_missing
+    // at the land door under a prove's PATH).
+    rmSync(join(home, ".wasm-agent", "main-kept", mainCommit, "wa-operations-supervisor"), { force: true });
+    const noSupervisor = plan(repo, env);
+    check(noSupervisor.source !== "main-kept", `a kept wa without its wa-operations-supervisor is not used, got source=${noSupervisor.source}`);
+    keptTerm(mainCommit);
+    // A stray directory in the store (a cargo target) is never read as a kept build.
+    mkdirSync(join(home, ".wasm-agent", "main-kept", "release"), { recursive: true });
+    // Turned off, the plan is the old one.
+    const off = plan(repo, { ...env, WA_MAIN_BUILD_REUSE: "0" });
+    check(off.source !== "main-kept", `WA_MAIN_BUILD_REUSE=0 never reaches the kept build, got source=${off.source}`);
+    // A kept commit that is not this tree's ancestor is never used.
+    const other = "f".repeat(40);
+    rmSync(join(home, ".wasm-agent", "main-kept", mainCommit), { recursive: true, force: true });
+    stubBinary(join(home, ".wasm-agent", "main-kept", other, "wa"), { commit: other, sha: "f" });
+    keptTerm(other);
+    const notAncestor = plan(repo, env);
+    check(notAncestor.source !== "main-kept", `a kept build of a commit this tree does not contain is not used, got source=${notAncestor.source}`);
+    // A named binary is never replaced by the kept one, even when it is refused.
+    stubBinary(join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    const named = plan(repo, { ...env, WA_BIN: join(dir, "installed", "wa") });
+    check(named.source === "explicit", `an explicit WA_BIN keeps its own verdict, got source=${named.source}`);
+  }
+
+  // 12. AN UNSTAMPED BINARY IS NEVER FRESH, and every cargo build or test fast.sh runs carries the stamp
+  // (docs/missions/factory-boring.md item 12, measured 13-14/12: fast.sh's cargo test rows relinked release/wa
+  // unstamped after the run's stamped build, its mtime then called it fresh, and --again graded a binary from no tree).
+  {
+    const { repo, head } = fixture({ treeCommit: "" });
+    const result = plan(repo, { WA_MAIN_BUILD_REUSE: "0" });
+    check(result.verdict === "stale", `an unstamped tree binary newer than every source is not fresh, got ${result.verdict} (${result.why})`);
+    check(result.action !== "use", `an unstamped binary is not used, got ${result.action}`);
+    check(/unstamped build/.test(result.why), `the banner says why: ${result.why}`);
+    const stamped = run("bash", ["-c", `ROOT=${JSON.stringify(repo)}; . "$ROOT/scripts/lib/fast-binary.sh"; FAST_BIN_SHARED=no fast_binary_stamped env`]);
+    const tree = run("git", ["-C", repo, "rev-parse", "HEAD^{tree}"]).stdout.trim();
+    check(stamped.stdout.includes(`WA_BUILD_SOURCE_COMMIT=${head}\n`), `fast_binary_stamped hands the command this tree's commit`);
+    check(stamped.stdout.includes(`WA_BUILD_SOURCE_TREE=${tree}\n`), `fast_binary_stamped hands the command this tree's tree`);
+    check(stamped.stdout.includes("WA_BUILD_SOURCE_SHARED=no\n"), `fast_binary_stamped hands the command the shared verdict of the run's build`);
+    const unstampedCargo = readFileSync(join(ROOT, "scripts", "fast.sh"), "utf8").split("\n")
+      .map((line, index) => [index + 1, line])
+      .filter(([, line]) => !/^\s*#/.test(line) && line.includes('CARGO_TARGET_DIR="${fast_build_target')
+        && / cargo (build|test) /.test(line) && !line.includes("fast_binary_stamped"));
+    check(unstampedCargo.length === 0, `every cargo build/test of fast.sh in the run's target dir goes through fast_binary_stamped: ${unstampedCargo.map(([n]) => `scripts/fast.sh:${n}`).join(", ")}`);
+  }
+
+  // Exercise the real refusal with a fixture resolver. No Cargo, shared build directory or remote.
+  {
+    const { repo, dir } = fixture();
+    writeFileSync(join(repo, "scripts", "lib", "build-target.sh"),
+      'wa_build_run() { echo "$BUILD_ERROR" >&2; return 101; }\n');
+    const refuse = (error) => run("bash", ["-c", `
+      ROOT=$PWD
+      . scripts/lib/fast-binary.sh
+      cargo() { return 99; }
+      FAST_BIN_WHY=stale
+      fast_binary_build || fast_binary_refuse
+    `], { cwd: repo, env: { ...process.env, TMPDIR: dir, CARGO_TARGET_DIR: dir, BUILD_ERROR: error } });
+    const fetch = "cargo fetch --locked --manifest-path rust/Cargo.toml";
+    const missing = refuse([
+      "error: no matching package named `ml-kem` found",
+      "location searched: crates.io index",
+      "required by package `wa-vault v0.1.0 (/fixture/rust/wa-vault)`",
+      "As a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures.",
+    ].join("\n"));
+    check(missing.code === 2 && missing.stdout.includes("fast: build log "), "offline failure retains the log and exit 2");
+    const first = missing.stderr.split("\n")[0];
+    check(first.includes("stale_binary") && first.includes("ml-kem") && first.includes("wa-vault") && first.includes(fetch),
+      `the factory sees the dependency, requester and locked recovery on one line: ${first}`);
+    const download = refuse("error: failed to download `hermit-abi v0.5.0`\n\nCaused by:\n  attempting to make an HTTP request, but --offline was specified");
+    check(download.stderr.includes("hermit-abi") && download.stderr.includes(fetch), "an uncached archive has the same recovery");
+    const other = refuse("error: could not compile wa-host");
+    check(other.stderr.includes("cargo build failed: error: could not compile wa-host") && !other.stderr.includes(fetch),
+      "an unrelated compiler failure retains its diagnostic without fetch advice");
+  }
+
   // 6. End to end: the real script's first line is the resolution, and it carries a verdict.
   {
     const result = run("bash", [join(ROOT, "scripts", "fast.sh"), "--binary"]);
     const first = result.stdout.split("\n")[0] ?? "";
     check(result.code === 0, `fast.sh --binary exits 0, got ${result.code}`);
-    check(/^fast: binary \S+ \(build .*, tree [^,]+, (fresh|stale|unknown|explicit)[:,]/.test(first),
+    check(/^fast: binary \S+ \(build .*, tree [^,]+, (fresh|staged|stale|unknown|explicit)[:,]/.test(first),
       `fast.sh's first line is the resolution: ${first}`);
     check(/\b(tree|build|named by WA_BIN)\b/.test(first), `the line says which commit and why: ${first}`);
   }

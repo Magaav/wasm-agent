@@ -9,27 +9,33 @@ local whatsapp = dofile('lua/core/whatsapp.lua')
 local checks = 0
 local function ok(value, label) checks = checks + 1; assert(value, label) end
 
--- 1. the question is asked of the owner, unchanged, and the answer says who served it
-local asked = nil
-local served = whatsapp.forward('openclaw', 'mcp_whatsapp_search', { q = 'fernanda' }, function(node, name, args)
-  asked = { node = node, name = name, args = args }
-  return { ok = true, hits = {} }
-end)
-ok(asked ~= nil, 'the owner was asked')
-ok(asked.node == 'openclaw', 'the owner named in the answer is the one asked')
-ok(asked.name == 'mcp_whatsapp_search' and asked.args.q == 'fernanda', 'the same question travelled, under the same name')
-ok(served.served_by == 'openclaw', 'the answer names the node that served it')
+-- Check the call outside the callback: forward turns a thrown assertion into an unreachable owner.
+local owner, search = 'openclaw', 'mcp_whatsapp_search'
+local function ask(name, args, reply)
+local expected = args.q
+  local calls, node, tool, query = 0
+  local answer = whatsapp.forward(owner, name, args, function(n, t, a)
+    calls, node, tool, query = calls + 1, n, t, a.q
+    return reply()
+  end)
+  ok(calls == 1 and node == owner and tool == name and query == expected, name .. ': ask the owner once, unchanged')
+  return answer
+end
 
--- 2. an unreachable owner is a refusal that names it, never a queue
-local refused = whatsapp.forward('openclaw', 'mcp_whatsapp_search', {}, function() error('no route') end)
-ok(refused.error == 'whatsapp_owner_unreachable', 'an unreachable owner is a named refusal')
-ok(refused.owner == 'openclaw' and refused.effect == 'none', 'the refusal carries the owner and no effect')
+local served = ask(search, { q = 'fernanda' }, function() return { ok = true, hits = {} } end)
+ok(served.ok == true and served.served_by == owner and served.asked_owner == owner,
+  'the answer names the node that served it and records the hop')
 
--- 3. a refusal from the owner is passed through unchanged, never stamped as served
-local passthrough = whatsapp.forward('openclaw', 'mcp_whatsapp_read', {}, function()
-  return { error = 'remote_refused', effect = 'none' }
-end)
-ok(passthrough.error == 'remote_refused', 'the owner refusal is not rewritten')
-ok(passthrough.served_by == nil, 'a refusal is not stamped as served')
+local function unreachable(reason, reply)
+  local answer = ask(search, {}, reply)
+  ok(answer.error == 'whatsapp_owner_unreachable' and answer.owner == owner and answer.effect == 'none'
+    and answer.served_by == nil and answer.asked_owner == nil, reason .. ': named refusal, not a served answer')
+end
+unreachable('no route', function() error('no route') end)
+unreachable('malformed reply', function() return 'not a table' end)
+
+local refused = ask('mcp_whatsapp_read', {}, function() return { error = 'remote_refused', effect = 'none' } end)
+ok(refused.error == 'remote_refused' and refused.effect == 'none' and refused.served_by == nil
+  and refused.asked_owner == nil, 'the owner refusal passes through unchanged, without a success stamp')
 
 print('whatsapp owner routing: ' .. checks .. ' checks passed')

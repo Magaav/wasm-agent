@@ -1,4 +1,4 @@
--- `wa land` -- THE INSTALL PROOF: the `fresh` step of a release (`wa release cut`).
+-- `wa land` -- THE INSTALL PROOF: the `fresh` step of a release (`wa factory release`).
 --
 -- WHY THIS ROW EXISTS (Fable 22/11, Victor 23/11): a release published its public bundle and called itself done
 -- without anyone installing it. A channel entry can exist and be fresh and still name bytes a machine refuses -

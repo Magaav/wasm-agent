@@ -4,6 +4,14 @@ local json = dofile("lua/vendor/json.lua")
 local nodes = dofile("lua/core/nodes.lua")
 local users = dofile("lua/core/users.lua")
 local provider = dofile("lua/core/provider.lua")
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
+-- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
+-- end.
+local subagent_module
+local function subagent()
+  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
+end
 local M = {}
 local function sql(kind, statement, values)
   local result = json.decode(host[kind](statement, json.encode(values or {})))
@@ -88,8 +96,8 @@ function M.enqueue(args, ctx)
   if #json.encode(args) > 524288 then return {error="prompt_too_large"} end
   local key = tostring(args.idempotency_key or args.delivery_id or host.uuid())
   local copy = json.decode(json.encode(args))
-  local api = dofile("lua/core/subagents.lua")
-  local profile, problem = api.resolve(tostring(copy.profile or "explore"), ctx)
+  local api = subagent()
+  local profile, problem = api.resolve_profile(tostring(copy.profile or "explore"), ctx)
   if not profile then return {error=problem} end
   local selected
   selected, problem = api.selection(copy, ctx, profile)
@@ -344,7 +352,7 @@ function M.control(args, ctx, api)
       return true,view(row)
     end
     local receipt = json.decode(row.receipt)
-    if (action=='steer' or action=='message') and json.decode(row.args or '{}').profile=='orchestration-worker' then
+    if action=='message' and json.decode(row.args or '{}').profile=='orchestration-worker' then
       local actual=invoke(row.destination,{action='status',id=receipt.subagent_id},json.decode(row.context),api)
       if actual.settled~=true or actual.state=='unknown' then return true,{error='worker_followup_requires_report',effect='none'} end
     end

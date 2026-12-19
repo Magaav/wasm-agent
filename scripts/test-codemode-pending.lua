@@ -351,7 +351,15 @@ host.run_cancelled = function()
   end
   return json.encode({ cancelled = false })
 end
-local cancels_before = count_of("operation", "cancel")
+-- The cancel is the supervisor's own (the handle owner calls it; the `operation` tool is retired, mission
+-- peer-is-local P2), so it is counted where it lands: host.operation("cancel").
+local supervisor_cancels = 0
+local real_host_operation = host.operation
+host.operation = function(action, body)
+  if action == "cancel" then supervisor_cancels = supervisor_cancels + 1 end
+  return real_host_operation(action, body)
+end
+local cancels_before = supervisor_cancels
 flip_at = (tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0) + 400
 local stopped_script = 'const answer = await tools.bash({command: "echo $$ > ' .. stopped_pids
   .. ' ; sleep 20; echo never"});\n'
@@ -369,8 +377,9 @@ check(stopped_value and type(stopped_value.note) == "string"
   "the stop names the command it stopped: " .. tostring(stopped_value and stopped_value.note))
 check(stopped_value and tonumber(stopped_value.after) ~= nil,
   "and how long it had run: " .. tostring(stopped_value and stopped_value.after))
-check(count_of("operation", "cancel") > cancels_before,
-  "the stop dispatched the operation's own cancel (" .. tostring(count_of("operation", "cancel") - cancels_before)
+host.operation = real_host_operation
+check(supervisor_cancels > cancels_before,
+  "the stop asked the supervisor to cancel the operation (" .. tostring(supervisor_cancels - cancels_before)
     .. " call(s))")
 check(stopped_value and stopped_value.detached == false,
   "a call the run was waiting on is not detached: " .. json.encode(stopped_value or {}):sub(1, 200))
@@ -401,8 +410,12 @@ check(type(detached_record) == "table" and type(detached_record.stop) == "table"
   "and its answer names what is still running: " .. tostring(detached_record and detached_record.stop and detached_record.stop.note))
 
 -- 11(c). An unreachable supervisor is a reason, never a hang and never a false `failed`.
+-- The supervisor is reached through the handle owner (mission peer-is-local P2), so that is what is made unreachable.
 local unreachable=function(name,params,raw) return {error='operation_supervisor_unreachable'} end
+local real_handle_call=pending.handle_owner.call
+pending.handle_owner.call=function() return {error='operation_supervisor_unreachable'} end
 local blind=pending.wait(unreachable,{scope=scope,remaining_ms=5000},tostring(steer_op_value.op),{wait_s=5})
+pending.handle_owner.call=real_handle_call
 check(type(blind)=='table' and blind.state=='pending','an unreachable supervisor answers pending: '..json.encode(blind):sub(1,240))
 check(type(blind)=='table' and blind.progress and blind.progress.reason=='operation_supervisor_unreachable',
  'the pending answer carries the reason the wait could not be completed')

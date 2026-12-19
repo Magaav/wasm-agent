@@ -92,8 +92,7 @@ ok(guard.decide(facts({tool = "bash", command = "git -C " .. WORKTREE .. " commi
 ok(guard.decide(facts({tool = "bash", command = "ls /tmp"})) == nil,
   "a command that does not name the canonical checkout is not this guard's business")
 
--- 6. `operation start` runs a shell, so it takes the same rule; other operation actions do not.
-ok(guard.decide(facts({tool = "operation", command = "git -C " .. CANONICAL .. " reset --hard"})) ~= nil,
-  "operation start of a mutating command in the canonical checkout is refused")
+-- 6. (retired) `operation start` had its own case; the tool is gone (mission peer-is-local P2) and a supervised start
+-- is bash's own call, guarded by case 5.
 
 print(string.format("canonical guard: %d checks passed", checks))

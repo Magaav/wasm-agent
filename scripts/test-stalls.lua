@@ -97,6 +97,21 @@ if type(measured) == 'table' then
   check(#rows >= 1, 'the slow turn says how much of it was spent before the run: ' .. table.concat(printed, ' | '))
 end
 
+-- A delayed same-session wake cannot inherit an Enter, even from a cancelled run.
+event('stalls-enter', 'later', 'run', 'start', 3100)
+event('stalls-enter', 'later', 'model_call', 'start', 3100.25)
+event('other', '', 'input', 'submit', 3101)
+event('other', 'cancelled', 'run', 'start', 3102)
+event('other', 'woke', 'run', 'start', 3200)
+event('other', 'woke', 'model_call', 'start', 3200.2)
+event('stalls-enter', '', 'input', 'submit', 3210)
+event('stalls-enter', 'typed-again', 'run', 'start', 3212)
+event('stalls-enter', 'typed-again', 'model_call', 'start', 3212.5)
+local mixed = stalls.measure({ since_hours = 24 })
+check(mixed.from_keypress == 9 and mixed.from_run == 3, 'a submit is used once, even when the run never calls a model')
+check(mixed.max_ms == 20500, 'a wake does not inherit an earlier turn’s keypress')
+check(mixed.worst[3].run_id == 'typed-again' and mixed.worst[3].gap_ms == 2500, 'a new keypress starts a fresh measurement')
+
 if #failures > 0 then
   for _, label in ipairs(failures) do print('FAIL ' .. label) end
   print(string.format('stalls: %d checks, %d failed', checks, #failures))

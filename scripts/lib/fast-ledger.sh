@@ -49,9 +49,19 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
       rm -f "$dir/watrace.so.$$" "$dir/wa-ledger.$$"; WA_LEDGER=0; return 0
     fi
   fi
+  # THE TRACER MUST NOT BREAK THE BINARY IT WATCHES (golden path 12/12). Measured on Ubuntu 24.04 (glibc 2.39): every
+  # wa run under LD_PRELOAD=watrace.so died with SIGSEGV, so 518 of 525 rows read red in 59 s - each one the
+  # instrument's, none the branch's. One probe of this run's binary under the tracer; a crash turns the ledger off
+  # for the run, by name, and every row runs exactly as it would without it.
+  local probe_trace probe_rc=0
+  probe_trace=$(mktemp "${TMPDIR:-/tmp}/wa-ledger-probe.XXXXXX" 2>/dev/null) || probe_trace=/dev/null
+  WA_TRACE_FILE="$probe_trace" LD_PRELOAD="$dir/watrace.so" "$bin" --version >/dev/null 2>&1 || probe_rc=$?
+  [ "$probe_trace" = /dev/null ] || rm -f "$probe_trace"
+  if [ "$probe_rc" -ge 128 ]; then
+    echo "fast: ledger OFF: the binary dies under its tracer here (exit $probe_rc for '$bin --version' with $dir/watrace.so); every row runs"
+    WA_LEDGER=0; return 0
+  fi
   export WA_LEDGER WA_LEDGER_TOOL="$dir/wa-ledger" WA_LEDGER_TRACER="$dir/watrace.so" WA_LEDGER_TREE="$ROOT"
-  # The journal is append-only and shared; the run's own slice starts at this line.
-  if [ -f "$WA_LEDGER_STORE/journal.tsv" ]; then wc -l < "$WA_LEDGER_STORE/journal.tsv" > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; else printf 0 > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; fi
   # What no path can say. The runner decides how a row is started, so a change to the runner is a change to
   # every row. The binary runs from a scratch path, so it is named by what it was BUILT FROM - and in two parts,
   # because it embeds the Lua tree and so every Lua edit is a new binary (measured 06/12: one module changed and
@@ -75,19 +85,124 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
     fi
   fi
   export WA_LEDGER_EMBEDDED_SHA
-  WA_LEDGER_RUNNER_SHA=$(cat "$ROOT/scripts/fast.sh" "$ROOT"/scripts/lib/fast-*.sh 2>/dev/null | sha256sum | cut -d' ' -f1)
-  export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA
+  # THE RUNNER IS ITS CODE, NOT ITS PROSE OR ITS ROW LIST (11/12). Keyed on the whole text of fast.sh and
+  # fast-*.sh, every comment and every added check reset the store for every row: all 200 main commits that
+  # touched those files Nov 11 to Dec 11 did, and a reset costs about 4 min a run (measured 11/12: 10 rows from
+  # the store vs 481). Comments, blank lines and `check <name> ...` lines are left out of the runner key; each
+  # check is keyed on its own line(s) instead (wa_ledger_row_key), so editing one check reruns that check only.
+  # Measured on the same 200 commits: 133 still change the key. Any other line of code still resets every row.
+  WA_LEDGER_RUNNER_SHA=$(for f in "$ROOT/scripts/fast.sh" "$ROOT"/scripts/lib/fast-*.sh; do wa_ledger_runner_code "$f"; done 2>/dev/null | sha256sum | cut -d' ' -f1)
+  WA_LEDGER_ROW_KEYS="$1/ledger-row-keys.tsv"
+  wa_ledger_row_keys "$ROOT/scripts/fast.sh" > "$WA_LEDGER_ROW_KEYS" 2>/dev/null || : > "$WA_LEDGER_ROW_KEYS"
+  export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA WA_LEDGER_ROW_KEYS
   WA_LEDGER_IGNORES=''
   local prefix; for prefix in "$@" "${CARGO_TARGET_DIR:-}" "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/build"; do [ -n "$prefix" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$prefix"$'\n'; done
-  export WA_LEDGER_IGNORES
+  # The staged Lua copy (fast_binary_stage_lua, which runs before this) is recorded as the tree's own files; the
+  # directory it sits in says nothing about the tree.
+  WA_LEDGER_LUA_COPY=''
+  if [ -n "${FAST_LUA_TREE:-}" ] && [ -d "$FAST_LUA_TREE" ]; then
+    WA_LEDGER_LUA_COPY=$FAST_LUA_TREE
+    [ -n "${FAST_LUA_TREE_DIR:-}" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$FAST_LUA_TREE_DIR"$'\n'
+  fi
+  export WA_LEDGER_IGNORES WA_LEDGER_LUA_COPY
   mkdir -p "$1/ledger-trace" 2>/dev/null; export WA_LEDGER_TRACES="$1/ledger-trace"
   echo "fast: ledger ON: store $WA_LEDGER_STORE, instruments $key"
 }
 
+# The runner's code: a script with its full-line comments, blank lines and check lines left out. A heredoc's
+# body is code whatever it looks like, so it is kept whole.
+wa_ledger_runner_code() { # <script>
+  awk '
+    BEGIN { tag = ""; cont = 0 }
+    tag != "" { print; if ($0 == tag) tag = ""; next }
+    cont { cont = ($0 ~ /\\$/); next }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    /^[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*check(_alone)?[ \t]/ { cont = ($0 ~ /\\$/); next }
+    { print
+      if (match($0, /<<-?[ \t]*[\047"]?[A-Za-z_][A-Za-z0-9_]*[\047"]?/) && $0 !~ /<<</) {
+        t = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*/, "", t); gsub(/[\047"]/, "", t); tag = t } }
+  ' "$1"
+}
+
+# One line per check name: `<name>\t<sha256 of every line that starts it>`. The line carries the command and the
+# variables set for it, so a change to either reruns that check and no other.
+wa_ledger_row_keys() { # <script>
+  awk '
+    cont { text[name] = text[name] $0 "\n"; cont = ($0 ~ /\\$/); next }
+    /^[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*check(_alone)?[ \t]/ {
+      line = $0; sub(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*check(_alone)?[ \t]+/, "", line)
+      split(line, w, /[ \t]+/); name = w[1]
+      if (!(name in text)) order[++n] = name
+      text[name] = text[name] $0 "\n"; cont = ($0 ~ /\\$/) }
+    END { for (i = 1; i <= n; i++) printf "%s\t%s", order[i], text[order[i]] "\001" }
+  ' "$1" | while IFS= read -r -d $'\001' entry; do
+    printf '%s\t%s\n' "${entry%%$'\t'*}" "$(printf '%s' "${entry#*$'\t'}" | sha256sum | cut -d' ' -f1)"
+  done
+}
+
+# The row's own key: a check's line, looked up by name. A check no line names (started from a variable, say) is
+# keyed on the whole of fast.sh, which is what every row was keyed on before.
+wa_ledger_row_key() { # <row name>
+  case "$1" in
+    check:*) local k; k=$(awk -F'\t' -v n="${1#check:}" '$1 == n { print $2; exit }' "${WA_LEDGER_ROW_KEYS:-/dev/null}" 2>/dev/null)
+             [ -n "$k" ] || k=$(sha256sum "$WA_LEDGER_TREE/scripts/fast.sh" 2>/dev/null | cut -d' ' -f1)
+             printf '%s' "$k" ;;
+    *) printf 'none' ;;
+  esac
+}
+
+# A failed attempt may have an older green in the shared ledger. Keep negative
+# evidence per worktree. These tickets can force work, never grant a pass.
+wa_retry_prepare() { # <worktree git dir> <run dir> <selected Lua rows>
+  local file row key
+  export WA_REDS="$1/wa-fast-reds" WA_RETRY="$2/retry"
+  mkdir -p "$WA_REDS" "$WA_RETRY" || return 1
+  : > "$2/priority" || return 1
+  for file in "$WA_REDS"/red-??????????; do
+    [ -f "$file" ] || continue
+    IFS= read -r row < "$file" || continue
+    case "$row" in
+      lua:scripts/*) printf '%s\n' "${row#lua:}" >> "$2/priority" || return 1 ;;
+      check:*) ;;
+      *) continue ;;
+    esac
+    key=${row//\//%}
+    printf '%s\n' "${file##*/}" >> "$WA_RETRY/$key" || return 1
+  done
+  # Stable partition of the existing plan. A stale ticket cannot add or drop a row.
+  if [ -s "$2/priority" ]; then
+    awk 'NR==FNR {red[$0]=1; next}
+      $0=="scripts/test-fast-row-environment.lua" {print; next}
+      $0 in red {first[++n]=$0; next} {rest[++m]=$0}
+      END {for(i=1;i<=n;i++) print first[i]; for(i=1;i<=m;i++) print rest[i]}' \
+      "$2/priority" "$3" > "$2/reordered" && mv "$2/reordered" "$3" || return 1
+  fi
+}
+
+wa_retry_red() {
+  local ticket
+  ticket=$(mktemp "$WA_REDS/.new-XXXXXXXXXX") || return 1
+  printf '%s\n' "$1" > "$ticket" && mv "$ticket" "$WA_REDS/red-${ticket##*new-}" || return 1
+  wa_retry_clear "$1"
+}
+
+wa_retry_clear() {
+  local ticket list="${WA_RETRY:-}/${1//\//%}"
+  [ -n "${WA_RETRY:-}" ] && [ -f "$list" ] || return 0
+  # A concurrent run's newer failure is absent from our snapshot.
+  while IFS= read -r ticket; do
+    [[ $ticket =~ ^red-[a-zA-Z0-9]{10}$ ]] && rm -f -- "$WA_REDS/$ticket"
+  done < "$list"
+}
+
 # Exit 0 and one line on stdout when the row need not run.
 wa_ledger_check() { # <row name>
+  if [ -n "${WA_RETRY:-}" ] && [ -f "$WA_RETRY/${1//\//%}" ]; then
+    echo "ledger: MISS $1 - failed in a previous attempt"
+    return 1
+  fi
   "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
-    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" \
+    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" 2>/dev/null
 }
 
@@ -102,10 +217,13 @@ wa_ledger_store() { # <row name> <trace file> <milliseconds>
   [ -n "${2:-}" ] || return 0
   local -a ignore=(); local prefix
   while IFS= read -r prefix; do [ -n "$prefix" ] && ignore+=(--ignore "$prefix"); done <<< "${WA_LEDGER_IGNORES:-}"
+  # The staged Lua (fast-binary.sh) is read as the tracked files it was copied from: see --alias in the ledger.
+  [ -n "${WA_LEDGER_LUA_COPY:-}" ] && ignore+=(--alias "$WA_LEDGER_LUA_COPY=$WA_LEDGER_TREE")
   "$WA_LEDGER_TOOL" store --tree "$WA_LEDGER_TREE" --name "$1" \
-    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" \
+    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" "${ignore[@]}" \
-    --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1
+    --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1 &&
+    wa_retry_clear "$1"
   rm -f "$2" 2>/dev/null
   return 0
 }

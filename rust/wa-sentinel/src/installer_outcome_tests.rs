@@ -57,9 +57,9 @@ impl Fixture {
             .expect("fixture done record");
     }
 
-    /// The installer's own log, at the path the verdict reads (`sentinel.log`).
+    /// The installer's own log, at the path the verdict reads (`deploy.out`, the spawn's capture).
     fn log(&self, text: &str) {
-        std::fs::write(self.state().join("sentinel.log"), text).expect("fixture installer log");
+        std::fs::write(self.state().join("deploy.out"), text).expect("fixture installer log");
     }
 
     /// `installed.txt` as the installer writes it (`commit=`), so the verdict reads the product's own file
@@ -558,4 +558,81 @@ fn the_c1_sequence_never_requeues_an_answered_request() {
         None => std::env::remove_var("WASM_AGENT_HOME"),
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 10. A PROTOCOL REQUEST THAT COMES BACK IS THE INTENT IT WAS (avell 07/12 14:20Z). The deploy for 2e9e37e08 failed at
+/// its bound, was put back with "requeued"/"requeued_at" and a new "queued_at" written into it, and the protocol's own
+/// intake refused it on every tick (unknown_intent_field; the immutable intent would have refused it next). The
+/// request that goes back is byte for byte the one that was asked; that it came back is a file beside the box, which
+/// is what makes the second failure terminal and what the second wait is measured from.
+#[test]
+fn a_protocol_request_that_comes_back_is_the_intent_it_was() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let home = std::env::temp_dir().join(format!("wa-installer-outcome-requeue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let previous = std::env::var_os("WASM_AGENT_HOME");
+    std::env::set_var("WASM_AGENT_HOME", &home);
+    for sub in ["requeue", "requests"] { std::fs::create_dir_all(sentinel_dir().join(sub)).unwrap(); }
+
+    let id = "1796652866287597032-1004593-00000000000000000000";
+    let name = format!("{id}.json");
+    let request = json!({"verb": "deploy", "id": id, "queued_at": 1796652866u64, "owner": "master",
+        "expected_sha": "2e9e37e0808cd592ecf2667876ba320a33978e7d", "session": "2e30f771-b38d-496f-86ae-509295e5626e",
+        "reason": "install release node-2e9e37e0808c"});
+    deploy_protocol::validate(&request, id).expect("the request as asked is a valid intent");
+    deploy_protocol::record(&request, id, "held", "held: the node is busy").expect("its intent is recorded");
+    assert!(super::requeued_at(&request, id).is_none(), "a request that never came back says so");
+    assert_eq!(super::request_queued_at(&request, id), 1796652866u64, "and its wait starts when it was asked");
+
+    super::requeue_put_back(&name, &request).expect("it goes back into the box");
+    let back: Value = serde_json::from_slice(&std::fs::read(sentinel_dir().join("requests").join(&name)).unwrap()).unwrap();
+    assert_eq!(back, request, "the request in the box is the request that was asked, unchanged");
+    deploy_protocol::validate(&back, id).expect("so the intake that refused it (unknown_intent_field) accepts it");
+    deploy_protocol::record(&back, id, "queued", "requeued").expect("and the immutable intent still matches it");
+    let at = super::requeued_at(&back, &name).expect("that it came back is recorded beside the box");
+    assert!(at >= 1796652866u64, "with the moment it came back: {at}");
+    assert_eq!(super::request_queued_at(&back, id), at, "its second wait is measured from then, not from the first ask");
+
+    // The migration matcher: a legacy request an older sentinel stamped still answers "it came back".
+    let stamped = json!({"verb": "deploy", "id": "1796331999000000000-1-00000000000000000000", "queued_at": 7u64,
+        "requeued": true, "requeued_at": 9u64, "reason": "legacy"});
+    assert_eq!(super::requeued_at(&stamped, "1796331999000000000-1-00000000000000000000"), Some(9));
+
+    match previous {
+        Some(value) => std::env::set_var("WASM_AGENT_HOME", value),
+        None => std::env::remove_var("WASM_AGENT_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 21 (factory-boring, 13/12). THE FAILED RECORD CARRIES THE DEPLOY'S OWN LAST LINE. Measured: `failed/<id>.json` said
+/// "no installer block for this request in sentinel.log … nothing was installed" while deploy.out's block for the
+/// request ended `deploy: upgrade.sh failed (exit 2); …` - a line that did not start with `deploy: failed`.
+#[test]
+fn a_failed_record_copies_the_deploys_final_failed_line() {
+    let fixture = Fixture::new("failed-line");
+    let id = "1795475320000000000-4242-00000000000000000021";
+    fixture.done(id, json!({"verb": "deploy", "id": id, "queued_at": 1795475320u64,
+        "target_commit": TARGET, "reason": REASON}));
+    fixture.installed(OLD);
+    let line = "deploy: upgrade.sh failed (exit 2); its own output is in /x/deploy-upgrade.log";
+    fixture.log(&log(&format!(
+        "--- deploy unit wa-deploy-1795475320-1 at 1795475320 script /x/deploy.sh reason {REASON}\ndeploy: binary: node_release_unavailable (node_release_gh_failed)\ndeploy: building\n{line}\n"
+    )));
+    match installer_outcome::verdict(id) {
+        Some(Outcome::Uninstalled(why)) => assert_eq!(why, line, "the verdict is the deploy's own failed line"),
+        other => panic!("a deploy that ended in a failed line is not {other:?}"),
+    }
+    assert_eq!(installer_outcome::failure_line(id).as_deref(), Some(line));
+    assert!(installer_outcome::fail_unobserved(id, "unobserved").unwrap());
+    let record: Value = serde_json::from_slice(&std::fs::read(fixture.state().join("failed").join(format!("{id}.json")))
+        .expect("failed record")).expect("failed json");
+    assert_eq!(record["deploy_line"].as_str(), Some(line), "the record carries the line: {record}");
+    assert!(record["detail"].as_str().unwrap_or("").contains(line), "and its detail says it: {record}");
+
+    // A progress line that names a failure the deploy recovered from is not an ending.
+    fixture.log(&log(&format!(
+        "--- deploy unit wa-deploy-1795475320-2 at 1795475320 script /x/deploy.sh reason {REASON}\ndeploy: binary: node_release_unavailable (node_release_gh_failed)\ndeploy: building\n"
+    )));
+    assert_eq!(installer_outcome::verdict(id), Some(Outcome::Running));
 }

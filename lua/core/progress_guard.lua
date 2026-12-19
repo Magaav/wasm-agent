@@ -111,6 +111,13 @@ function M.waiting(answer)
   if type(answer) ~= "table" then return false end
   if live_wait(answer) then return true end
   if type(answer.value) == "table" and live_wait(answer.value) then return true end
+  -- A script's returned value arrives as its JSON text (lua/core/codemode.lua). A script that waits with the sandbox's
+  -- own wait(op) makes no tool call the list below could show - since the `operation` tool is retired (mission
+  -- peer-is-local P2) that is THE spelling of a wait - so the handle it returns is read from the value itself.
+  if type(answer.value) == "string" and answer.value:sub(1, 1) == "{" then
+    local ok, decoded = pcall(dofile("lua/vendor/json.lua").decode, answer.value)
+    if ok and type(decoded) == "table" and live_wait(decoded) then return true end
+  end
   for _, key in ipairs({ "calls", "call", "results" }) do
     local list = answer[key]
     if type(list) == "table" then

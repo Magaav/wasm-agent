@@ -104,9 +104,22 @@ grep -q '^lua_inputs=' "$WORK/m.test" && fail "a refused identity write still ap
 ok
 
 # ---- 4. the two callers use the library, not their own copy of the format ----------------------
-grep -q 'wa_lua_tree_manifest_header "\$COMMIT" "\$NEW_DIGEST"' scripts/deploy.sh || fail "deploy.sh does not write its manifest header through the library"
+grep -q 'wa_lua_tree_stage "\$ROOT" "\$LUA_STAGE" "\$COMMIT" "\$NEW_DIGEST"' scripts/deploy.sh || fail "deploy.sh does not stage its Lua tree through the library's one stager (wa_lua_tree_stage)"
 ok
-grep -q 'wa_lua_tree_manifest_identity' scripts/deploy.sh || fail "deploy.sh does not write the rollback's identity rows"
+grep -q 'wa_lua_tree_stage "\$ROOT" "\$dir/lua-core" "\$commit" "\$caps"' scripts/lib/fast-binary.sh || fail "a proof does not stage through the same stager as the deploy"
+ok
+# THE STAGER WRITES ALL THREE PARTS ITSELF (07/12): the header the binary parses, one row per shipped file, and the
+# identity rows the rollback reads - with the SAME digest wa_lua_tree_digest answers for the tree on disk.
+STAGED="$WORK/staged-tree"
+wa_lua_tree_stage "$PWD" "$STAGED" "$COMMIT" "$(printf 'a%.0s' $(seq 64))" || fail "wa_lua_tree_stage refused this tree"
+ok
+[ "$(sed -n 1p "$STAGED/manifest.txt")" = "capabilities $(printf 'a%.0s' $(seq 64))" ] && [ "$(sed -n 2p "$STAGED/manifest.txt")" = "commit $COMMIT" ] || fail "the staged manifest does not start with the header the binary parses"
+ok
+[ "$(grep -cE '^[0-9a-f]{64}  ' "$STAGED/manifest.txt")" = "$(wa_lua_tree_files "$PWD" | wc -l | tr -d ' ')" ] || fail "the staged manifest does not carry one row per shipped file"
+ok
+[ "$(wa_lua_tree_identity "$STAGED")" = "$COMMIT|$(wa_lua_tree_digest "$PWD")" ] || fail "the staged tree's identity is not the tree's own digest: $(wa_lua_tree_identity "$STAGED")"
+ok
+wa_lua_tree_stage "$PWD" "$WORK/no-digest" "$COMMIT" "not-a-digest" 2>/dev/null && fail "a tree was staged with a capability digest that is not a sha256"
 ok
 grep -q 'lib/lua-tree.sh' scripts/rollback-node.sh || fail "rollback-node.sh does not source the library that owns the format"
 ok

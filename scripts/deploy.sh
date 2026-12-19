@@ -588,6 +588,12 @@ if [ -n "$DEPLOY_TARGET_ARG" ]; then
     TARGET_TREE="$TARGET_TREES/target-${TARGET_SHA:0:12}"
     mkdir -p "$TARGET_TREES" || fail "refused(target_tree_unwritable): $TARGET_TREES"
     if [ "$(git -C "$TARGET_TREE" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+      # NEVER UNDER ANOTHER PROCESS (factory-boring item 24): this tree is outside the deploy lock, so a second deploy
+      # or a proof may be building in it; a held tree is refused by name, never removed.
+      . "$(dirname "$0")/lib/held-dir.sh"
+      if [ -d "$TARGET_TREE" ] && HELD="$(wa_dir_held "$TARGET_TREE")"; then
+        fail "refused(target_tree_held): $TARGET_TREE is held by another process (pid/path: $HELD), so it is not removed; nothing was built"
+      fi
       git -C "$ROOT" worktree remove --force "$TARGET_TREE" >/dev/null 2>&1; rm -rf "$TARGET_TREE"
       git -C "$ROOT" worktree add -q --detach "$TARGET_TREE" "$TARGET_SHA" >/dev/null 2>&1 \
         || fail "refused(target_tree_failed): could not make a worktree at ${TARGET_SHA:0:12} in $TARGET_TREE"
@@ -1602,7 +1608,13 @@ DEPLOY_LOCK_HELD=1
 # THE LOCK AND THE ALIVE RECORD ARE CLEARED TOGETHER FROM HERE (25/11, Fable's G). The WRITE happens at the top of this
 # script, before any network; what this line adds is the lock release, so one trap owns both from the moment the lock
 # is held. Clearing the alive file is a no-op unless this process wrote it (scripts/lib/deploy-alive.sh).
-trap 'command -v wa_deploy_alive_clear >/dev/null 2>&1 && wa_deploy_alive_clear "$DEPLOY_ALIVE_DIR"; wa_deploy_lock_release "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG"' EXIT
+DEPLOY_BUILD_HELD=
+deploy_build_cleanup() {
+  if [ -n "$DEPLOY_BUILD_HELD" ]; then wa_build_hold_clear "$DEPLOY_BUILD_HELD"; fi
+  command -v wa_deploy_alive_clear >/dev/null 2>&1 && wa_deploy_alive_clear "$DEPLOY_ALIVE_DIR"
+  wa_deploy_lock_release "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG"
+}
+trap deploy_build_cleanup EXIT
 
 # 3c. PIN THE COMMIT THE BUILD READS. The build used to read the tree this command was pointed at, and on
 #     wasm_the_first a landing merged into the canonical checkout while a deploy was staging it: the staged
@@ -1683,6 +1695,11 @@ DEPLOY_BUILD_TARGET="${WA_DEPLOY_BUILD_TARGET:-$DEPLOY_DATA/build/target/deploy-
 if command -v cygpath >/dev/null 2>&1; then DEPLOY_BUILD_TARGET="$(cygpath -m "$DEPLOY_BUILD_TARGET" 2>/dev/null || printf '%s' "$DEPLOY_BUILD_TARGET")"; fi
 if mkdir -p "$DEPLOY_BUILD_TARGET" 2>/dev/null && [ -w "$DEPLOY_BUILD_TARGET" ]; then
   DEPLOY_BUILD_TARGET="$(cd "$DEPLOY_BUILD_TARGET" && pwd)"
+  # The deploy lock excludes other deploys, not another tree's build cap. Hold
+  # through staging too: a cap pass can otherwise unlink Cargo's out/ mid-write.
+  . "$ROOT/scripts/lib/build-target.sh" || fail "cannot load build target protection"
+  wa_build_hold_write "$DEPLOY_BUILD_TARGET" deploy >/dev/null || fail "cannot hold $DEPLOY_BUILD_TARGET against build cleanup"
+  DEPLOY_BUILD_HELD=$DEPLOY_BUILD_TARGET
   export WA_CODEMODE_TARGET_DIR="$DEPLOY_BUILD_TARGET"
   printf 'deploy: compiling into %s (%s)\n' "$DEPLOY_BUILD_TARGET" \
     "${WA_DEPLOY_BUILD_TARGET:+named by WA_DEPLOY_BUILD_TARGET}${WA_DEPLOY_BUILD_TARGET:-the one build root, keyed by this commit}"
@@ -1819,32 +1836,24 @@ printf '%s' "$NEW_DIGEST" | grep -qE '^[0-9a-f]{64}$' || fail "the binary being 
 # here: the release record a Lua-only round signs describes the same set, and two spellings of it would let the
 # record certify a tree this deploy does not install. Sourced next to the node-binaries lib for the same reason
 # (an installed copy needs it beside it, and the deploy ships it).
-if ! command -v wa_lua_tree_files >/dev/null 2>&1; then
+if ! command -v wa_lua_tree_stage >/dev/null 2>&1; then
   . "$ROOT/scripts/lib/lua-tree.sh" 2>/dev/null || true
 fi
 stage_lua_tree() {
   local head_before dirty_before head_after dirty_after
   head_before="$(git rev-parse HEAD 2>/dev/null)"; dirty_before="$(git status --porcelain 2>/dev/null)"
-  rm -rf "$LUA_STAGE" && mkdir -p "$LUA_STAGE" || return 1
-  {
-    wa_lua_tree_manifest_header "$COMMIT" "$NEW_DIGEST"
-    wa_lua_tree_files "$ROOT" | while read -r f; do
-      mkdir -p "$LUA_STAGE/$(dirname "$f")" && cp "$ROOT/$f" "$LUA_STAGE/$f" || exit 1
-      printf '%s  %s\n' "$(sha256sum < "$ROOT/$f" | awk '{print $1}')" "$f"
-    done
-  } > "$LUA_STAGE/manifest.txt" || return 1
-  # THE IDENTITY THE ROLLBACK READS, FROM THE BYTES JUST WRITTEN (03/12, one owner: scripts/lib/lua-tree.sh).
-  # Without these two rows scripts/rollback-node.sh restored the tree and then refused it as unverifiable
-  # (exit 5) on every tree deploy - measured in the avell update rehearsal, RED 2. The digest is the same
-  # schema-tagged digest wa_lua_tree_digest answers for this tree, computed from the hashes already written
-  # rather than paid for a second time.
-  local lua_inputs=""
-  lua_inputs="$(wa_lua_tree_digest_from_manifest "$LUA_STAGE/manifest.txt" 2>/dev/null)" || lua_inputs=""
-  if [ -z "$lua_inputs" ]; then
+  # ONE STAGER (07/12, ARCHITECTURE.md law 18): scripts/lib/lua-tree.sh wa_lua_tree_stage writes the tree, its
+  # manifest and the identity rows the rollback reads (03/12: without those rows scripts/rollback-node.sh restored
+  # the tree and then refused it as unverifiable, exit 5 - avell update rehearsal, RED 2). A proof stages a branch's
+  # Lua beside a kept binary with the same call (scripts/lib/fast-binary.sh), so what a proof ran and what a deploy
+  # installs cannot become two layouts.
+  local stage_rc=0
+  wa_lua_tree_stage "$ROOT" "$LUA_STAGE" "$COMMIT" "$NEW_DIGEST" || stage_rc=$?
+  if [ "$stage_rc" = 3 ]; then
     echo "deploy: the staged Lua tree cannot say what it is (no digest from $LUA_STAGE/manifest.txt), so a rollback could not prove it - staging failed" >&2
     return 1
   fi
-  wa_lua_tree_manifest_identity "$LUA_STAGE/manifest.txt" "$COMMIT" "$lua_inputs" || return 1
+  [ "$stage_rc" = 0 ] || return 1
   head_after="$(git rev-parse HEAD 2>/dev/null)"; dirty_after="$(git status --porcelain 2>/dev/null)"
   [ "$head_before" = "$head_after" ] && [ "$dirty_before" = "$dirty_after" ] || return 2
   return 0
@@ -2324,7 +2333,16 @@ fi
 if [ "$UPGRADE_STATUS" = "3" ]; then
   fail "the node upgraded, but its script or install record failed (exit 3); inspect the live pid and installed.txt"
 fi
-[ "$UPGRADE_STATUS" = "0" ] || fail "upgrade.sh failed (exit $UPGRADE_STATUS); its own output is in $INSTALL_DIR/deploy-upgrade.log"
+# THE INSTALLER'S OWN SENTENCE MUST SURVIVE (D-36, measured 07/12): upgrade.sh refuses BY NAME
+# ("refused(parts_other_commit: binary ..., parts ...)"), and a generic "upgrade.sh failed (exit 2)" hid the reason from
+# every reader - including the sentinel rule that settles a refused effect, which matches a result detail beginning
+# with 'refused(' (settle_refused). A refusal was therefore recorded as an unexplained failure and left the
+# reservation admitted, which refuses every later deploy: exactly the shape of the thirteen-hour stall.
+if [ "$UPGRADE_STATUS" != "0" ]; then
+  REFUSAL="$(sed -n 's/^[[:space:]]*//;/^refused(/p' "$INSTALL_DIR/deploy-upgrade.log" 2>/dev/null | head -1)"
+  [ -n "$REFUSAL" ] || REFUSAL="upgrade.sh failed (exit $UPGRADE_STATUS)"
+  fail "$REFUSAL; upgrade.sh exit $UPGRADE_STATUS (its own output is in $INSTALL_DIR/deploy-upgrade.log)"
+fi
 # FROM HERE THE NEW BYTES SERVE: every failure below is recorded, never a refusal (see fail()).
 SWAPPED=1
 
@@ -3098,7 +3116,7 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
   # unrelated fix recorded `ok=false` (2026-11-11). Only the two globs this block ships are pruned, and a file
   # is removed only when the tree does not have it, so nothing this deploy means to install can be deleted.
   # ...and the same rule for EVERY shipped family, not only the two globs above: a `scripts/lib/*` import, a
-  # wave script, a subagent-return script or a job definition whose tree file is gone is exactly as stale as
+  # wave script, a hook script or a job definition whose tree file is gone is exactly as stale as
   # `whatsapp-reply.mjs` was. Moved to <install>/scripts/.retired/<utc>/, never deleted, so the old bytes stay
   # recoverable (scripts/lib/retire-unshipped.sh owns the list and the proof).
   if command -v retire_unshipped >/dev/null 2>&1; then
@@ -3117,17 +3135,17 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
     done
   done
   INSTALL_MIXED="$(cygpath -m "$INSTALL_DIR" 2>/dev/null || printf '%s' "$INSTALL_DIR")"
-  # The `onSubagentReturn` hook's own scripts, shipped beside the job that names them and before that job
+  # The event hooks' own scripts (sentinel-return, on-stale), shipped beside the job that names them and before that job
   # is put: a definition installed ahead of its script is a job that fails on the machine it was installed
   # on. They import only Node builtins, so there is no `./lib/...` closure to derive here - unlike the
   # WhatsApp pipeline above, whose modules are found from the imports it writes.
-  for source in "$ROOT"/scripts/subagent-return-* "$ROOT"/scripts/sentinel-return-* "$ROOT"/scripts/on-stale.sh "$ROOT"/scripts/deploy-shipped.json; do
+  for source in "$ROOT"/scripts/sentinel-return-* "$ROOT"/scripts/on-stale.sh "$ROOT"/scripts/deploy-shipped.json; do
     [ -f "$source" ] || continue
     cp -f "$source" "$INSTALL_DIR/scripts/" \
       || fail "node installed, but could not ship $(basename "$source")"
     PIPELINE=$((PIPELINE + 1))
   done
-  for source in "$ROOT"/jobs/whatsapp-*.json "$ROOT"/jobs/on-subagent-return.json "$ROOT"/jobs/subagent-return-observe.json "$ROOT"/jobs/on-sentinel-return.json "$ROOT"/jobs/sentinel-return-observe.json "$ROOT"/jobs/on-stale.json "$ROOT"/jobs/disk-reclaim.json "$ROOT"/jobs/disk-reclaim-live.json; do
+  for source in "$ROOT"/jobs/whatsapp-*.json "$ROOT"/jobs/on-sentinel-return.json "$ROOT"/jobs/sentinel-return-observe.json "$ROOT"/jobs/on-stale.json "$ROOT"/jobs/disk-reclaim.json "$ROOT"/jobs/disk-reclaim-live.json; do
     [ -f "$source" ] || continue
     JOB_NAME="$(basename "$source" .json)"
     # The job files name their script as PREPARED_BY_INSTALL/... so one file works from a checkout and from

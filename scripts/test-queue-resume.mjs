@@ -13,7 +13,8 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {openJournal, submit, transition, verdict, lastState, show} from './lib/queue/journal.mjs';
 import {resumeInFlight, runOnce, runRequest} from './q-runner.mjs';
-import {mainContains, CAPS} from './lib/queue/steps.mjs';
+import {mainContains} from './lib/queue/steps.mjs';
+import {LAND_CAP} from './lib/queue/land-cap.mjs';
 
 // THE LANDER RUNS THESE ROWS WITH GIT_DIR EXPORTED (land-quick.sh sets it for its own tree), and `git -C`
 // does not override it: a row that spawns git would then read and write the CANONICAL checkout instead of
@@ -49,7 +50,7 @@ git('update-ref', 'refs/remotes/origin/main', inMain);
 // ---- 1. the question main answers, both ways ----------------------------------------------------------
 eq(await mainContains(repo, inMain), true, 'a sha in origin/main is reported in');
 eq(await mainContains(repo, notInMain), false, 'a sha that is only local is not');
-eq(CAPS.rows >= 600000, true, 'the rows cap is a real bound, not zero');
+eq(LAND_CAP.fallback_s >= 600 && LAND_CAP.floor_s >= 600, true, 'the land cap is a real bound, not zero');
 
 // ---- 2. a crash leaves an in-flight state, and the restart resolves it from main ----------------------
 const db = openJournal(path.join(work, 'journal.db'));

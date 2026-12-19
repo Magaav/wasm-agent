@@ -277,6 +277,25 @@ fn remove_fixture(root: PathBuf) {
         }
     }
 }
+/// factory-boring item 10 (14/12): `wa factory land` run from a managed operation answered "session
+/// unknown". The process of an operation a session asked for carries that session's id in
+/// WA_OPERATION_SESSION; a sessionless one carries none.
+#[cfg(unix)]
+#[test]
+fn an_operation_exports_the_session_that_asked_for_it() {
+    let (m, root) = fixture();
+    fs::create_dir_all(&root).unwrap();
+    let mut asked = shell("printf '%s' \"${WA_OPERATION_SESSION-unset}\"");
+    asked.session = "sess-item-10".into();
+    let id = m.start(asked).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(s["stdout"], "sess-item-10", "{s}");
+    let id = m.start(shell("printf '%s' \"${WA_OPERATION_SESSION-unset}\"")).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(s["stdout"], "unset", "a sessionless operation carries no session id: {s}");
+    drop(m);
+    remove_fixture(root);
+}
 /// 18/11 round 2, finding 6: a settled operation is retired at the next admission, so a long-lived
 /// node's registry tracks work and not its history.
 #[test]
@@ -344,6 +363,23 @@ fn the_registry_ceiling_refuses_by_name_and_creates_nothing() {
 /// 18/11 round 3, item 5: the CPU priority of work nobody waits for is lowered AFTER the fact and by
 /// name - an operation starts at the node's own priority and Manager::background moves it one step
 /// below, saying so in the record. The caller decides when; the registry only applies it.
+/// 14/12 (`!sudo` froze the TUI): an operation's command leads a SESSION of its own, so it has no
+/// controlling terminal. With the chat's tty still its own, a password prompt opened /dev/tty from a
+/// background process group and was stopped (state T) until the exec timeout. After the `(comm) ` of
+/// /proc/<pid>/stat come state, ppid, pgrp, SESSION and the controlling TTY (0 = none); `$$` is the shell
+/// the operation started. On the base the session is the test runner's, never the command's own pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_operation_leads_its_own_session_without_a_terminal() {
+    let (m, root) = fixture();
+    fs::create_dir_all(&root).unwrap();
+    let id = m.start(shell("set -- $(sed 's/^.*) //' /proc/$$/stat); [ \"$4\" = \"$$\" ] && printf leader || printf follower; printf ' tty=%s' \"$5\"")).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(s["stdout"], "leader tty=0", "the command leads its own session and has no tty: {s}");
+    drop(m);
+    remove_fixture(root);
+}
+
 #[test]
 fn background_lowers_a_running_operation_and_names_the_priority_it_runs_at() {
     let (m, root) = fixture();
@@ -1741,7 +1777,7 @@ fn a_handle_whose_owner_is_gone_names_its_output_and_cancels_at_once() {
     assert_eq!(state["stdout_bytes"], 30, "the stdout SIZE is the file's, not a zero: {state}");
     assert_eq!(state["stderr_bytes"], 19, "and stderr's: {state}");
     assert_eq!(state["output_bytes"], 49, "the total is those two: {state}");
-    assert!(state["owner_gone_note"].as_str().unwrap_or("").contains("tools.operation({action:\"read\", id})"),
+    assert!(state["owner_gone_note"].as_str().unwrap_or("").contains("read(\"<id>\", {offset})"),
         "and the answer spells the call that reads it, not prose: {state}");
     // The bytes really are readable BY ID through the manager, which is the point of naming them.
     let page = reader.read(id, "stdout", 0, 4096).unwrap();
@@ -1786,3 +1822,15 @@ fn a_git_name_that_can_choose_a_repository_is_withheld_from_tool_children() {
     assert!(!denied_env("PATH") && !denied_env("HOME") && !denied_env("WASM_AGENT_HOME"));
 }
 
+
+/// The config count and the entries it indexes travel together: a child that inherits GIT_CONFIG_COUNT
+/// without GIT_CONFIG_KEY_0 cannot run git at all ("missing config key GIT_CONFIG_KEY_0", 14/12).
+#[test]
+fn git_config_count_keeps_its_entries() {
+    for kept in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_12", "GIT_CONFIG_VALUE_3"] {
+        assert!(!git_env_withheld(kept), "{kept} must reach a tool child with the count");
+    }
+    for withheld in ["GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_KEY_", "GIT_CONFIG_KEY_X", "GIT_CONFIG_VALUE_0A", "GIT_CONFIG_KEYS"] {
+        assert!(git_env_withheld(withheld), "{withheld} must still be withheld");
+    }
+}

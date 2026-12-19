@@ -65,6 +65,118 @@ local function bounded_rows(rows,sid,args,task,mode)
   return page
 end
 
+-- THE STATE VIEW (session-control A2, Victor 16/12): what another session needs to decide whether to take this one
+-- over, in one read and without its transcript - the notes, the pending wakes and ops, the children, the last
+-- run, the hold, the unread inbox, and one `next:` line. Read-only; every fact is its owner's answer (selfloop,
+-- handle_wake, memory, session_inbox), and a fact that could not be read says so instead of reading as empty.
+local HEAD=160
+local function head(text,limit)
+  text=tostring(text or ''):gsub('%s+',' ')
+  limit=limit or HEAD
+  if #text<=limit then return text end
+  local cut=limit
+  while cut>0 and (text:byte(cut+1) or 0)>=0x80 and (text:byte(cut+1) or 0)<0xC0 do cut=cut-1 end
+  return text:sub(1,cut)..'...'
+end
+local function read(fn,...)
+  local ok,value=pcall(fn,...)
+  if ok then return value end
+  return nil,tostring(value)
+end
+function M.state(memory,sid)
+  local session=memory.session(sid)
+  if not session then return {error='unknown_session',session_id=sid} end
+  local selfloop=dofile('lua/core/selfloop.lua')
+  local now=tonumber(host.now()) or 0
+  local out={session_id=sid,view='state',title=session.title,unreadable={}}
+  local function failed(name,why) out.unreadable[#out.unreadable+1]=name..': '..tostring(why) end
+  local notes,why=read(selfloop.notes_fact,sid)
+  if notes then out.notes=notes else failed('notes',why) end
+  local wakes;wakes,why=read(selfloop.pending_wakes,sid,20)
+  if wakes then out.wakes=wakes else failed('wakes',why) end
+  local ops;ops,why=read(function() return dofile('lua/core/handle_wake.lua').pending_for(sid) end)
+  if ops then
+    out.ops={}
+    for _,op in ipairs(ops) do out.ops[#out.ops+1]={op=op.op,tool=op.tool,state=op.state,age_s=op.age_s} end
+  else failed('ops',why) end
+  local children;children,why=read(memory.children_of,sid,{limit=24})
+  if children then
+    out.children={}
+    for _,child in ipairs(children) do
+      local row=memory.session(child.session_id) or {}
+      out.children[#out.children+1]={subagent_id=child.id,session_id=child.session_id,title=row.title,state=child.state}
+    end
+  else failed('children',why) end
+  local last;last,why=read(function()
+    local raw=host.sql_query("SELECT content, ok, created_at FROM messages WHERE session_id=? AND role='assistant' ORDER BY seq DESC LIMIT 1",json.encode({sid}))
+    local rows=type(raw)=='string' and json.decode(raw) or raw
+    return type(rows)=='table' and rows[1] or false
+  end)
+  if last then
+    local text=tostring(last.content or '')
+    local outcome=(tonumber(last.ok)==0 or last.ok==false) and (text:find('run_cancelled',1,true) and 'cancelled' or 'failed') or 'answered'
+    out.last_run={outcome=outcome,ended_at=tonumber(last.created_at),answer=head(text)}
+  elseif last==nil then failed('last_run',why) end
+  local hold;hold,why=read(selfloop.hold,sid)
+  if hold then out.hold={kind=hold.kind,by=hold.by,reason=hold.reason,since=hold.since}
+  elseif why then failed('hold',why) end
+  local unread,notes_waiting=dofile('lua/core/session_inbox.lua').waiting(sid)
+  out.inbox_unread=unread;out.inbox_notes=notes_waiting
+  local running=0
+  for _,child in ipairs(out.children or {}) do
+    if child.state=='running' or child.state=='queued' then running=running+1 end
+  end
+  local driving=#(out.wakes or {})>0 or #(out.ops or {})>0
+  if out.hold and out.hold.kind=='park' then
+    out.next='parked'..((out.hold.by or '')~='' and (' by '..out.hold.by) or '')..': a user message, wa chat --resume '..sid..' or session_handover lifts it'
+  elseif out.hold and out.hold.kind=='end' then
+    out.next='ended: wa session release '..sid..' opens it again'
+  elseif out.hold then
+    out.next='held by an interrupted run: a user message resumes it'
+  elseif out.notes and out.notes.waiting_on_operator then
+    out.next='waits on the operator: send it a message'
+  elseif driving then
+    out.next='has pending '..(#(out.wakes or {})>0 and 'wakes' or 'ops')..' and is driving work: session_handover to take it over'
+  elseif running>0 then
+    out.next='drives '..running..' running subagent(s): session_handover takes over its schedule, not the children'
+  else
+    out.next='idle: a message starts its next turn'
+  end
+  if #out.unreadable==0 then out.unreadable=nil end
+  out.at=now
+  return out
+end
+
+-- The same facts as lines, for `wa session status <id>` (lua/core/session_park.lua).
+function M.state_lines(state)
+  local lines={}
+  if type(state)~='table' or state.error then return lines end
+  local function when(t) return t and os.date('%Y-%m-%d %H:%M',math.floor(t)) or '?' end
+  local notes=state.notes or {}
+  lines[#lines+1]='  notes: '..(tostring(notes.text or '')=='' and 'none' or (#notes.text..' bytes, updated '..when(notes.updated_at)
+    ..(notes.waiting_on_operator and ', waiting on the operator' or '')..': '..head(notes.text,100)))
+  for _,wake in ipairs(state.wakes or {}) do
+    lines[#lines+1]='  wake '..tostring(wake.id)..' due '..(wake.due_at and when(wake.due_at) or 'on event')..': '..head(wake.prompt~='' and wake.prompt or wake.reason,80)
+  end
+  for _,op in ipairs(state.ops or {}) do
+    lines[#lines+1]='  op '..tostring(op.op)..' ('..tostring(op.tool)..', '..tostring(op.state)..', '..tostring(op.age_s)..'s)'
+  end
+  for _,child in ipairs(state.children or {}) do
+    lines[#lines+1]='  child '..tostring(child.subagent_id)..' '..tostring(child.state)..(child.title and (': '..head(child.title,60)) or '')
+  end
+  if state.last_run then
+    lines[#lines+1]='  last run: '..state.last_run.outcome..' at '..when(state.last_run.ended_at)..': '..head(state.last_run.answer,100)
+  end
+  if state.hold then
+    lines[#lines+1]='  hold: '..tostring(state.hold.kind)..((state.hold.by or '')~='' and (' by '..state.hold.by) or '')
+      ..' since '..when(state.hold.since)..((state.hold.reason or '')~='' and (' ('..state.hold.reason..')') or '')
+  end
+  lines[#lines+1]='  inbox: '..tostring(state.inbox_unread or 0)..' unread'
+  for _,line in ipairs(state.unreadable or {}) do lines[#lines+1]='  unreadable '..line end
+  lines[#lines+1]='  next: '..tostring(state.next)
+  return lines
+end
+
 function M.get(memory,sid,args,task)
   args=args or {}
   if args.view~=nil and args.view~='full' and args.view~='compact' and args.view~='tool_calls' then return {error='invalid_view'} end

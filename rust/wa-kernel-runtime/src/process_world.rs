@@ -1,5 +1,5 @@
 //! `wa:process@0.1.0`: the process world, served from the same home as every other world the linker grants
-//! (`vision_host.rs`, `terminal_host.rs`, `queue_host.rs`).
+//! (`vision_host.rs`, `queue_host.rs`).
 //!
 //! The node supplies the work: `install` takes a `Runner` - the node's own supervisor seam - because
 //! wa-kernel-runtime cannot reach `operations::foreground` (the dependency runs capabilities -> kernel-runtime).

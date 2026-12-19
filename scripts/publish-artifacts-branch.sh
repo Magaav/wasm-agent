@@ -142,6 +142,27 @@ if [ -f "$OUT/waIcons-Regular.ttf" ]; then
 else
   say "font_absent: $OUT/waIcons-Regular.ttf is not in this set, so this release ships no icons (a set built before item 7 has none)"
 fi
+# THE RELEASE'S OWN INSTALLER travels with it too (13/12): the publisher packs release-installer-<sha12>.tar and names it
+# in SHA256SUMS, and scripts/release-install.sh on a tree-less node hands the install to it - so a commit without it
+# would ship sums that name a file no node can fetch, and every such install would refuse release_installer_unavailable.
+KIT_ASSET="$(wa_node_installer_asset "$COMMIT" 2>/dev/null)"
+if [ -n "$KIT_ASSET" ] && [ -f "$OUT/$KIT_ASSET" ]; then
+  ASSETS="$ASSETS $KIT_ASSET"
+  ROWS="$ROWS$(wa_node_sha256 "$OUT/$KIT_ASSET")  $(wc -c < "$OUT/$KIT_ASSET" | tr -d '[:space:]')  $KIT_ASSET"$'\n'
+elif [ -n "$KIT_ASSET" ] && grep -q "  $KIT_ASSET\$" "$OUT/SHA256SUMS" 2>/dev/null; then
+  fail "installer_kit_missing: $OUT/SHA256SUMS names $KIT_ASSET and the set does not carry it, so every tree-less install of this release would refuse" 2
+else
+  say "installer_kit_absent: $OUT carries no ${KIT_ASSET:-installer kit}, so a tree-less node installs this release with the installer it already has (a set built before 13/12)"
+fi
+# Carry the signed parts through the offline transport too. The pin and
+# signature checks below cover these bytes before the orphan ref is made.
+PARTS_ASSET="release-parts-$SHORT.tar"
+if [ -f "$OUT/$PARTS_ASSET" ]; then
+  ASSETS="$ASSETS $PARTS_ASSET"
+  ROWS="$ROWS$(wa_node_sha256 "$OUT/$PARTS_ASSET")  $(wc -c < "$OUT/$PARTS_ASSET" | tr -d '[:space:]')  $PARTS_ASSET"$'\n'
+elif grep -qF "  $PARTS_ASSET" "$OUT/SHA256SUMS" 2>/dev/null; then
+  fail "release_parts_missing: $OUT/SHA256SUMS names $PARTS_ASSET but the set does not carry it" 2
+fi
 ROWS="$ROWS$(wa_node_sha256 "$MANIFEST")  $(wc -c < "$MANIFEST" | tr -d '[:space:]')  node-$SHORT.manifest"$'\n'
 # ---- 1a. the pins, before the signed sums join the list ---------------------------------------------
 # `SHA256SUMS` is the flat form of THESE rows (`<sha>  <bytes>  <name>`, what `sha256sum -c` reads), so the

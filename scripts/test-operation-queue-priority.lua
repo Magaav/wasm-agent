@@ -30,12 +30,12 @@ local function check(ok,message) assert(ok,message);checks=checks+1 end
 local function call(action,args)
   local params={action=action}
   for key,value in pairs(args or {}) do params[key]=value end
-  return tools.dispatch(memory,'operation',params,'master',ctx)
+  return tools.supervise(memory, params,'master',ctx)
 end
 local function call2(action,args)
   local params={action=action}
   for key,value in pairs(args or {}) do params[key]=value end
-  return tools.dispatch(memory,'operation',params,'master',ctx2)
+  return tools.supervise(memory, params,'master',ctx2)
 end
 local function pause(ms) local until_at=host.now()+ms/1000; while host.now()<until_at do host.sleep(25) end end
 

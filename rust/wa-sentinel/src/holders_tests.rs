@@ -555,3 +555,38 @@ fn a_named_paused_child_does_not_hide_an_unnamed_running_one() {
         _ => {}
     }
 }
+
+/// factory-boring item 19 (13/12): "busy ... names no holder" while the requesting session's own operation followed
+/// the deploy. Every unsettled operation is a named holder, and the requesting session's operations are not counted.
+#[test]
+fn item_19_operations_are_named_and_the_requesters_own_are_not_counted() {
+    let body: Value = serde_json::from_str(
+        r#"{"ok":true,"queue":0,"operation_overdue":false,"node_threads":[],"current":null,"workers":[],
+            "execution_schema":1,"subagents":{"queued":0,"running":0,"active":0},
+            "operations":[{"operation_id":"op-follow","session":"aaaaaaaa-requester","state":"running","elapsed_ms":90000},
+                          {"operation_id":"op-build","session":"bbbbbbbb-other","state":"running","elapsed_ms":5000}]}"#,
+    ).unwrap();
+    let holders = holders::holders_from(&body);
+    assert!(holders.iter().any(|h| h.session == "aaaaaaaa-requester" && h.label == "operation op-follow (running)"), "{holders:?}");
+    assert!(holders.iter().any(|h| h.session == "bbbbbbbb-other" && h.label == "operation op-build (running)"), "{holders:?}");
+    let named = holders::named(&holders);
+    assert!(named.contains("session aaaaaaaa operation op-follow (running)"), "the hold line names the holder: {named}");
+    assert!(!named.contains("90"), "and carries no duration (a stable reason): {named}");
+
+    // The requesting session's following operation is not counted; another session's operation still holds.
+    let (seen, discounted) = holders::without_requester(&body, "aaaaaaaa-requester");
+    assert_eq!(discounted, vec!["op-follow".to_string()]);
+    assert_eq!(super::activity_of(&seen), Some(false), "another session's operation still holds the node");
+    let left = holders::holders_from(&seen);
+    assert!(left.iter().all(|h| h.session != "aaaaaaaa-requester"), "{left:?}");
+
+    // With only the requester's operation in flight, the node is idle for this request - and busy for any other.
+    let only_mine: Value = serde_json::from_str(
+        r#"{"ok":true,"queue":0,"operation_overdue":false,"node_threads":[],"current":null,"workers":[],
+            "execution_schema":1,"subagents":{"queued":0,"running":0,"active":0},
+            "operations":[{"operation_id":"op-follow","session":"aaaaaaaa-requester","state":"running","elapsed_ms":90000}]}"#,
+    ).unwrap();
+    assert_eq!(super::activity_of(&holders::without_requester(&only_mine, "aaaaaaaa-requester").0), Some(true));
+    assert_eq!(super::activity_of(&holders::without_requester(&only_mine, "").0), Some(false), "a request with no session discounts nothing");
+    assert_eq!(super::activity_of(&holders::without_requester(&only_mine, "cccccccc-someone").0), Some(false));
+}

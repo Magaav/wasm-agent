@@ -538,3 +538,18 @@ fn a_deploys_unit_leaves_the_control_group_and_is_told_what_to_restart() {
         "the deploy's unit must not look like the watcher's"
     );
 }
+
+#[test]
+fn a_user_manager_command_gets_the_users_runtime_dir_when_the_watcher_has_none() {
+    // openclaw, 10/12: a system unit with User=ubuntu has no XDG_RUNTIME_DIR, and `systemd-run --user` failed with
+    // "No medium found" on every deploy from 07/12 to 10/12.
+    let user = vec!["systemd-run".to_string(), "--user".to_string(), "--unit".to_string(), "wa-deploy-1".to_string()];
+    let system = vec!["systemd-run".to_string(), "--unit".to_string(), "wa-deploy-1".to_string()];
+    let dir = Some("/run/user/1001".to_string());
+    assert_eq!(role::user_bus_env(&user, None, dir.clone()), dir, "no runtime dir: the user's own is supplied");
+    assert_eq!(role::user_bus_env(&user, Some(""), dir.clone()), dir, "an empty one counts as none");
+    assert_eq!(role::user_bus_env(&user, Some("/run/user/7"), dir.clone()), None, "one already set is kept");
+    assert_eq!(role::user_bus_env(&system, None, dir.clone()), None, "a system-manager command is left alone");
+    assert_eq!(role::user_bus_env(&user, None, None), None, "no bus for this user: nothing is invented");
+}
+

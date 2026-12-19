@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wa_queue::{EnqueueRequest, JobId};
-use crate::whatsapp_index_component as seam;
+use crate::whatsapp_route as seam;
 
 /// The component whose queue namespace this is (its manifest grants `queue.consume` on
 /// `whatsapp.query`; `rust/components/wa-whatsapp/manifest.json`).
@@ -320,20 +320,10 @@ fn index_op(args: &Value) -> Option<&str> {
 /// search or `limit` to a backfill is understood instead of silently getting the default.
 fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified, seam::Refusal> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
-    // A time is passed through in the form the caller wrote it: the FORMS are the shared seam's
-    // (`seam::time_forms()`, `seam::parse_time`), so the host neither repeats the rule nor lets a date
-    // string fall on the floor of an `as_i64` that answers `None`.
-    let time = |key: &str| -> Result<Option<i64>, seam::Refusal> {
-        let code = if key == "since" { "bad_since" } else { "bad_until" };
-        match args.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Number(number)) => Ok(number.as_i64()),
-            Some(Value::String(text)) => {
-                seam::parse_time(text).map(Some).ok_or_else(|| seam::Refusal::new(code, seam::time_forms()))
-            }
-            Some(_) => Err(seam::Refusal::new(code, seam::time_forms())),
-        }
-    };
+    // A time is passed through EXACTLY as the caller wrote it (an epoch or a date string): the forms and the
+    // refusal of a time in none of them (`bad_since` / `bad_until`) are the component's (`time_value` in its
+    // `Request`), so the node keeps no second copy of the rule (10/12, one owner).
+    let time = |key: &str| -> Result<Value, seam::Refusal> { Ok(args.get(key).cloned().unwrap_or(Value::Null)) };
     let limit = match op {
         seam::Op::Backfill => args.get("count").and_then(Value::as_u64).or_else(|| args.get("limit").and_then(Value::as_u64)),
         _ => args.get("limit").and_then(Value::as_u64).or_else(|| args.get("count").and_then(Value::as_u64)),
@@ -350,35 +340,36 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
     // said "chat JID contains whitespace or a control character" - the bytes
     // scripts/test-whatsapp-reads-op-data.lua holds against the base binary.
     let takes_a_name = matches!(op, seam::Op::Read | seam::Op::Contacts | seam::Op::Search);
-    let judged = |value: Option<String>, always: bool| -> Result<Option<String>, seam::Refusal> {
+    let judged = |value: Option<String>, always: bool, field: &str| -> Result<Option<String>, seam::Refusal> {
         match value {
             Some(raw) if always || raw.contains('@') => match crate::outbox_component::chat(&raw) {
                 Ok(accepted) => Ok(Some(accepted)),
                 Err(refusal) => {
                     // `Refusal::new` takes a `&'static str` code, and the contract's codes are the same
                     // two words this path has always answered: `bad_chat` and `unsupported_chat`.
-                    let code = match refusal["code"].as_str().unwrap_or("bad_chat") {
-                        "unsupported_chat" => "unsupported_chat",
+                    let code = match (field, refusal["code"].as_str().unwrap_or("bad_chat")) {
+                        ("from", _) => "bad_from",
+                        (_, "unsupported_chat") => "unsupported_chat",
                         _ => "bad_chat",
                     };
-                    Err(seam::Refusal::new(
-                        code,
-                        refusal["detail"].as_str().unwrap_or("the chat is not an exact JID").to_string(),
-                    ))
+                    // The refusal names the argument it is about: a bad `from` said "chat" (15/12).
+                    let detail = refusal["detail"].as_str().unwrap_or("the chat is not an exact JID");
+                    let detail = if field == "from" { format!("from: {detail}") } else { detail.to_string() };
+                    Err(seam::Refusal::new(code, detail))
                 }
             },
             other => Ok(other),
         }
     };
-    // The request is described, not decided: the component says whether it is valid, what bytes the queue
-    // must carry and what its dedupe key is for this build (`seam::validate`).
+    // The request is described, not decided: the component validates it when it takes the job, and refuses it
+    // as an answer when it is not valid. This node only names its op, its bytes and its dedupe key.
     let request = serde_json::json!({
         "op": op.as_str(),
         "q": text("q"),
-        "chat": judged(text("chat"), !takes_a_name)?,
+        "chat": judged(text("chat"), !takes_a_name, "chat")?,
         "id": text("id"),
         "kind": text("kind"),
-        "from": judged(text("from"), false)?,
+        "from": judged(text("from"), false, "from")?,
         "since": time("since")?,
         "until": time("until")?,
         "before": text("before"),
@@ -432,6 +423,14 @@ fn ask_in(q: &wa_queue::Queue, op: seam::Op, args: &Value, wait_ms: u64, build: 
         Err(answer) => return answer,
     };
     settle(q, op, id, wait_ms)
+}
+
+/// THE DOOR AS THE ENGINE SEES IT (plan section 20, step (b)). One question, by op name, answered from the settled job -
+/// the same call a tool makes, made public so a service *proof* can ask the module something without going through Lua.
+/// The grant is the component's own manifest and `wait_ms` is the shared bound (`serve::wait_ms`), so a proof cannot ask
+/// for more than a served call may.
+pub fn ask_op(op: &str, args: &Value, wait_ms: u64) -> Value {
+    ask_text(op, args, wait_ms)
 }
 
 /// [`ask`] for an op named as data.
@@ -531,6 +530,14 @@ fn ask_text_in(q: &wa_queue::Queue, op: &str, args: &Value, wait_ms: u64, build:
         Some(typed) => typed,
         None => return seam::refusal_text(op, "bad_op", format!("`{op}` is not a whatsapp op")),
     };
+    // A CONTINUATION READS ITS JOB (10/12). `codemode_pending.lua` continues a pending query with `__job = <id>`
+    // and the remaining budget; `ask_in` honoured it, this door - which every `mcp_whatsapp_*` tool takes - did
+    // not, and re-asked instead. Since a settled job releases its dedupe claim (23/11), a re-ask after the
+    // component answered is a NEW job: measured on openclaw, jobs 675..698 were all answered by wa-whatsapp in
+    // ~2 s and every caller still read `whatsapp_*_slow`, because each continuation queued the question again.
+    if let Some(job) = args.get("__job").and_then(Value::as_u64) {
+        return settle(q, typed, job, wait_ms);
+    }
     let verified = match request_of(typed, args, build) {
         Ok(verified) => verified,
         Err(refusal) => return seam::refusal_text(op, &refusal.code, &refusal.detail),

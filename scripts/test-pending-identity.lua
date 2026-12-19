@@ -32,7 +32,10 @@ local function returned(result)
  local ok,decoded=pcall(json.decode,result.value)
  return ok and decoded or nil
 end
-local function finish(op) dispatch('operation',{action='await',id=op,wait_ms=8000}) end
+-- Waits for the op through the node's own supervisor (lua/core/tools.lua M.supervise): since peer-is-local P2 the
+-- operation tool is retired, and dispatch('operation', ...) is refused - it waited for nothing, so case D found the
+-- handle still open (proof of ddf1215da, red). The supervisor's await is the node's, not a model read: it marks nothing.
+local function finish(op) tools.supervise(memory,{action='await',id=op,wait_ms=8000},'master',ctx) end
 
 -- A. the handle the script holds says which command, when, and where; the script prints only stdout and
 -- returns NO op, so the console and the value never name the handle

@@ -1,25 +1,20 @@
--- A peer bash adopted with budget_ms is the SAME call as a local one, field by field
--- (mission adoption-carries-every-field, items 1 and 2).
+-- A peer bash is the SAME call as a local one, field by field (mission adoption-carries-every-field, items 1
+-- and 2; re-based by mission peer-is-local P1).
 --
--- Adoption is the one route where a bash call is not simply forwarded: the peer hands the call to its own
--- `operation start` (lua/core/server.lua, adopt_bash), which reads a different schema. The previous mission
--- made every DECLARED field of bash travel to that start; this row measures what a caller actually gets, which
--- is not the same question. Measured on bd37681f through the real executor, the three routes disagreed on the
--- meaning of a field that had travelled:
---   * `stdin = 5`            local and peer answered invalid_stdin (nothing ran); ADOPTED ran `cat`;
---   * 1048577 bytes of stdin local and peer answered stdin_too_large; ADOPTED fed the command the text;
---   * `timeout_seconds = 0`  local and peer answered invalid_timeout_seconds; ADOPTED ran under the node's
---                             900 s ceiling - a number the caller never asked for.
--- So a field travels WITH ITS RULE (lua/core/tools.lua field_refusal, asked by the bash handler, the operation
--- start arm and the adoption wrapper), and this row is the proof: for every field bash declares, one local
--- call, one peer call and one adopted call, compared by the EFFECT they produce - the same answer, or the same
--- refusal by the same name with nothing run.
+-- Until P1 a peer bash with budget_ms was ADOPTED: handed to a second implementation (lua/core/server.lua
+-- adopt_bash) that re-picked its fields for `operation start`, and three routes disagreed on what a field meant
+-- (measured on bd37681f: stdin = 5 ran on the adopted route where local and peer answered invalid_stdin). P1
+-- deleted that route: a peer bash takes the path a local script's bash takes (lua/core/codemode_pending.lua
+-- invoke -> the bash executor -> `operation start`). So a field travels WITH ITS RULE (lua/core/tools.lua
+-- field_refusal, asked by the bash handler and the operation start arm), and this row is the proof: for every
+-- field bash declares, one local call and one peer call, compared by the EFFECT they produce - the same answer,
+-- or the same refusal by the same name with nothing run. scripts/test-peer-is-local.lua compares the bytes.
 --
 -- It fails when a field is declared and not carried, in three ways, all by name:
 --   1. a field `bash` declares and this table does not name (the row is not covering the new field);
---   2. a field this table names and `operation` does not declare (the adoption could not carry it: the
---      start would refuse the launch, or adopt_bash would answer peer_bash_field_not_adoptable);
---   3. the three routes answering differently for a field that is named and declared - the case above.
+--   2. a field this table names and `operation` does not declare (the peer's handled bash starts an operation:
+--      the start would refuse the launch with operation_unknown_field);
+--   3. the routes answering differently for a field that is named and declared.
 --
 -- It needs the executor, not a stub: the effects are real commands through the node's own operation manager,
 -- so run it with this tree's binary (`wa`), like the other rows the fast path gives a component directory.
@@ -39,18 +34,11 @@ local caller = { node_id = 'peer-field-parity', role = 'master' }
 local checks, failed = 0, 0
 local function check(ok, label) checks = checks + 1; if not ok then failed = failed + 1; print('FAIL ' .. label) end end
 
--- THE THREE ROUTES. A local call is the tool itself; a peer call is the same dispatch one hop away (no
--- budget: the peer runs it and answers); an adopted call is the peer's supervised operation, which is the
--- route this mission is about. The budget is generous so a refused call is refused, never trimmed by the wait.
+-- THE TWO ROUTES. A local call is the tool itself; a peer call is the same call one hop away, served by
+-- wa_peer_dispatch on the local handle path.
 local function local_call(args) return tools.dispatch(memory, 'bash', args, 'master', ctx) end
 local function peer_call(args) return wa_peer_dispatch('bash', args, caller, 'master') end
-local function adopted_call(args)
-  local carried = {}
-  for key, value in pairs(args) do carried[key] = value end
-  carried.budget_ms = 8000
-  return wa_peer_dispatch('bash', carried, caller, 'master')
-end
-local ROUTES = { { 'local', local_call }, { 'peer', peer_call }, { 'adopted', adopted_call } }
+local ROUTES = { { 'local', local_call }, { 'peer', peer_call } }
 
 -- WHAT THE CALL DID, in one line: the refusal it answered by name, or the exit code and the bytes. Two routes
 -- have the same effect exactly when these lines are equal.
@@ -96,12 +84,11 @@ local CASES = {
   },
 }
 
--- 1. THE FIELDS THEMSELVES: every field bash declares is covered here AND can be carried by the adoption.
---    This is what makes peer_bash_field_not_adoptable unreachable for a declared field instead of merely
---    unobserved: the start the adoption dispatches to declares the field, so the wrapper has it to forward.
-local bash_fields, operation_fields = {}, {}
+-- 1. THE FIELDS THEMSELVES: every field bash declares is covered here. A handled bash starts its work through the
+--    supervisor with bash's own fields (lua/core/tools.lua supervise; the `operation` tool that also declared them is
+--    retired, mission peer-is-local P2), so the rows below are the whole parity.
+local bash_fields = {}
 for field in pairs((tools.parameters('bash', 'master') or {}).properties or {}) do bash_fields[field] = true end
-for field in pairs((tools.parameters('operation', 'master') or {}).properties or {}) do operation_fields[field] = true end
 local declared = {}
 for field in pairs(bash_fields) do declared[#declared + 1] = field end
 table.sort(declared)
@@ -109,8 +96,6 @@ check(#declared >= 4, 'bash declares its fields: ' .. table.concat(declared, ', 
 for _, field in ipairs(declared) do
   check(CASES[field] ~= nil,
     'the parity row covers every field bash declares: ' .. field .. ' has a case')
-  check(operation_fields[field] == true,
-    'the operation start declares ' .. field .. ', so an adopted call can carry it')
 end
 for field in pairs(CASES) do
   check(bash_fields[field] == true,
@@ -185,7 +170,7 @@ for _, field in ipairs(declared) do
       results[#results + 1] = { route = name, answer = answer, effect = effect(answer) }
       -- The field must have been CARRIED, not refused by the wrapper on the way to the operation.
       local refusal = type(answer) == 'table' and tostring(answer.error or '') or ''
-      check(refusal ~= 'peer_bash_field_not_adoptable' and refusal ~= 'operation_unknown_field',
+      check(refusal ~= 'operation_unknown_field',
         field .. ' is carried into the operation on the ' .. name .. ' route: ' .. json.encode(answer):sub(1, 200))
       if case.error then
         check(refusal == case.error,

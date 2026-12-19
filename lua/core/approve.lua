@@ -436,6 +436,7 @@ function M.act(io, ctx, action, handle, text)
     say('  usage: /approve ' .. (action ~= '' and (action .. ' <handle>') or 'send <handle>'))
     return nil
   end
+  if handle:match('^req%-') then return M.act_request(say, ctx, action, handle, text) end
   if action == 'show' then
     local answer = M.status(ctx, handle)
     local draft = type(answer) == 'table' and (answer.draft or answer) or {}
@@ -557,6 +558,207 @@ function M.review(io, ctx)
   end
 end
 
+-- ---------------------------------------------------------------- operator requests (item 29)
+--
+-- A tool that is direct-call only (lua/core/codemode.lua, `DIRECT_ONLY`) refuses inside a script. For the
+-- tools named in `REQUESTABLE` the script's call instead FILES ONE REQUEST here and runs nothing: the
+-- answer is `{state = "waiting_operator", request = <id>}`. The operator decides it with the same words a
+-- draft is decided with (`/approve send|reject <req-...>`, `wa approve ...`): an approval runs the ORDINARY
+-- direct call with exactly the filed args - the same dispatcher, so the same refusals and receipts - and the
+-- requesting session gets ONE wake with the outcome (the direct call's own follow-up wake when it schedules
+-- one, otherwise one settled wake from here); a denial wakes it once with `operator_denied`.
+--
+-- The id is derived from session + tool + canonical args, so a repeat is the same request: while it waits
+-- it answers the same id, and once settled it answers that settlement (a new ask needs new args - a new
+-- `reason` is enough). Only a master's own top-level session may file one: a guest's or a child's request,
+-- run under the operator's authority, would launder an ask its own role may not make (node_update refuses
+-- a guest directly), and a child has no wake to be answered by (selfloop refuses wakes for a subagent).
+M.REQUESTABLE = { node_update = true }
+
+function M.requests_path() return M.record_dir() .. '/requests.json' end
+
+local function clock() return tonumber(host.now and host.now() or 0) or 0 end
+
+local function load_requests()
+  local text = type(host.read_file) == 'function' and host.read_file(M.requests_path()) or nil
+  if type(text) ~= 'string' or text == '' then return {} end
+  local ok, rows = pcall(json.decode, text)
+  return ok and type(rows) == 'table' and rows or {}
+end
+
+local function save_requests(rows)
+  host.write_file(M.record_dir() .. '/.keep', '')
+  host.write_file(M.requests_path(), json.encode(rows))
+end
+
+--- What the requesting script (and a repeat of it) is answered with, from the record.
+local function request_answer(row, again)
+  local answer = { state = row.state, request = row.id, tool = row.tool, effect = 'none', ['repeat'] = again or nil }
+  if row.state == 'waiting_operator' then
+    answer.note = 'nothing ran: the operator decides with /approve send|reject ' .. row.id
+  elseif row.state == 'denied' then
+    answer.error = 'operator_denied'
+    answer.note = row.note
+  else
+    answer.effect = nil
+    answer.outcome = row.outcome
+  end
+  return answer
+end
+
+--- File (or find) the one request for `name(args)` from this session. `role` is the script's role.
+function M.file_request(ctx, role, name, args)
+  ctx = ctx or {}
+  if not M.REQUESTABLE[name] then return { error = 'operator_request_not_requestable', tool = name, effect = 'none' } end
+  local session = tostring(ctx.session_id or '')
+  local why = (role ~= 'master' and ('role ' .. tostring(role)))
+    or ((ctx.subagent ~= nil or ctx.parent_session_id ~= nil) and 'a child session')
+    or (session == '' and 'no session to answer')
+  if why then
+    return { error = 'operator_request_not_allowed', tool = name, reason = why, effect = 'none' }
+  end
+  args = type(args) == 'table' and args or {}
+  local key = host.sha256(session .. '\n' .. name .. '\n' .. json.encode(args))
+  local id = 'req-' .. key:sub(1, 12)
+  local rows = load_requests()
+  if rows[id] then return request_answer(rows[id], true) end
+  rows[id] = { id = id, tool = name, args = args, session_id = session, user_id = tostring(ctx.user_id or 'master'),
+    state = 'waiting_operator', filed_at = clock() }
+  save_requests(rows)
+  return request_answer(rows[id], false)
+end
+
+--- Every request, oldest first.
+function M.requests()
+  local list = {}
+  for _, row in pairs(load_requests()) do if type(row) == 'table' and row.id then list[#list + 1] = row end end
+  table.sort(list, function(a, b) return (tonumber(a.filed_at) or 0) < (tonumber(b.filed_at) or 0) end)
+  return list
+end
+
+function M.request_lines()
+  local lines = {}
+  for _, row in ipairs(M.requests()) do
+    lines[#lines + 1] = string.format('%s  %-16s %s %s  (session %s)', row.id, row.state, row.tool,
+      json.encode(row.args or {}), tostring(row.session_id):sub(1, 8))
+  end
+  return lines
+end
+
+local function default_dispatch(name, args, ctx)
+  local memory = dofile('lua/core/memory.lua'); memory.setup()
+  return dofile('lua/core/tools.lua').dispatch(memory, name, args, 'master', ctx)
+end
+
+local function default_wake(row, reason, prompt)
+  return dofile('lua/core/selfloop.lua').schedule_once('handle:operator-request:' .. row.id, row.user_id, row.session_id,
+    reason, prompt)
+end
+
+--- The operator's decision on one request: `approve` runs the direct call, anything else denies it.
+--- `opts.dispatch(name, args, ctx)` and `opts.wake(row, reason, prompt)` are the seams a test stubs.
+function M.decide_request(id, approve, note, opts)
+  opts = opts or {}
+  local rows = load_requests()
+  local row = rows[id]
+  if not row then return { ok = false, error = 'operator_request_unknown', request = id } end
+  if row.state ~= 'waiting_operator' then return { ok = false, error = 'operator_request_settled', request = id, state = row.state } end
+  -- The requesting session's own shell (`wa approve` through its bash) is not the operator.
+  local ambient = host.getenv and tostring(host.getenv('WA_SESSION_ID') or '') or ''
+  if ambient ~= '' and ambient == row.session_id then
+    return { ok = false, error = 'operator_request_self_approval', request = id }
+  end
+  local wake = opts.wake or default_wake
+  row.decided_at = clock()
+  if approve then
+    row.state = 'running'; save_requests(rows) -- a crash mid-call never reads as still waiting (and never re-runs)
+    local called, reply = pcall(opts.dispatch or default_dispatch, row.tool, row.args,
+      { user_id = row.user_id, role = 'master', session_id = row.session_id })
+    if not called then reply = { error = 'operator_request_dispatch_failed', detail = tostring(reply) } end
+    row.state, row.outcome = 'approved', reply
+    if type(reply) == 'table' and reply.follow_up ~= nil then
+      row.wake = 'the direct call\'s own follow-up'
+    else
+      row.wake = wake(row, 'operator approved ' .. row.id, string.format(
+        'The operator approved request %s: %s %s ran as a direct call and answered: %s',
+        row.id, row.tool, json.encode(row.args or {}), json.encode(reply)))
+    end
+  else
+    row.state, row.note = 'denied', note
+    row.wake = wake(row, 'operator denied ' .. row.id, string.format(
+      'operator_denied: the operator denied request %s (%s %s); nothing ran.%s',
+      row.id, row.tool, json.encode(row.args or {}), note and (' Note: ' .. tostring(note)) or ''))
+  end
+  rows[id] = row
+  save_requests(rows)
+  return { ok = true, request = row }
+end
+
+-- WHO DECIDES A REQUEST FROM THE COMMAND LINE (review 14/12). `/approve` typed in the TUI is the operator's own
+-- keyboard (a turn cannot type a slash command). `wa approve send|reject req-...` is a process, and any session's
+-- shell can start one - unsetting WA_SESSION_ID is one `env -u` away - so the env is not the answer: the
+-- process lineage is (the rule of scripts/lib/lane-guard.mjs). The CLI decides only when it runs on a terminal
+-- (setsid, the way out of the lineage, also drops the controlling terminal) and no wa process - a session, a
+-- serve or an operations supervisor/runner - is above it. Unknown is refused. `read(path)` is the test seam.
+local function proc_fields(text)
+  local tail = type(text) == 'string' and text:match('%)%s+(.*)$') or nil
+  if not tail then return nil end
+  local fields = {}
+  for word in tail:gmatch('%S+') do fields[#fields + 1] = word end
+  return fields
+end
+
+function M.who_asks(read, getenv)
+  read = read or function(path) local ok, text = pcall(host.read_file, path); return ok and text or nil end
+  getenv = getenv or function(name) return host.getenv and host.getenv(name) or nil end
+  for _, marker in ipairs({ 'WASM_AGENT_PROVENANCE', 'WASM_AGENT_IN_TURN', 'WA_OPERATION_SESSION' }) do
+    local value = tostring(getenv(marker) or '')
+    if value ~= '' then return marker .. ' is set: this runs inside agent work' end
+  end
+  local own = proc_fields(read('/proc/self/stat'))
+  if not own then return 'who is asking cannot be read (/proc/self/stat)' end
+  if (tonumber(own[5]) or 0) == 0 then return 'this process has no terminal (spawned or detached work)' end
+  local pid = tonumber(own[2]) or 0
+  for _ = 1, 40 do
+    if pid <= 1 then return nil end
+    local cmdline = read('/proc/' .. pid .. '/cmdline')
+    if type(cmdline) ~= 'string' then return 'process ' .. pid .. ' above this one cannot be read' end
+    local base = ((cmdline:match('^[^%z]*') or ''):match('([^/]+)$') or ''):gsub('^%-', '')
+    if base == 'wa' or base == 'wa.exe' or base:match('^wa%-operations') then
+      return 'a wa process (pid ' .. pid .. ', ' .. base .. ') is above this one: a session is asking, not the operator'
+    end
+    local stat = proc_fields(read('/proc/' .. pid .. '/stat'))
+    if not stat then return 'process ' .. pid .. ' above this one cannot be read' end
+    pid = tonumber(stat[2]) or 0
+  end
+  return 'the process chain above this one is too deep to read'
+end
+
+function M.act_request(say, ctx, action, id, text)
+  if ctx == nil and action ~= 'show' then
+    -- The command line (lua/core/init.lua passes no ctx); the TUI passes its own.
+    local why = M.who_asks()
+    if why then
+      say('  operator_request_not_operator: ' .. why .. '. Decide it at your own terminal or with /approve in the TUI.')
+      return { error = 'operator_request_not_operator', request = id, reason = why }
+    end
+  end
+  if action == 'show' then
+    local row = load_requests()[id]
+    say('  ' .. (row and (row.state .. '  ' .. row.tool .. ' ' .. json.encode(row.args or {})) or 'operator_request_unknown'))
+    return row
+  end
+  if action ~= 'send' and action ~= 'reject' and action ~= 'cancel' then
+    say('  a request is decided with send or reject: ' .. id)
+    return nil
+  end
+  local answer = M.decide_request(id, action == 'send', text, ctx and ctx.request_opts)
+  if not answer.ok then say('  ' .. tostring(answer.error)); return answer end
+  local row = answer.request
+  say('  ' .. id .. ' ' .. row.state .. (row.state == 'approved' and (': ' .. json.encode(row.outcome)) or ''))
+  return row
+end
+
 -- ---------------------------------------------------------------- the one door
 
 --- Run one `/approve ...` line. `io` is a balloon writer (`balloon.for_view`) between turns, a
@@ -588,6 +790,10 @@ function M.run(line, io, ctx)
   end
 
   if parsed.action == 'list' then
+    -- The operator requests first: they are this node's, and they are listed even when the WhatsApp
+    -- account node cannot be asked (a node with no account still has requests to decide).
+    local request_lines = M.request_lines()
+    if #request_lines > 0 then show(io, balloon.paged('Requests', request_lines, { per = 12, nowrap = true })) end
     local answer = M.list(ctx)
     if refused(answer) then
       io.say('  ' .. tostring(answer and answer.error or 'whatsapp_approve_unreadable'))

@@ -81,7 +81,8 @@ and a new call is issued only after the old reservation is released
 `scripts/test-mcp-recovery.lua` for the no-replay line).
 
 Definitions have id/name, transport, program/args or url, optional absolute cwd,
-`env`/`headers` reference maps, optional `secret_env` target-env-key array,
+`env`/`headers` reference maps, optional `secret_env` target-env-key array, `vault_headers`
+(http only: one header -> the wa-vault entry that holds its token; see "Who owns a remote connector's token"),
 `timeout_seconds`, and `tools` mapping exact names to locally approved read/write.
 Namespaced tools are `mcp_<id>_<sanitized-name>_<hash8>`. Guests gain nothing;
 children need exact approved names within the caller ceiling and an explicitly
@@ -160,6 +161,38 @@ The registry, the request file and every transcript hold the NAME only. Only the
 (`lua/core/mcp.lua`, `lua/core/mcp_session.lua`) may send `vault_env`: the `operation` tool and the HTTP
 operation route strip it, so a model cannot point a program of its own at an entry. A node whose vault does
 not open (`wa vault status`) refuses the launch with `vault_unavailable` rather than starting without the key.
+
+### Who owns a remote connector's token: the wa-vault service (C2, 13/12)
+
+An http connector whose header needs a token names a **wa-vault entry** for that header, never a variable:
+`"vault_headers": {"Authorization": "colmeio-cloud-token"}` (one header; an https upstream, loopback http for
+tests; the header is never also in `headers`). The service that owns the value is wa-vault (`vault/wa_vault.py`,
+its own process and storage, no read path). The flow (`lua/core/mcp_token.lua`, `lua/core/mcp.lua`):
+
+- **The one ask.** `/mcp <id> login`, in an interactive master chat only, opens one secret page whose first line
+  is the destination host and who asked, then the header and its prefix (`Authorization: Bearer ****`). The user
+  types the bare token; it goes straight to the vault's `/login/mcp/<entry>`, which binds it to the definition's
+  url. A `--once`, worker, peer or wake turn asks nothing: it answers `needs_token` and that step. `add ... token`
+  (the model's door) writes the connector off and answers the same. keys.lua is not this store any more.
+- **Which token.** The registry row records the entry's generation and `set_at` from the vault's answer to that
+  store. Every request names the generation (`X-Wa-Vault-Generation`), so a token placed by anything else is
+  refused by the vault before anything is sent, and the row says `token changed outside wa (<set_at>); replace it:
+  /mcp <id> login`.
+- **At call time.** The client sends to `<vault>/mcp/<entry>` with the placeholder `wa-vault-brokered`, and the
+  vault sets the real header toward the bound upstream only. The value is never in this node's processes, request
+  files, registry, transcripts, environment or argv. The vault is used over loopback, https or an address of this
+  host only; anything else refuses before the page opens.
+- **The words**, all from `mcp.reason`: vault down, vault refused, needs token, token changed outside wa, vault too
+  old (a vault with no `/mcp` route), token refused (the upstream answered 401/403), client too old.
+
+**Why an environment reference goes stale.** A header or env entry that names a variable (`"headers":
+{"Authorization": "X"}`) reads it from the process that launches the client, and every `wa` process reads
+`~/.wasm-agent/env` once, when it starts. So a value added or replaced there reaches a restarted `wa serve`, never
+an open chat; the reason names which process lacks it. A chat's operations supervisor builds every child's
+environment from its own (`rust/wa-capabilities/src/operations.rs`). Since 13/12 a process never adopts the
+supervisor its previous image started (`owner_exec` in the rendezvous), a superseded supervisor exits once its
+operations settle, and `/restart` drops the variables the old image read from the env file so the new image reads
+it again. A token belongs in wa-vault, where one store reaches every process at its next call.
 
 `/mcp <key> share <node> [replace]` copies a connector to a peer (`lua/core/federation.lua`, `import`): its
 definition, plus the script files a custom one runs (built-in scripts ship with every install and are never

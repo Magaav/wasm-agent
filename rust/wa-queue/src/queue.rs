@@ -315,9 +315,13 @@ impl Queue {
         job.last_error = Some(sanitize(reason));
         job.updated_at = now;
         self.kv.del(&index_key(&job, STATE_LEASED))?;
-        if job.attempts >= job.max_attempts {
+        // A worker that already knows a retry cannot help says so with `permanent:` at the head of its reason
+        // (the convention wa-whatsapp's lanes write, beside `retry:`), and the job is dead now: 15/12, a send
+        // refused for the shape of its quote spent 3 attempts and 9 s asking the same question again.
+        let permanent = reason.trim_start().starts_with("permanent:");
+        if permanent || job.attempts >= job.max_attempts {
             // `last_error` already holds the worker's reason; keep it for the record and the alert.
-            self.dead_letter(&mut job, now, "attempts exhausted", true)?;
+            self.dead_letter(&mut job, now, if permanent { "permanent" } else { "attempts exhausted" }, true)?;
             return Ok(FailOutcome {
                 state: JobState::Dead,
                 attempts: job.attempts,

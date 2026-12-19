@@ -136,6 +136,18 @@ contains "$out" "component_restored: graph files=3" "the rollback reports three 
 fresh="$WORK/fresh-components"; mkdir -p "$fresh"
 wa_component_install "$stage" "$fresh" graph >/dev/null || fail "installing into a node without the component"
 [ -f "$fresh/graph.wasm" ] || fail "install into an empty directory did not land"
+# A metadata-only update keeps the module and pin in place and can roll back.
+delta="$WORK/delta"
+cp -R "$stage" "$delta"
+printf '{"name":"graph","revision":2}' > "$delta/graph.json"
+ln "$fresh/graph.wasm" "$WORK/original.wasm" || fail "link module fixture"
+ln "$fresh/graph.wasm.sha256" "$WORK/original.pin" || fail "link pin fixture"
+wa_component_install "$delta" "$fresh" graph >/dev/null || fail "metadata update"
+[ "$fresh/graph.wasm" -ef "$WORK/original.wasm" ] && [ "$fresh/graph.wasm.sha256" -ef "$WORK/original.pin" ] || fail "unchanged module or pin replaced"
+cmp -s "$fresh/graph.json" "$delta/graph.json" || fail "metadata not updated"
+wa_component_restore "$fresh" graph >/dev/null || fail "restore metadata"
+cmp -s "$fresh/graph.json" "$stage/graph.json" || fail "old metadata not restored"
+ok
 cp "$dest/.prev/graph.wasm" "$fresh/.prev/graph.wasm" 2>/dev/null
 rm -rf "$fresh/.prev"
 wa_component_restore "$fresh" graph >/dev/null || fail "restoring where there was no previous component"

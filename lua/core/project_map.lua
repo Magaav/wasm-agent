@@ -16,7 +16,10 @@
 -- THE RULE, one sentence, the same on both sides: an explicit cwd is used as given on the peer; without one,
 -- the peer runs the call in ITS copy of the directory the caller means - this node's mapping of that project
 -- when it has one, a directory at the same path when that exists here - and otherwise in this node's own
--- default directory, saying which in effective_cwd and cwd_source and naming both fixes in cwd_note. This
+-- default directory, saying which in effective_cwd and cwd_source - and nothing more, because the caller named
+-- no cwd (Victor's ruling 15/12: no cwd_note, no fix sentence for a hint the peer cannot use). A mapping that
+-- points nowhere travels as the cwd and the operation layer substitutes it, so the one cwd_note writer is
+-- rust/wa-operation's substitution_note (laws 17/21). This
 -- node's path is never applied to another machine blind: the peer asks its own disk, and a path that exists
 -- only on the caller is not a directory here at all.
 --
@@ -88,8 +91,10 @@ function M.describe(dir)
 end
 
 -- Resolve the caller's directory on THIS node. Answers {cwd, source} when this node knows where that call
--- runs - project_map for the operator's mapping, project_path for the same path that exists here - and
--- {why, note} when it does not, in which case the call runs in this node's own default directory.
+-- runs - project_map for the operator's mapping, project_path for the same path that exists here - {why,
+-- mapped} when the mapping points at a directory that is gone (the caller sends it on as the cwd, and the
+-- operation layer's substitution says so), and {why} when this node has no copy: the call then runs in this
+-- node's own default directory, and effective_cwd / cwd_source = node say so without a sentence.
 -- The order is fixed and stated: a mapping is a statement, the same path is evidence, nothing else counts.
 function M.resolve(root)
   local wanted = M.trimmed(root)
@@ -97,32 +102,10 @@ function M.resolve(root)
   local mapped = M.mappings()[wanted]
   if mapped then
     if M.exists(mapped) then return { cwd = mapped, source = "project_map" } end
-    return { why = "mapping_points_nowhere", mapped = mapped, note = M.note(wanted, "mapping_points_nowhere") }
+    return { why = "mapping_points_nowhere", mapped = mapped }
   end
   if M.exists(wanted) then return { cwd = wanted, source = "project_path" } end
-  return { why = "no_such_directory_here", note = M.note(wanted, "no_such_directory_here") }
-end
-
--- THE REFUSAL A CALLER CAN ACT ON (law: a refusal names the call that works). Two fixes, because there are
--- two: hand over a path that exists on this node, or write the mapping for this node. The sentence names the
--- file, the key and the shape, so it can be followed without reading this module.
-function M.note(root, why)
-  local wanted = M.trimmed(root)
-  local middle = ", which is not a directory on this node"
-  if why == "mapping_points_nowhere" then
-    middle = ", which this node maps to " .. tostring(M.mappings()[wanted])
-      .. " and that mapped directory is not there any more"
-  end
-  return "this call meant the project directory " .. wanted .. middle
-    .. ", so it ran in this node's own directory instead - effective_cwd in this answer says which. "
-    .. M.fix(wanted)
-end
-
-function M.fix(root)
-  local wanted = M.trimmed(root)
-  return "pass cwd with a path that exists on that node, or map the project on it: put one pair in "
-    .. M.file() .. " there - \"" .. wanted .. "\" as the key and that node's directory as the value, in "
-    .. "one JSON object - then send the call again."
+  return { why = "no_such_directory_here" }
 end
 
 return M

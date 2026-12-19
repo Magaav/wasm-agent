@@ -111,4 +111,31 @@ function M.reason(opts)
   return nil
 end
 
+-- Git can ignore an empty .git marker. fleetkey::in_git_checkout refuses any
+-- such ancestor, including a linked worktree's .git file. Resolve symlinks
+-- before checking and reserve a private directory even under shared /var/tmp.
+function M.fleet_scratch(sh, prefix, candidates)
+  assert(prefix:match("^[a-z-]+$"))
+  for _, dir in ipairs(candidates or {os.getenv("TMPDIR") or "", "/tmp", "/var/tmp", os.getenv("GATE_ROOT") or ""}) do
+    if dir ~= "" then
+      local code, out, err = sh("cd -P -- '" .. dir:gsub("'","'\\''") .. [[' || exit 73
+        test -w . || exit 73
+        base=$PWD
+        while :; do
+          test ! -e .git || exit 73
+          test "$PWD" != / || break
+          cd -P .. || exit 73
+        done
+        mktemp -d "$base/]] .. prefix .. [[-XXXXXXXXXX" || exit 73]])
+      if code == 0 then
+        local root = out:match("^(/[^\r\n]+)\r?\n?$")
+        assert(root, "fleet scratch: mktemp returned no absolute path")
+        return root
+      end
+      assert(code == 73, "fleet scratch probe failed: " .. tostring(err))
+    end
+  end
+  error("fleet scratch: no writable directory outside Git metadata")
+end
+
 return M

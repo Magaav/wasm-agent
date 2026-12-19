@@ -23,11 +23,30 @@
 #                       there before the temp dir goes, because that file is where the seconds of the checks and the
 #                       seconds of the Lua rows are told apart (mission every-proof-leaves-a-record, job 1).
 # --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
+# --handoff [--ref <branch>] - THE WORKER'S OWN CHECK (EVOLUTION-PLAN section 4, FACTORY-PLAN P3). A worker's own
+#      check is SECONDS, and it is not a proof: the files the branch changed PARSE (scripts/parse-check.mjs, the one list
+#      of parsers), the branch merges CLEANLY onto the base (git merge-tree: no worktree, no checkout), and the rows its
+#      diff reaches run on MAIN'S BINARY (scripts/lib/main-build.sh keeps one build per main commit; a tree with no
+#      binary of its own has no cargo to pay). No contract checks, never the whole suite: a diff the rules cannot
+#      account for is the LANE's to run, and this says so by name (exit 3) instead of spending a worker's minutes on it.
+#      Exit: 0 the hand-off is clean; 1 this branch's own file or row is red; 3 it could not be judged (machine, no
+#      parser, the whole suite). The merged tree is still proven once, by the lane.
+
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 base=${WA_SHIP_BASE:-origin/main}
 diff_base=${WA_SHIP_DIFF_BASE:-$base}
-plan_only=0; [ "${1:-}" = --plan ] && plan_only=1
+plan_only=0; handoff=0; ref=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plan) plan_only=1 ;;
+    --handoff) handoff=1 ;;
+    --ref) shift; ref="${1:-}" ;;
+    --ref=*) ref="${1#--ref=}" ;;
+    *) echo "ship-check: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 phase_t=$(date +%s); phases_json=""
 phase() { local now; now=$(date +%s); phases_json="$phases_json${phases_json:+,}\"$1\":$((now - phase_t))"; phase_t=$now
   [ -n "${WA_SHIP_PHASES:-}" ] && printf '{%s}\n' "$phases_json" > "$WA_SHIP_PHASES"; true; }
@@ -49,9 +68,18 @@ first_failing_line() { # <lines file> <section> <name> -> that row's first faili
 }
 . "$(dirname -- "$0")/lib/main-red-attribution.sh"
 . "$(dirname -- "$0")/lib/base-verdict.sh"
-items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
+items="$(git rev-parse --path-format=absolute --git-common-dir)/wa-factory"; mkdir -p "$items"
 started=$(date +%s)
 
+# THE ENGINE SWITCH IS A TRACKED FILE (09/12): factory/engine-selects holds 0 or 1, read from the tree this run
+# proves. A proof (wa factory land) and a landing (wa-land-lane.service) run in two environments, so the switch
+# cannot be an environment flip; turning the engine on is a reviewed landing of this file, and off is its revert.
+# An explicit WA_ENGINE_SELECTS still wins, for a measurement.
+if [ -z "${WA_ENGINE_SELECTS:-}" ] && [ "$(tr -d '[:space:]' < factory/engine-selects 2>/dev/null)" = 1 ]; then
+  # NOT EXPORTED (09/12): the switch is for the selection only; a row fast.sh runs must see main's environment
+  # (an exported value made test-required-rows.sh's fixtures ask the engine, and red the proof).
+  WA_ENGINE_SELECTS=1; say "engine selects (factory/engine-selects = 1)"
+fi
 full=0
 # NODE RUST BECOMES THE LUA IT REACHES (scripts/lib/rust-reach.mjs): the changed paths, with a crate compiled into
 # the node replaced by the Lua files that call what its hunks define. Its cargo rows are fast.sh's own choice.
@@ -60,7 +88,10 @@ node scripts/lib/rust-reach.mjs --base "$diff_base" > "$work/paths" 2> "$work/re
 if [ "$rrc" = 0 ]; then
   mapfile -t paths < "$work/paths"
   # The base travels with the paths, so a path the diff DELETED is read as a deletion (scripts/lib/fast-rows.sh).
-  if [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
+  # THE ENGINE SWITCH ASKS IN DIFF MODE (09/12): required-rows.sh consults the engine only for a branch diff, never
+  # for --paths, and ship-select.mjs then takes the checks it named - one selection, the one that was measured.
+  if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then WA_ENGINE_SELECTS=1 bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
+  elif [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
   else printf '# no path left once the Rust is followed\n' > "$work/required"; rc=0; fi
 elif [ "$rrc" = 3 ]; then rc=3; printf '*\n' > "$work/required"
 else
@@ -69,7 +100,10 @@ else
   bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
 fi
 case $rc in
-  0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true ;;
+  0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true
+     # UNDER THE ENGINE THE ANSWER ALSO NAMES CHECKS (09/12): fast.sh takes only Lua rows as rows (fast_narrow:unknown_row
+     # refused the first switched proof), so the checks stay for ship-select.mjs, which reads $work/required itself.
+     if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then grep -E '^(scripts/test-[^/]+\.lua|none)$' "$work/rows" > "$work/rows.lua" || true; mv "$work/rows.lua" "$work/rows"; fi ;;
   3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))"
      # Each path that made it the whole suite, recorded (the queue's status counts them: the goal is 0).
      grep -h '^# WHOLE SUITE: ' "$work/required" "$work/required.err" 2>/dev/null | sed 's/^# WHOLE SUITE: \([^:]*\):.*/\1/' | sort -u \
@@ -80,13 +114,55 @@ esac
 # output stops for that long is stopped by process group and names where (30/11: a full run sat 50 min unseen).
 # Resolved from THIS tree: the base tree is main's, which may not have the script yet.
 wd="$(pwd)/scripts/no-progress-watchdog.sh"
-if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
+if [ "$full" = 0 ] && ! WA_ENGINE_SELECTS="${WA_ENGINE_SELECTS:-}" node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
     > "$work/checks" 2> "$work/select.err"; then
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
 if [ "$plan_only" = 1 ]; then
   if [ "$full" = 1 ]; then echo "plan full"; else echo "plan narrow $(grep -cvx none "$work/rows" 2>/dev/null | tr -d ' ') row(s)"; fi
   exit 0
+fi
+if [ "$handoff" = 1 ]; then
+  handoff_started=$(date +%s)
+  ref=${ref:-HEAD}
+  # 1. PARSE FIRST (prove-request-parses-first): a changed file that does not load is not a red row - it is nothing to
+  #    run, and seconds of parsing save a proof.
+  node scripts/parse-check.mjs --ref "$ref" --base "$base" > "$work/parse.out" 2>&1; prc=$?
+  if [ "$prc" != 0 ]; then
+    sed -n '1,12p' "$work/parse.out" | sed 's/^/handoff:   /'
+    case $prc in
+      1) if grep -q 'does_not_parse:' "$work/parse.out" 2>/dev/null; then
+           say "handoff: does_not_parse: $(grep -c 'does_not_parse:' "$work/parse.out" | tr -d ' ') file(s) $ref changed do not load; commit a tree that parses, then hand off"; exit 1
+         fi
+         # EXIT 1 WITH NO does_not_parse LINE IS THE PARSER FAILING, NOT A FILE (the rule every check here keeps: a
+         # tool that could not answer is unknown, and unknown is never a red file).
+         say "handoff: not_judged: parse-check exited 1 without naming a file that does not parse (the parser itself failed); nothing was judged"; exit 3 ;;
+      *) say "handoff: not_judged: parse-check exit $prc (no parser on this node for a language the branch changed, or the base did not resolve); nothing was run"; exit 3 ;;
+    esac
+  fi
+  # 2. A CLEAN MERGE ONTO THE BASE, computed with no worktree and no checkout (the queue's own question).
+  merge_out=$(git merge-tree --write-tree "$base" "$ref" 2>&1); mrc=$?
+  if [ "$mrc" != 0 ]; then
+    printf '%s\n' "$merge_out" | sed -n '2,6p' | sed 's/^/handoff:   /'
+    say "handoff: merge_conflict: $ref does not merge cleanly onto $base (the queue never resolves a conflict); nothing was run"
+    exit 1
+  fi
+  # 3. THE ROWS THIS DIFF REACHES, on main's binary. The selection above is the ship's own, so a worker and the lane
+  #    agree on what the change touches; what changes is the tree it runs on and what it refuses to run.
+  if [ "$full" = 1 ]; then
+    say "handoff: whole_suite: this diff reaches every row and check (an unaccounted path, an unreadable diff, or the lockfile) - that is the LANE's run, not a worker's. Commit, push and hand off (wa factory land $ref); nothing was run here"
+    exit 3
+  fi
+  [ -s "$work/rows" ] || echo none > "$work/rows"
+  say "handoff: $(grep -cvx none "$work/rows") Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //'), on this tree's binary"
+  WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  handoff_secs=$(( $(date +%s) - handoff_started ))
+  if [ "$code" = 0 ]; then
+    say "handoff ok in ${handoff_secs}s: the change parses, merges onto $base, and its $(grep -cvx none "$work/rows") Lua row(s) passed; the lane proves the merged tree once - hand off now"
+    exit 0
+  fi
+  say "handoff red in ${handoff_secs}s (exit $code): the rows above are this branch's own failures; fix them, commit, then hand off"
+  exit $code
 fi
 phase select
 # A NARROW PLAN NEVER WAITS ON THE SUITE LOCK (Fable 01/12; scripts/factory-locks.tsv suite: whole-suite runs only).
@@ -112,9 +188,33 @@ fi
 if [ "$full" = 0 ]; then
   [ -s "$work/rows" ] || echo none > "$work/rows"
   say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
-  WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  # STOP AT THE FIRST RED (plan step 5): the proof is for a landing, so the first red ends the batch and the rows behind
+  # it are recorded as not-run. Health and a full run keep WA_FAST_STOP unset and judge everything.
+  WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+elif [ "${WA_SHIP_CHECKS_AFTER_LANDING:-1}" = 1 ] && core_checks=$( . scripts/lib/fast-rows.sh 2>/dev/null && wa_fast_core_checks 2>/dev/null ) && [ -n "$core_checks" ]; then
+  # CONTRACT CHECKS RUN AFTER LANDING (golden path 12/12): a whole-suite proof still runs EVERY Lua row and the core
+  # checks, but the ~240 contract checks (1040 s wall on a 4-core box, 17 min on the node) run once per main commit in
+  # main-health beside the train, whose real red is reverted. They were the biggest cost of a whole-suite proof and
+  # most of its noise refusals. WA_SHIP_CHECKS_AFTER_LANDING=0 runs them here again.
+  printf '%s\n' "$core_checks" > "$work/checks"
+  # ...EXCEPT THE CHECKS THAT DRIVE THE BINARY, WHEN THE BINARY CHANGED (14/12): a compiled change is a whole-suite path
+  # (no derived row list), and the checks that start wa are the only proof of what it draws and answers before main.
+  # A diff that cannot be read counts as compiled. WA_SHIP_BINARY_CHECKS=0 leaves them to main-health as before.
+  binary_extra=''
+  if [ "${WA_SHIP_BINARY_CHECKS:-1}" = 1 ]; then
+    # The diff as git has it, not $paths: rust-reach replaces a node crate by the Lua it reaches.
+    compiled=0; mapfile -t raw_paths < <(git diff --name-only "$diff_base" 2>/dev/null)
+    if [ "${#raw_paths[@]}" -eq 0 ] || ! . scripts/lib/node-binaries.sh 2>/dev/null || ! command -v wa_compiled_input >/dev/null 2>&1; then compiled=1
+    else for p in "${raw_paths[@]}"; do wa_compiled_input "$p" && { compiled=1; break; }; done; fi
+    if [ "$compiled" = 1 ]; then
+      binary_extra=$( . scripts/lib/fast-rows.sh 2>/dev/null && wa_fast_binary_checks 2>/dev/null )
+      [ -n "$binary_extra" ] && printf '%s\n' "$binary_extra" >> "$work/checks" && sort -u -o "$work/checks" "$work/checks"
+    fi
+  fi
+  say "every Lua row + $(grep -c . "$work/checks") check(s) (core${binary_extra:+ + the ones that drive the changed binary}); the other contract checks run after landing, in main-health"
+  WA_FAST_STOP=first-red WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
-  WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  WA_FAST_STOP=first-red WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
 # THE RUN'S OWN RESULT, KEPT FOR THE CALLER (mission every-proof-leaves-a-record, job 1): the proof's record is the
 # only place the checks' seconds and the Lua rows' can be compared, and neither a kept log nor a phase second has it.
@@ -137,14 +237,43 @@ awk -F'\t' '$1=="lua"{print $2}' "$work/failed" > "$work/failed.rows"
 [ -s "$work/failed.rows" ] || echo none > "$work/failed.rows"
 awk -F'\t' '$1=="checks"{print $2}' "$work/failed" > "$work/failed.checks"
 awk -F'\t' '$1!="lua" && $1!="checks"{print $2}' "$work/failed" > "$work/failed.other"
-# A SECTION THAT CANNOT BE RE-RUN BY NAME (a crate's cargo tests) IS CHARGED NOW (Fable 01/12, #236: a red
-# `rust wa-sqlite` paid a main re-run and a here/main confirmation of nothing - 1200 s - and was charged anyway).
+# A SECTION THAT CANNOT BE RE-RUN BY NAME GETS ONE SECOND OPINION BEFORE IT IS CHARGED (11/12). Fable 01/12 (#236)
+# charged at once because re-running a crate's cargo tests cost a 1200 s base comparison and still charged. That is not
+# the only second opinion available: the crate's own tests can be re-run HERE, alone, on the tree that just built them,
+# which is the rule the health loop already applies to a Lua row. Three reds today were exactly this - a lock-race row
+# under two proofs, a ship-check assertion that a component is not the node binary, and a tampered-artifact test whose
+# neighbour had overwritten the file - each passing alone, each charging a branch ~800 s of re-prove.
+# Only a `rust <crate>` section is re-run this way: it names a crate, and cargo is warm here. Anything else is charged.
+# flaky is set before the second opinion, which is the first to add to it (13/12: under set -u, a crate that passed
+# alone hit "flaky: unbound variable" at the line below and the proof came back RED with no failing name).
+flaky=""
 if [ -s "$work/failed.other" ]; then
-  while IFS= read -r other; do [ -n "$other" ] && echo "SHIP-FAIL $other (not re-runnable by name: charged here, nothing re-run)"; done < "$work/failed.other"
+  # THE SECOND OPINION LIVES IN ONE PLACE, WITH ITS OWN JUDGE (scripts/test-second-opinion.sh).
+  . scripts/lib/second-opinion.sh
+  : > "$work/charged.other"
+  while IFS= read -r other; do
+    [ -n "$other" ] || continue
+    say "second opinion: $other cannot be re-run by name, so its crate is re-run alone (scripts/lib/second-opinion.sh)"
+    if WA_SECOND_OPINION_WHY="$work/second-opinion.why" ship_second_opinion "$other"; then
+      say "charged: $other failed again alone ($(cat "$work/second-opinion.why" 2>/dev/null | cut -c1-140))"
+    else
+      flaky="$flaky $other"
+      # THE RECORD, in the same shape the row path writes: flaky is a debt with an owner, never an excuse.
+      printf '%s\tflaky\t%s\tgreen alone on a second run here\t%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$other" "${WA_SHIP_FAILED:-}" >> "$items/items.tsv" 2>/dev/null || true
+      say "flaky, not charged: $other (green alone on a second run; recorded in $items/items.tsv)"
+      continue
+    fi
+    echo "$other" >> "$work/charged.other"
+  done < "$work/failed.other"
+  if [ -s "$work/charged.other" ]; then
+    while IFS= read -r other; do [ -n "$other" ] && echo "SHIP-FAIL $other (failed here and again alone: charged)"; done < "$work/charged.other"
   # The charged names as a record, for the queue (a red train is split by what each name reads).
-  [ -n "${WA_SHIP_FAILED:-}" ] && awk -F'\t' '$1!="lua" && $1!="checks"' "$work/failed" >> "$WA_SHIP_FAILED"
-  say "$(grep -c . "$work/failed.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
-  phase charged; exit 1
+    [ -n "${WA_SHIP_FAILED:-}" ] && awk -F'\t' '$1!="lua" && $1!="checks"' "$work/failed" >> "$WA_SHIP_FAILED"
+    say "$(grep -c . "$work/charged.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
+    phase charged; exit 1
+  fi
+  say "no section charged: every failure was green on a second run ($(date -u +%H:%M:%SZ))"
 fi
 say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; asking who says they are main's own"
 
@@ -163,7 +292,7 @@ base_short=$(git rev-parse --short "$basecommit")
 health_says=0
 # The charges made BELOW the base question (a different reason on the same name) are counted here, with the ones the
 # confirmation stage makes, so the exit status is one number however a row was charged.
-new=0; flaky=""
+new=0
 have_health=$(wa_base_has_verdict "$basecommit" && echo yes || echo no)
 : > "$work/base.failed"
 # ONE STABLE BASE TREE, reused under a lock (30/11): a new worktree path per run is a new cargo target dir, and the

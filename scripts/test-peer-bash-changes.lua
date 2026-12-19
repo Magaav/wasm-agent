@@ -18,6 +18,13 @@
 -- fleet, no peer process. A stub is used only where the real host cannot answer in a test, and it says
 -- so here: `nodes.remote_call` is the one capability this test cannot have for real.
 local json = dofile('lua/vendor/json.lua')
+-- P3 (mission peer-is-local): the retired remote tool's call {node, capability, ...} is the tool's own call with the
+-- node (tools.at(node).<tool>(args)), dispatched with one argument more.
+local function at_dispatch(t, memory_arg, args, role, ctx_arg)
+  local own = {}
+  for key, value in pairs(args) do if key ~= 'node' and key ~= 'capability' then own[key] = value end end
+  return t.dispatch(memory_arg, args.capability, own, role, ctx_arg, nil, nil, { node = args.node })
+end
 local guard = dofile('scripts/lib/test-home-guard.lua')
 local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
   scratch = os.getenv('GATE_ROOT') or os.getenv('TMPDIR') or '' })
@@ -123,7 +130,7 @@ dofile = real_dofile
 local sink, queue = {}, {}
 local caller_ctx = { session_id = sid, user_id = 'master', watch_changes = true, emit = function(event)
   sink[#sink + 1] = event end, change_queue = queue }
-local result = caller_tools.dispatch(memory, 'remote', { node = 'peer-one', capability = 'bash',
+local result = at_dispatch(caller_tools, memory, { node = 'peer-one', capability = 'bash',
   command = 'python edit.py' }, 'master', caller_ctx)
 check(type(result) == 'table' and result.error == nil, 'the remote call answered: '
   .. tostring(result and result.error))
@@ -147,7 +154,7 @@ check(type(sent_options) == 'table' and sent_options.record_change == true,
 do
   sent_options, asked = nil, nil
   local quiet = { session_id = sid, user_id = 'master' }
-  local value = caller_tools.dispatch(memory, 'remote', { node = 'peer-one', capability = 'bash',
+  local value = at_dispatch(caller_tools, memory, { node = 'peer-one', capability = 'bash',
     command = 'python edit.py' }, 'master', quiet)
   check(type(value) == 'table' and value.error == nil, 'a call with no listener still answers: '
     .. tostring(value and value.error))

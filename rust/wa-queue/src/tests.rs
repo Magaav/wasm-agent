@@ -1152,3 +1152,21 @@ fn cancel_takes_a_queued_job_out_and_refuses_a_held_one() {
     assert!(f.queue.cancel(second, "late").is_err(), "a leased job may be on the wire: refused");
     assert!(f.queue.cancel(first, "again").is_err(), "a settled job is refused");
 }
+
+#[test]
+fn a_permanent_verdict_dead_letters_on_the_first_failure() {
+    // whatsapp-finds-the-person (15/12): a send refused for the shape of its quote settled after 3 attempts and
+    // 9 s, because the queue retried a reason its worker had already called permanent.
+    let f = Fixture::with(Policy { max_attempts: 3, ..Policy::default() });
+    let id = f.enqueue("whatsapp.outbox", b"a");
+    f.take("whatsapp.outbox", "w");
+    let failed = f.queue.fail(id, "permanent:reply_source_own:3EB0").expect("fail");
+    assert!(failed.dead, "{failed:?}");
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(job(&f, id).last_error.as_deref(), Some("permanent:reply_source_own:3EB0"));
+    // A retryable verdict still gets the queue's attempts.
+    let other = f.enqueue("whatsapp.outbox", b"b");
+    f.take("whatsapp.outbox", "w");
+    assert!(!f.queue.fail(other, "retry:timeout").expect("fail").dead);
+}
+

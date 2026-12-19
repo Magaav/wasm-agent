@@ -1,4 +1,4 @@
--- `wa release cut` -- THE GATE ACCEPTS FACTORY HEALTH'S VERDICT FOR THE SAME TREE (Fable 01/12, item 3).
+-- `wa factory release` -- THE GATE ACCEPTS FACTORY HEALTH'S VERDICT FOR THE SAME TREE (Fable 01/12, item 3).
 --
 -- WHY. A cut of a commit health had just judged green paid for the whole suite again: the gate could keep a green
 -- check across runs of its OWN kind (M.gate_history, from `wa land` journals) and from nowhere else, and the last
@@ -234,10 +234,23 @@ ok(refused == nil and contains(refused_why, "named in no"),
   "and with no allow-list anywhere nothing is allowed", refused_why)
 sh("rm -rf " .. q(bare_root))
 
--- A CONFIRM THAT REALLY RAN (alone 1/1) needs no allow-list: health proved that one flaky.
+-- A CONFIRM THAT REALLY RAN needs no allow-list: health proved that one flaky. Its line is a COUNT (mission
+-- health-confirm-runs-rows, 14/12): "green alone g/r" - g green of r alone runs that ran the row. The older
+-- "alone a/b" was two EXIT CODES (0 green), so it cannot prove a run: it is always a hole, 1/1 included.
+local function one_red(shape)
+  return table.concat({
+    "2026-12-01T16:00:00Z factory-health: measuring " .. b:sub(1, 12) .. " (previous " .. A .. ")",
+    "2026-12-01T16:05:00Z factory-health: fast: flaky (" .. shape .. "), not acted on and not blocking green",
+    "2026-12-01T16:06:00Z factory-health: " .. A .. " judged: 0 reverted, 0 not reverted, 1 flaky, 0 blocking green",
+  }, "\n")
+end
+for _, shape in ipairs({ "alone 1/1", "alone 0/0", "green alone 0/0", "green alone 0/2", "green alone 1/0" }) do
+  local held, held_why = land.health_gate_keep(run_of("k10" .. shape:gsub("%W", ""), b, tb), one_red(shape))
+  ok(held == nil and contains(held_why, "ran 0 rows"), "a confirm '" .. shape .. "' proves no run and keeps nothing without the allow-list", held_why)
+end
 local confirmed = table.concat({
   "2026-12-01T16:00:00Z factory-health: measuring " .. b:sub(1, 12) .. " (previous " .. A .. ")",
-  "2026-12-01T16:05:00Z factory-health: fast: flaky (alone 1/1), not acted on and not blocking green",
+  "2026-12-01T16:05:00Z factory-health: fast: flaky (green alone 1/2), not acted on and not blocking green",
   "2026-12-01T16:06:00Z factory-health: " .. A .. " judged: 0 reverted, 0 not reverted, 1 flaky, 0 blocking green",
 }, "\n")
 local really, really_why = land.health_gate_keep(run_of("k10", b, tb), confirmed)
@@ -302,6 +315,28 @@ local shipped = io.open("scripts/factory-health-allow.txt"):read("a") or ""
 ok(contains(shipped, "factory-locks") and contains(shipped, "fast-skip-count"),
   "and this repository's own allow-list names the two rows measured on 01/12")
 
+-- THE RACE OF 08/12: the record says green and the log does not have the line yet. The keep asks the record first,
+-- exactly as the cut's admission does (M.health_verdict_text), so the gate is kept instead of re-run.
+do
+  local record_path = sh("mktemp")
+  local file = io.open(record_path, "w")
+  file:write('{"schema":1,"sha":"' .. a .. '","at":"2026-12-08T23:39:33Z","ok":true,"verdict":"green","counts":{"checks":746,"passed":744,"failed":0,"skipped":2},"failed":[]}')
+  file:close()
+  local saved_path, saved_log = land.health_record_path, land.health_log
+  land.health_record_path = function() return record_path end
+  land.health_log = function() return "" end  -- the log has no line for it yet
+  local kept_now, why_now = land.health_gate_keep(run_of("k-race", a, ta))
+  ok(kept_now ~= nil and kept_now.commit == a, "a commit the RECORD judged green is kept even before the log has its line (the 08/12 race)", why_now)
+  -- ...and a red record is never kept, whatever the log says.
+  file = io.open(record_path, "w")
+  file:write('{"schema":1,"sha":"' .. a .. '","at":"t","ok":false,"verdict":"red","counts":{"failed":1},"failed":[{"name":"scripts/test-x.lua"}]}')
+  file:close()
+  land.health_log = function() return "2026-12-08T23:42:23Z factory-health: " .. a:sub(1, 12) .. " judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green\n" end
+  kept_now, why_now = land.health_gate_keep(run_of("k-red", a, ta))
+  ok(kept_now == nil, "a red record about that commit is not overruled by an older green line in the log", why_now)
+  land.health_record_path, land.health_log = saved_path, saved_log
+  os.remove(record_path)
+end
 sh("rm -rf " .. q(repo))
 -- ONLY WHAT HEALTH RAN IS KEPT (Fable's read 01/12): of the six gate checks health's full run executes fast and
 -- prompt-docs; the other four run in the gate even when the verdict is green.

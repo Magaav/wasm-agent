@@ -1,4 +1,4 @@
--- fast-components: whatsapp-index outbox
+-- fast-components: outbox
 -- The tool answers of the WhatsApp reads are the same bytes however the host spells their op.
 --
 -- "WhatsApp leaves the host" (docs/missions/reports/whatsapp-leaves-the-host.md): the host used to carry
@@ -54,16 +54,24 @@ ok(type(host.whatsapp_index) == "function", "the generic row is registered on th
 -- The exact documents the base binary answered through the reactions tool (captured, not remembered).
 local GOLDEN = {
   {
-    name = "missing_chat",
-    args = {},
-    raw = '{"detail":"one message: pass chat and id","effect":"none","error":"whatsapp_reactions_chat_and_id_required","ok":false,"op":"reactions"}',
-  },
-  {
     name = "bad_chat",
     args = { chat = "not a chat", id = "3EB0C0FFEE11" },
     raw = '{"detail":"chat JID contains whitespace or a control character","effect":"none","error":"whatsapp_reactions_bad_chat","ok":false,"op":"reactions"}',
   },
 }
+-- ONE OWNER (10/12): `missing_chat` (a reaction with no chat and no id) used to be refused here before the queue,
+-- by a second component (`whatsapp-index`). Its rule is `wa-whatsapp`'s now, so on a node that runs no component
+-- the question is QUEUED and both doors answer the same "still running, here is the id" - one dedupe key, one job.
+-- The component's refusal (`whatsapp_reactions_chat_and_id_required`) is held in Rust against its crate. The
+-- exact-JID rule below (`bad_chat`) is still the node's, and still answers its base bytes.
+do
+  local named = tostring(host.whatsapp_reactions(json.encode({})))
+  local generic = tostring(host.whatsapp_index(json.encode({ op = "reactions" })))
+  ok(named == generic, "missing_chat: both doors answer the same bytes")
+  local doc = json.decode(named)
+  ok(doc.error == "whatsapp_reactions_slow" and type(doc.id) == "number" and doc.effect == "none",
+    "missing_chat is queued for the component to judge, never a silent success: " .. named)
+end
 for _, case in ipairs(GOLDEN) do
   local raw = tostring(host.whatsapp_reactions(json.encode(case.args)))
   ok(raw == case.raw, "the named row answers the base bytes for " .. case.name)
@@ -71,8 +79,9 @@ for _, case in ipairs(GOLDEN) do
   ok(via_generic == case.raw, "the generic door answers the same bytes for " .. case.name)
 end
 
--- Every read op this branch has moved, with arguments that need no queue: a refusal is decided before
--- anything is enqueued, so the comparison cannot depend on this node's state. The tool door is compared
+-- Every read op this branch has moved. Under one owner (10/12) most of these are queued for the component to
+-- judge rather than refused here; both doors key the same job, so the comparison still cannot depend on this
+-- node's state. The tool door is compared
 -- too: it is the path the model takes (`M.invoke`), and after a repoint it goes through the generic row.
 local OPS = {
   { op = "reactions", args = {} },

@@ -1,6 +1,6 @@
--- `wa release cut` -- THE CUT RUNS IN THE RELEASE LANE'S OWN UNIT (Fable 01/12, item 2).
+-- `wa factory release` -- THE CUT RUNS IN THE RELEASE LANE'S OWN UNIT (Fable 01/12, item 2).
 --
--- WHY. Measured on the v0.1.3 cut (01/12): `wa release cut` could not sign at all - "no host was found that can
+-- WHY. Measured on the v0.1.3 cut (01/12): `wa factory release` could not sign at all - "no host was found that can
 -- reach wa-vault's admin listener" - because the vault's URL and the token's path live in ONE file that only
 -- orch-release.service reads (~/.wasm-agent/lane/release.env, EnvironmentFile=). So the cut was run BY HAND as a
 -- transient user unit with that file, a PATH carrying ~/.cargo/bin (cargo, cargo-zigbuild) and ~/.local/bin (zig),
@@ -93,7 +93,7 @@ elseif not plan.do_run then
 end
 
 local sha = "644df55300000000000000000000000000000000"
-local argv = { "release", "cut", "--commit", sha, "--no-deploy" }
+local argv = { "factory", "release", "--commit", sha, "--no-deploy" }
 local command = land.release_lane_command(plan, argv)
 ok(contains(command, "EnvironmentFile=") and contains(command, env_file), "the unit reads the environment file BY PATH", command)
 ok(contains(command, "--setenv=PATH="), "the PATH travels as an assignment, not from the shell it was typed in")
@@ -111,8 +111,8 @@ local function count_of(text, want)
   end
   return total
 end
-ok(count_of(command, "'release'") == 1 and count_of(command, "'cut'") == 1,
-  "`release cut` appears exactly once - the caller's own words, not twice", command)
+ok(count_of(command, "'factory'") == 1 and count_of(command, "'release'") == 1,
+  "`wa factory release` appears exactly once as the verb - the caller's own words, not twice", command)
 ok(contains(command, "'--commit'") and contains(command, "'" .. sha .. "'") and contains(command, "'--no-deploy'"),
   "with the same arguments the caller typed", command)
 ok(contains(command, "--in-lane"), "the child carries --in-lane, so no run can start a second unit in a loop")
@@ -142,7 +142,7 @@ ok(refused == false and problem.error == "release_lane_unit_failed" and contains
 ok(contains(problem.next, "--in-lane"), "and the fix it names is the cut run here instead", problem and problem.next)
 land.exec = saved
 
--- THE DRY RUN'S OWN LINES: printed by `wa release cut --dry-run` before any ready line.
+-- THE DRY RUN'S OWN LINES: printed by `wa factory release --dry-run` before any ready line.
 local lines = table.concat(land.release_environment_lines(plan), "\n")
 if plan.do_run then
   ok(contains(lines, "transient user unit " .. plan.unit), "the dry run names the unit the cut will run in", lines)
@@ -172,7 +172,7 @@ land.exec = function(cmd, cwd, timeout)
   return saved(cmd, cwd, timeout)
 end
 captured = nil
-local entered = land.release_lane_enter({ "release", "cut", "--dry-run" })
+local entered = land.release_lane_enter({ "factory", "release", "--dry-run" })
 land.exec = saved
 if inside_unit then
   -- INSIDE THE LANE'S UNIT THERE IS NO CHILD TO START (measured 05/12): the dry run asks its questions in THIS
@@ -191,7 +191,7 @@ else
       captured and captured.command)
   end
 end
--- The forwarding itself, on a plan that names one: the child is `wa --db <ledger> release cut ...`.
+-- The forwarding itself, on a plan that names one: the child is `wa --db <ledger> factory release ...`.
 local db_plan = {}
 for key, value in pairs(plan) do db_plan[key] = value end
 db_plan.db = "/tmp/the-same-ledger.db"
@@ -199,7 +199,7 @@ local db_command = land.release_lane_command(db_plan, argv, "wait")
 ok(contains(db_command, "--db") and contains(db_command, "/tmp/the-same-ledger.db"),
   "a --db named for the lane travels with the child, before the verb the host reads it at", db_command)
 captured = nil
-entered = land.release_lane_enter({ "release", "cut", "--in-lane" })
+entered = land.release_lane_enter({ "factory", "release", "--in-lane" })
 ok(entered == nil and captured == nil, "--in-lane asks for the cut HERE, and starts nothing")
 if plan.do_run then
   captured = nil
@@ -229,10 +229,10 @@ ok(contains(table.concat(land.release_environment_lines(inside), "\n"), "this pr
 ok(land.release_lane_enter(argv) == nil, "and the door then runs the cut in place")
 land.release_in_lane = saved_in
 
--- The CLI knows the flag, and the door is what `wa release cut` goes through.
+-- The CLI knows the flag, and the door is what `wa factory release` goes through.
 local source = io.open("lua/core/land.lua"):read("a") or ""
 ok(contains(source, 'flag == "--in-lane" then'), "the CLI parses --in-lane")
-ok(contains(source, "local entered = M.release_lane_enter(argv)"), "and `wa release cut` asks the lane before it forwards anything")
+ok(contains(source, "local entered = M.release_lane_enter(argv)"), "and `wa factory release` asks the lane before it forwards anything")
 
 print("release-lane-unit: " .. n .. " checks, " .. failed .. " failed")
 os.exit(failed == 0 and 0 or 1)

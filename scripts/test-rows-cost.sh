@@ -60,4 +60,22 @@ printf '%s' "$grew" | grep -q '9.0x'; check $? "the growth list does not say how
 printf '%s' "$grew" | grep -q 'test-a.lua'; [ $? != 0 ]; check $? "a row that did not grow is listed: [$grew]"
 rm -rf "$G"
 
+# The archive records elapsed row envelopes, not disjoint phases. Two positive
+# envelopes may overlap, and an environment verdict does not identify an attempt.
+mkdir "$D/phases" "$D/empty"
+{
+  printf '0\t1700\tfirst.lua\tok\tok\n1\t2300\tsecond.lua\trefused\tenvironment\n'
+  printf '0\t0\tstopped.lua\tnot run\tnotrun\n0\t0\thit.lua\tledger: HIT lua:hit.lua - 12.5 s not spent\tok\n'
+  printf '0\t0\tzero.lua\tok\tok\n0\t\tmissing.lua\tok\tok\n'
+} > "$D/phases/20260102T000000Z-new.tsv"
+printf '0\t9000\tolder.lua\tok\tok\n' > "$D/phases/20260101T000000Z-old.tsv"
+breakdown=$(bash "$ROOT/scripts/rows-cost.sh" --breakdown --dir "$D/phases" --runs 1); check $? "breakdown failed"
+expected=$(printf 'first.lua\tok\t1700\tunknown\tunknown\tunknown\nsecond.lua\tenvironment\t2300\tunknown\tunknown\tunknown\nstopped.lua\tnotrun\tnot run\tunknown\tunknown\tunknown\nhit.lua\tok\tledger hit (not run)\tunknown\tunknown\tunknown\nzero.lua\tok\tambiguous recorded zero\tunknown\tunknown\tunknown\nmissing.lua\tok\tunknown\tunknown\tunknown\tunknown')
+[ "$(printf '%s\n' "$breakdown" | awk -F '\t' 'NF == 6 && $1 != "row"')" = "$expected" ]; check $? "breakdown misclassified row evidence: [$breakdown]"
+[[ "$breakdown" == *'no attempt IDs'* && "$breakdown" == *'no enqueue, dispatch'* && "$breakdown" == *'no execution-only boundaries'* ]]; check $? "breakdown did not explain all three timing gaps"
+[[ "$breakdown" != *older.lua* && "$breakdown" != *4000* && "$breakdown" != *budget* && "$breakdown" != *12.5* ]]; check $? "breakdown leaked an older run, overlapping sum, budget or historical ledger time"
+[[ "$out" != *'per-row timing evidence'* ]]; check $? "default output includes opt-in report"
+empty_breakdown=$(bash "$ROOT/scripts/rows-cost.sh" --breakdown --dir "$D/empty"); check $? "empty breakdown failed"
+[[ "$empty_breakdown" == *'no per-row timing evidence'* ]]; check $? "empty breakdown did not report missing evidence"
+
 if [ "$failures" = 0 ]; then echo "rows-cost: $checks check(s), 0 failed"; else echo "rows-cost: $checks check(s), $failures FAILED"; exit 1; fi

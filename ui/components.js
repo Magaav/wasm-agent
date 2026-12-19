@@ -68,6 +68,8 @@ class WaProviderManager extends HTMLElement {
         if(!this.entry){this.entry=document.createElement('wa-vault-entry');section.append(this.entry);}
         if(row.source==='vault'&&row.embed_url&&this._data.embed_scope){if(this._entryAllowed||this.entry.frame)this.entry.configure({url:row.embed_url,vault:row.vault_id,scope:this._data.embed_scope,broker:row.vault_url});this.entry.allowed=!!this._entryAllowed&&!this._pending;}
         else{this.entry.clear();setup.textContent='Inline key box setup required: durable isolated Go vault, verified same proxy/admin identity, exact parent origin and nonsecret operator URL. No plaintext/native secret fallback.';}
+      }else if(row.id==='openai-sub'){
+        setup.textContent=row.configured?'Signed in with ChatGPT on this node.':'On this node open wa chat, choose /login → OpenAI and finish device sign-in. Then refresh here.';
       }else setup.textContent='Operator vault setup required. See docs/VAULT.md.';
     }
     if(this._data?.error){this.clearEntry();this._message='Management refused: '+this._data.error;}

@@ -64,7 +64,7 @@ A canary that cannot run is not a pass: `canary_missing`, `canary_unloadable`, `
 
 ## The release step
 
-`wa release cut` runs `canaries` immediately after `deploy` (the fleet read-back). It runs them on THIS node
+`wa factory release` runs `canaries` immediately after `deploy` (the fleet read-back). It runs them on THIS node
 through `lua/core/feature_canary.lua` and asks every deployed node its own question,
 `wa features canary json` (`lua/core/land.lua`, `ask_node`), which must therefore work from an
 INSTALLED build - embedded modules, no checkout, no `--db` - not only from a tree (Fable 24/11,

@@ -100,7 +100,7 @@ function M.decide(facts)
   if tool == "write" or tool == "edit" then
     target = facts.path
     if M.inside(target, canonical) then reason = tool .. " of a file inside the canonical checkout" end
-  elseif tool == "bash" or tool == "operation" then
+  elseif tool == "bash" then
     reason = M.bash_mutates(facts.command, canonical)
     target = facts.command
   end
@@ -152,8 +152,7 @@ end
 
 -- `guard(name, args, ctx)`: the refusal, or nil to let the call through.
 function M.guard(name, args, ctx)
-  if name ~= "write" and name ~= "edit" and name ~= "bash" and name ~= "operation" then return nil end
-  if name == "operation" and (args or {}).action ~= "start" then return nil end
+  if name ~= "write" and name ~= "edit" and name ~= "bash" then return nil end
   if type(args) ~= "table" then return nil end
   local cwd = (ctx and (ctx.worktree or ctx.cwd)) or (platform and platform.cwd and platform.cwd()) or ""
   local repo = repository_of(cwd)

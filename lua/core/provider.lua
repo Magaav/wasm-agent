@@ -11,6 +11,7 @@ local windowlib = dofile("lua/core/model_window.lua")
 local telemetry = dofile("lua/core/telemetry.lua")
 local prefix_audit = dofile("lua/core/prefix_audit.lua")
 local M = {}
+local openai_sub = dofile("lua/core/openai_sub.lua")
 local vault = dofile("lua/core/vault.lua")
 local state = dofile("lua/core/state.lua")
 -- The model gateway (`docs/MODEL-GATEWAY.md`). Loaded unconditionally because it is a few tables and two
@@ -77,6 +78,7 @@ function M.providers()
       -- The key pi's store publishes this route's ids under.
       pi_provider = "opencode-go",
     },
+    openai_sub.profile(),
     -- A CLAUDE SUBSCRIPTION (Pro/Max), signed in with `/login` (OAuth, the flow pi uses) and reached
     -- ONLY through wa-vault: the vault holds the account tokens, renews them and sets the Bearer header,
     -- so this route carries the placeholder like opencode-go does. With no vault there is nowhere to keep
@@ -212,30 +214,14 @@ function M.configured()
   return settings.base_url ~= "" and settings.api_key ~= "" and settings.model ~= ""
 end
 
--- **WHY there is no model**, in the one line the welcome box has room for (Victor, 18/11).
---
--- The box said "local mode (no model configured)", which is true and useless: it names no cause, so a
--- reader cannot tell a node that has no provider at all from a shell that simply does not carry the one
--- the node is running. The second is the ordinary case, and which one it is, is measured rather than
--- guessed.
---
--- Three causes, most specific first, each naming what was actually observed:
---
---   model-less  the operator declared this node has no model at all (docs/MODEL-LESS.md). That is not a
---               missing key, and saying it were would send the reader looking for one.
---   vault       `WASM_AGENT_VAULT_URL` is set but the vault answered nothing: the provider is reached
---               through it, so its silence IS the cause, named with its address.
---   shell       no key and no vault here, while the node itself runs a provider. The default sentence,
---               which names the mechanism and the one command that fixes it.
---
--- A case this function cannot establish falls through to shell, whose sentence is true of every
--- unconfigured process: it has no provider of its own. No cause is ever invented.
+-- A standalone client need not have wa-serve, and a running node need not have a provider.
 function M.why_unconfigured(options)
   local less, source = M.model_less()
   if less then
     return "this node is declared model-less (" .. tostring(source) .. ", docs/MODEL-LESS.md), so no turn can run here"
   end
   local settings = M.settings()
+  if settings.provider == openai_sub.id then return "OpenAI subscription requires /login with ChatGPT on this node" end
   if settings.model_error then
     return "the model " .. tostring(settings.model_error) .. " is not served by this route; pick one with /model"
   end
@@ -249,7 +235,7 @@ function M.why_unconfigured(options)
   -- actually reach the provider by - the configured provider id - and when none is known there is no
   -- route to ask about and this cause cannot be established, so it is not claimed.
   local vault_url = (options or {}).vault_url or env("WASM_AGENT_VAULT_URL")
-  local route = (options or {}).provider_id or M.settings().provider
+  local route = (options or {}).provider_id or settings.provider
   if vault_url and vault_url ~= "" and route and route ~= "" then
     -- ASKED AT MOST ONCE PER PROCESS, and bounded when it is asked: the host's own http carries a
     -- connect and a response timeout, so this cannot wedge a welcome box the way a bare dial can, and
@@ -262,7 +248,7 @@ function M.why_unconfigured(options)
         .. "), and the provider is reached through it; check wa-vault, or /login"
     end
   end
-  return "this shell has no provider env; the node's wa-serve has one: run inside it with `wa chat` via the node, or /login"
+  return "no model provider is configured here; use /login to set one up"
 end
 
 -- The vault's status for a route, asked at most once per process and remembered either way.
@@ -461,6 +447,9 @@ function M.serves(model, provider)
   provider = provider or M.active()
   model = trim(model or "")
   if model == "" then return nil end
+  if provider.id == openai_sub.id then
+    return openai_sub.catalogue().get(model) ~= nil
+  end
   local protocols = catalogue_protocols(model)
   if #protocols == 0 then return nil end
   local own_published, reachable_elsewhere = false, false
@@ -708,7 +697,7 @@ function M.attribution_gaps()
   local gaps = {}
   for _, provider in ipairs(M.providers()) do
     -- The claude-cli route spawns the official CLI and sends no HTTP request, so it has no headers to decide.
-    if provider.transport ~= "claude-cli" and not M.attribution_rule(provider) then
+    if not provider.key_less and not M.attribution_rule(provider) then
       gaps[#gaps + 1] = tostring(provider.id) .. " -> " ..
         tostring(base_host(provider.base_url) or provider.base_url)
     end
@@ -925,7 +914,7 @@ function M.list_models(id, opts)
   local entry = cache[provider.id]
   if entry and (now - entry.at) < 300 then return entry.models end
   -- A route that declares its ids lists them: the subscription has no catalogue door to ask.
-  if provider.transport == "anthropic-messages" and type(provider.models) == "table" then
+  if (provider.transport == "anthropic-messages" or provider.id == openai_sub.id) and type(provider.models) == "table" then
     local models = {}
     for _, id in ipairs(provider.models) do
       if M.serves(id, provider) ~= false then models[#models + 1] = id end
@@ -935,6 +924,18 @@ function M.list_models(id, opts)
 
   -- The catalogue is a network read: a caller that may not wait answers "not known here" instead
   -- (nil, not an empty list - "not read yet" and "this provider lists nothing" are different facts).
+  if opts.local_store then
+    local store = provider.pi_provider and pi_store()
+    local profile = store and store[provider.pi_provider]
+    local known = {provider.default_model}
+    for _, entry in pairs(type(profile)=='table' and profile.models or {}) do
+      if type(entry)=='table' and type(entry.id)=='string' and entry.api==provider.transport then
+        known[#known+1] = entry.id
+      end
+    end
+    table.sort(known)
+    return known
+  end
   if opts.cached then return nil end
 
   local models = {}
@@ -986,6 +987,14 @@ function M.limits(provider_id)
     provider = nil
     for _, item in ipairs(M.providers()) do if item.id == provider_id then provider = item end end
     if not provider then return {}, "unknown provider", nil, "failed" end
+  end
+  if provider.id == openai_sub.id then
+    if provider.api_key=="" then return {}, "sign in with /login", nil, "failed" end
+    local ok,limits,_,scope=pcall(openai_sub.limits)
+    if not ok or type(limits)~="table" or not next(limits) then
+      return {}, "ChatGPT usage unavailable", nil, "failed"
+    end
+    return limits,nil,0,"ready",scope
   end
   if provider.limits_from_replies then return dofile("lua/core/observed_limits.lua").read(provider.id) end
   local configured = provider.api_key ~= ""
@@ -1081,6 +1090,10 @@ end
 
 function M.budget(model)
   local window = windowlib.for_model(model)
+  if M.active().id==openai_sub.id then
+    local entry=openai_sub.catalogue().window(model)
+    if entry then window={context=entry.context_window,output=entry.max_output,source="openai-sub-catalogue"} end
+  end
   local budget = {
     context = window.context,
     source = window.source,
@@ -1163,6 +1176,10 @@ M.ANTHROPIC_THINKING = {
 
 function M.capabilities(model)
   local provider_id = M.active().id
+  if provider_id == openai_sub.id then
+    return {reasoning=true,compat={supportsReasoningEffort=true},levels=openai_sub.levels(model),
+      default_level="low",source="openai-sub-catalogue"}
+  end
   if provider_id == "anthropic" and M.ANTHROPIC_THINKING[model] then
     return {reasoning=true, compat={forceAdaptiveThinking=true, supportsMidConvoEffort=true},
       levels=M.ANTHROPIC_THINKING[model], default_level="medium", max_output=128000,
@@ -1210,7 +1227,7 @@ function M.reasoning(model)
   local levels = {}
   if cap.reasoning then
     if cap.levels then
-      for _, name in ipairs({"off","minimal","low","medium","high","xhigh","max"}) do
+      for _, name in ipairs({"off","minimal","low","medium","high","xhigh","max","ultra","persistent"}) do
         if type(cap.levels[name])=="string" then levels[#levels+1]=name end
       end
     elseif cap.compat.thinkingFormat=="deepseek" then levels={"low","high"}
@@ -2218,9 +2235,13 @@ function M.complete_with(model, messages, tools, stream, opts)
   for key, value in pairs(M.cache_params(opts)) do body[key] = value end
   if stream then body.stream=true; body.stream_options={include_usage=true} end
   end
-  local url = provider.base_url:gsub("/+$", "") .. (messages_api and "/v1/messages" or "/chat/completions")
-  local headers, attribution = M.request_headers(provider, messages_api,
-    { session_id = opts.session_id, managed_effort = managed_effort })
+  local codex = provider.id == openai_sub.id
+  local url = codex and provider.base_url or provider.base_url:gsub("/+$", "") .. (messages_api and "/v1/messages" or "/chat/completions")
+  local headers, attribution
+  if not codex then
+    headers, attribution = M.request_headers(provider, messages_api,
+      { session_id = opts.session_id, managed_effort = managed_effort })
+  end
   local serialized=json.encode(body)
   local audit_started=telemetry.clock()
   local prefix_comparison=prefix_audit.observe(opts.session_id,opts.kind,body,{
@@ -2246,10 +2267,18 @@ function M.complete_with(model, messages, tools, stream, opts)
     context_tokens_estimate=opts.context_tokens or telemetry.estimate_messages(messages)+math.ceil(#json.encode(tools or {})/4),
     estimation="text bytes/4 + 1200 per image estimate; provider usage is authoritative",
     runtime=telemetry.runtime(),context=opts.context}
+  if codex then request_meta.transport=provider.transport end
   local span=telemetry.start(opts,opts.kind or "model_call",request_meta)
   -- Count the provider boundary, not a decision round or pre-request refusal.
   if opts.on_call_start then opts.on_call_start(opts.kind or "model_call",request_meta,M.budget(body.model).context) end
   local ok,result=pcall(function()
+  if codex then
+    local native={}
+    for k,v in pairs(opts) do native[k]=v end
+    native.max_output=effective.output_limit
+    native.credential_generation=provider.credential_generation
+    return openai_sub.complete(body.model,messages,tools,stream,native,effective.reasoning or fields.reasoning_effort)
+  end
   if stream and messages_api then
     return M.messages_stream(messages_api, provider, body.model, url, headers, serialized, opts, serving_request_binding)
   end
@@ -2374,7 +2403,8 @@ end
 -- Whether the route in use takes a reply's `reasoning_items` back on later requests (the Messages route's
 -- signed thinking blocks). Other routes send the messages as they are, so the field is never put on them.
 function M.replays_items()
-  return M.active().transport == "anthropic-messages"
+  local transport=M.active().transport
+  return transport=="anthropic-messages" or transport=="native-codex-responses"
 end
 
 function M.reasoning_of(message)

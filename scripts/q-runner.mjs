@@ -20,12 +20,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {openJournal, nextRunnable, transition, verdict, lastState, isOpen} from './lib/queue/journal.mjs';
+import {openJournal, nextRunnable, openRequests, transition, verdict, lastState, isOpen, backingOff, attemptsOf, nextWakeIn} from './lib/queue/journal.mjs';
+import {TRAIN_MAX, TRAIN_ALONE_WHY, touchesTrainAlone, classOf, resolveCommit} from './lib/landing-queue.mjs';
 import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
-import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane} from './lib/lane-lease.mjs';
+import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane, rejectionClass, ENVIRONMENT_ATTEMPTS, ENVIRONMENT_BACKOFF_S} from './lib/lane-lease.mjs';
 import {spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
-import {wakeSession} from './lib/queue/wake.mjs';
+import {wakeSession, notifyOwner} from './lib/queue/wake.mjs';
 
 function defaultDb() {
   const home = process.env.WASM_AGENT_HOME || path.join(os.homedir(), '.wasm-agent');
@@ -76,6 +77,31 @@ export function deliverRejection(db, row, payload, opts = {}) {
   return out;
 }
 
+/// THE ONE WAY A STEP'S FAILURE ENDS (land-free): its class decides. `environment` puts the SAME sha back in the queue
+/// with backoff (attempt n of ENVIRONMENT_ATTEMPTS, logged, no verdict, nothing delivered); `branch` - or an environment
+/// whose attempts are spent - is the rejection, with its class in the payload.
+export function failStep(db, row, payload, opts = {}) {
+  const {log = () => {}} = opts;
+  const now = opts.now ?? Date.now() / 1000;
+  const klass = rejectionClass(payload);
+  const full = {...payload, class: klass.klass, kind: klass.kind};
+  if (klass.klass === 'environment') {
+    const attempt = attemptsOf(db, row.id) + 1;
+    if (attempt <= ENVIRONMENT_ATTEMPTS) {
+      const wait = ENVIRONMENT_BACKOFF_S[Math.min(attempt, ENVIRONMENT_BACKOFF_S.length) - 1];
+      const cause = `re-queued: ${payload.cause} (${klass.kind}), attempt ${attempt}/${ENVIRONMENT_ATTEMPTS}`;
+      transition(db, row.id, 'queued', cause, JSON.stringify({class: 'environment', kind: klass.kind, attempt, of: ENVIRONMENT_ATTEMPTS,
+        not_before: Math.round(now + wait), detail: String(payload.detail ?? '').slice(0, 400)}));
+      log(`#${row.id} ${row.branch}@${row.sha.slice(0, 12)}: ${cause}; the same sha runs again in ${wait}s`);
+      return {outcome: 'requeued', cause: payload.cause, attempt, of: ENVIRONMENT_ATTEMPTS, wait, payload: full};
+    }
+    full.detail = `${payload.detail ?? ''} [environment: ${ENVIRONMENT_ATTEMPTS} attempts spent; its owner may ask again]`.trim();
+  }
+  verdict(db, row.id, {verdict: 'rejected', cause: full.cause, payload: full});
+  const delivered = deliverRejection(db, row, full, opts);
+  return {outcome: 'rejected', cause: full.cause, delivered, payload: full};
+}
+
 /// One request, end to end. `steps` is injected so a row can drive the state machine without pushing
 /// anything: production passes the lander's steps, the rows pass a scripted sequence.
 export async function runRequest(db, row, opts = {}) {
@@ -84,40 +110,34 @@ export async function runRequest(db, row, opts = {}) {
   transition(db, row.id, 'merging', 'runner took it');
   log(`#${row.id} ${branch}@${row.sha.slice(0, 12)}: merging`);
 
-  const merge = await steps.merge({request: row, db});
+  const merge = await steps.merge({request: row, db, train: opts.train ?? null});
   if (!merge.ok) {
     const payload = {cause: merge.cause || 'other', branch, sha: row.sha.slice(0, 12), detail: merge.detail ?? null, files: merge.files ?? [], rows: merge.rows ?? ''};
-    verdict(db, row.id, {verdict: 'rejected', cause: payload.cause, payload});
-    const delivered = deliverRejection(db, row, payload, opts);
-    return {outcome: 'rejected', cause: payload.cause, delivered};
+    return {...failStep(db, row, payload, opts), train: merge.train ?? null};
   }
   transition(db, row.id, 'rows', 'merged onto the tip', merge.detail ?? null);
 
   const rows = await steps.rows({request: row, db});
   if (!rows.ok) {
     const payload = {cause: rows.cause || 'own_rows_red', branch, sha: row.sha.slice(0, 12), detail: rows.detail ?? null, files: rows.files ?? [], rows: rows.rows ?? ''};
-    verdict(db, row.id, {verdict: 'rejected', cause: payload.cause, payload});
-    const delivered = deliverRejection(db, row, payload, opts);
-    return {outcome: 'rejected', cause: payload.cause, delivered};
+    return failStep(db, row, payload, opts);
   }
   transition(db, row.id, 'pushing', 'own rows green', rows.detail ?? null);
 
   const push = await steps.push({request: row, db});
   if (!push.ok) {
     const payload = {cause: push.cause || 'stale_sha', branch, sha: row.sha.slice(0, 12), detail: push.detail ?? null, files: push.files ?? [], rows: push.rows ?? ''};
-    verdict(db, row.id, {verdict: 'rejected', cause: payload.cause, payload});
-    const delivered = deliverRejection(db, row, payload, opts);
-    return {outcome: 'rejected', cause: payload.cause, delivered};
+    return failStep(db, row, payload, opts);
   }
   verdict(db, row.id, {verdict: 'landed', cause: null, mainSha: push.mainSha ?? null});
-  return {outcome: 'landed', mainSha: push.mainSha ?? null};
+  return {outcome: 'landed', mainSha: push.mainSha ?? null, train: merge.train ?? null};
 }
 
 /// Take one request if there is one. Returns null when the queue is empty or everything open is waiting on a
 /// person, so the caller decides whether to block.
 export async function runOnce(db, opts = {}) {
   const {repo, steps, log = () => {}} = opts;
-  const row = nextRunnable(db);
+  const row = nextRunnable(db, opts.now ?? Date.now() / 1000);
   if (!row) return null;
   if (!isOpen(db, row.id)) return null;
   // THE OWNED LANE (change/wa-owns-the-lane): with a gate, nothing reaches the lander unless the lease names this
@@ -134,9 +154,68 @@ export async function runOnce(db, opts = {}) {
     }
   }
   const done = await runRequest(db, row, {repo, steps, log, ...opts});
-  if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, {cause: done.cause});
+  if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, done.payload || {cause: done.cause});
   if (done.outcome === 'landed' && opts.onLanded) opts.onLanded(row, done);
   return {id: row.id, ...done};
+}
+
+/// THE TRAIN IS HANDED OVER, NOT FOUND (13/12: #177 and #178, both proven, queued 1 s apart and landed one at a time -
+/// 23 s, then 13 min more). landing-queue takes riders only from rows 'waiting' in its own table, and the owned lane used
+/// to start ONE land at a time, so the second request was never waiting there when the first merged. Now the head
+/// request is started together with every admitted request that can ride with it - the same class, neither touching the
+/// landing path (TRAIN_ALONE), TRAIN_MAX in all: the rule landing-queue takes riders by, from the same module - and each
+/// is told the others (--train-with), so whichever holds the lease waits for them and runs the checks ONCE on the merged
+/// tree. A request that cannot ride keeps its place and lands in its own turn. Every decision is logged by request.
+export async function runTrain(db, opts = {}) {
+  const {canonical, log = () => {}} = opts;
+  const trainMax = opts.trainMax ?? TRAIN_MAX;
+  const open = openRequests(db).filter((r) => lastState(db, r.id) !== 'needs_review' && !backingOff(db, r.id, opts.now ?? Date.now() / 1000));
+  if (!open.length) return null;
+  const head = open[0];
+  const gateOf = async (row) => (opts.gate ? opts.gate(row) : {ok: true});
+  const first = await gateOf(head);
+  if (!first.ok && first.wait) return {id: head.id, outcome: 'waiting', cause: first.cause, why: first.why};
+  if (!first.ok) {
+    const payload = {cause: first.cause, branch: head.branch, sha: head.sha.slice(0, 12), detail: first.why, files: [], rows: ''};
+    verdict(db, head.id, {verdict: 'rejected', cause: payload.cause, payload});
+    if (opts.onRejected) opts.onRejected(head, payload);
+    return {id: head.id, outcome: 'rejected', cause: payload.cause};
+  }
+  const upstream = canonical ? resolveCommit(canonical, 'origin/main') : '';
+  const aloneWhy = (row) => (!upstream ? 'no canonical origin/main to read its paths against'
+    : touchesTrainAlone(canonical, upstream, row.branch) ? TRAIN_ALONE_WHY : '');
+  const klass = (row) => classOf({branch: row.branch});
+  const riders = [];
+  const headAlone = trainMax > 1 ? aloneWhy(head) : `TRAIN_MAX is ${trainMax}`;
+  if (headAlone) {
+    log(`#${head.id} ${head.branch}: handed over alone: ${headAlone}`);
+  } else {
+    for (const row of open.slice(1)) {
+      if (riders.length >= trainMax - 1) { log(`#${row.id} ${row.branch}: not with #${head.id}: the train is full (TRAIN_MAX ${trainMax}); it keeps its place`); break; }
+      if (klass(row) !== klass(head)) { log(`#${row.id} ${row.branch}: not with #${head.id}: class ${klass(row)}, the head is ${klass(head)}`); continue; }
+      const why = aloneWhy(row);
+      if (why) { log(`#${row.id} ${row.branch}: not with #${head.id}: ${why}; it lands alone in its turn`); continue; }
+      const admitted = await gateOf(row);
+      if (!admitted.ok) { log(`#${row.id} ${row.branch}: not with #${head.id}: ${admitted.why || admitted.cause}; it is judged in its own turn`); continue; }
+      riders.push(row);
+    }
+    log(riders.length ? `#${head.id} ${head.branch}: handed over with ${riders.map((r) => `#${r.id} ${r.branch}`).join(', ')} - one train, the checks once`
+      : `#${head.id} ${head.branch}: handed over alone: no other admitted request can ride`);
+  }
+  const handoffAt = Math.floor(Date.now() / 1000);
+  const members = [head, ...riders];
+  const branches = members.map((r) => r.branch);
+  const staggerMs = opts.staggerMs ?? 200;
+  const results = await Promise.all(members.map(async (row, i) => {
+    // The head starts first, so it is normally the one granted; the train forms whichever of them is.
+    if (i) await new Promise((r) => setTimeout(r, i * staggerMs));
+    const train = members.length > 1 ? {head: head.id, handoffAt, with: branches.filter((b) => b !== row.branch)} : null;
+    const done = await runRequest(db, row, {...opts, train});
+    if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, done.payload || {cause: done.cause});
+    if (done.outcome === 'landed' && opts.onLanded) opts.onLanded(row, done);
+    return {id: row.id, branch: row.branch, ...done};
+  }));
+  return {...results[0], members: results};
 }
 
 /// Block until something is queued - on the journal's own write, not on a clock. The fallback poll exists for
@@ -211,14 +290,31 @@ if (invokedDirectly) {
   // and broke nothing, and stopping on it left the lane waiting for a person to clear a fault that was the
   // lane's. It is written down by name and the lane keeps going; the owner's next request reopens it.
   const onRejected = owned ? (row, payload) => {
-    const verdict = rejectionStopsTheLane(payload);
-    if (!verdict.stop) {
-      laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: verdict.lane_bug, why: verdict.why});
-      return;
+    const stops = rejectionStopsTheLane(payload);
+    if (!stops.stop) {
+      laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: stops.lane_bug, why: stops.why});
+      return false;
     }
     stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
+    return true;
   } : null;
-  const onLanded = owned ? (row, done) => { laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null}); } : null;
+  // THE OWNER IS TOLD (land-free): its liveness is never a condition, so the verdict goes to it, best-effort.
+  const tell = (row, text) => {
+    const owner = (/(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(row.note || '')) || [])[1] || '';
+    const sent = notifyOwner({owner, text});
+    laneAudit(home, {event: 'owner_notified', id: row.id, owner, sent: sent.sent, why: sent.why || undefined});
+  };
+    // A STOP IS SAID TO THE OWNER WITH ITS WAY OUT (factory-root 15/12): #213's stop parked the queue 24 min and the
+  // owner learned it from the journal. The text names the stop and the operator's clear.
+  const onRejectedTold = onRejected ? (row, payload) => {
+    const stoppedNow = onRejected(row, payload);
+    tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} rejected (${payload.cause}); wa factory land ${row.branch} says why`
+      + (stoppedNow ? '; the lane is STOPPED and takes nothing until the operator runs node scripts/lane-owner.mjs clear' : '; the lane goes on'));
+  } : null;
+  const onLanded = owned ? (row, done) => {
+    laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null});
+    tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} landed on main${done.mainSha ? ` (${String(done.mainSha).slice(0, 12)})` : ''}`);
+  } : null;
   // The lander is one program: it merges, regenerates, runs the branch's own rows and pushes last. The queue's
   // three transitions still bracket it, because the phases it reports are what a reader wants to see, and the
   // caps belong to the rows above.
@@ -227,12 +323,24 @@ if (invokedDirectly) {
   const loop = async () => {
     await resume();
     for (;;) {
-      const done = await runOnce(db, {repo, steps, log, gate, onRejected, onLanded});
+      // THE OWNED LANE HANDS OVER A TRAIN (runTrain): the head and every admitted request that can ride with it, at once.
+      const done = owned ? await runTrain(db, {repo, canonical, steps, log, gate, onRejected: onRejectedTold, onLanded})
+        : await runOnce(db, {repo, steps, log, gate, onRejected: onRejectedTold, onLanded});
       // A WAITING LANE (no owner, or STOPPED) is not work: it re-asks once a minute, never a spin.
       if (done && done.outcome === 'waiting') { log(`#${done.id} waiting: ${done.why}`); if (flags.once) return; await new Promise((r) => setTimeout(r, 60_000)); continue; }
-      if (done) { log(`#${done.id} ${done.outcome}${done.cause ? ` (${done.cause})` : ''}`); if (flags.once) return; continue; }
+      if (done) {
+        // One line per landing, with its train decision: riding #N, holding ..., alone: why, or off: why.
+        for (const m of done.members || [done]) {
+          log(`#${m.id} ${m.outcome}${m.cause ? ` (${m.cause})` : ''}${owned ? `; train: ${m.train || 'no decision (it never reached the merge)'}` : ''}`);
+        }
+        if (flags.once) return;
+        continue;
+      }
       if (flags.once) return;
-      await waitForWork(db, {dbFile});
+      // A BACKOFF ENDS ON ITS OWN CLOCK (land-free): nothing writes the journal when a re-queued request becomes
+      // runnable again, so the wait is capped at the earliest not_before.
+      const backoff = nextWakeIn(db);
+      await waitForWork(db, backoff === null ? {dbFile} : {dbFile, timeoutMs: Math.max(1000, Math.ceil(backoff * 1000))});
     }
   };
   loop().then(() => { db.close(); process.exit(0); }).catch((error) => { log(`FAILED: ${error.message}`); db.close(); process.exit(1); });

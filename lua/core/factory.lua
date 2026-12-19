@@ -9,11 +9,12 @@
 --
 -- `wa factory status` answers one screen: per lane, its number against its target, what is running now and
 -- what is stuck and since when. It only READS: the landing queue's own records (scripts/landing-queue.mjs
--- status/history, the queue's sqlite store) and the release journals `wa land`/`wa release cut` write under
+-- status/history, the queue's sqlite store) and the release journals `wa land`/`wa factory release` write under
 -- <data>/land. A lane with no record says so ("not measured") instead of inventing a number.
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 -- GO -> PUBLISHED has ONE owner, and this lane reads it from there: the factory had re-implemented the measure
 -- beside lua/core/land.lua and the two had already drifted (Fable 02/12: this copy demanded
 -- `publish.state == "published"` while land treated a missing state as published). "wa land status" and this
@@ -30,6 +31,8 @@ M.TARGETS = {
 -- A ship attempt that holds the queue longer than this is reported as STUCK (the queue's own lease is 1800 s).
 M.STUCK_AFTER_S = 30 * 60
 M.WINDOW_S = 24 * 3600
+-- The who lines the screen shows (the newest branches acted on); --json carries every one of the last 24 h.
+M.WHO_LINES = 2
 
 local function trim(value) return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 local function quote(value) return "'" .. tostring(value or ""):gsub("'", "'\\''") .. "'" end
@@ -37,8 +40,17 @@ local function quote(value) return "'" .. tostring(value or ""):gsub("'", "'\\''
 -- Seams: a test replaces these, production uses the host.
 M.now = function() return os.time() end
 M.run = function(command, cwd)
-  local ok, answer = pcall(json.decode, host.exec(command, cwd or "", 60))
-  if not ok or type(answer) ~= "table" then return { code = 1, stdout = "", stderr = "no answer" } end
+  local function failed(reason)
+    return { code = 125, stdout = "", stderr = "host.exec: " .. trim(reason):sub(1, 400) }
+  end
+  local ran, raw = pcall(host.exec, command, cwd or "", 60)
+  if not ran then return failed(raw) end
+  local ok, answer = pcall(json.decode, raw)
+  if not ok or type(answer) ~= "table" then return failed("invalid execution response") end
+  if trim(answer.error) ~= "" then return failed(answer.error) end
+  if not tonumber(answer.code) then
+    return failed(trim(answer.stderr) ~= "" and answer.stderr or "missing exit code")
+  end
   return answer
 end
 M.read = function(path) return host.read_file and host.read_file(path) end
@@ -75,15 +87,32 @@ end
 -- The queue's answer goes through a FILE: host.exec keeps a bounded view of stdout (24 KB), and a day of queue
 -- history is several times that.
 local function queue_json(repo, args)
-  local out = M.data_dir() .. "/tmp/factory-" .. tostring(host.getenv("USER") or "") .. "-" .. tostring(M.now()) .. ".json"
-  M.run("mkdir -p " .. quote(M.data_dir() .. "/tmp"), repo)
+  local dir = M.data_dir() .. "/tmp"
+  local created = M.run("mkdir -p " .. quote(dir) .. " && mktemp " .. quote(dir .. "/factory-XXXXXXXXXX"), repo)
+  local out = trim(created.stdout)
+  if tonumber(created.code) ~= 0 or out == "" then
+    return nil, "queue scratch unavailable: " .. trim(created.stderr):sub(1, 160)
+  end
   local answer = M.run("node scripts/landing-queue.mjs " .. args .. " --json --repo " .. quote(repo) .. " > " .. quote(out), repo)
-  local text = M.read(out) or ""
+  local read, text = pcall(M.read, out)
   M.run("rm -f " .. quote(out), repo)
+  if not read then return nil, "queue scratch read failed: " .. trim(text):sub(1, 160) end
+  text = text or ""
   if tonumber(answer.code) ~= 0 then return nil, trim(answer.stderr ~= "" and answer.stderr or text):sub(1, 200) end
   local ok, value = pcall(json.decode, text)
   if not ok then return nil, "the queue answered no JSON" end
   return value
+end
+
+local function seconds(value)
+  local n = tonumber(value)
+  return n and n >= 0 and n < math.huge and n or nil
+end
+
+local function label(value)
+  if type(value) ~= "string" then return nil end
+  local text = trim(value:gsub("%s+", " "))
+  return text ~= "" and text or nil
 end
 
 local function median(list)
@@ -102,23 +131,22 @@ local function refusal_reason(detail)
   return trim(detail:match("^([^:]+)") or detail):sub(1, 60)
 end
 
--- SHIP, from the queue's history: every attempt (one queue id) that was granted in the window, its time from
--- grant to verdict, and how it ended.
+-- SHIP, from the queue's history: attempts in the window and measured enqueue-to-verdict times.
 function M.ship(history, status, now)
   local attempts = {}
   for _, row in ipairs(history or {}) do
     local id = row.queue_id
     if id then
       local a = attempts[id] or { id = id, branch = row.branch }
-      if row.action == "enqueued" then a.enqueued = row.at end
-      if row.action == "granted" then a.granted = row.at end
+      if row.action == "enqueued" then a.enqueued = seconds(row.at) end
+      if row.action == "granted" then a.granted = seconds(row.at) end
       -- Where the attempt's seconds went (scripts/landing-queue.mjs logs one 'phases' row per outcome).
       if row.action == "phases" then
         local ok, p = pcall(json.decode, row.detail or "")
         if ok and type(p) == "table" then a.phases = p end
       end
       if row.action == "landed" or row.action == "refused" or row.action == "abandoned" then
-        a.ended, a.verdict, a.detail = row.at, row.action, row.detail
+        a.ended, a.verdict, a.detail = seconds(row.at), row.action, row.detail
       end
       attempts[id] = a
     end
@@ -128,10 +156,12 @@ function M.ship(history, status, now)
   local last_landed, last_refused
   for _, a in pairs(attempts) do
     local start = a.enqueued or a.granted
-    if start and start >= since and a.verdict then
+    if start and start >= since and a.ended and a.verdict then
       out.attempts = out.attempts + 1
       out[a.verdict] = (out[a.verdict] or 0) + 1
-      out.minutes[#out.minutes + 1] = (a.ended - start) / 60
+      if a.enqueued and a.ended >= a.enqueued then
+        out.minutes[#out.minutes + 1] = (a.ended - a.enqueued) / 60
+      end
       if a.verdict == "refused" then
         local why = refusal_reason(a.detail)
         out.reasons[why] = (out.reasons[why] or 0) + 1
@@ -140,22 +170,25 @@ function M.ship(history, status, now)
       if a.verdict == "landed" and (not last_landed or a.ended > last_landed.ended) then last_landed = a end
       if a.verdict == "landed" and a.phases then
         for name, s in pairs(a.phases) do
-          out.phase_samples = out.phase_samples or {}
-          out.phase_samples[name] = out.phase_samples[name] or {}
-          table.insert(out.phase_samples[name], tonumber(s) or 0)
+          local sample = seconds(s)
+          if type(name) == "string" and sample then
+            out.phase_samples = out.phase_samples or {}
+            out.phase_samples[name] = out.phase_samples[name] or {}
+            table.insert(out.phase_samples[name], sample)
+          end
         end
       end
     end
   end
   local first, last = nil, nil
   for _, a in pairs(attempts) do
-    local start = a.enqueued or a.granted
-    if start and start >= since and a.verdict then
+    local start = a.enqueued
+    if start and start >= since and a.ended and a.ended >= start and a.verdict then
       first = math.min(first or start, start)
       last = math.max(last or a.ended, a.ended)
     end
   end
-  local hours = (first and last and last > first) and (last - first) / 3600 or nil
+  local hours = (#out.minutes == out.attempts and first and last and last > first) and (last - first) / 3600 or nil
   out.per_hour = hours and hours > 0 and out.landed / hours or nil
   out.median_minutes = median(out.minutes)
   -- The median seconds of each phase over the landed attempts that recorded one.
@@ -167,13 +200,27 @@ function M.ship(history, status, now)
   out.last_landed = last_landed and { branch = last_landed.branch, at = last_landed.ended, id = last_landed.id } or nil
   out.last_refused = last_refused and { branch = last_refused.branch, at = last_refused.ended, id = last_refused.id,
     why = refusal_reason(last_refused.detail) } or nil
-  local holder = status and status.holder
-  if type(holder) == "table" then
-    local since_at = tonumber(holder.granted_at or holder.since or holder.at)
-    out.running = { branch = holder.branch, id = holder.id or holder.queue_id, since = since_at }
-    if since_at and now - since_at > M.STUCK_AFTER_S then out.stuck = out.running end
+  if type(status) == "table" then
+    local holder, recovery, dirt = status.holder, status.recovery, status.canonical_dirt
+    if type(holder) == "table" then
+      -- started_at is the queue's grant timestamp, not the start of any inner phase.
+      local since_at = seconds(holder.started_at or holder.granted_at or holder.since)
+      out.running = { branch = holder.branch, id = holder.id or holder.queue_id, since = since_at,
+        owner = label(holder.owner), kind = label(holder.kind), phase = label(holder.phase), lease_held = holder.lease_held }
+      out.blocker = label(holder.blocker) or label(holder.reason)
+      if not out.blocker and holder.lease_held == false then out.blocker = "lease not held" end
+      if since_at and holder.lease_held ~= false and now - since_at > M.STUCK_AFTER_S then out.stuck = out.running end
+    elseif status.verdict == "free" then
+      out.queue_free = true
+    end
+    if not out.blocker and type(recovery) == "table" and recovery.action == "refused" then
+      out.blocker = label(recovery.reason) or label(recovery.code)
+    end
+    if not out.blocker and out.queue_free and type(dirt) == "table" and dirt.dirty == true then
+      out.blocker = "canonical checkout dirty"
+    end
+    if type(status.waiting) == "table" then out.waiting = #status.waiting end
   end
-  out.waiting = type(status and status.waiting) == "table" and #status.waiting or 0
   -- (The per-landing publish line left the ship lane on 30/11: a ship publishes nothing. The release lane's
   -- artifacts are their own line - M.artifacts.)
   out.minutes = nil
@@ -185,13 +232,21 @@ function M.release(data, now)
   local dir = data .. "/land"
   local newest
   for _, name in ipairs(M.list(dir)) do
-    if tostring(name):match("^release%-") and (not newest or name > newest) then newest = name end
+    -- release-lane and release-cut-v013.db sort after every dated run.
+    if tostring(name):match("^release%-%d") and (not newest or name > newest) then newest = name end
   end
   if not newest then return { measured = false }, { measured = false } end
   local ok, journal = pcall(json.decode, M.read(dir .. "/" .. newest .. "/journal.json") or "")
   if not ok or type(journal) ~= "table" then return { measured = false, run = newest }, { measured = false } end
-  local gate_s = 0
-  for _, check in ipairs(type(journal.gate) == "table" and journal.gate or {}) do gate_s = gate_s + (tonumber(check.seconds) or 0) end
+  local gate_s
+  if type(journal.gate) == "table" and #journal.gate > 0 then
+    gate_s = 0
+    for _, check in ipairs(journal.gate) do
+      local elapsed = type(check) == "table" and seconds(check.seconds)
+      if not elapsed then gate_s = nil; break end
+      gate_s = gate_s + elapsed
+    end
+  end
   local release = { measured = true, run = newest, at = tonumber(journal.created_at), gate_s = gate_s,
     commit = tostring(journal.base or ""):sub(1, 12), finished = journal.finished_at or journal.done_at }
   -- GO -> PUBLISHED, from the ONE owner (lua/core/release_measure.lua): the number this lane's line has always
@@ -277,16 +332,37 @@ function M.items(text, now)
   return out
 end
 
+-- A LANE THAT CANNOT FAIL IS DECORATION (EVOLUTION-PLAN.md section 5, 12/12): a lane with no measurement never turns
+-- red, so the screen NAMES it instead of leaving a green factory that judged nothing. One owner - the lanes' own
+-- `measured` field - read by collect() (the JSON's `unmeasured`) and by the screen.
+M.LANES = { "ship", "deploy", "release", "update", "install" }
+function M.unmeasured(lanes)
+  local names = {}
+  for _, name in ipairs(M.LANES) do
+    local lane = type(lanes) == "table" and lanes[name]
+    if type(lane) ~= "table" or lane.measured == false or lane.error ~= nil then names[#names + 1] = name end
+  end
+  return names
+end
+
 function M.collect(opts)
   opts = opts or {}
   local now = M.now()
   local repo = opts.repo or M.repo()
   local report = { at = now, repo = repo, lanes = {} }
   if repo then
+    local answer = M.run("node scripts/lib/queue/delivery.mjs " .. quote(opts.data or M.data_dir())
+      .. " " .. quote(repo) .. " " .. tostring(now), repo)
+    local decoded, delivery = pcall(json.decode, exec_stdout.full(answer, "delivery status") or "")
+    if answer.code == 0 and decoded and type(delivery) == "table" and type(delivery.landed) == "number" then
+      report.delivery = delivery
+    else report.delivery = { unavailable = true } end
     local status, why = queue_json(repo, "status")
     local history, why2 = queue_json(repo, "history --limit 2000")
     if history then report.lanes.ship = M.ship(history, status, now)
     else report.lanes.ship = { error = why2 or why } end
+    -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C): the queue's own answer, one entry per branch acted on in 24 h.
+    report.who = type(status) == "table" and type(status.who) == "table" and status.who or nil
   else
     report.lanes.ship = { error = "no checkout: set WA_FACTORY_REPO to the checkout the landing queue lands on" }
   end
@@ -315,11 +391,12 @@ function M.collect(opts)
     end
     report.health = last
     report.stuck = M.health_stuck(repo, now)
-    report.green = M.health_green(repo, now)
+    report.verdict = M.health_verdict(repo, now)
   end
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
   report.lanes.update = report.lanes.update or { measured = false }
   report.lanes.install = report.lanes.install or { measured = false }
+  report.unmeasured = M.unmeasured(report.lanes)
   return report
 end
 
@@ -340,6 +417,13 @@ local function fmt(n, digits) if not n then return "-" end return string.format(
 function M.render(report)
   local now, L, t = report.at, report.lanes, M.TARGETS
   local out = { "wa factory status  " .. brt(now) .. " BRT" }
+  -- THE LANES THAT CANNOT FAIL RIDE THE TITLE LINE (EVOLUTION-PLAN.md section 5): named, first, at no cost to the
+  -- one-screen budget, because a green factory that judged nothing is the failure this line exists for.
+  local unmeasured = report.unmeasured or M.unmeasured(L)
+  if #unmeasured > 0 then
+    out[1] = out[1] .. "   UNJUDGED " .. table.concat(unmeasured, ", ")
+      .. " - no measurement, so a red in them is never seen (wa factory measure times install and update)"
+  end
   -- STUCK LEADS THE SCREEN (Fable 30/11): main red or a verdict nobody can reach stops release, update and install,
   -- and nothing else is worked until it clears - so it is the first line, not a word in the health line.
   if report.stuck then out[#out + 1] = "STUCK    " .. tostring(report.stuck):sub(1, 140) end
@@ -366,11 +450,28 @@ function M.render(report)
       for name, s in pairs(ship.phases) do if not seen[name] then parts[#parts + 1] = name .. " " .. math.floor(s + 0.5) .. "s" end end
       out[#out + 1] = "         median landed attempt: " .. table.concat(parts, ", ") .. " (the publish runs beside the train)"
     end
-    local now_line = ship.running and ("running #" .. tostring(ship.running.id) .. " " .. tostring(ship.running.branch)
-      .. " since " .. brt(ship.running.since)) or "queue free"
-    out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or 0) .. " waiting"
+    local r = ship.running
+    local now_line = ship.queue_free and "queue free" or "queue state unknown"
+    if r then
+      now_line = "holder #" .. tostring(r.id or "?") .. " " .. tostring(r.branch or "?")
+        .. (r.kind and (" (" .. r.kind .. ")") or "")
+        .. "; phase " .. (r.phase or "unknown") .. "; owner " .. (r.owner or "unknown")
+        .. (r.since and ("; granted " .. brt(r.since)) or "")
+    end
+    out[#out + 1] = "         final lease now: " .. now_line .. ", " .. tostring(ship.waiting or "?") .. " waiting"
+      .. (ship.blocker and ("; blocker: " .. ship.blocker:sub(1, 140)) or "")
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
-    if ship.stuck then out[#out + 1] = "         STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since) end
+      .. (ship.stuck and ("; STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since)) or "")
+  end
+  local delivery = report.delivery
+  if delivery and delivery.unavailable then
+    out[#out + 1] = "         requests unavailable (the final queue is separate)"
+  elseif delivery then
+    local timing = delivery.median_s and ("median " .. delivery.median_s .. "s, p90 " .. delivery.p90_s .. "s")
+      or (delivery.proofs_unavailable and "proof records unavailable" or "not measured")
+    out[#out + 1] = string.format("         requests: %d active%s, %d queued, %d need review, %d unknown; proof start -> landed (24h, %d/%d matched): %s",
+      delivery.active, delivery.running_id and (" (#" .. delivery.running_id .. ")") or "", delivery.queued,
+      delivery.review, delivery.unknown, delivery.matched, delivery.landed, timing)
   end
   local items = report.items
   if items then
@@ -382,6 +483,14 @@ function M.render(report)
     end
     out[#out + 1] = "         not charged (24h): flaky " .. list(items.flaky) .. "; main-red " .. list(items["main-red"])
       .. "; suite past budget " .. tostring(items["suite-budget"]) .. "x"
+  end
+  -- ONE LINE PER BRANCH, WHO ACTED ON IT (session-control C, Victor 16/12: "just informative"): the two newest, so the
+  -- screen stays one screen; the rest are in --json.
+  local who = type(report.who) == "table" and report.who or {}
+  for index = 1, math.min(M.WHO_LINES, #who) do
+    local entry = who[index]
+    out[#out + 1] = "who      " .. tostring(entry.branch) .. ": " .. tostring(entry.line)
+      .. ((index == M.WHO_LINES and #who > M.WHO_LINES) and (" (+" .. (#who - M.WHO_LINES) .. " more: wa factory status --json)") or "")
   end
   -- The live store rides on the health line (one screen, at most 12 lines): its longest write hold in 24 h.
   local store = ""
@@ -396,35 +505,35 @@ function M.render(report)
   out[#out + 1] = "health   " .. (report.stuck and ("STUCK: " .. report.stuck):sub(1, 120)
     or report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 80)
     or "never run (wa factory health; every landing starts it)") .. store
-  local g = report.green
-  if g then
-    out[#out + 1] = string.format("         last green %s, %s landing(s) behind, verdict %s%s", tostring(g.sha):sub(1, 12),
-      g.behind and tostring(g.behind) or "?", g.age or "", g.phases and ("; " .. g.phases) or "")
+  local v = report.verdict
+  if v then
+    out[#out] = out[#out] .. string.format(" | verdict %s %s, %s landing(s) behind, %s%s", tostring(v.sha):sub(1, 12),
+      v.state == "red" and "RED" or tostring(v.state), v.behind and tostring(v.behind) or "?", v.age or "", v.phases and ("; " .. v.phases) or "")
   end
   local deploy = L.deploy or {}
   out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
     or string.format("deploy   not measured (target %d s)", t.deploy.seconds)
   local release = L.release or {}
-  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s, go->published %s (target cut->published %d min)  %s",
-    release.run, release.commit, release.gate_s,
+  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %s, go->published %s (target cut->published %d min)  %s",
+    release.run, release.commit, release.gate_s and (release.gate_s .. " s") or "not measured",
     release.published_s and (release.published_s .. " s") or "not measured", t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
   local art = report.artifacts
   if art then
     local parts = {}
     if art.published then
-      parts[#parts + 1] = "newest published " .. art.published.sha:sub(1, 12)
+      parts[#parts + 1] = "newest recorded publication " .. art.published.sha:sub(1, 12)
         .. (art.published.behind and (", " .. art.published.behind .. " commit(s) behind main") or "") .. ", " .. ago(now, art.published.at)
-    else parts[#parts + 1] = "nothing installable published yet" end
+    else parts[#parts + 1] = "no installable publication recorded" end
     if art.uninstallable and (not art.published or art.uninstallable.at > art.published.at) then
       parts[#parts + 1] = "NOT installable " .. art.uninstallable.sha:sub(1, 12) .. ": " .. tostring(art.uninstallable.why):sub(1, 60)
     end
-    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa release cut --commit " .. art.waiting.sha:sub(1, 12) .. ")" end
+    if art.waiting then parts[#parts + 1] = "request recorded for " .. art.waiting.sha:sub(1, 12) end
     if art.failed and (not art.published or art.failed.at > art.published.at) then
       parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
     end
-    out[#out + 1] = "artifact " .. table.concat(parts, "; ")
+    out[#out + 1] = "artifact ledger: " .. table.concat(parts, "; ") .. "; current guidance: wa factory next"
   end
   local upd, ins = L.update or {}, L.install or {}
   local verb = upd.verb and (upd.verb.code == 0 and (", wa update " .. fmt(upd.verb.seconds) .. " s")
@@ -446,45 +555,64 @@ end
 -- itself (<items>/health.stuck: two measurements judged nothing), or the tip is older than WA_HEALTH_STUCK_MIN
 -- (30) minutes, has no verdict in the record health writes (main-health.json), and no health run is alive. nil when
 -- health is fine or working.
--- THE LAST GREEN (Fable 30/11): "health: last green <sha>, N landings behind, verdict age". Read from health.log's own
--- verdict lines ("<sha12> green..." at an ISO time) and the phases of the latest verdict (health.phases).
-function M.last_green(log_text)
-  local at, sha
-  for line in tostring(log_text or ""):gmatch("[^\n]+") do
-    local stamp, s = line:match("^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ) factory%-health: (%x+) green")
-    if s then at, sha = stamp, s end
-  end
-  if not sha then return nil end
-  local y, mo, d, h, mi, se = at:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)Z")
+-- THE VERDICT ON THE SCREEN IS THE RECORD'S (factory-boring item 4, measured 14/12: this line said "last green
+-- 0557bf149", read from health.log, while main-health.json said red and `wa factory release` refused). The record
+-- (M.health_record) is the one source, and lua/core/land.lua M.health_judgement the one reader - the same function
+-- `wa factory next` and `wa factory release` ask: "verdict <sha> <green|RED|not judged>, N landings behind, age".
+-- The phases ride along only when health.phases is about the same commit.
+local function utc_epoch(stamp)
+  local y, mo, d, h, mi, se = tostring(stamp or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)Z")
+  if not y then return nil end
   -- UTC to epoch without the local zone: os.time reads a table as local time, so the offset is taken back out.
-  local t = { year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(se) }
-  local loc = os.time(t)
+  local loc = os.time({ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(se) })
   local utc_of_loc = os.time(os.date("!*t", loc))
-  return { sha = sha, at = loc + (loc - utc_of_loc) }
+  return loc + (loc - utc_of_loc)
 end
 
-function M.health_green(repo, now)
-  local items = repo .. "/.git/wa-factory/"
-  local g = M.last_green(M.read(items .. "health.log"))
-  if not g then return nil end
-  local r = M.run("git -C " .. quote(repo) .. " rev-list --count --first-parent " .. g.sha .. "..origin/main")
-  g.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
-  local ph = M.read(items .. "health.phases")
-  g.phases = ph and ph:match("^%d+\t%x+\t([^\n]+)") or nil
-  g.age = ago(now, g.at)
-  return g
+function M.health_verdict(repo, now)
+  local record = M.health_record()
+  if type(record) ~= "table" or not tostring(record.sha or ""):match("^%x+$") then return nil end
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if not ok or type(land) ~= "table" or not land.health_judgement then return nil end
+  local v = { sha = tostring(record.sha), state = land.health_judgement(record, record.sha) or "unknown" }
+  local r = M.run("git -C " .. quote(repo) .. " rev-list --count --first-parent " .. v.sha .. "..origin/main")
+  v.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
+  local at = utc_epoch(record.at)
+  v.age = at and ago(now, at) or ("at " .. tostring(record.at or "an unknown time"))
+  local ph = M.read(repo .. "/.git/wa-factory/health.phases")
+  local ph_sha, ph_line = tostring(ph or ""):match("^%d+\t(%x+)\t([^\n]+)")
+  if ph_sha and v.sha:sub(1, #ph_sha) == ph_sha then v.phases = ph_line end
+  return v
 end
 
 -- THE RECORD HEALTH WRITES (07/12; measured: `wa factory` said STUCK for 8.5 h over a tip health had judged green).
 -- One record, one writer: scripts/main-health.sh writes <missions>/main-health.json and the git dir holds no second
 -- verdict since 02/12, so a `health.json` left there is a stale file about an old commit. Same order as
 -- wa_health_record_path (scripts/lib/main-red-attribution.sh).
+-- lua/core/land.lua owns the path and the reading of it (07/12, law 17: `wa factory`, `wa factory next` and
+-- `wa factory release` ask one reader, and judge it with land.health_judgement).
 function M.health_record_path()
-  local explicit = host.getenv("WA_MAIN_HEALTH")
-  if explicit and explicit ~= "" then return explicit end
-  local root = host.getenv("WA_MISSIONS_ROOT")
-  if not root or root == "" then root = (host.getenv("HOME") or "") .. "/Work/missions" end
-  return root .. "/main-health.json"
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record_path then return land.health_record_path() end
+  return (host.getenv("HOME") or "") .. "/Work/missions/main-health.json"
+end
+
+-- <record> -> is it green? ONE rule for every reader (mission health-confirm-runs-rows, 14/12): land.lua's
+-- M.health_record_green, which accepts a record red in its full run only when it carries an alone confirmation that
+-- ran for every red row. The door asks this, so the door, the cut and wa factory status give one answer.
+function M.health_record_green(record)
+  if type(record) ~= "table" then return false end
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record_green then return land.health_record_green(record) == true end
+  local counts = type(record.counts) == "table" and record.counts or {}
+  return record.verdict == "green" and record.ok ~= false and (tonumber(counts.failed or 0) or 0) == 0
+end
+
+-- The record itself, decoded, or nil. The factory's own seam: a row replaces this one function.
+function M.health_record()
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record then return land.health_record() end
+  return nil
 end
 
 function M.health_stuck(repo, now)
@@ -498,7 +626,7 @@ function M.health_stuck(repo, now)
   if not (tip and tip.code == 0) then return nil end
   local sha, ct = (tip.stdout or ""):match("^(%x+) (%d+)")
   if not sha then return nil end
-  local judged = (M.read(M.health_record_path()) or ""):match('"sha"%s*:%s*"(%x+)"')
+  local judged = tostring((M.health_record() or {}).sha or "")
   if judged == sha then return nil end
   local limit = (tonumber(os.getenv("WA_HEALTH_STUCK_MIN") or "") or 30) * 60
   if now - tonumber(ct) < limit then return nil end
@@ -534,14 +662,59 @@ function M.measure(repo)
 end
 
 -- `wa factory artifact` IS GONE (04/12, one release path). It started a second builder (scripts/factory-artifact.sh
--- build, detached) beside `wa release cut`; a release is cut on command, by that one entry, and the verb refuses by
+-- build, detached) beside the cut; a release is cut on command, by that one entry, and the verb refuses by
 -- name instead of becoming a usage error nobody can read (M.cli).
+
+-- ONE SPELLING PER VERB (EVOLUTION-PLAN.md section 5, 12/12). `--again` survives on land and deploy only, where
+-- it means "re-prove and ignore the cached proof"; `--resume` is gone, because a verb asked again already continues
+-- the same work. On every other verb both are refused BY NAME, never read as something else and never ignored.
+local RETIRED_FLAGS = {
+  ["--resume"] = "retired: a verb asked again continues the same work (a stopped cut, a running proof); on release, name a run with --run <id>",
+  ["--again"] = "retired on this verb: --again survives on land and deploy only, where it means re-prove and ignore the cached proof",
+}
+local function retired_flag(args)
+  for index = 3, #args do
+    local word = tostring(args[index])
+    if RETIRED_FLAGS[word] then return word end
+  end
+  return nil
+end
+
+-- THE CUT'S OWN FLAGS. This verb is the cut (it absorbs the retired second spelling), so a flag the door does not
+-- decide means "cut, now": the whole argv goes to the one machine that cuts (lua/core/land.lua), with every
+-- argument and every guard it had. No flag, or --commit alone, is the door: it reads factory health first.
+local CUT_FLAGS = {
+  ["--dry-run"] = true, ["--in-lane"] = true, ["--until"] = true, ["--no-deploy"] = true, ["--signer"] = true,
+  ["--gate-full"] = true, ["--full"] = true, ["--no-precheck"] = true, ["--waive"] = true,
+  ["--waive-reason"] = true, ["--run"] = true, ["--repo"] = true,
+}
 
 function M.cli(args)
   local verb = args[2] or "status"
+  if verb ~= "land" and verb ~= "deploy" then
+    local retired = retired_flag(args)
+    if retired then
+      io.stderr:write("wa factory " .. tostring(verb) .. ": " .. RETIRED_FLAGS[retired] .. "\n")
+      return 2
+    end
+  end
+  if verb == "release" then
+    for index = 3, #args do
+      if CUT_FLAGS[tostring(args[index])] then
+        local code = dofile("lua/core/land.lua").release_cli(args)
+        if code and code ~= 0 then return code end
+        return 0
+      end
+    end
+  end
   if verb == "artifact" then
-    io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa release cut --commit <sha health judged green>\n")
+    io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa factory release --commit <sha health judged green>\n")
     return 2
+  end
+  -- THE DOORS (lua/core/factory_door.lua): land | release | deploy do the one step that is due and name the next
+  -- command; next names it without doing anything. They hold the order and call the owners - nothing else.
+  if verb == "land" or verb == "release" or verb == "deploy" or verb == "next" then
+    return dofile("lua/core/factory_door.lua").cli(M, args)
   end
   if verb == "measure" then return M.measure((args[3] == "--repo") and args[4] or nil) end
   if verb == "health" then
@@ -549,7 +722,9 @@ function M.cli(args)
     return M.health(repo)
   end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure [--repo <checkout>]\n")
+    -- THE SAME REFUSAL `wa factory <verb> --help` GIVES (lua/core/cli_help.lua owns the factory's verbs and their
+    -- words): the verb is named, the verbs that exist are listed, and the exit is 2 - with or without the flag.
+    io.stderr:write(dofile("lua/core/cli_help.lua").no_such_sub("factory", verb) .. "\n")
     return 2
   end
   local opts, as_json = {}, false
@@ -562,6 +737,13 @@ function M.cli(args)
   end
   local report = M.collect(opts)
   print(as_json and json.encode(report) or M.render(report))
+  -- THE SCREEN ENDS WITH THE ONE COMMAND THAT IS DUE (Victor 07/12: "plain wa factory prints the one next command").
+  -- The JSON is the five lanes as it was; the line is for a reader, and wa factory next prints it alone.
+  if not as_json and not opts.repo then
+    local door = dofile("lua/core/factory_door.lua")
+    local lines = door.lines(door.next(M))
+    print(lines[#lines])
+  end
   return 0
 end
 

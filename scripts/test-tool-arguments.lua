@@ -98,8 +98,6 @@ check(nested_row ~= nil and nested_row.caller == 'internal', 'a nested call is r
 for field in pairs(validator.INTERNAL) do
   check(validator.INTERNAL[field] ~= nil and validator.INTERNAL[field] ~= '', 'the internal field ' .. field .. ' says why it exists')
 end
-dispatch('bash', { command = 'printf hi', budget_ms = 5000 })
-check(count_of('bash', 'budget_ms') == 0, 'budget_ms is the runtime\'s word, not a field to report')
 check(dispatch('write', { file_path = home .. '/alias.txt', content = 'x' }).ok == true, 'file_path still writes')
 check(count_of('write', 'file_path') == 0, 'and the synonym is not reported')
 check(dispatch('edit', { path = home .. '/alias.txt', old_string = 'x', new_string = 'y' }).error == nil, 'old_string still edits')

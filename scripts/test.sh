@@ -199,6 +199,7 @@ run_proof_fixture waveCorners 24 node scripts/test-wave-activity-corners.mjs
 run_proof_fixture waveDerived 55 node scripts/test-wave-derived-state.mjs
 gate_run node scripts/test-wave-withdrawal.mjs
 gate_run node scripts/test-rows-clear-git-env.mjs
+gate_run node scripts/test-lane-guard-session.mjs  # a worker cannot name its parent's session through WA_OPERATION_SESSION
 # AN INSTALLER DOES NOT INHERIT A GIT REPOSITORY (installer-refuses-a-target, item 7): deploy.sh, upgrade.sh and the
 # bootstraps must clear GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE before their first git call, because a git hook hands
 # them to every child and the installer would then resolve somebody else's repository as its ROOT.
@@ -296,6 +297,8 @@ gate_run node scripts/test-landing-queue-ship.mjs
 gate_run node scripts/test-landing-queue-train.mjs
 gate_run node scripts/test-landing-queue-lane.mjs
 gate_run node scripts/test-landing-queue-prove.mjs
+gate_run node scripts/test-prove-budget.mjs
+gate_run node scripts/test-queue-code-closure.mjs
 gate_run node scripts/test-landing-queue-seat.mjs
 # THE INVENTORY STAYS AN INVENTORY (Fable 27/11): every private wait below the shared 60 s and every crate that crosses a
 # queue or a socket must be named in docs/missions/reports/seam-inventory.md, and the inventory must carry at least one
@@ -304,6 +307,17 @@ gate_run node scripts/test-seam-inventory.mjs
 # ONE QUESTION, ONE OWNER (ARCHITECTURE.md law 17, Victor 27/11): a second answer to a question the seam inventory already
 # gives an owner fails by name. It derives the waits from the tree, so a new private timeout cannot be added quietly.
 gate_run node scripts/test-one-question-one-owner.mjs
+# The module map: every tracked path belongs to exactly one module (factory/module-map.md). An unowned path is
+# refused by name, which is what makes a missing module visible before it becomes a hole in every selection.
+gate_run node scripts/test-module-map.mjs
+# The engine plan beside the old selection - ADVISORY: it records what each would do and decides nothing (phase 3).
+gate_run node scripts/test-engine-plan.mjs
+gate_run node scripts/test-engine-select.mjs
+gate_run node scripts/test-engine-stack.mjs
+gate_run node scripts/test-queue-stale.mjs
+# The proof engine's own judges: a break inside a module moves only that module, a break of its interface moves
+# it and its direct dependents, a comment is not an interface, and asking twice costs nothing (08/12).
+gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-engine
 gate_run node scripts/test-deploy-pin-prune.mjs
 run_proof_fixture producer 16 node scripts/test-producer-admission.mjs
 gate_run node scripts/test-full-gate-proof.mjs
@@ -615,6 +629,7 @@ gate_run bash scripts/test-cut-builds-own.sh                                # th
 # the Lua tree its bytes embed (lua_inputs=), and scripts/upgrade.sh - the one path that installs new
 # bytes - refuses a cover on a tree-less node unless that tree equals the target commit's, by name.
 gate_run bash scripts/test-cover-lua.sh                                    # a cover carries another commit Lua: the tree-less door refuses it, by name
+gate_run bash scripts/test-release-lua-only.sh                             # a release is planned Lua-only (signed Lua-tree record, no node release) only over a published host program; it publishes nothing itself
 gate_run bash scripts/test-deploy-hold-never-fails-our-load.sh             # a hold under our own load waits or proceeds, never fails at the bound (72bd8ec22)
 gate_run bash scripts/test-deploy-sweep-after-record.sh                  # a refused second deploy never sweeps a live install's staged file (Fable 25/11)
 gate_run bash scripts/test-installer-doors.sh                              # a scratch run reads its OWN unit and its OWN port, never the operator's (Fable 25/11)
@@ -640,6 +655,28 @@ if [ "$pin_label" = "77" ]; then
   SKIPPED=$((SKIPPED + 1))
 else
   [ "$pin_label" = "0" ] || exit "$pin_label"
+fi
+# Fleet SSH recovery (docs/VAULT.md): post-quantum KEX pinned, ML-DSA hybrid auth, guests refused, no private key in any
+# output - against throwaway loopback sshd instances. 77 = skipped (no sshd, no wa binary, or a local ssh without mlkem).
+fleet_ssh=0
+WA_VAULT_BIN="$BIN" gate_run bash scripts/test-fleet-ssh.sh || fleet_ssh=$?
+if [ "$fleet_ssh" = "77" ]; then
+  echo "SKIP: fleet SSH recovery (no sshd, no wa binary, or no post-quantum ssh here)"
+  SKIPPED=$((SKIPPED + 1))
+else
+  [ "$fleet_ssh" = "0" ] || exit "$fleet_ssh"
+fi
+# Key slots (docs/VAULT.md "Key slots"): a reboot wipes the kernel keyring, and must not lock the vault for good
+# (measured on avell 14/12: a keyring-only root-key.wrap answered sealed_blob_refused to everyone after the reboot).
+# Scratch vault dirs only; tpm2 runs where systemd-creds round-trips and skips by name where not. 77 = no binary or
+# no kernel keyring for this uid.
+vault_slots=0
+WA_VAULT_BIN="$BIN" gate_run bash scripts/test-vault-slots.sh || vault_slots=$?
+if [ "$vault_slots" = "77" ]; then
+  echo "SKIP: vault key slots (no wa binary or no kernel keyring)"
+  SKIPPED=$((SKIPPED + 1))
+else
+  [ "$vault_slots" = "0" ] || exit "$vault_slots"
 fi
 gate_run bash scripts/test-publish-shared-commit.sh                   # a published commit is one the remote can see
 gate_run bash scripts/test-bootstrap-gate.sh                          # the release-install path honours its override
@@ -723,8 +760,8 @@ gate_run bash scripts/test-installer-data-isolation.sh
 # THE LANDING'S SECOND PUBLISH (24/11). Publishing covered the node binary only, so a landing that moved
 # components.lock published a binary whose components bundle was never made (components-df6f97708c72: HTTP
 # 404) and no node without a toolchain could update. The row proves the step in scripts/lib/landing-components-
-# publish.sh: OFF by default (nothing uploaded, the log says this landing is not installable by download and
-# names the flag), unknown when the channel cannot answer (never "missing, so publish"), and with
+# publish.sh: ON by default since 14/12, OFF only with WA_PUBLISH_COMPONENTS=0 (nothing uploaded, the log says this
+# landing is not installable by download and names the flag), unknown when the channel cannot answer (never "missing, so publish"), and with
 # WA_PUBLISH_COMPONENTS=1 the bundle verified by the REAL publish-components.sh and uploaded with every pinned
 # asset plus components.lock, --latest=false, under components-<sha12 of the lock>, over an existing tag rather
 # than recreating it, and refused when the bytes are not the pins. gh is a shim that only records its
@@ -788,6 +825,7 @@ fi
 # candidate to the REAL upgrade.sh as its own process, and proves a complete cache entry is reused rather than
 # fetched again (and that a hand-edited entry is not).
 gate_run bash scripts/test-release-install-exec.sh
+gate_run bash scripts/test-release-install-target-installer.sh
 gate_run bash scripts/test-node-binaries.sh
 # THE TRANSFER ITSELF (24/11, the `wa update` that refused on `work`): a release-asset download with NO
 # total-time cap, a STALL window instead, resume on a partial file, and a refusal that names curl's exit, the
@@ -990,11 +1028,13 @@ assert(spec, 'the bash tool must be in the schema')
 local deadline = math.floor(host.exec_timeout())
 assert(spec.description:find(deadline .. 's', 1, true),
   'the description must state the enforced foreground deadline in seconds, got: ' .. spec.description)
-assert(spec.description:find('operation', 1, true) and spec.description:find('timeout_seconds', 1, true),
-  'the description must name the operation escape hatch for work that outlives the deadline')
+-- The escape hatch for work that outlives the deadline is the handle (bash contract step 5/6, peer-is-local P2: the
+-- operation tool is retired): bash({command, wait_s:0}), then wait(op)/read(op)/cancel(op).
+assert(spec.description:find('wait_s:0', 1, true) and spec.description:find('timeout_seconds', 1, true),
+  'the description must name the handle (wait_s:0) for work that outlives the deadline')
 local timeout = spec.parameters.properties.timeout_seconds
 assert(timeout and timeout.minimum == 1 and timeout.maximum == 86400,
-  'the schema must offer a per-call timeout_seconds in the same 1-86400 range as operation')
+  'the schema must offer a per-call timeout_seconds in the 1-86400 range')
 local refused = tools.dispatch(nil, 'bash', { command = 'echo hi', timeout_seconds = 0 }, 'master')
 assert(refused and refused.error == 'invalid_timeout_seconds',
   'an out-of-range per-call timeout must be refused before it reaches the shell')
@@ -1283,6 +1323,11 @@ gate_run bash scripts/test-nodes-probe-real.sh | grep 'test-nodes-probe-real: ok
 # never asked, so no probe child pays the ATTACH_HOLD the parent kills it inside of
 # (scripts/test-nodes-probe-not-attached.sh, mission why-probe-takes-20s).
 gate_run bash scripts/test-nodes-probe-not-attached.sh | grep 'test-nodes-probe-not-attached: ok'
+# THE QUEUE HALF OF THE build LOCK GRANT (docs/EVOLUTION-PLAN.md section 1): a granted child queues
+# behind the node-wide build lock and its command then runs; an ungranted one is refused by name.
+# A check, not a Lua row: a background holder is allowed here and the row's contained bash answers an
+# empty table for a command that backgrounds a job (measured 12/12).
+gate_run bash scripts/test-build-lock-grant.sh | grep 'test-build-lock-grant: ok'
 gate_run bash scripts/test-watchdog-upgrade.sh | grep 'test-watchdog-upgrade: ok'
 # Context budget is per model (provider.budget), and it is NOT the same thing as
 # provider.limits, which fetches the account's rate limits for the UI. Confusing
@@ -1510,7 +1555,29 @@ gate_phase_begin tools
 WA_SCRIPT="$DB.evidence.lua" "$BIN" --db "$DB" | grep "tool evidence ok"
 rm -f "$DB.evidence.lua"
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-worker-integrate-refusals.lua" "$BIN" --db "$DB.integration-refusals" | grep 'worker integrate refusals ok'
+# spawn(prompt, locks): a lock only narrows, a profile is a saved preset, and landing follows may_land
+# (subagent redesign step 4). The native child runtime is faked by the row, so this proves the policy and
+# the surface without a child process and without a model call.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-spawn-locks.lua" "$BIN" --db "$DB.spawn-locks" | grep 'spawn locks ok'
+# A `paths` lock is REAL for bash (subagent redesign step 6): a locked child's shell runs in a mount
+# namespace where only its roots are writable (a write outside fails inside the command), a session with no
+# lock writes outside unchanged, and a node that cannot start the sandbox REFUSES the command by name. Real
+# bash on this node, no model call, its own scratch tree under $WA_TEST_ROOT.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-bash-path-lock.lua" "$BIN" --db "$DB.bash-path-lock" | grep 'bash path lock ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-mode.lua" "$BIN" --db "$DB.orchestration-mode" | grep 'orchestration mode ok'
+# ONE CAPABILITY, ONE ENTRY POINT (subagent redesign step 6b): no file outside the module may name its
+# implementation or row store, call host.subagent, or have the interpreter loader boot the implementation by
+# path. It reads the tree itself (git ls-files), so it covers every file the tree has, not a hand-kept list.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-single-module.lua" "$BIN" --db "$DB.subagent-single-module" | grep 'subagent single module ok'
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-in-script.lua" "$BIN" --db "$DB.subagent-in-script" | grep 'subagent in script ok'
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-screen.lua" "$BIN" --db "$DB.orchestration-screen" | grep 'orchestration screen ok'
+# /OPTIONS, THE DEV SWITCH AND THE DEV ENVELOPE (docs/EVOLUTION-PLAN.md sections 2 and 3). The balloon lists
+# every switch with where its value came from; a flip writes the node default (~/.wasm-agent/env) so a session
+# started afterwards inherits it; the block is APPENDED once and the off note is two lines; the provenance line
+# names the session and the time; and a flip runs no command, rewrites no frozen prefix and creates no session.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-options-dev.lua" "$BIN" --db "$DB.options-dev" | grep 'options dev ok'
+# The same provenance line from the bytes' own answer, which needs no interpreter (rust/wa-host/src/build_info.rs).
+"$BIN" --build-info | grep -q '^dev=\(on\|off\)' || { echo "FAIL wa --build-info carries no dev= line"; exit 1; }
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-observability.lua" "$BIN" --db "$DB.observability" | grep 'observability ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-call-shape.lua" "$BIN" --db "$DB.remote-call-shape" | grep 'remote call shape ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-refusals.lua" "$BIN" --db "$DB.remote-refusals" | grep 'remote refusals ok'
@@ -1799,11 +1866,6 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-network-roster-offline.lua" "$BIN" 
 # answers GET /nodes only to a node it can verify, and it learns a key when that node registers). The
 # answer is now not_registered:<peer> with the fix; an outage or a key mismatch keeps roster_unavailable.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-network-not-registered.lua" "$BIN" --db "$DB.network-not-registered" | grep 'network not registered ok'
-# A peer bash call pays for the work, not for six bookkeeping dispatches (23/11: the peer's own half of the
-# ~460 ms round trip was 6 tools.dispatch calls at ~35 ms each - a reap list with nothing to reap and a
-# second status read of a record the answer already was). The bound is four, and the reap still runs the
-# moment one handle is adopted.
-WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-call-bound.lua" "$BIN" --db "$DB.remote-call-bound" | grep 'remote call bound ok'
 # The dispatcher builds no catalogue and recompiles no module for a call that reads neither (23/11: every
 # dispatch rebuilt all ~60 tool schemas and re-dofile'd orchestration_mode, which loads nodes.lua - 30-45 ms
 # per tool call, paid by a peer's await and a model's bash alike).
@@ -1870,7 +1932,18 @@ WA_GRAPH_PARSE_TIMEOUT_MS=invalid WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-g
 # Offline accounting must run even when UI tests are explicitly skipped.
 gate_run node scripts/test-token-audit.cjs
 WA_BIN="$BIN" node scripts/test-efficiency.cjs
-WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-batch-tools.lua" "$BIN" --db "$DB.batch-tools" | grep 'batch tools ok'
+# Batching now goes through wa:codemode, not the retired *_many tools. The gate's
+# binaries may have no embedded QuickJS assets. Scope the prepared bytes and the
+# component built from this tree to these three rows, never the other core tests.
+BATCH_COMPONENTS="$GATE_HOME/components-batch"
+WA_COMPONENTS_DIR="$BATCH_COMPONENTS" bash scripts/build-components.sh codemode >&2 </dev/null
+BATCH_ASSETS="$(. scripts/lib/build-requirements.sh; wa_codemode_assets_dir "$PWD")"
+if command -v cygpath >/dev/null 2>&1; then
+  BATCH_COMPONENTS="$(cygpath -w "$BATCH_COMPONENTS")"
+  BATCH_ASSETS="$(cygpath -w "$BATCH_ASSETS")"
+fi
+BATCH_ENV=(env WA_COMPONENTS_DIR="$BATCH_COMPONENTS" WASM_AGENT_CODEMODE_ASSETS="$BATCH_ASSETS" WA_BATCH_REQUIRE_WIT=1)
+"${BATCH_ENV[@]}" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-retire-many.lua" "$BIN" --db "$DB.batch-tools" | grep 'retire-many: WIT batch ok'
 MCP_NODE="$(command -v node)"
 if command -v cygpath >/dev/null 2>&1; then MCP_NODE="$(cygpath -m "$MCP_NODE")"; fi
 MCP_TEST_SOURCE="$WASM_AGENT_LUA_ROOT" WA_NODE="$MCP_NODE" WA_MCP_SCRIPT_DIR="$WASM_AGENT_LUA_ROOT/scripts" \
@@ -1965,21 +2038,20 @@ if AGENT_CORE="$(env -u CARGO_TARGET_DIR bash scripts/build-agent-core.sh 2>/dev
   CORE_HOME="$WASM_AGENT_HOME/core-component"; rm -rf "$CORE_HOME"; mkdir -p "$CORE_HOME"
   WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" "$BIN" --db "$DB.core-component" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-mcp-component.lua" | grep 'component checks:'
   WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" "$BIN" --db "$DB.core-service" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-service-component.lua" | grep 'service checks:'
-  WASM_AGENT_HOME="$CORE_HOME" "$BIN" --db "$DB.core-batch-tools" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-batch-tools.lua" | grep 'batch tools ok'
+  WASM_AGENT_HOME="$CORE_HOME" "${BATCH_ENV[@]}" "$BIN" --db "$DB.core-batch-tools" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-retire-many.lua" | grep 'retire-many: WIT batch ok'
   WASM_AGENT_HOME="$CORE_HOME" "$BIN" --db "$DB.core-tool-cues" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua" | grep 'tool cues ok'
   # A2.3 (docs/KERNEL.md): the same guest through the *instance pool* - one compiled component on a
   # pooling allocator, one instance per concurrent caller, acquire -> run -> release - answers exactly
   # what the one-shot component run above answered. `wa-core-pool-bench` is the pool's caller outside
   # the binary (rust/wa-core-pool-bench); the workspace build above produces it beside `wa`. Two
   # proofs: the four scripts' own ok-lines, and a byte comparison of the whole output for the fast one
-  # (test-batch-tools prints two wall_ms rows that differ between any two runs, so it is grepped, not
-  # diffed). Nothing here needs the network.
+  # (tool cues). The batch row must finish through WIT on each core, not fall back.
   POOL_BIN="rust/target/release/wa-core-pool-bench"
   [ ! -f "$POOL_BIN.exe" ] || POOL_BIN="$POOL_BIN.exe"
   if [ -x "$POOL_BIN" ] || [ -f "$POOL_BIN.exe" ]; then
     WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" WA_AGENT_DB="$DB.core-pool-mcp" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-mcp-component.lua" 2>/dev/null | grep 'component checks:'
     WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" WA_AGENT_DB="$DB.core-pool-service" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-service-component.lua" 2>/dev/null | grep 'service checks:'
-    WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-batch-tools" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-batch-tools.lua" 2>/dev/null | grep 'batch tools ok'
+    WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-batch-tools" "${BATCH_ENV[@]}" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-retire-many.lua" 2>/dev/null | grep 'retire-many: WIT batch ok'
     WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-tool-cues" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua" 2>/dev/null | grep 'tool cues ok'
     diff <(WASM_AGENT_HOME="$CORE_HOME" "$BIN" --db "$DB.core-pool-component-tool-cues" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua") \
          <(WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-pooled-tool-cues" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua" 2>/dev/null)
@@ -3179,7 +3251,6 @@ echo "attach tests ok"
 # A real long-running tool must remain observable/cancellable through another worker.
 # Local mock provider only; no account, paid model or external browser required.
 gate_run node scripts/test-operation-control.cjs "$BIN"
-gate_run node scripts/test-operation-control.cjs "$BIN" --await
 # Slice 1 of ready-operations-own-program.md: the same operation verbs answered by the supervisor
 # (`wa operations-supervisor`) - two real processes, identical answers, identical cancellation, identical
 # env withholding.
@@ -3230,9 +3301,6 @@ done
 # the wake that must never be replayed. Model-free: the scheduler seam is counted, not driven.
 WA_SCRIPT="scripts/test-completion-packet.lua" "$BIN" --db "$DB.completion-packet"
 run_proof_fixture jobs 36 node scripts/test-job-subagents.cjs
-# The `onSubagentReturn` hook: every settled child, in every state, woken with a deterministically
-# measured deploy verdict and its operating instruction. A real sentinel, real git checkouts, no model.
-run_proof_fixture subagentReturn 206 node scripts/test-subagent-return-hook.cjs
 # The shipped-set check (scripts/check-deploy-shipped.mjs) runs in scripts/fast.sh (row deploy-shipped), before
 # any prove: one place, and a branch that adds a scripts/lib file meets it there.
 node scripts/test-sentinel-quarantine.mjs || exit 1

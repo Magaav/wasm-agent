@@ -405,6 +405,44 @@ else
   die "refused(node_pin_reader_missing): scripts/lib/node-pins.sh was not loaded, so nothing can read this node's own pin and this install could walk over a rollback nobody can see. Nothing was replaced. Ship the lib beside this script (or point WA_NODE_PINS_LIB at it)."
 fi
 
+# 3c. THE PAIR (console-stream-2, phase A). `wa` opens its console by running the `wa-term` beside it, and the two
+# speak one wire protocol (rust/wa-term-proto PROTOCOL). This script installs `wa` ALONE, so it used to leave
+# whatever `wa-term` it found beside the target: a node of protocol 2 beside a program of protocol 1 refuses its
+# terminal by name on every console (term_protocol_mismatch) and draws plain lines (measured on a scratch home,
+# 14/12). The candidate states its number (`term_protocol=` in --build-info); the installed program states its own
+# at the handshake (it answers any hello with its number, even a hello it refuses). Different numbers, or a number
+# that cannot be read while a program IS installed, are refused here, before anything is replaced. With no
+# `wa-term` beside the target there is no pair to break, and the install goes on as before.
+term_protocol_of() { # <wa-term> -> the protocol it answers a hello with; empty when it answers none
+  local hello='{"v":0,"op":"hello","protocol":0,"program":"fleet-install"}'
+  if command -v timeout >/dev/null 2>&1; then
+    printf '%s\n' "$hello" | timeout 5 "$1" 2>/dev/null | head -1 | sed -n 's/.*"protocol":\([0-9][0-9]*\).*/\1/p'
+  else
+    printf '%s\n' "$hello" | "$1" 2>/dev/null | head -1 | sed -n 's/.*"protocol":\([0-9][0-9]*\).*/\1/p'
+  fi
+}
+TERM_BESIDE="$(dirname "$TARGET")/wa-term"
+CANDIDATE_TERM="$(wa_build_field "${CANDIDATE_INFO:-}" term_protocol)"
+if [ -x "$TERM_BESIDE" ]; then
+  INSTALLED_TERM="$(term_protocol_of "$TERM_BESIDE")"
+  PAIR_DOORS="Install the pair from one build: 'wa update' (the release bundle carries both), scripts/deploy.sh, or put the matching wa-term beside $TARGET first"
+  if [ -n "$CANDIDATE_TERM" ] && [ "$CANDIDATE_TERM" = "$INSTALLED_TERM" ]; then
+    say "pair ok: this artifact and $TERM_BESIDE both speak terminal protocol $CANDIDATE_TERM"
+  elif [ -n "$CANDIDATE_TERM" ] && [ -n "$INSTALLED_TERM" ]; then
+    if ! force_needs_reason "this artifact speaks terminal protocol $CANDIDATE_TERM and the wa-term beside it speaks $INSTALLED_TERM"; then
+      die "term_protocol_mismatch: this artifact speaks terminal protocol $CANDIDATE_TERM and the wa-term beside $TARGET speaks $INSTALLED_TERM. wa and wa-term are one pair and this script installs wa alone, so every console on this node would refuse its terminal by name and draw plain lines. Nothing was replaced. $PAIR_DOORS; or pass --force --reason <text>."
+    fi
+  else
+    if [ -z "$CANDIDATE_TERM" ]; then term_unknown="this artifact does not state its terminal protocol (it predates term_protocol= in --build-info)"
+    else term_unknown="the wa-term beside $TARGET did not answer a handshake with its protocol number"; fi
+    if ! force_needs_reason "$term_unknown"; then
+      die "term_pair_unknown: $term_unknown, so nothing can show that wa and the wa-term beside it still speak one protocol. Nothing was replaced. $PAIR_DOORS; or pass --force --reason <text>."
+    fi
+  fi
+elif [ -n "$CANDIDATE_TERM" ]; then
+  say "no wa-term beside $TARGET: consoles on this node draw plain lines until a wa-term of protocol $CANDIDATE_TERM is installed beside it"
+fi
+
 # 4. backup and swap
 backup="$TARGET.prev.$(date -u +%Y%m%dT%H%M%SZ)"
 cp -p "$TARGET" "$backup" 2>/dev/null || say "no previous binary to back up"

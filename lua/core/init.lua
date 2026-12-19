@@ -114,7 +114,11 @@ end
 do
   local cli_help = dofile("lua/core/cli_help.lua")
   if cli_help.asked(args) then
-    print(cli_help.text(args))
+    -- The answer and its exit status: a question about a sub-verb that does not exist is refused by name
+    -- (cli_help.text), never answered with the usage of the verbs that do.
+    local text, code = cli_help.answer(args)
+    if code and code ~= 0 then io.stderr:write(tostring(text) .. "\n"); os.exit(code) end
+    print(text)
     return
   end
 end
@@ -300,7 +304,9 @@ if command == "update" or command == "--update" then
     -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
     -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
     ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
-    report = updater.run({ reason = "requested with `wa update`", quick = quick })
+    -- ONE LINE PER PHASE, AS IT STARTS (factory-boring item 18): the backup store by store, the ask, the request id.
+    report = updater.run({ reason = "requested with `wa update`", quick = quick,
+      progress = function(line) ui:line(redact.text(line)) end })
     if report.request then
       pcall(dofile("lua/core/update_result.lua").record, { request = report.request, started_at = command_started,
         session_id = "", from_commit = from and from.from_commit, from_version = from and from.from_version, surface = "wa update" })
@@ -342,6 +348,11 @@ if command == "update" or command == "--update" then
     return
   end
   if detach and not follow_only then
+    -- NOTHING QUEUED IS NOT A SUCCESS (item 18): --detach exits 0 only when a request was written.
+    if not report.request or tostring(report.request) == "" then
+      ui:finish(screen.not_updated("nothing was queued: the sentinel named no request"))
+      os.exit(1)
+    end
     ui:finish(redact.text(follow.DETACHED), follow.request_log({ request = report.request }) or p.deploy_out)
     return
   end
@@ -427,8 +438,9 @@ end
 -- it declines (exits nothing) only for the --node form, which is why this door exists. The gate is the word
 -- itself: nothing else in the CLI may pay for reading this module.
 if command == "release" then
-  -- `wa release cut`: the RELEASE loop (FACTORY.md rule 1) - a signed release from main's tip, rolled to the
-  -- fleet. It is lua/core/land.lua's state machine with nothing to land, so that module answers it.
+  -- THE RELEASE LOOP (FACTORY.md rule 1) is `wa factory release` (EVOLUTION-PLAN.md section 5) - a signed release
+  -- from main's tip, rolled to the fleet: lua/core/land.lua's state machine with nothing to land. What is left on
+  -- this verb is the lane's own questions: `rehearse` and the trust set.
   -- `wa release rehearse` (lua/core/release_rehearse.lua): the gates a cut depends on, run against the real fleet,
   -- changing nothing. Not `wa update` and not a release: no build, tag, publish or deploy - it reads each ring
   -- node own record and asks every node for its canaries. The release verb is the binary own (rust/wa-host/src/ release.rs)
@@ -438,10 +450,14 @@ if command == "release" then
     if code and code ~= 0 then os.exit(code) end
     return
   end
-  if args[2] == "cut" then
-    local code = dofile("lua/core/land.lua").release_cli(args)
-    if code and code ~= 0 then os.exit(code) end
-    return
+  -- THE CUT HAD A SECOND SPELLING AND IT IS RETIRED (EVOLUTION-PLAN.md section 5, 12/12): wa factory release is
+  -- the ONE spelling of the cut, and it hands the same arguments to the same machine (lua/core/land.lua). The old
+  -- spelling is refused BY NAME, from the list in lua/core/retired.lua, so a script written against it fails loudly
+  -- with the command that works instead of silently doing nothing - or, worse, something.
+  local retired_verb = dofile("lua/core/retired.lua").verb_text(args)
+  if retired_verb then
+    io.stderr:write(retired_verb .. "\n")
+    os.exit(2)
   end
   local trust = dofile("lua/core/release_trust.lua")
   local code = trust.cli(args)
@@ -605,7 +621,9 @@ elseif command == "nodes" then
     print(json.encode(nodes.probe(args[3])))
   else
     local nodes = dofile("lua/core/nodes.lua")
-    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = nodes.list() }))
+    local list = nodes.list()
+    -- relay: only when a peer is missing, the relay's last detach and why (nodes.relay_note).
+    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = list, relay = nodes.relay_note(list) }))
   end
 elseif command == "stt" then
   -- The speech queue's node role, changed while the node runs (docs/WHATSAPP-TRANSCRIPTION.md,
@@ -687,13 +705,16 @@ elseif command == "call" then
     local ok, decoded = pcall(json.decode, args[4])
     if ok and type(decoded) == "table" then payload = decoded end
   end
-  print(json.encode(nodes.remote_call(args[2], args[3], payload)))
+  local result = nodes.remote_call(args[2], args[3], payload)
+  print(json.encode(result))
+  if type(result) == "table" and result.error == "mesh_refused" then os.exit(1) end
 elseif command == "watch" then
   -- Follow a session on another node, read-only (docs/SESSION-WATCH.md). The body is the module's: this
   -- is the dispatch only, and it is next to `call` because it is the same signed peer path.
   local code = dofile("lua/core/session_watch.lua").cli(args)
   if code then os.exit(code) end
-elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status" or args[2] == "end") then
+elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status" or args[2] == "end"
+    or args[2] == "note" or args[2] == "handover") then
   -- Park a session's schedule, release it, or read which sessions are parked (22/11: a session whose
   -- mission was stopped kept working, because nothing in this program knew the session was parked).
   -- The body is the module's; this is the dispatch only, beside `session start` because it is the same
@@ -1071,7 +1092,7 @@ elseif command == "help" or command == "--help" or command == "-h" then
   print("    paths  where this node keeps its files, and the config file it would read")
   print("    clean [--dry-run] [--days N] [--pin <path>] [--cap <percent>] [--status]  reclaim the node's one root")
   print("    approve [on|off|status|list|only|except|send|edit|reject|cancel]  approve outgoing WhatsApp drafts")
-  print('    bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>')
+  print('    bind [service|status|check <peer>|renew|run] | unbind | nodes pending | accept <pairing-code>')
   print('    promote <node> | demote <node> | revoke <node>  confirmed network controls')
   print("    network role <node-id> master|guest  administrator-controlled network role")
   print("    network forget <node-id>  administrator: remove a stale registration from the rendezvous")
