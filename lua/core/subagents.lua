@@ -46,7 +46,7 @@ M.RETRYABLE_ADMISSION = { node_full = true, queue_full = true, subagent_runtime_
 -- Tools that reach outside a sandbox conversation. Any profile that names one
 -- must be explicitly operator-authorized; a built-in read-only profile never is.
 local BROAD = {
-  bash = true, shell = true, client = true, remote = true,
+  bash = true, shell = true, client = true,
   write = true, edit = true, spell_save = true, spell_run = true, spell_export = true,
   resource = true, integrate = true, codemode = true,
   -- `run` is the code-mode door since 19c773a03 (27/11) and reaches every tool a script may call.
@@ -92,7 +92,7 @@ local BUILTIN = {
     -- THE ONE BRIEF a task owner runs with (factory-boring item 35: the old text said "integrate ... push ... verify
     -- remote" while lane policy and the build lock let a child do neither). agent.lua no longer adds a second paragraph.
     instructions='Own the assigned task in your allocated worktree (session_worktree status names it). Read the project docs and relevant skills, implement with write/edit, self-review honestly and run focused checks. Commit locally with Agent provenance and hand off: do not push, and do not land unless the task explicitly says to land (then integrate is the only way) - the landing lane owns pushes. No build lock: never take it, never run a full build, suite or release gate. Run one check at a time: a Lua row is WASM_AGENT_LUA_ROOT=<worktree> WA_SCRIPT=scripts/test-<name>.lua wa --db <scratch db>; named rows through the fast path are WA_FAST_ALONE=1 WA_FAST_ROWS=<file> bash scripts/fast.sh (checks: WA_FAST_CHECKS=<file>); Rust is cargo test --manifest-path rust/Cargo.toml -p <crate> with a target dir inside your worktree, deleted after. Do not edit canonical files, bypass hooks or force push; never invent verification. If a conflict cannot be resolved safely, report the exact blocker and preserve the work. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Do not spawn children; no polling loop. Report what you committed, what you checked and what you could not; the coordinator lands, installs and follows up.',
-    allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','operation','session_worktree','tool_result','integrate','run'},
+    allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','session_worktree','tool_result','integrate','run'},
     resources={},limits={max_depth=0,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
     -- THE LANDING PRESET (subagent redesign step 4, GOAL "Decisions" 5). This used to be a rule in
     -- integrate.lua: "only the orchestration-worker profile may land". It is a LOCK now - may_land, granted

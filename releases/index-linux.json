@@ -5,6 +5,136 @@
   "notes": "newest first; one entry per published Linux bundle and target; read by scripts/linux/bootstrap.sh",
   "releases": [
     {
+      "tag": "v0.1.28",
+      "commit": "787e59b198f0ff2f42ccb41ca3419ab8cd8edf81",
+      "commit_short": "787e59b198f0",
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x64",
+      "manifest_sha256": "d62761b9b211764288b1a69a6161d10b1b750e109ffa5eaf88c961bb4ac22b16",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.28/wa-linux-x64-musl-787e59b198f0.tar.gz",
+      "size": 26878839,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-18T16:19:36Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.28",
+      "commit": "787e59b198f0ff2f42ccb41ca3419ab8cd8edf81",
+      "commit_short": "787e59b198f0",
+      "target": "aarch64-unknown-linux-musl",
+      "arch": "arm64",
+      "manifest_sha256": "47884322a28f30259551173f47af8787cfa4585faa2bbf6120efd28eac6a5427",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.28/wa-linux-arm64-musl-787e59b198f0.tar.gz",
+      "size": 24542183,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-18T16:19:40Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.27",
+      "commit": "dd7b111c694402b06cb74b1c0ec4afd7a24e91d6",
+      "commit_short": "dd7b111c6944",
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x64",
+      "manifest_sha256": "ebe05a615aee74675ac4789ae7f1be12efb5d0b198088731d002e734817f5043",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.27/wa-linux-x64-musl-dd7b111c6944.tar.gz",
+      "size": 26867639,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-18T09:00:38Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.27",
+      "commit": "dd7b111c694402b06cb74b1c0ec4afd7a24e91d6",
+      "commit_short": "dd7b111c6944",
+      "target": "aarch64-unknown-linux-musl",
+      "arch": "arm64",
+      "manifest_sha256": "b744234fad757e2fe2855607d8d565dc3c78d327a2bb35cda6fe625acebf2bf3",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.27/wa-linux-arm64-musl-dd7b111c6944.tar.gz",
+      "size": 24520868,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-18T09:00:41Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.26",
+      "commit": "3d3148b3425c3b6bfeee2799103c710b95c32b8c",
+      "commit_short": "3d3148b3425c",
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x64",
+      "manifest_sha256": "aefffb907fdabb5e6e102076f06e94e9e27de856190241429810c1b5a2578be1",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.26/wa-linux-x64-musl-3d3148b3425c.tar.gz",
+      "size": 26872003,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T21:15:10Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.26",
+      "commit": "3d3148b3425c3b6bfeee2799103c710b95c32b8c",
+      "commit_short": "3d3148b3425c",
+      "target": "aarch64-unknown-linux-musl",
+      "arch": "arm64",
+      "manifest_sha256": "27129cabba9b35bf7250ed459d530c7a626595423b4b09ff492fcf7968c54bf5",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.26/wa-linux-arm64-musl-3d3148b3425c.tar.gz",
+      "size": 24526048,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T21:15:14Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.25",
+      "commit": "bb3aadfd28eabeacd9457a2bda5aed25fae680f3",
+      "commit_short": "bb3aadfd28ea",
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x64",
+      "manifest_sha256": "074682661e05ac413a922b3e2188d1c28a797752facb832dc9ceb5a9d70ea073",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.25/wa-linux-x64-musl-bb3aadfd28ea.tar.gz",
+      "size": 26870958,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T19:49:35Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.25",
+      "commit": "bb3aadfd28eabeacd9457a2bda5aed25fae680f3",
+      "commit_short": "bb3aadfd28ea",
+      "target": "aarch64-unknown-linux-musl",
+      "arch": "arm64",
+      "manifest_sha256": "0dd86912d7d5f693bae9c5622ce18ef8961c7d680dff3d440ff283178eaeafd7",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.25/wa-linux-arm64-musl-bb3aadfd28ea.tar.gz",
+      "size": 24527462,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T19:49:38Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.24",
+      "commit": "ceb40102d04cbb21f5f151687f9af39a83f1c5d1",
+      "commit_short": "ceb40102d04c",
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x64",
+      "manifest_sha256": "a4d61094579ff535f86237cc7e91c3ec4e587b8cd7a1ad126026282dc4a99e93",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.24/wa-linux-x64-musl-ceb40102d04c.tar.gz",
+      "size": 26871897,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T18:55:41Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
+      "tag": "v0.1.24",
+      "commit": "ceb40102d04cbb21f5f151687f9af39a83f1c5d1",
+      "commit_short": "ceb40102d04c",
+      "target": "aarch64-unknown-linux-musl",
+      "arch": "arm64",
+      "manifest_sha256": "93452a792903761216f0b66746f3c5a544675cc1ae863aa24cf3c4ae6dfae19f",
+      "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.24/wa-linux-arm64-musl-ceb40102d04c.tar.gz",
+      "size": 24528598,
+      "node_version": "24.22.1",
+      "built_utc": "2026-12-17T18:55:45Z",
+      "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
+    },
+    {
       "tag": "v0.1.23",
       "commit": "9822d809ac75e3e33baeeefc0d69edfe0253a7a2",
       "commit_short": "9822d809ac75",
@@ -741,5 +871,5 @@
       "built_utc": "2026-10-30T16:46:48Z"
     }
   ],
-  "generated_utc": "2026-12-17T09:53:35Z"
+  "generated_utc": "2026-12-18T16:19:40Z"
 }

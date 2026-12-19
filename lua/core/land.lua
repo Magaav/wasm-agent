@@ -4838,7 +4838,7 @@ impl.linux = function(run, options)
   -- THE PUBLISH: build, sign, verify, upload, write the entry. One command, so the standalone operator path and
   -- the release path are the same code (scripts/publish-linux-channel.sh).
   local command = "bash scripts/publish-linux-channel.sh --tree " .. quote(slashes(tree)) .. " --commit " .. quote(sha) ..
-    " --tag " .. quote(tag) .. " --targets " .. quote(table.concat(targets, " ")) .. " --out " .. quote(dir .. "/out") ..
+    " --tag " .. quote(tag) .. " --latest-client --targets " .. quote(table.concat(targets, " ")) .. " --out " .. quote(dir .. "/out") ..
     " --index " .. quote(index) .. " --reason " .. quote("wa factory release " .. tostring(run.id)) ..
     -- ONE BUILD PER ARCHITECTURE (04/12): the channel packages the node release's own musl files (checked against its
     -- manifest by scripts/release-linux.sh --binaries) instead of compiling every binary a second time.

@@ -379,8 +379,25 @@ jq --arg sha "$sha" --arg at "$now" --argjson seconds "$seconds" \
    verdict: (if ((.summary.ok == true) and ((.summary.failed // 1) == 0)) then "green" else "red" end),
    counts: {checks: (.summary.checks // null), passed: (.summary.passed // null), failed: (.summary.failed // null), skipped: (.summary.skipped // null)},
    failed: [ (.checks // [])[] | select(.status == "fail") | {row: .name, section: (.section // ""), first_lines: [ (if (.first_error // "") == "" then "(the row printed no first line)" else .first_error end) ]} ] }
-' "$result" > "$out.tmp" && mv "$out.tmp" "$out" || {
-  echo "main-health: refused(write_failed): cannot write $out" >&2; exit 2; }
+' "$result" > "$out.tmp" || {
+  echo "main-health: refused(write_failed): cannot stage $out" >&2; exit 2; }
+# A deferred green must not become visible before its job is durable.
+if [ "${WA_HEALTH_SPEED_MODE:-inline}" = deferred ] && jq -e '.ok == true' "$out.tmp" >/dev/null; then
+  speed_worker="$(dirname "${BASH_SOURCE[0]}")/factory-speed.py"
+  speed_db="$missions/speed-jobs.sqlite3"
+  if ! receipt=$(python3 -B "$speed_worker" "$speed_db" enqueue "$sha" "$tree" "$result" "$missions") ||
+     ! jq --argjson receipt "$receipt" '.performance = ($receipt + {state:"pending"})' "$out.tmp" > "$out.pending" ||
+     ! mv "$out.pending" "$out.tmp"; then
+    rm -f "$out.pending"
+    not_judged speed_enqueue "could not persist deferred speed handoff for $sha"
+    exit 2
+  fi
+  speed_deferred=1
+fi
+mv "$out.tmp" "$out" || { echo "main-health: refused(write_failed): cannot publish $out" >&2; exit 2; }
+if [ "${speed_deferred:-0}" = 1 ]; then
+  python3 -B "$speed_worker" "$speed_db" kick || echo "main-health: speed worker launch failed; job remains queued" >&2
+fi
 
 # MORE REDS THAN A LANDING CAN MAKE IS NOT A VERDICT ABOUT MAIN (mission health-verdict-has-one-owner, 02/12).
 # MEASURED 02/12: 511 of 659 rows failed because this run's own binary had been deleted under it, and health then
@@ -485,7 +502,7 @@ fi
 #     fallback for a machine whose build could not run);
 #   * else no --bin at all: the board then says 'unavailable' and speed-stats judges that a RED row, which
 #     is the honest answer for a commit nothing could measure.
-if [ -f "$tree/scripts/speed-board.sh" ]; then
+if [ "${speed_deferred:-0}" != 1 ] && [ -f "$tree/scripts/speed-board.sh" ]; then
   # WHICH BINARY, MEASURED TWICE (mission speed-board-landing-kinds, 23/11). The rule used to be "the
   # installed binary, and only when installed.txt names exactly this commit", so nearly every commit got
   # four rows of 'unavailable' (071d1ab5, 899fdd47, fe60dc0a, 3665b1b7, e9a42d20, da912828, ae3cbb37 in

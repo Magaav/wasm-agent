@@ -69,9 +69,9 @@ function M.expected_no(command, code)
   return name ~= nil and M.EXPECTED_NO[name] == true
 end
 
--- Is this call a command (bash here, or bash on a peer)?
+-- Is this call a command (bash here, or bash on a peer: the same tool, with its node - tools.at(node).bash)?
 function M.is_command(tool, params)
-  return tool == 'bash' or (tool == 'remote' and type(params) == 'table' and params.capability == 'bash')
+  return tool == 'bash'
 end
 
 -- Takes `nothrow` out of a command call's argument text before its schema sees it. Answers the text, the flag
@@ -115,7 +115,7 @@ function M.thrown(tool, params, value, nothrow)
   out.error = 'bash_exit'
   local shown = command:gsub('%s+', ' ')
   if #shown > 80 then shown = shown:sub(1, 77) .. '...' end
-  local lines = { '`' .. shown .. '` exited ' .. code .. (tool == 'remote' and (' on ' .. tostring(value.node or params.node)) or '') }
+  local lines = { '`' .. shown .. '` exited ' .. code .. ((type(params) == 'table' and params.node ~= nil) and (' on ' .. tostring(params.node)) or '') }
   local err, std = tail(value.stderr, 400), tail(value.stdout, 200)
   if err ~= '' then lines[#lines + 1] = 'stderr: ' .. err end
   if std ~= '' then lines[#lines + 1] = 'stdout: ' .. std end

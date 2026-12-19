@@ -85,8 +85,9 @@ class Stub(BaseHTTPRequestHandler):
         # The subscription's own windows, as the real API sends them on every reply (measured 29/11 through the
         # vault): /status must draw them (lua/core/observed_limits.lua).
         if not openai:
-            for name, value in (("5h-utilization", "0.12"), ("5h-reset", "1796002200"), ("5h-status", "allowed"),
-                                ("7d-utilization", "0.34"), ("7d-reset", "1796511600"), ("7d-status", "allowed")):
+            now = int(time.time())
+            for name, value in (("5h-utilization", "0.12"), ("5h-reset", str(now + 5 * 3600)), ("5h-status", "allowed"),
+                                ("7d-utilization", "0.34"), ("7d-reset", str(now + 7 * 86400)), ("7d-status", "allowed")):
                 self.send_header("anthropic-ratelimit-unified-" + name, value)
         self.end_headers()
         for event in events:

@@ -301,8 +301,8 @@ check(names[verbatim].approval == 'read', 'the approval tier is the local one')
 check(names[verbatim].published == false, 'a disabled connector publishes nothing')
 check(detail.connector.policy and detail.connector.policy.tier == 'mcp', 'the policy tier is reported')
 local peer_detail = command.inspect(ctx, 'openclaw:native_reads')
-local peer_name = federation.local_name('openclaw', peer_tool)
-check(peer_name == 'peer_openclaw__' .. peer_tool, 'a peer tool is named peer_<peer>__<tool>')
+local peer_name = federation.spelling('openclaw', peer_tool)
+check(peer_name == 'tools.at("openclaw").' .. peer_tool, 'a peer tool is named by the one spelling, tools.at("<peer>").<tool> (P3)')
 check(peer_detail.connector.tools[1].name == peer_name, 'the detail lists the peer name verbatim')
 check(peer_detail.connector.tools[1].schema == SCHEMA_READ_NEWEST, 'the peer schema travels unchanged')
 check(peer_detail.connector.tools[1].published == true, 'a published peer tool is callable now')
@@ -384,9 +384,9 @@ local function federated(name)
 end
 local after = command.find(command.list(ctx), 'openclaw:native_reads')
 check(after.state == 'disabled' and after.tool_count == 0, 'this node\'s view of the peer changed at once')
-check(federated(peer_name) == false, 'and the peer connector\'s tool left this node\'s catalogue')
+check(federated(peer_tool) == false, 'and the peer connector\'s tool left this node\'s catalogue')
 check(command.toggle(ctx, 'openclaw:native_reads', true, { call = peer_transport }).ok, 'and back on again')
-check(federated(peer_name) == true, 'the peer tool is callable here again')
+check(federated(peer_tool) == true, 'the peer tool is callable here again')
 
 -- ---------------------------------------------------------------- 5. a guest, and a child
 local guest_view = command.list({ role = 'guest' })
@@ -426,7 +426,7 @@ local legacy = command.list(ctx)
 local mail = command.find(legacy, 'legacy:mail')
 check(mail ~= nil, "an older peer's tools are grouped into the connector its own descriptions name")
 check(mail.tool_count == 2 and mail.state == 'enabled', 'with the tool count it exports')
-check(mail.tools[1].name == federation.local_name('legacy', 'mcp_mail_read_messages_cafebabe'),
+check(mail.tools[1].name == federation.spelling('legacy', 'mcp_mail_read_messages_cafebabe'),
   'and the exact peer name per tool')
 check(command.find(legacy, 'legacy:native') ~= nil, 'its native path is its own connector too')
 check(command.find(legacy, 'legacy:*') ~= nil, 'and a tool matching neither keeps an other-tools group')
@@ -464,6 +464,14 @@ seed_peer_cache() -- back to the peer that does report its registry, for the sec
 -- delivered as the existing `[session update]` note rather than by editing the prefix. This proves a
 -- connector change takes that path: the note is owed, appended once, and names the tool that appeared.
 command.toggle(ctx, 'native_reads', false)
+-- P3 (mission peer-is-local): a tool is listed ONCE with the nodes that serve it, and openclaw serves this same
+-- connector's tools - so while it is cached, enabling the connector here turns those entries from "on openclaw" into
+-- this node's own instead of adding names. This section is about a connector appearing on THIS node; the kept peer
+-- catalogue is set aside for it and put back after.
+local FED_KEY = 'federation.catalog.v2'
+local kept_federation = (json.decode(host.sql_query('SELECT value FROM meta WHERE key=?', json.encode({ FED_KEY })) or '[]')[1] or {}).value
+host.sql_exec('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+  json.encode({ FED_KEY, json.encode({ at = host.now(), peers = {} }) }))
 local session = memory.start_session('fixture', 'chat', { user_id = 'master', node_id = '', title = 'mcp' })
 local session_ctx = { session_id = session, user_id = 'master', role = 'master' }
 local function catalogue()
@@ -519,4 +527,8 @@ do
   check(first:find('peers not answering: avell (last refresh 4 min ago)', 1, true) ~= nil, 'it is named once on the first page: ' .. first)
 end
 
+if kept_federation then
+  host.sql_exec('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+    json.encode({ FED_KEY, kept_federation }))
+end
 print(string.format('mcp command ok (%d checks, 0 skipped; no server spawned, no peer called)', checks))

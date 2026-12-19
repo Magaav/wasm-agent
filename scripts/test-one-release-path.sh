@@ -37,7 +37,7 @@ scripts/lib/fast-binary.sh|a message: a binary of an unshared commit cannot be p
 scripts/lib/land-row.lua|the land rows' fixture tree marks its stub copies executable; runs none
 scripts/lib/landing-queue-fixture.mjs|writes a stub publisher into a fixture checkout; runs none
 scripts/provision-publish-toolchain.sh|prints the command for a person once the toolchain is there; runs none
-scripts/release-install.sh|a refusal message; runs none
+scripts/release-lua-only.sh|compares publisher paths with git diff to select the release plan; runs none
 tests/test-wa-fonts.mjs|reads the channel packager's text to assert the fonts are packaged; runs none
 EOF
 )"

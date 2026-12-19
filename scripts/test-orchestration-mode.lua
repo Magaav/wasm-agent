@@ -71,7 +71,7 @@ check(not ROUTE_CODES[tostring(edited.error)] and (edited.applied==true or edite
 local touched=slot()
 local bashed=tools.dispatch(memory,'bash',{command='touch '..touched},'master',ctx)
 check(not ROUTE_CODES[tostring(bashed.error)] and bashed.code==0,'mode-on mutating bash runs with no route: '..json.encode(bashed):sub(1,200))
-local op=tools.dispatch(memory,'operation',{action='start',command='true'},'master',ctx)
+local op=tools.supervise(memory, {action='start',command='true'},'master',ctx)
 check(not ROUTE_CODES[tostring(op.error)],'mode-on operation start is not refused for a route: '..json.encode(op):sub(1,200))
 local landed=tools.dispatch(memory,'integrate',{},'master',ctx)
 check(not ROUTE_CODES[tostring(landed.error)],'integrate answers its own guard, not a route refusal: '..tostring(landed.error))

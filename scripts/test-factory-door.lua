@@ -512,6 +512,27 @@ index 1234567..abcdef0 100644
   shaped(a, "next/installed last release")
   check(a.state == "up to date" and has(a.next, "none -") and not did(ran, "wa_deploy_proven"),
     "installed indexed release wins even when download proof would accept the metadata tip")
+  local reason = "GitHub Latest v0.1.19 lacks Windows client assets: install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256"
+  local gap = { "wa_release_latest_client_gap", 0, reason }
+  F, ran = world({ index, ancestor, version_diff, download, gap }, green)
+  a = door.next(F)
+  check(a.state == "a public client cut is due" and a.next == "wa factory release" and has(table.concat(a.facts, "\n"), reason),
+    "installed node and index coverage do not hide missing Latest assets")
+  check(not did(ran, "wa factory release --commit"), "next does not start the cut")
+  a = door.release(F, {})
+  check(a.state == "cut started" and did(ran, "wa factory release --commit " .. MAIN .. " --no-deploy"),
+    "green metadata tip uses the canonical cut with the next version, not a retry of the indexed commit")
+  F, ran = world({ index, ancestor, version_diff, gap }, {
+    ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { "test-red" } }),
+  })
+  check(door.next(F).state == "main is red" and door.release(F, {}).state == "main is red" and not did(ran, "wa factory release --commit"),
+    "a missing Latest client does not bypass red health")
+  F, ran = world({ index, ancestor, version_diff, gap })
+  check(door.release(F, {}).state == "health started" and not did(ran, "wa factory release --commit"),
+    "a missing Latest client does not bypass absent health")
+  F, ran = world({ index, ancestor, version_diff, { "wa_release_latest_client_gap", 2, reason } }, green)
+  check(door.next(F).state == "up to date" and door.release(F, {}).state == "nothing to release" and not did(ran, "wa factory release --commit"),
+    "unknown Latest does not respin the indexed release")
   local saved = INSTALLED
   INSTALLED = REL:sub(1, 12)
   local resolve = "rev-parse --disambiguate="

@@ -1028,11 +1028,13 @@ assert(spec, 'the bash tool must be in the schema')
 local deadline = math.floor(host.exec_timeout())
 assert(spec.description:find(deadline .. 's', 1, true),
   'the description must state the enforced foreground deadline in seconds, got: ' .. spec.description)
-assert(spec.description:find('operation', 1, true) and spec.description:find('timeout_seconds', 1, true),
-  'the description must name the operation escape hatch for work that outlives the deadline')
+-- The escape hatch for work that outlives the deadline is the handle (bash contract step 5/6, peer-is-local P2: the
+-- operation tool is retired): bash({command, wait_s:0}), then wait(op)/read(op)/cancel(op).
+assert(spec.description:find('wait_s:0', 1, true) and spec.description:find('timeout_seconds', 1, true),
+  'the description must name the handle (wait_s:0) for work that outlives the deadline')
 local timeout = spec.parameters.properties.timeout_seconds
 assert(timeout and timeout.minimum == 1 and timeout.maximum == 86400,
-  'the schema must offer a per-call timeout_seconds in the same 1-86400 range as operation')
+  'the schema must offer a per-call timeout_seconds in the 1-86400 range')
 local refused = tools.dispatch(nil, 'bash', { command = 'echo hi', timeout_seconds = 0 }, 'master')
 assert(refused and refused.error == 'invalid_timeout_seconds',
   'an out-of-range per-call timeout must be refused before it reaches the shell')
@@ -1930,7 +1932,18 @@ WA_GRAPH_PARSE_TIMEOUT_MS=invalid WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-g
 # Offline accounting must run even when UI tests are explicitly skipped.
 gate_run node scripts/test-token-audit.cjs
 WA_BIN="$BIN" node scripts/test-efficiency.cjs
-WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-batch-tools.lua" "$BIN" --db "$DB.batch-tools" | grep 'batch tools ok'
+# Batching now goes through wa:codemode, not the retired *_many tools. The gate's
+# binaries may have no embedded QuickJS assets. Scope the prepared bytes and the
+# component built from this tree to these three rows, never the other core tests.
+BATCH_COMPONENTS="$GATE_HOME/components-batch"
+WA_COMPONENTS_DIR="$BATCH_COMPONENTS" bash scripts/build-components.sh codemode >&2 </dev/null
+BATCH_ASSETS="$(. scripts/lib/build-requirements.sh; wa_codemode_assets_dir "$PWD")"
+if command -v cygpath >/dev/null 2>&1; then
+  BATCH_COMPONENTS="$(cygpath -w "$BATCH_COMPONENTS")"
+  BATCH_ASSETS="$(cygpath -w "$BATCH_ASSETS")"
+fi
+BATCH_ENV=(env WA_COMPONENTS_DIR="$BATCH_COMPONENTS" WASM_AGENT_CODEMODE_ASSETS="$BATCH_ASSETS" WA_BATCH_REQUIRE_WIT=1)
+"${BATCH_ENV[@]}" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-retire-many.lua" "$BIN" --db "$DB.batch-tools" | grep 'retire-many: WIT batch ok'
 MCP_NODE="$(command -v node)"
 if command -v cygpath >/dev/null 2>&1; then MCP_NODE="$(cygpath -m "$MCP_NODE")"; fi
 MCP_TEST_SOURCE="$WASM_AGENT_LUA_ROOT" WA_NODE="$MCP_NODE" WA_MCP_SCRIPT_DIR="$WASM_AGENT_LUA_ROOT/scripts" \
@@ -2025,21 +2038,20 @@ if AGENT_CORE="$(env -u CARGO_TARGET_DIR bash scripts/build-agent-core.sh 2>/dev
   CORE_HOME="$WASM_AGENT_HOME/core-component"; rm -rf "$CORE_HOME"; mkdir -p "$CORE_HOME"
   WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" "$BIN" --db "$DB.core-component" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-mcp-component.lua" | grep 'component checks:'
   WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" "$BIN" --db "$DB.core-service" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-service-component.lua" | grep 'service checks:'
-  WASM_AGENT_HOME="$CORE_HOME" "$BIN" --db "$DB.core-batch-tools" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-batch-tools.lua" | grep 'batch tools ok'
+  WASM_AGENT_HOME="$CORE_HOME" "${BATCH_ENV[@]}" "$BIN" --db "$DB.core-batch-tools" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-retire-many.lua" | grep 'retire-many: WIT batch ok'
   WASM_AGENT_HOME="$CORE_HOME" "$BIN" --db "$DB.core-tool-cues" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua" | grep 'tool cues ok'
   # A2.3 (docs/KERNEL.md): the same guest through the *instance pool* - one compiled component on a
   # pooling allocator, one instance per concurrent caller, acquire -> run -> release - answers exactly
   # what the one-shot component run above answered. `wa-core-pool-bench` is the pool's caller outside
   # the binary (rust/wa-core-pool-bench); the workspace build above produces it beside `wa`. Two
   # proofs: the four scripts' own ok-lines, and a byte comparison of the whole output for the fast one
-  # (test-batch-tools prints two wall_ms rows that differ between any two runs, so it is grepped, not
-  # diffed). Nothing here needs the network.
+  # (tool cues). The batch row must finish through WIT on each core, not fall back.
   POOL_BIN="rust/target/release/wa-core-pool-bench"
   [ ! -f "$POOL_BIN.exe" ] || POOL_BIN="$POOL_BIN.exe"
   if [ -x "$POOL_BIN" ] || [ -f "$POOL_BIN.exe" ]; then
     WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" WA_AGENT_DB="$DB.core-pool-mcp" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-mcp-component.lua" 2>/dev/null | grep 'component checks:'
     WASM_AGENT_HOME="$CORE_HOME" WA_COMPONENTS_DIR="$COMPONENTS_PROOF" WA_AGENT_DB="$DB.core-pool-service" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-service-component.lua" 2>/dev/null | grep 'service checks:'
-    WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-batch-tools" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-batch-tools.lua" 2>/dev/null | grep 'batch tools ok'
+    WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-batch-tools" "${BATCH_ENV[@]}" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-retire-many.lua" 2>/dev/null | grep 'retire-many: WIT batch ok'
     WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-tool-cues" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua" 2>/dev/null | grep 'tool cues ok'
     diff <(WASM_AGENT_HOME="$CORE_HOME" "$BIN" --db "$DB.core-pool-component-tool-cues" --core-component "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua") \
          <(WASM_AGENT_HOME="$CORE_HOME" WA_AGENT_DB="$DB.core-pool-pooled-tool-cues" "$POOL_BIN" gate "$AGENT_CORE" "$WASM_AGENT_LUA_ROOT/scripts/test-tool-cues.lua" 2>/dev/null)
@@ -3239,7 +3251,6 @@ echo "attach tests ok"
 # A real long-running tool must remain observable/cancellable through another worker.
 # Local mock provider only; no account, paid model or external browser required.
 gate_run node scripts/test-operation-control.cjs "$BIN"
-gate_run node scripts/test-operation-control.cjs "$BIN" --await
 # Slice 1 of ready-operations-own-program.md: the same operation verbs answered by the supervisor
 # (`wa operations-supervisor`) - two real processes, identical answers, identical cancellation, identical
 # env withholding.

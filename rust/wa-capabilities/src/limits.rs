@@ -16,6 +16,7 @@
 //! this side resolves what to send - the vault's placeholder while `WASM_AGENT_VAULT_URL` is set (so
 //! the key stays in the vault, as it always does for a vaulted node), or the process's own provider
 //! key when it is not. Nothing here writes a credential, and no error message carries one.
+pub(crate) mod subscription;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -265,7 +266,9 @@ pub fn marker_of(spec: &Value) -> Option<(String, String, Value)> {
         // model or tool text that happens to contain the marker text is not an instruction.
         if !resolve_url(marker).is_ok() { return None }
         Some(marker.to_string())
-    })?;
+    }).or_else(|| lines.iter().any(|line| line.as_str()
+        .and_then(|s| s.strip_prefix("\u{1}limits:"))
+        .and_then(subscription::marker).is_some()).then(|| "openai-sub".to_string()))?;
     Some((provider, String::new(), spec.clone()))
 }
 
@@ -281,6 +284,10 @@ pub fn expand_rows(spec: &Value, now: u64) -> Value {
                 // Only a known provider, named alone; anything else is DROPPED from the picture - not
                 // drawn, not obeyed, and not left on screen as if it were text either.
                 expanded = true;
+                if let Some((scope, fallback)) = subscription::marker(marker) {
+                    out.extend(subscription::rows(scope, fallback, now).into_iter().map(Value::String));
+                    continue;
+                }
                 if resolve_url(marker).is_err() { continue }
                 for row in row_texts(marker, now) { out.push(Value::String(row)); }
             }
@@ -497,7 +504,10 @@ fn iso_seconds(text: &str) -> Option<f64> {
 /// The three window rows plus one status line, as status.session_lines draws them for a provider.
 /// An EMPTY vector means nothing to say and the caller keeps whatever it drew.
 pub fn row_texts(provider: &str, now: u64) -> Vec<String> {
-    let state = poll(provider);
+    render_rows(&poll(provider), now)
+}
+
+fn render_rows(state: &Value, now: u64) -> Vec<String> {
     let mut rows = Vec::new();
     let usage = state.get("usage").filter(|value| value.is_object());
     let mut shown = 0;
@@ -511,7 +521,11 @@ pub fn row_texts(provider: &str, now: u64) -> Vec<String> {
         // the COUNTDOWN on the right. The old row carried "resets in 3.0h" and began with two spaces.
         let countdown = match reset_at(entry.get("resetsAt")) {
             Some(at) if at - now as f64 > 0.0 => countdown((at - now as f64) as u64),
-            Some(_) => "now".to_string(),
+            Some(_) => {
+                rows.push(format!("{label}  expired"));
+                shown += 1;
+                continue;
+            }
             None => "unknown".to_string(),
         };
         rows.push(format!("{:<3} {} {:>3.0}%  {}", label, bar(percent, 16), percent, countdown));

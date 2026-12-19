@@ -214,24 +214,7 @@ function M.configured()
   return settings.base_url ~= "" and settings.api_key ~= "" and settings.model ~= ""
 end
 
--- **WHY there is no model**, in the one line the welcome box has room for (Victor, 18/11).
---
--- The box said "local mode (no model configured)", which is true and useless: it names no cause, so a
--- reader cannot tell a node that has no provider at all from a shell that simply does not carry the one
--- the node is running. The second is the ordinary case, and which one it is, is measured rather than
--- guessed.
---
--- Three causes, most specific first, each naming what was actually observed:
---
---   model-less  the operator declared this node has no model at all (docs/MODEL-LESS.md). That is not a
---               missing key, and saying it were would send the reader looking for one.
---   vault       `WASM_AGENT_VAULT_URL` is set but the vault answered nothing: the provider is reached
---               through it, so its silence IS the cause, named with its address.
---   shell       no key and no vault here, while the node itself runs a provider. The default sentence,
---               which names the mechanism and the one command that fixes it.
---
--- A case this function cannot establish falls through to shell, whose sentence is true of every
--- unconfigured process: it has no provider of its own. No cause is ever invented.
+-- A standalone client need not have wa-serve, and a running node need not have a provider.
 function M.why_unconfigured(options)
   local less, source = M.model_less()
   if less then
@@ -252,7 +235,7 @@ function M.why_unconfigured(options)
   -- actually reach the provider by - the configured provider id - and when none is known there is no
   -- route to ask about and this cause cannot be established, so it is not claimed.
   local vault_url = (options or {}).vault_url or env("WASM_AGENT_VAULT_URL")
-  local route = (options or {}).provider_id or M.settings().provider
+  local route = (options or {}).provider_id or settings.provider
   if vault_url and vault_url ~= "" and route and route ~= "" then
     -- ASKED AT MOST ONCE PER PROCESS, and bounded when it is asked: the host's own http carries a
     -- connect and a response timeout, so this cannot wedge a welcome box the way a bare dial can, and
@@ -265,7 +248,7 @@ function M.why_unconfigured(options)
         .. "), and the provider is reached through it; check wa-vault, or /login"
     end
   end
-  return "this shell has no provider env; the node's wa-serve has one: run inside it with `wa chat` via the node, or /login"
+  return "no model provider is configured here; use /login to set one up"
 end
 
 -- The vault's status for a route, asked at most once per process and remembered either way.
@@ -1007,11 +990,11 @@ function M.limits(provider_id)
   end
   if provider.id == openai_sub.id then
     if provider.api_key=="" then return {}, "sign in with /login", nil, "failed" end
-    local ok,limits=pcall(openai_sub.limits)
+    local ok,limits,_,scope=pcall(openai_sub.limits)
     if not ok or type(limits)~="table" or not next(limits) then
       return {}, "ChatGPT usage unavailable", nil, "failed"
     end
-    return limits,nil,0,"ready"
+    return limits,nil,0,"ready",scope
   end
   if provider.limits_from_replies then return dofile("lua/core/observed_limits.lua").read(provider.id) end
   local configured = provider.api_key ~= ""

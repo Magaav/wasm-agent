@@ -22,6 +22,33 @@ fn expect_is_a_subset_of_the_answer_and_not_its_whole_clothing() {
     assert!(!matches(&serde_json::json!([1, 2]), &serde_json::json!([1])));
 }
 
+fn zone_fixture() -> wa_engine::prove::Fixture {
+    let path = repo().join("fixtures/tz/zone-answers-tz-when-it-is-set.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn zone_requires_the_id_and_source_to_agree() {
+    use serde_json::json;
+    let fixture = zone_fixture();
+    assert_eq!(fixture.tool, "zone");
+    let accepts = |answer| matches(&fixture.expect, &answer);
+    for source in ["tz_env", "localtime", "etc_timezone"] {
+        assert!(accepts(json!({"source": source, "id": "UTC"})), "{source}");
+        assert!(!accepts(json!({"source": source, "id": null})), "{source}");
+    }
+    for source in ["tz_env_rule", "tz_env_unknown", "none"] {
+        assert!(accepts(json!({"source": source, "id": null})), "{source}");
+        assert!(!accepts(json!({"source": source, "id": "UTC"})), "{source}");
+    }
+    for source in ["TZ", "/etc/localtime", "/etc/timezone", "bogus"] {
+        assert!(!accepts(json!({"source": source, "id": "UTC"})), "{source}");
+    }
+    assert!(!accepts(json!({"source": "none"})));
+    assert!(!accepts(json!({"source": "tz_env", "id": 0})));
+    assert!(!accepts(json!({"id": null})));
+}
+
 #[test]
 fn the_pilot_declares_fixtures_as_tests_and_they_are_well_formed() {
     let root = repo();

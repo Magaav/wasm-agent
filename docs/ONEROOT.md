@@ -213,7 +213,9 @@ second has an eviction order that touches nothing but build output. Before every
    real run takes. `wa clean --build-cap <GB>` writes the cap into `<config>/env`.
 
 Never a candidate: source, git objects, the `~/.cargo` registry, operator data (the `PROTECTED` list),
-and any tree's build dir while its build lock is held.
+and any tree's build dir while its build lock or a live run's hold is in place. The fast suite holds
+its target through use of the binaries, not just compilation. Write a hold in the owning shell:
+command substitution would register a process that exits before the checks start.
 
 **The one entry point this file does not yet move is the nightly gate.** `scripts/test.sh` names its own
 artifacts by path in four places (`rust/target/release/wa`, `rust/wa-sentinel/target/release/wa-sentinel`,

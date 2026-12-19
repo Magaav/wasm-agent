@@ -11,66 +11,52 @@
 -- other reader uses (scripts/lib/service-target.sh: the unit MainPID, else the process holding the port).
 if not host then error("this test runs under the node (WA_SCRIPT), not plain Lua") end
 
-local checks, failed = 0, 0
+local checks = 0
 local function ok(what, condition, detail)
+  assert(condition, what .. (detail and (": " .. detail) or ""))
   checks = checks + 1
-  if condition then print("  ok   " .. what) else
-    failed = failed + 1
-    print("  FAIL " .. what .. (detail and ("\n       " .. tostring(detail)) or ""))
-  end
+  print("  ok   " .. what)
 end
 
-local function read(path)
-  local f = io.open(path, "rb"); if not f then return nil end
-  local body = f:read("*a"); f:close(); return body
-end
-
-local src = read("scripts/upgrade.sh")
-ok("scripts/upgrade.sh is readable from the tree root", src ~= nil)
-if not src then print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, " .. failed .. " failed\n"); error("no upgrade.sh") end
-
+local src = host.read_file("scripts/upgrade.sh")
+ok("scripts/upgrade.sh is readable from the tree root", type(src) == "string")
 local block = src:match("# wa%-upgrade%-recorded%-pid: begin\n(.-)# wa%-upgrade%-recorded%-pid: end")
-ok("upgrade.sh carries the wa-upgrade-recorded-pid block", block ~= nil and block ~= "")
-ok("the block defines upgrade_recorded_pid", block ~= nil and block:find("upgrade_recorded_pid%(%)%s*{") ~= nil)
-if failed > 0 then print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, " .. failed .. " failed\n"); error("the block is missing") end
+ok("upgrade.sh carries the wa-upgrade-recorded-pid block", block and block ~= "")
+ok("the block defines upgrade_recorded_pid", block:match("^upgrade_recorded_pid%(%)%s*{\n.-\n}\n$")
+  and not block:find("\n}\n."))
 
--- THE CALL, NOT ONLY THE DEFINITION. A row that proves a function nobody calls is decoration: measured 06/12, the
--- first draft of this row stayed green while the comparison could have been reverted to the inline read in one line.
+-- Check the call site too: reverting the listener to an inline read must fail this row.
 local listener = src:match('LISTENER="%$%(pid_on_port%)"(.-)if %[ %-n "%$LISTENER" %]')
-ok("the LISTENER comparison exists", listener ~= nil)
-ok("it asks upgrade_recorded_pid", listener ~= nil and listener:find('RECORDED="%$%(upgrade_recorded_pid%)%"') ~= nil)
-ok("and no longer reads the sentinel record itself", listener ~= nil and listener:find("sentinel_node_pid") == nil)
-if failed > 0 then print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, " .. failed .. " failed\n"); error("the call is missing") end
+ok("the LISTENER comparison exists", listener)
+ok("it asks upgrade_recorded_pid", listener:match('\n%s*RECORDED="%$%(upgrade_recorded_pid%)"%s*\n'))
+ok("and no longer reads the sentinel record itself", not listener:find("sentinel_node_pid"))
 
-local temp = os.tmpname()
-local function answer(supervised, sentinel, unit)
-  local script = table.concat({
-    "set -u",
-    "sentinel_node_pid() { printf '%s' \"$STUB_SENTINEL\"; }",
-    "wa_read_node_pid() { WA_NODE_PID=\"$STUB_UNIT\"; }",
-    block,
-    "SUPERVISED=" .. supervised .. " STUB_SENTINEL='" .. sentinel .. "' STUB_UNIT='" .. unit .. "' upgrade_recorded_pid",
-  }, "\n")
-  local f = assert(io.open(temp, "wb")); f:write(script); f:close()
-  local p = io.popen("bash " .. temp .. " 2>&1")
-  if not p then return nil end
-  local got = p:read("*a"); p:close()
-  return got
-end
-
--- 1. a record that exists is the answer, and it is asked first.
-local a = answer("1", "4242", "999")
-ok("a supervised run with the sentinel's record answers the record's pid", a == "4242", "got " .. tostring(a))
-
--- 2. THE MEASURED CASE: the sentinel cleared its record during the restart, so the one answer is the unit's pid.
-local b = answer("1", "", "999")
-ok("a supervised run with no sentinel record falls back to the unit's pid", b == "999", "got " .. tostring(b))
-ok("the fallback is not the empty record it replaced", b ~= "", "the answer is empty: the comparison in upgrade.sh could not hold")
-
--- 3. an unsupervised run never reads the sentinel's record at all.
-local c = answer("0", "4242", "999")
-ok("an unsupervised run answers the unit's pid, never the record", c == "999", "got " .. tostring(c))
-
-os.remove(temp)
-print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, " .. failed .. " failed\n")
-assert(failed == 0, failed .. " check(s) failed")
+-- One Bash launch, no shared temp file. The two streams carry exact answers and reader
+-- order respectively. A delimiter after each call preserves stray newlines in the PID.
+local script = [[
+set -eu
+: "${BASH_VERSION:?Bash required}"
+sentinel_node_pid() { printf S >&2; printf '%s' "$STUB_SENTINEL"; }
+wa_read_node_pid() { printf U >&2; WA_NODE_PID=$STUB_UNIT; }
+]] .. block .. [[
+probe() {
+  local SUPERVISED=$1 STUB_SENTINEL=$2 STUB_UNIT=$3
+  local WA_NODE_PID WA_NODE_PID_SOURCE WA_NODE_PID_CLAIM WA_NODE_UNIT
+  upgrade_recorded_pid
+  printf '|'
+  printf '|' >&2
+}
+probe 1 4242 999
+probe 1 '' 999
+probe 0 4242 999
+]]
+local result = dofile('lua/vendor/json.lua').decode(host.exec(script))
+assert(result.code == 0, ('PID probes failed (%s): %s'):format(tostring(result.code), result.error or result.stderr or ''))
+assert(not result.output_truncated, 'output_truncated_requires_bounded_command')
+local a, b, c = result.stdout:match('^([^|]*)|([^|]*)|([^|]*)|$')
+ok("a supervised run with the sentinel's record answers the record's pid", a == "4242", result.stdout)
+ok("a supervised run with no sentinel record falls back to the unit's pid", b == "999", result.stdout)
+ok("the fallback is not the empty record it replaced", b ~= "")
+ok("an unsupervised run answers the unit's pid, never the record", c == "999", result.stdout)
+assert(result.stderr == 'S|SU|U|', 'wrong PID reader order: ' .. tostring(result.stderr))
+print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, 0 failed\n")

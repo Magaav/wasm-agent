@@ -11,8 +11,8 @@
 --      node (the base had no read; wait and cancel already routed by the record);
 --   4. one failure rule: wait(op) on a command that exited non-zero THROWS as the direct call does, an expected
 --      no returns, nothrow on the start or on the wait returns (the base RETURNED the failure);
---   5. the model's tool list has no `operation`; a script that still calls it is answered with a one-line hint
---      until 2027-01-31, and refused by name after; the node's own dispatch is untouched;
+--   5. `operation` is no tool (mission peer-is-local P2 closed the 2027-01-31 window early, Victor 16/12): in no list
+--      and no catalogue, refused by name by the dispatcher, and a script is told the handle spelling by describeTool;
 --   6. hints name read(op), not operation {action="read"};
 --   7. the blocking wait keeps its bounds: a stopped run ends it, an op that never moves ends it by name.
 -- Hermetic: a scratch home, local commands, the peer is this process's own wa_peer_dispatch over a relay
@@ -48,6 +48,12 @@ local function value_of(result)
 end
 local ONLY = host.getenv('WA_ONE_COMMAND_ONLY') or ''
 local function part(n) return ONLY == '' or ONLY:find(tostring(n), 1, true) ~= nil end
+if ONLY ~= '' then
+  local skipped = {}
+  for n = 1, 7 do if not part(n) then skipped[#skipped + 1] = n end end
+  if #skipped == 7 then refuse('WA_ONE_COMMAND_ONLY selected no parts (expected 1-7)') end
+  if #skipped > 0 then print('SKIP parts ' .. table.concat(skipped, ',') .. ': WA_ONE_COMMAND_ONLY=' .. ONLY) end
+end
 
 -- 1. A 90 s COMMAND: one wait, one result, zero polls.
 if part(1) then
@@ -67,7 +73,7 @@ if part(1) then
     .. json.encode(long.calls or {}):sub(1, 300))
 end
 
--- 2. read(op) IS operation read, page for page; tools.read_op is the same call.
+-- 2. read(op) IS the supervisor's read, page for page; tools.read_op is the same call.
 if part(2) then
   local parity = run('const h = await tools.bash({command:"seq 1 3000; seq 1 40 >&2", wait_s:0});'
     .. ' await wait(h.op);'
@@ -76,8 +82,7 @@ if part(2) then
     .. ' for (const a of asks) {'
     .. '   const mine = await read(h.op, a);'
     .. '   const alias = await tools.read_op(h.op, a);'
-    .. '   const theirs = await tools.operation(Object.assign({action:"read", id:h.op}, a));'
-    .. '   out.push({a, mine, alias, theirs});'
+    .. '   out.push({a, mine, alias});'
     .. ' }'
     .. ' let bad; try { await read(h.op, {offest: 3}); } catch (e) { bad = String(e && e.message || e); }'
     .. ' let badStream; try { await read(h.op, {stream: "both"}); } catch (e) { badStream = String(e && e.message || e); }'
@@ -85,9 +90,13 @@ if part(2) then
   local got = value_of(parity)
   check(type(got.out) == 'table' and #got.out == 5, '2: five pages were read: ' .. json.encode(got):sub(1, 400))
   for index, row in ipairs(got.out or {}) do
+    -- The supervisor's own page for the same ask (lua/core/tools.lua supervise; the `operation` tool is retired).
+    local ask = { action = 'read', id = got.op }
+    for key, value in pairs(type(row.a) == 'table' and row.a or {}) do ask[key] = value end
+    row.theirs = tools.supervise(memory, ask, 'master', ctx) or {}
     for _, key in ipairs(bash_result.PAGE_FIELDS) do
       check(json.encode(row.mine[key]) == json.encode(row.theirs[key]),
-        '2.' .. index .. ': read(op) ' .. key .. ' is operation read\'s: ' .. json.encode(row.mine[key]):sub(1, 80)
+        '2.' .. index .. ': read(op) ' .. key .. ' is the supervisor read\'s: ' .. json.encode(row.mine[key]):sub(1, 80)
           .. ' vs ' .. json.encode(row.theirs[key]):sub(1, 80))
     end
     check(json.encode(row.mine) == json.encode(row.alias), '2.' .. index .. ': tools.read_op answers the same page')
@@ -103,24 +112,31 @@ if part(3) then
   local peer_caller = { node_id = 'oct-scratch-peer', role = 'master' }
   local peer_ctx = { session_id = 'peer:oct-scratch-peer', user_id = 'master' }
   local function locally(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
-  local function relay(name, params, raw)
-    if name ~= 'remote' then return locally(name, params, raw) end
-    if params.capability == 'bash' then
-      -- wait_s = 1 stands for the transport's hold, so the peer answers a handle as a 0 s local wait does.
-      return wa_peer_dispatch('bash', { command = params.command, wait_s = 1 }, peer_caller, 'master')
-    end
-    if params.capability == 'operation' then
-      local args = {}
-      for key, value in pairs(params) do if key ~= 'node' and key ~= 'capability' then args[key] = value end end
-      -- The peer's own door for a relayed operation call, as the fleet reaches it.
-      return wa_peer_dispatch('operation', args, peer_caller, 'master')
+  -- P3 (mission peer-is-local): a peer's bash is bash with its node - the dispatch closure's fourth argument.
+  local function relay(name, params, raw, node)
+    if node == nil then return locally(name, params, raw) end
+    if name == 'bash' then
+      -- wait_s = 1 stands for the transport's hold, so the peer answers a handle as a 0 s local wait does. The answer
+      -- enters this node the way the remote arm lets it in: its op named by the node (lua/core/handle.lua).
+      local answer = wa_peer_dispatch('bash', { command = params.command, wait_s = 1 }, peer_caller, 'master')
+      if type(answer) == 'table' then answer.node = node end
+      return pending.handle_owner.qualify_answer(answer, node)
     end
     return { error = 'relay_stand_in_unsupported' }
   end
+  -- Every later question about a peer op goes through the handle owner to the peer's handle route; the wire between
+  -- them is this process (the route itself, wa_peer_handle, is the real one).
+  pending.handle_owner.peer = function(node, args)
+    local answer = wa_peer_handle(args, peer_caller)
+    if type(answer) == 'table' then answer.node = node end
+    return answer
+  end
   local command = "printf 'alpha\\nbeta\\n'; echo warn >&2; sleep 3; echo omega"
-  local function table_of(dispatch, tool, params, scope)
+  -- Start both sides before collecting either. Keep the real sleeps and the peer's one-second hold:
+  -- the early read still belongs to each launch, while all four commands can run concurrently.
+  local function start_table(dispatch, tool, params, scope, node)
     local opts = { scope = scope, ctx = ctx }
-    local h = pending.invoke(dispatch, opts, tool, params, json.encode(params), 0)
+    local h = pending.invoke(dispatch, opts, tool, params, json.encode(params), 0, nil, node)
     -- The command prints 'alpha\n' first and then sleeps 3 s. A read issued the instant the handle exists can land
     -- before the process has printed anything (seen under load: "" locally, "alpha\n" through the relay, whose
     -- hop is slower), so both sides read once the first 6 bytes exist - bounded, still well inside the sleep.
@@ -130,23 +146,22 @@ if part(3) then
       if type(early) == 'table' and tonumber(early.next_offset or 0) >= 6 then break end
       if host.sleep then host.sleep(50) end
     end
-    local done = pending.wait(dispatch, opts, h.op)
-    local page = pending.read(dispatch, opts, h.op, { offset = 6, limit = 5 })
-    local err = pending.read(dispatch, opts, h.op, { stream = 'stderr' })
-    local again = pending.cancel(dispatch, opts, h.op)
-    local failing = pending.invoke(dispatch, opts, tool, (function()
-      local copy = {} for k, v in pairs(params) do copy[k] = v end
-      copy.command = 'echo out; echo bad >&2; sleep 2; exit 3' return copy end)(), '{}', 0)
-    local failed_entry = pending.wait(dispatch, opts, failing.op)
-    local thrown = pending.thrown(opts, failed_entry)
-    return { handle = h, early = early, done = done, page = page, err = err, again = again, thrown = thrown }
+    local copy = {} for k, v in pairs(params) do copy[k] = v end
+    copy.command = 'echo out; echo bad >&2; sleep 2; exit 3'
+    local failing = pending.invoke(dispatch, opts, tool, copy, '{}', 0, nil, node)
+    return function()
+      local done = pending.wait(dispatch, opts, h.op)
+      local page = pending.read(dispatch, opts, h.op, { offset = 6, limit = 5 })
+      local err = pending.read(dispatch, opts, h.op, { stream = 'stderr' })
+      local again = pending.cancel(dispatch, opts, h.op)
+      local failed_entry = pending.wait(dispatch, opts, failing.op)
+      local thrown = pending.thrown(opts, failed_entry)
+      return { handle = h, early = early, done = done, page = page, err = err, again = again, thrown = thrown }
+    end
   end
-  local here = table_of(locally, 'bash', { command = command }, 'oct-local-scope')
-  if host.getenv('WA_OCT_DEBUG') == '1' then
-    local peek = relay('remote', { node = 'oct-scratch-peer', capability = 'operation', action = 'read', id = 'op-none', stream = 'stdout' })
-    print('DEBUG relay read: ' .. json.encode(peek):sub(1, 400))
-  end
-  local there = table_of(relay, 'remote', { node = 'oct-scratch-peer', capability = 'bash', command = command }, 'oct-peer-scope')
+  local collect_here = start_table(locally, 'bash', { command = command }, 'oct-local-scope')
+  local collect_there = start_table(relay, 'bash', { command = command }, 'oct-peer-scope', 'oct-scratch-peer')
+  local here, there = collect_here(), collect_there()
   check(here.handle.state == 'pending' and there.handle.state == 'pending',
     '3: both calls answer a handle: ' .. json.encode({ here.handle.state, there.handle.state }))
   check(there.handle.node ~= nil, '3: the peer handle names its node')
@@ -199,34 +214,29 @@ if part(4) then
   check(unknown.threw == true and has(unknown.message, 'wait_unknown_option'), '4: an undeclared wait option is refused by name: ' .. json.encode(unknown):sub(1, 200))
 end
 
--- 5. THE MODEL SURFACE: no operation in the list; a script is answered with the hint during the window.
+-- 5. THE MODEL SURFACE: `operation` is no tool anywhere, and every reader of the name is told the handle spelling.
 if part(5) then
   local listed = {}
   for _, item in ipairs(tools.all('master', ctx, memory)) do listed[item['function'].name] = true end
   local catalogued = {}
   for _, item in ipairs(tools.catalog('master')) do catalogued[item['function'].name] = true end
   check(not listed.operation, '5: the model\'s tool list (tools.all) has no operation')
-  check(catalogued.operation == true, '5: the node\'s catalogue keeps it')
+  check(not catalogued.operation, '5: nor the node\'s catalogue')
   local direct = tools.dispatch(memory, 'operation', { action = 'list' }, 'master', ctx)
-  check(type(direct) == 'table' and direct.ok == true and direct.retiring == nil, '5: the node\'s own dispatch is untouched: ' .. json.encode(direct):sub(1, 200))
+  check(type(direct) == 'table' and direct.error == retired.text('operation') and direct.effect == 'none',
+    '5: the dispatcher refuses it by name: ' .. json.encode(direct):sub(1, 200))
+  check(has(retired.text('operation'), 'wait(op)') and has(retired.text('operation'), 'read(op')
+    and has(retired.text('operation'), 'bash({command, wait_s:0})') and not has(retired.text('operation'), '\n'),
+    '5: with one line that names the handle spelling: ' .. tostring(retired.text('operation')))
   local seen = value_of(run('const all = await searchTools("*", {limit:200}); const hit = await searchTools("operation");'
-    .. ' const r = await tools.operation({action:"list"});'
-    .. ' text(JSON.stringify({listed: all.map(t => t.name), hits: hit.map(t => t.name), retiring: r.retiring, ok: r.ok}));'))
+    .. ' let threw = false; try { await tools.operation({action:"list"}); } catch (e) { threw = String(e && e.message || e); }'
+    .. ' const d = await describeTool("operation");'
+    .. ' text(JSON.stringify({listed: all.map(t => t.name), hits: hit.map(t => t.name), threw: threw, described: JSON.stringify(d)}));'))
   local in_listing = false
   for _, name in ipairs(seen.listed or {}) do if name == 'operation' then in_listing = true end end
-  local in_hits = false
-  for _, name in ipairs(seen.hits or {}) do if name == 'operation' then in_hits = true end end
-  -- Discovery keeps it during the window, on both loops alike (the component's listing cannot hide an entry without
-  -- a WIT change; scripts/test-codemode-component.lua compares the two): the declared list above is what drops it.
-  check(type(seen.listed) == 'table' and #seen.listed > 5, '5: searchTools("*") answers a listing: ' .. json.encode(seen):sub(1, 300))
-  check(in_listing == in_hits, '5: the listing and a word search agree about operation')
-  check(seen.ok == true and has(seen.retiring, 'wait(op)') and has(seen.retiring, 'read(op') and has(seen.retiring, 'bash({command, wait_s:0})'),
-    '5: a script that still calls tools.operation is answered, with the one-line hint: ' .. json.encode(seen):sub(1, 400))
-  check(not has(seen.retiring, '\n'), '5: and the hint is one line')
-  check(retired.window_open('operation', '2027-01-31') and not retired.window_open('operation', '2027-02-01'), '5: the window closes after 2027-01-31')
-  check(retired.window_closed_text('operation', '2027-01-31') == nil and has(retired.window_closed_text('operation', '2027-02-01'), 'retired: operation'),
-    '5: after it the name is refused by name')
-  check(retired.text('operation') == nil, '5: and the dispatcher\'s retired list never names it (the node keeps the tool)')
+  check(type(seen.listed) == 'table' and #seen.listed > 5 and not in_listing, '5: searchTools("*") lists no operation: ' .. json.encode(seen):sub(1, 300))
+  check(has(seen.threw, 'retired: operation'), '5: a script that still calls it is not run: ' .. tostring(seen.threw))
+  check(has(seen.described, 'retired: operation'), '5: and describeTool answers the one line: ' .. tostring(seen.described):sub(1, 300))
   local described = value_of(run('const e = await searchTools("select:read_op"); const g = await searchTools("read"); text(JSON.stringify({e: e[0], names: g.map(x => x.name), globals: g.filter(x => x.global).length}));'))
   check(type(described.e) == 'table' and has(described.e.description, 'read(op, {offset, limit, stream})'), '5: read_op describes the read global: ' .. json.encode(described):sub(1, 300))
   check(described.globals == 0, '5: a search for "read" carries no global entry under the file tool\'s name: ' .. json.encode(described.names or described):sub(1, 200))
@@ -252,15 +262,18 @@ if part(7) then
   local function locally(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
   local opts = { scope = 'oct-bounds', ctx = ctx }
   local quiet = pending.invoke(locally, opts, 'bash', { command = 'sleep 60' }, '{}', 0)
-  local real_getenv = host.getenv
+  -- The quiet clock starts after the first pass and is checked only between passes. Scale both
+  -- on this fixture's copy: 100 ms passes, 200 ms of real silence, not two 5 s passes.
+  local real_getenv, real_pass = host.getenv, pending.BLOCK_PASS_MS
+  pending.BLOCK_PASS_MS = 100
   host.getenv = function(key)
-    if key == 'WASM_AGENT_CODEMODE_WAIT_FULL_MS' then return '100' end
+    if key == 'WASM_AGENT_CODEMODE_WAIT_FULL_MS' then return '10' end
     if key == 'WASM_AGENT_CODEMODE_WAIT_ANSWERS' then return '2' end
     return real_getenv(key)
   end
   local t0 = os.time()
   local ok, err = pcall(pending.wait, locally, opts, quiet.op)
-  host.getenv = real_getenv
+  host.getenv, pending.BLOCK_PASS_MS = real_getenv, real_pass
   check(not ok and has(tostring(err), pending.WAIT_BOUND_CODE), '7: an op that never moves ends the blocking wait by name: ' .. tostring(err):sub(1, 200))
   check(os.time() - t0 < 30, '7: at the quiet bound, not at the op\'s end: ' .. (os.time() - t0) .. ' s')
   local real_cancel = host.run_cancelled

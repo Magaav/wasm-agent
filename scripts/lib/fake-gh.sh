@@ -25,6 +25,21 @@ STATE="${FAKE_GH_STATE:?}"
 FAIL="${FAKE_GH_FAIL:-}"
 verb=$1; shift || exit 1
 if [ "$verb" = auth ]; then [ "$FAIL" = auth ] && exit 1; exit 0; fi
+if [ "$verb" = api ]; then
+  case "$1" in
+    */releases/latest)
+      [ -f "$STATE/latest" ] && cat "$STATE/latest" && exit 0
+      echo 'HTTP 404' >&2; exit 1 ;;
+    */commits/*) cat "$STATE/${1##*/}.commit"; exit $? ;;
+    */releases/tags/*)
+      python3 - "$STATE/${1##*/}" <<'PYAPI'
+import hashlib, json, pathlib, sys
+print(json.dumps({'assets': [{'name': p.name, 'digest': 'sha256:' + hashlib.sha256(p.read_bytes()).hexdigest()}
+                             for p in pathlib.Path(sys.argv[1]).iterdir() if p.is_file()]}))
+PYAPI
+      exit $? ;;
+  esac
+fi
 [ "$verb" = release ] || exit 1
 sub=$1; shift || exit 1
 tag=$1; shift || exit 1
@@ -64,13 +79,25 @@ case "$sub" in
     mkdir -p "$STATE/$tag"
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --repo|--target|--title|--notes) shift 2 ;;
+        --target) printf "%s\n" "$2" > "$STATE/$tag.commit"; shift 2 ;;
+        --repo|--title|--notes) shift 2 ;;
         --*) shift ;;
         *) if [ -f "$1" ]; then cp -f "$1" "$STATE/$tag/$(basename "$1")"; fi; shift ;;
       esac
     done
+    case "$FAIL" in
+      missing_client) rm -f "$STATE/$tag/install-windows.ps1" ;;
+      corrupt_client) printf X | dd of="$STATE/$tag/wa-windows-x64.zip" conv=notrunc status=none ;;
+    esac
     [ "$FAIL" = readback ] && rm -f "$STATE/$tag"/*.tar.gz
     exit 0 ;;
+  edit)
+    [[ " $* " == *" --latest "* && " $* " == *" --prerelease=false "* ]] || exit 1
+    for name in install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256 SHA256SUMS SHA256SUMS.sig; do
+      [ -f "$STATE/$tag/$name" ] || exit 1
+    done
+    [ "$(find "$STATE/$tag" -name '*.tar.gz' | wc -l)" = 2 ] || exit 1
+    printf '%s\n' "$tag" > "$STATE/latest" ;;
   download)
     [ -d "$STATE/$tag" ] || exit 1
     patterns=(); dir=.

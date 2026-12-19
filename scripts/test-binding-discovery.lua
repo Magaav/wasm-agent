@@ -55,15 +55,20 @@ check(json.encode(client.schema)==json.encode(canonical),'metadata does not rewr
 reads=0
 local caps=tools.dispatch(bound,'capabilities',{},'master',ctx)
 check(reads==1,'capabilities shares one workspace snapshot')
-for _,name in ipairs({'client','shell','remote','spell_run'})do
+for _,name in ipairs({'client','shell','spell_run'})do
  check(caps.execution[name].status=='blocked' and caps.execution[name].available==false,'blocked capability '..name)
 end
+-- remote is retired by name (mission peer-is-local P3, lua/core/retired.lua): a call on a peer is the tool's own call
+-- addressed to a node (tools.at(node).<tool>(args)), so there is no 'remote' entry to describe. The guard it carried
+-- did not go away: the node arm is still WORKSPACE_UNSUPPORTED (lua/core/tools.lua), proved at the invocation here.
+check(caps.execution.remote==nil,'a retired tool is not advertised to the model: remote')
+local at_peer=tools.dispatch(bound,'bash',{command='true'},'master',ctx,nil,nil,{node='binding-peer'})
+check(at_peer.error=='workspace_execution_context_unsupported','a call on another node keeps the binding refusal: '..tostring(at_peer.error))
 check(caps.workspace.required==true and caps.workspace.state=='allocated' and caps.workspace.scope=='workspace_policy_only','workspace policy, not an execution guarantee')
 check(caps.execution.bash.status=='argument_dependent' and caps.execution.bash.workspace_binding=='supported','supported shell still requires native cwd/arguments')
 check(caps.execution.read.status=='not_blocked' and caps.execution.read.workspace_binding=='not_applicable','an independent read is unchanged')
--- operation left the model's tools (bash contract step 5, lua/core/retired.lua WINDOW): capabilities lists what
--- the model is offered, so it is absent here; the node, peers and fleetview still call it.
-check(caps.execution.operation==nil,'a retiring tool is not advertised to the model')
+-- operation is no tool (retired by name, mission peer-is-local P2; lua/core/retired.lua M.TOOLS), so it is absent.
+check(caps.execution.operation==nil,'a retired tool is not advertised to the model')
 check(caps.execution.mcp.status=='argument_dependent','action-specific tools are not advertised as uniformly executable')
 local child={session_id=sid,user_id='master',subagent={allowed={capabilities=true,tool_search=true,tool_call=true,client=true}}}
 local scoped=tools.dispatch(bound,'capabilities',{},'master',child)

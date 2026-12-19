@@ -1532,13 +1532,18 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
   // forced: a ship stopped at the holder's bound comes back here (Fable 01/12): nothing slower than the bound runs on
   // the lease, and nothing is unlandable - it is proven off the lease whatever its plan says.
   const forced = Boolean(options.offLeaseForced);
-  const tip = resolveCommit(canonical, options.branch);
-  if (!tip) return {action: 'skipped'};
   // JOB 3 (lease-is-seconds): a proof covers the TREE this branch would produce on the main it would land on, never a
   // tip by itself. Main moves between a proof and its landing, the tree changes, and then - and only then - is the ship
   // proven again, for what moved since the base it was proven on.
   const state = provenTree(db, canonical, options.branch);
-  if (!forced && state.proof) {
+  const {tip} = state;
+  if (!tip) return {action: 'skipped'};
+  // Forced means the checks exceeded the lease bound, not that a green door proof expired.
+  // A full door plan would otherwise run a second time on the off-lease line. Match the fresh
+  // candidate's proof, not just the last green for this branch (main may have moved again).
+  const doorProven = state.proof?.command === SHIP_CHECK && state.proven?.at === 'door'
+    && state.proven.tip === tip && state.proven.merged === state.proof.tree && state.proven.digest === state.digest;
+  if (state.proof && (!forced || doorProven)) {
     say(`off the lease: ${options.branch} would produce ${String(state.tree).slice(0, 12)} on ${state.base.slice(0, 12)}, already proven by ${state.proof.verified_by} ${age(state.proof.verified_at)} ago (${state.proof.command})`);
     return {action: 'proven-before'};
   }
@@ -1694,7 +1699,7 @@ export function provenTree(db, canonical, branch) {
   const tip = resolveCommit(canonical, branch);
   const proven = lastProvenFact(db, branch);
   if (!base || !tip) return {base, tip, tree: null, digest: null, proof: null, proven, conflict: false};
-  const tree = candidateTree(canonical, base, branch);
+  const tree = candidateTree(canonical, base, tip);
   if (!tree) return {base, tip, tree: null, digest: null, proof: null, proven, conflict: false};
   if (typeof tree === 'object') return {base, tip, tree: null, digest: null, proof: null, proven, conflict: true};
   const digest = treeDigest(canonical, tree).retest;
@@ -1703,12 +1708,12 @@ export function provenTree(db, canonical, branch) {
 
 // Job 3's other half: the tree to diff FROM when a ship that was proven has to be proven again because main moved.
 // Null when there is nothing to re-prove (never proven, already covered, or the same tree).
-export function reproveFrom(db, canonical, branch, merged) {
+export function reproveFrom(db, canonical, branch, merged, digest = null) {
   if (!merged) return null;
   const proven = lastProvenFact(db, branch);
   if (!proven || !proven.merged) return null;
   if (proven.merged === merged) return null;
-  try { if (proofOf(db, treeDigest(canonical, merged).retest)) return null; } catch { return null; }
+  try { if (proofOf(db, digest ?? treeDigest(canonical, merged).retest)) return null; } catch { return null; }
   return proven.merged;
 }
 
@@ -2353,10 +2358,13 @@ function landingPaths(root = SELF_ROOT) {
 // here, bounded (WA_LANDING_TRAIN_GATHER_S, default 180 s): a sibling has arrived once it has a row of its own -
 // waiting, or already ended (refused at the door, say). Past the bound it goes without the late ones, which keep their
 // place and land after it.
-async function gatherRiders(db, {id, branches}) {
+async function gatherRiders(db, {id, branches, handoffAt}) {
   if (!branches.length) return;
   const holder = db.prepare('SELECT created_at FROM queue WHERE id=?').get(id);
-  const since = (holder && holder.created_at ? holder.created_at : now()) - 120;
+  // A sibling can finish while this member is still proving at the static door.
+  const entered = holder?.created_at || now();
+  const since = Number.isSafeInteger(handoffAt) && handoffAt > 0 && handoffAt <= entered
+    ? handoffAt : entered - 120;
   const boundS = Number(process.env.WA_LANDING_TRAIN_GATHER_S || 180);
   const arrived = b => Boolean(db.prepare('SELECT 1 FROM queue WHERE branch=? AND id<>? AND created_at>=? LIMIT 1').get(b, id, since));
   let late = branches.filter(b => !arrived(b));
@@ -2513,8 +2521,14 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
     const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
     if (m.status !== 0) { git(tree, ['merge', '--abort']); return null; }   // the landing names a conflict itself
     const res = hasChecks ? runStaticChecks(tree) : {failed: [], ran: [], seconds: 0};
+    // --plan can materialise a base worktree and build the engine, all while holding the shared
+    // static tree. An ordinary hit needs no plan; offLeaseProof and the lease check their own
+    // candidates. Forced re-entry still needs routing when the proof wasn't made at the door.
+    const merged = !res.failed.length && db ? resolveCommit(tree, 'HEAD') : null;
+    const digest = merged ? treeDigest(canonical, merged).retest : null;
+    let already = digest ? proofOf(db, digest) : null;
     let planLine = null;
-    if (options.ship && !res.failed.length && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
+    if (options.ship && merged && (!already || options.offLeaseForced) && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
       const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', timeout: 120000,
         env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
       planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || null;
@@ -2528,9 +2542,9 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
       // lease-is-seconds - a ship that WAS proven and whose proof no longer covers the tree this merge produces (main
       // moved under it). That re-proof runs here, off the lease, and for what moved only. A tree that already has a
       // proof is never run again: the proof is the record.
-      const merged = resolveCommit(tree, 'HEAD');
-      const already = db && merged ? proofOf(db, treeDigest(canonical, merged).retest) : null;
-      const staleFrom = db && merged ? reproveFrom(db, canonical, options.branch, merged) : null;
+      // A worker may have finished during --plan.
+      if (!already && digest) already = proofOf(db, digest);
+      const staleFrom = !already && merged ? reproveFrom(db, canonical, options.branch, merged, digest) : null;
       if (!already && planLine && db && (options.offLeaseForced || staleFrom || (!planLine.startsWith('plan full') && touchesLandingPath(canonical, resolveCommit(canonical, 'origin/main'), options.branch)))) {
         out.proof = {merged, tip: resolveCommit(canonical, options.branch), planLine, diffBase: staleFrom || null, why: staleFrom ? 'was proven, and main moved since' : options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'};
       } else if (already) {
@@ -2823,7 +2837,7 @@ async function commandLand(options) {
     if (trainOff) say(`#${id} train-decision: off: ${trainOff}`);
     else if (aloneWhy) say(`#${id} train-decision: alone: ${aloneWhy}`);
     if (trainAllowed) {
-      await gatherRiders(db, {id, branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
+      await gatherRiders(db, {id, handoffAt: Number(options.trainHandoffAt), branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
       const skipped = [];
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {

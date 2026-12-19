@@ -185,9 +185,17 @@ token, a service API key) is stored with `/vault`, in the CLI or the window:
   `WASM_AGENT_KEYS_DIR` moves the store).
 - The model is told the names and the path, never a value, and uses a key by reference:
   `curl -H "Authorization: Bearer $(cat ~/.wasm-agent/keys/github.key)" ...`.
+- `/vault --add github` and `/vault --update github` prompt privately and refuse an existing or
+  missing name respectively. `/vault --remove github` requires retyping the name. Removal deletes
+  the local file, not the credential at its provider. In code mode `tools.vault.add("github")`,
+  `.update("github")` and `.remove("github")` return an operator command, not a completed change.
+- New values must be at least four bytes. Existing shorter values are still masked in output.
+- In code mode `tools.vault.key("github")` constructs a frozen reference with `name`, `ref`
+  (`vault:github`) and `value` (`xxxx[...value_masked]`). It does not check existence, retrieve a
+  secret or grant script access. Do not put a secret in a script or tool argument.
 - Every stored value is an exact-value secret for `lua/core/redact.lua`: a tool result that carries
   it (a `cat`, an `env` dump, a verbose curl) is redacted before it is stored, shown or sent.
-- The line itself never reaches a model turn, the transcript (the CLI echoes `/vault <name> ••••`),
+- The line itself never reaches a model turn, the transcript (the CLI echoes `/vault <name> xxxx[...value_masked]`),
   the editor's history, steering, or the window's saved draft.
 
 This is not wa-vault's isolation: the agent's shell runs as the same user and *can* read the file.

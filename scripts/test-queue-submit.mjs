@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
-import {openJournal, verdict} from './lib/queue/journal.mjs';
+import {delivery} from './lib/queue/delivery.mjs';
+import {openJournal, submit, transition, verdict} from './lib/queue/journal.mjs';
 
 // THE LANDER RUNS THESE ROWS WITH GIT_DIR EXPORTED (land-quick.sh sets it for its own tree), and `git -C`
 // does not override it: a row that spawns git would then read and write the CANONICAL checkout instead of
@@ -95,5 +96,39 @@ eq(notThere.code, 3, 'show on a request that does not exist exits 3');
 const table = run(['table']);
 eq(table.code, 0, 'table renders');
 ok(/requests 4 \| landed 0 \| rejected 1 \| open 3/.test(table.out), `and counts them (${JSON.stringify(table.out.split('\n').pop())})`);
+
+// The final lease can be free while a request is merging. A green on a temporary
+// merge or a subsequent retry must not replace the revision that was submitted.
+const journal = path.join(work, 'timing.db');
+const items = path.join(work, 'items.tsv');
+let refused = false;
+try { delivery(journal, items, 1000); } catch { refused = true; }
+ok(refused && !fs.existsSync(journal), 'an absent request journal is not created');
+const fixture = openJournal(journal);
+const iso = s => new Date(1000 * s).toISOString();
+const request = (branch, at = 700) => submit(fixture, {branch, sha, at: iso(at)}).id;
+const held = request('merging');
+transition(fixture, held, 'merging');
+transition(fixture, request('other'), 'needs_review');
+request('next');
+for (const branch of ['match', 'unproven']) {
+  verdict(fixture, request(branch), {verdict: 'landed', at: iso(900)});
+}
+fixture.close();
+ok(delivery(journal, items, 1000).proofs_unavailable, 'missing proof history is explicit');
+const proof = (start, end, extra) => `${end}\tproof\tmatch\t${JSON.stringify({branch: 'match', sha,
+  verdict: 'green', started_at: start, ended_at: end, ...extra})}`;
+fs.writeFileSync(items, [proof(100, 110), proof(300, 500), proof(500, 560, {verdict:'red'}),
+  proof(570, 590, {sha:'0'.repeat(40)}), proof(610, 630, {started_at:640}), proof(700, 800)].join('\n'));
+const flow = delivery(journal, items, 1000);
+eq(flow.active, 1, 'merging is active');
+eq(flow.running_id, held, 'active request named');
+eq(flow.queued, 1, 'queued separately from review');
+eq(flow.review, 1, 'review backlog');
+eq(flow.landed, 2, 'landings without matching proofs counted');
+eq(flow.matched, 1, 'same commit on another branch is not a match');
+eq(flow.median_s, 600, 'last matching green before submit, through verdict');
+eq(flow.p90_s, 600, 'nearest-rank p90');
+eq(delivery(journal, items, 100000).landed, 0, 'old verdicts outside the window');
 
 console.log(`queue submit ok (${checks} checks)`);

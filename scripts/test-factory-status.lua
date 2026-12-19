@@ -23,7 +23,7 @@ local history = {
   { queue_id = 4, action = 'enqueued', at = NOW - 2 * h, branch = 'c' },
   { queue_id = 4, action = 'landed', at = NOW - 2 * h + 180, branch = 'c' },
 }
-local status = { holder = { branch = 'd', id = 5, granted_at = NOW - 45 * 60 }, waiting = { {}, {} },
+local status = { holder = { branch = 'd', id = 5, started_at = NOW - 45 * 60, lease_held = true, owner = 'land-worker' }, waiting = { {}, {} },
   previous_release = { id = 4, landed_at = NOW - 2 * h, release = { state = 'failed',
     targets = { x = { state = 'failed', detail = 'publish-node-binaries: signature_stale: the sums changed' } } } } }
 do
@@ -63,7 +63,7 @@ factory.read = function(path)
   end
   return nil
 end
-factory.list = function() return { 'land-1', 'release-1', 'release-2', 'ring.json' } end
+factory.list = function() return { 'land-1', 'release-1', 'release-2', 'release-lane', 'release-cut-v013.db', 'ring.json' } end
 factory.data_dir = function() return '/scratch' end
 -- The health record has its own reader; factory.read does not intercept it.
 -- Exercise the populated health line without depending on the caller's main-health.json.
@@ -87,6 +87,26 @@ check(report.lanes.release.gate_s == 630 and report.lanes.release.run == 'releas
 check(report.lanes.deploy.seconds == 42 and report.lanes.deploy.node == 'peer', 'deploy is the journal deploy step')
 check(report.lanes.update.measured == false and report.lanes.install.measured == false and not factory.render(report):find('update   [%d]'),
   'update and install keep no record yet, and say so')
+do
+  local runner, clipped = factory.run, false
+  factory.run = function(command)
+    if command:find('delivery.mjs', 1, true) then
+      return { code = 0, stdout_truncated = clipped, stdout = json.encode({ active = 1, queued = 2, review = 4, unknown = 0,
+        matched = 8, landed = 9, median_s = 777, p90_s = 1900, running_id = 55 }) }
+    end
+    return runner(command)
+  end
+  local measured = factory.collect({ repo = '/repo', data = '/scratch' })
+  clipped = true
+  local partial = factory.collect({ repo = '/repo', data = '/scratch' })
+  check(partial.delivery.unavailable, 'must not trust a clipped stdout view even if it looks like valid JSON')
+  factory.run = runner
+  check(measured.delivery and measured.delivery.matched == 8, 'JSON includes the actual request lane')
+  local line = factory.render(measured)
+  check(line:find('1 active (#55), 2 queued, 4 need review', 1, true), 'request backlog, not just the final queue')
+  check(line:find('8/9 matched', 1, true) and line:find('median 777s, p90 1900s', 1, true), 'exact revision coverage')
+  check(factory.render(report):find('requests unavailable', 1, true), 'no journal must not look like no requests')
+end
 local screen = factory.render(report)
 for _, lane in ipairs({ 'ship', 'deploy', 'release', 'update', 'install' }) do
   check(screen:find('\n' .. lane .. ' ', 1, true) ~= nil, 'the screen has the ' .. lane .. ' lane:\n' .. screen)
@@ -96,6 +116,36 @@ check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true)
 check(screen:find('STUCK: #5', 1, true) and not screen:find('per-landing publish', 1, true), 'a stuck holder is on the screen, a per-landing publish never')
 check(screen:find('verdict bbbbbbbbbbbb green', 1, true), 'a populated health record is visible within the budget')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')
+
+check(screen:find('phase unknown; owner land-worker; granted ', 1, true), 'a real holder has an owner and grant time, not an inferred inner phase')
+local function current(snapshot)
+  local lane = factory.ship({}, snapshot, NOW)
+  return lane, factory.render({ at = NOW, lanes = { ship = lane } })
+end
+local lane, rendered = current({ holder = { id = 7, phase = 'checking', owner = 'worker', blocker = 'waiting for proof' } })
+check(lane.running.since == nil and not rendered:find('; granted ', 1, true), 'no grant time is invented')
+check(rendered:find('phase checking; owner worker', 1, true) and rendered:find('blocker: waiting for proof', 1, true), 'explicit current details reach the screen')
+lane, rendered = current(nil)
+check(lane.waiting == nil and rendered:find('queue state unknown, ? waiting', 1, true), 'unreadable status is not idle')
+lane, rendered = current({ verdict = 'free', waiting = {}, recovery = { action = 'refused', reason = 'diverged' } })
+check(rendered:find('queue free, 0 waiting; blocker: diverged', 1, true), 'a free lease does not hide a recovery blocker')
+lane, rendered = current({ holder = { id = 8, lease_held = false, reason = 'orphaned' } })
+check(lane.running.lease_held == false and rendered:find('blocker: orphaned', 1, true), 'an orphaned grant retains the queue reason')
+local incomplete = factory.ship({
+  { queue_id = 1, action = 'granted', at = NOW - 60 },
+  { queue_id = 1, action = 'phases', detail = '{"checks":null,"merge":0}' },
+  { queue_id = 1, action = 'landed', at = NOW },
+}, nil, NOW)
+check(incomplete.landed == 1 and not incomplete.median_minutes and not incomplete.per_hour, 'a grant does not stand in for a missing enqueue timestamp')
+check(incomplete.phases.merge == 0 and incomplete.phases.checks == nil, 'recorded zero is distinct from a missing phase sample')
+
+do
+  local read = factory.read
+  factory.read = function() return '{"gate":[{"seconds":5},{}]}' end
+  local cut = factory.release('/scratch', NOW)
+  factory.read = read
+  check(cut.measured and cut.gate_s == nil, 'a partial gate has no measured total')
+end
 
 -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"): the queue's status carries
 -- one entry per branch acted on (scripts/landing-queue.mjs recentWho), --json keeps every one, and the screen prints

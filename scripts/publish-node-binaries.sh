@@ -235,6 +235,7 @@ TARGETS="${TARGETS# }"
 # The tag suffix carries the glibc floor: `<triple>.2.31` is cargo-zigbuild's spelling, and the plain
 # triple is what the manifest rows and the node's own detection use.
 ZIG_TARGETS=""
+ZIG_TARGET_ARGS=()
 MANIFEST_TRIPLES=""
 for target in $TARGETS; do
   case "$target" in
@@ -246,9 +247,11 @@ for target in $TARGETS; do
     *) zig_target="$target.$GLIBC_FLOOR" ;;
   esac
   ZIG_TARGETS="$ZIG_TARGETS $zig_target"
+  ZIG_TARGET_ARGS+=(--target "$zig_target")
   MANIFEST_TRIPLES="$MANIFEST_TRIPLES $target"
 done
 ZIG_TARGETS="${ZIG_TARGETS# }"
+[ -n "$ZIG_TARGETS" ] || fail target_value_required
 MANIFEST_TRIPLES="${MANIFEST_TRIPLES# }"
 # THE FLOOR A MANIFEST CLAIMS IS THE FLOOR ITS BYTES HAVE (04/12, after "one build per architecture"). A static
 # musl binary needs no glibc at all, so a release made only of musl targets says `glibc_floor=none`. It used to
@@ -458,7 +461,7 @@ asset_list() {
 
 if [ "$CHECK" = 1 ] && [ -z "$FROM" ]; then
   say "would build $COMMIT for: $MANIFEST_TRIPLES"
-  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target <each of: $ZIG_TARGETS> (and wa-sentinel likewise)"
+  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor ${ZIG_TARGET_ARGS[*]} (and wa-sentinel likewise)"
   say "zig: ${ZIG_BIN:-none found (a build would refuse with zig_missing; pass WA_ZIG or install pip ziglang)}"
   [ -n "$ZIG_BIN" ] && say "cargo zigbuild uses: CARGO_ZIGBUILD_ZIG_COMMAND=$CARGO_ZIGBUILD_ZIG_COMMAND"
   say "cargo target dir: $TARGET_DIR (one directory for wa-host and wa-sentinel; --target-dir overrides)"
@@ -505,6 +508,16 @@ else
   fail "installer_kit_failed: the installer files of $COMMIT ($WA_NODE_INSTALLER_FILES) could not be packed into $KIT_ASSET: $(tr '\n' ' ' < "$KIT_SRC.err" 2>/dev/null)- a release without its own installer is installed by whatever installer a node last received, the defect this kit exists to end" 2
 fi
 rm -rf "$KIT_SRC" "$KIT_SRC.err" "$OUT/.$KIT_ASSET.$$" 2>/dev/null
+fi
+
+PARTS_ASSET=""
+if [ -n "$KIT_ASSET" ] || git -C "$ROOT" cat-file -e "$COMMIT:scripts/deploy-shipped.json" 2>/dev/null; then
+  PARTS_ASSET="release-parts-$SHORT.tar"
+  wa_node_parts_pack "$ROOT" "$COMMIT" "$OUT/.$PARTS_ASSET.$$" || fail "release_parts_incomplete: cannot pack the declared parts of $COMMIT" 2
+  if [ -n "$FROM" ] && [ -f "$FROM/$PARTS_ASSET" ] && ! cmp -s "$FROM/$PARTS_ASSET" "$OUT/.$PARTS_ASSET.$$"; then
+    fail "release_parts_mismatch: $FROM/$PARTS_ASSET differs from $COMMIT" 2
+  fi
+  mv -f "$OUT/.$PARTS_ASSET.$$" "$OUT/$PARTS_ASSET" || fail "release_parts_unwritable: $OUT/$PARTS_ASSET" 2
 fi
 
 # ---- the artifact set, from a build here or from --from --------------------------------------------
@@ -715,14 +728,15 @@ else
   [ -n "$ASSETS" ] || export WA_CODEMODE_ALLOW_EMPTY=1
   WA_BUILD_SOURCE_COMMIT="$COMMIT" WA_BUILD_SOURCE_TREE="$(git -C "$ROOT" rev-parse "$COMMIT^{tree}")"
   export WA_BUILD_SOURCE_COMMIT WA_BUILD_SOURCE_TREE
+  # One Cargo scheduler per workspace: repeated --target lets the two architectures
+  # overlap under the same job limit. Separate concurrent commands would contend
+  # for the warm target directory's lock. Copy no binaries until both builds succeed.
+  ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor "${ZIG_TARGET_ARGS[@]}" ) > "$OUT/build-wa.log" 2>&1 \
+    || { tail -20 "$OUT/build-wa.log" >&2; fail "build_failed: wa for $ZIG_TARGETS (log $OUT/build-wa.log)" 8; }
+  ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked --manifest-path wa-sentinel/Cargo.toml "${ZIG_TARGET_ARGS[@]}" ) > "$OUT/build-sentinel.log" 2>&1 \
+    || { tail -20 "$OUT/build-sentinel.log" >&2; fail "build_failed: wa-sentinel for $ZIG_TARGETS (log $OUT/build-sentinel.log)" 8; }
   for zig_target in $ZIG_TARGETS; do
     triple="${zig_target%%.2.*}"
-    started=$(date +%s)
-    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target "$zig_target" ) > "$OUT/build-wa-$triple.log" 2>&1 \
-      || { tail -20 "$OUT/build-wa-$triple.log" >&2; fail "build_failed: wa for $zig_target (log $OUT/build-wa-$triple.log)" 8; }
-    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked --manifest-path wa-sentinel/Cargo.toml --target "$zig_target" ) > "$OUT/build-sentinel-$triple.log" 2>&1 \
-      || { tail -20 "$OUT/build-sentinel-$triple.log" >&2; fail "build_failed: wa-sentinel for $zig_target (log $OUT/build-sentinel-$triple.log)" 8; }
-    say "built $triple in $(( $(date +%s) - started ))s"
     target_dir="$TARGET_DIR"
     wa_bin="$target_dir/$zig_target/release/wa"
     sentinel_bin="$target_dir/$zig_target/release/wa-sentinel"
@@ -875,7 +889,7 @@ say "pins: $OUT/node-$SHORT.manifest"
 # release's SHA256SUMS - the list the vault's release-signing key signs - so `/icons` can print a curl of a
 # SIGNED asset (lua/core/icons.lua M.fetch_line names the URL). NOT in asset_list(): that list is the
 # manifest's binary set, which a set built on another host is verified against, and a font is not a binary.
-assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET"
+assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET $PARTS_ASSET"
 # SHA256SUMS for the node release, built from the bytes about to be uploaded: the manifest is the pin a
 # deploy verifies (source_commit + sha256/size per triple), and this is the same set in the flat form every
 # other release of this project publishes, so a mirror, an audit or a human with `sha256sum -c` needs no

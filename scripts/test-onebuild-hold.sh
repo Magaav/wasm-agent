@@ -97,4 +97,20 @@ ok 'bash "$lib" held "$target/release-cold" 2>/dev/null | grep -qx held' 'a hold
 WASM_AGENT_BUILD_CAP_BYTES=1 WASM_AGENT_BUILD_GRACE=0 bash "$lib" capenforce - > "$work/out" 2> "$work/err"
 ok '[ -d "$target/release-cold" ]' 'and the cap leaves it alone'
 kill "$h5" 2>/dev/null; wait "$h5" 2>/dev/null
+# The actual fast.sh writer, not just the library: a hold captured via command substitution names
+# a dead subshell. The cap must still see the suite process after the writer has returned.
+[ "$(wa_build_target_root)" = "$target" ] || { echo 'FAIL not the scratch build root'; exit 1; }
+fast_build_target=$target/fast-0123456789ab
+mkdir -p "$fast_build_target/release"; echo keep > "$fast_build_target/release/artifact"
+awk '/^  # wa-fast-build-hold: begin$/{on=1} on{print} /^  # wa-fast-build-hold: end$/{exit}' \
+  "$ROOT/scripts/fast.sh" > "$work/fast-hold.sh"
+(
+  . "$work/fast-hold.sh"
+  WASM_AGENT_BUILD_CAP_BYTES=1 WASM_AGENT_BUILD_GRACE=0 bash "$lib" capenforce - > "$work/out" 2> "$work/err" || exit 1
+  [ -f "$fast_build_target/release/artifact" ] && wa_build_held "$fast_build_target"
+); rc=$?
+ok '[ "$rc" = 0 ]' 'fast.sh registers a live holder through the checks, not the command substitution PID'
+ok '! wa_build_held "$fast_build_target"' 'a stopped suite does not protect a stale target'
+( wa_build_hold_write() { return 1; }; . "$work/fast-hold.sh" ) > "$work/out" 2> "$work/err"; rc=$?
+ok '[ "$rc" = 3 ] && grep -q "cannot hold build target" "$work/err"' 'a failed hold refuses the run as an environment error'
 echo "onebuild hold: $n checks passed"

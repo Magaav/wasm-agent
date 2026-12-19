@@ -302,7 +302,9 @@ function M.paged(title, lines, opts)
   -- `nowrap` keeps a column that was already laid out as one (`/help`'s usage/hint rows): fitting it is
   -- right, wrapping it is not, because a hint that moves to its own line stops being a column.
   for _, line in ipairs(lines) do
-    if opts.nowrap then
+    if opts.preformatted then
+      flat[#flat + 1] = line
+    elseif opts.nowrap then
       flat[#flat + 1] = M.fit(line, opts.width or M.WIDTH)
     else
       for _, part in ipairs(M.wrap(line, opts.width or M.WIDTH)) do flat[#flat + 1] = part end

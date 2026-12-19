@@ -252,7 +252,7 @@ agent-core b24672b26ae4585f53bb6d4f5d9ab3cde61a663148385099eba4951ce8b57d53 3925
 # `read` global (read(op) pages an operation; rust/components/codemode/src/lib.rs, logic.rs). The wit/codemode
 # interface is unchanged. Built by scripts/build-components.sh codemode into a scratch dir, twice: same sha256,
 # 241,988 -> 242,005 bytes.
-codemode ae01b4091495144a70add2f95d1f52301dcc2c5e5a090ff6d58617594f377b3e 242005
+codemode 17edc682e39f309b89f5ea89c53254164a4323ba75b6b4d5104f1a720b6d3006 242424
 graph 28e1a1998491596555c3e62bcc1e7f0c90a76f783b9560514761e695bf5970b3 8187125
 hooks f5fef7083eedac3269aecb50590297935be53e522d282f70bfa97e4bfa7e3e30 215897
 memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
@@ -383,7 +383,7 @@ email-index 7c41a91aed440e1507504f3f7f0fa55a9df0f4381f358dc95f40dc31b0aa252e 209
 browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES agent-core 7e841b7234b00801ecee490bc07f5c702b596d68228a5bf8c5298040d7f5fd4a
 # SOURCES browser b7fef9ceaea4b116ef85954d2e0dd84729194b2a769396e960e0ce1d9bcefb03
-# SOURCES codemode 8ac46fb3ab027d67a78267e83f561d00f933ccade4d4924d46e6bb9ac62da7ee
+# SOURCES codemode 0d6896d43534f861c8d26da2a5ccc2fcb34bcf3e6549895ca24fbf74bd409dac
 # SOURCES email-index 92fb33a0b0a008878cc39408142ba67c90f4641d163b261fb2de6cc728f2dc7d
 # SOURCES email-outbox b7e709660f8d11194ae240a586fed09316abd2276c959541aa3430e3bbf22dab
 # SOURCES graph 8670cfbd47a66a1a811520f84e2ba28ba5659d52026a1509465fb9d89b84bc97

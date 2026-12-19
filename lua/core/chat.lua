@@ -120,7 +120,9 @@ local function printer(view)
     elseif event.type == "reasoning" then
       -- Reasoning is model output and goes through the redactor for the same reason a tool's
       -- output does: it is text this process did not write and is about to print.
-      ready = { type = "reasoning", text = redact.text(tostring(event.text or "")) }
+      -- The view uses chars to distinguish a streamed piece from its settled copy.
+      ready = { type = "reasoning", text = redact.text(tostring(event.text or "")),
+        chars = event.chars, complete = event.complete, subscription_summary = event.subscription_summary }
     end
     -- THE TURN DRAWS ONLY WHILE ITS SESSION IS ON SCREEN (P0 turn-owns-its-session, 30/11). A session picked
     -- mid-turn moves the VIEW, never the turn: everything the turn writes still goes to its own session (the agent's
@@ -356,10 +358,7 @@ function M.run(argv)
   -- are this session's (and the default a new session starts from), never another open session's.
   provider.scope_session(session.id)
   local settings = provider.settings()
-  -- WHY there is no model, when there is none. "local mode (no model configured)" was true and useless:
-  -- it named no cause, so a reader could not tell a node with no provider at all from a shell that simply
-  -- did not inherit the node's environment - which is the ordinary case, because `wa serve` reads the
-  -- node's env file and a shell does not (Victor, 18/11).
+  -- Explain local provider state without assuming a managed node exists.
   local why = (not provider.configured()) and provider.why_unconfigured() or ""
   local mode = provider.configured() and (settings.model .. " @ " .. settings.base_url)
     or ("none - " .. why)
@@ -450,6 +449,9 @@ function M.run(argv)
     editor = view.live and view.stdout and height and height >= 7
       and host.getenv("WASM_AGENT_CLI_FRAME") ~= "off" })
   view.editor = input.editor
+  -- On Windows the native editor enables VT output. Without it, keep cooked
+  -- line input and use the plain view rather than drawing ANSI controls.
+  if platform.os() == "windows" and not input.editor then view.live = false end
   -- THE OPENING (Victor, 22/11): green rain, a supernova (flash, debris sphere, one ring), and the
   -- header's star turning matrix green.
   -- It is the host's (`rust/wa-term/src/opening.rs`), on the alternate screen: started here and never
@@ -1635,7 +1637,8 @@ function M.run(argv)
       for _, row in ipairs(status.session_lines(agent.session_id, { color = view.live })) do
         rows[#rows + 1] = redact.text(row)
       end
-      ui.show(balloon.paged("Status", rows, { per = 14, nowrap = true }))
+      if idle._state.diagnostic then rows[#rows + 1] = "Idle refresh: " .. idle._state.diagnostic end
+      ui.show(status.pages(balloon, rows))
     elseif line == "/restart" then
       restart_refused = nil
       restart("restart requested from the chat")
@@ -1655,6 +1658,8 @@ function M.run(argv)
           end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
+    elseif line:match('^/vault%s+%-%-') then
+      ui.say('  vault: ' .. keys.manage(line, function(page) return ui.ask(balloon.page(page)) end))
     elseif line == "/vault" or line:sub(1, 7) == "/vault " then
       -- Handled here and nowhere else: the line never reaches `turn`, so the value never reaches a
       -- model, a transcript row or the ledger. Without a value, the value is asked for in a secret page

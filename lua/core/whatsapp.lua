@@ -584,8 +584,7 @@ end
 --- The exact call that asks one named node this same question, with this call's own verb and arguments.
 function M.remote_call_text(row, tool, args)
   local name = tool and tool.name or 'mcp_whatsapp_read'
-  return 'tools.remote({node="' .. tostring(row and row.name or '<node>') .. '", capability="' .. name
-    .. '", args=' .. json.encode(args or {}) .. '})'
+  return 'tools.at("' .. tostring(row and row.name or '<node>') .. '").' .. name .. '(' .. json.encode(args or {}) .. ')'
 end
 
 --- Take a send back out of THIS node's queue, for real, and say what the queue answered.

@@ -21,7 +21,16 @@ async function wholeSuiteShip() {
   await waitUntilFree();
   git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
   const runs = path.join(WORK, 'stub-ship-runs');
-  branch('change/stub-ship', 'scripts/ship-check.sh', '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan ${STUB_PLAN:-full}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\ncase "$PWD" in *offlease-tree) ;; *) [ "${STUB_SLOW_ON_LEASE:-0}" = 1 ] && sleep 6 ;; esac\necho "stub ship-check green"; exit 0\n');
+  branch('change/stub-ship', 'scripts/ship-check.sh', [
+    '#!/usr/bin/env bash',
+    'if [ "${1:-}" = --plan ]; then',
+    '  if [ -n "${STUB_RETRY_PLAN:-}" ] && [ -s "${STUB_SHIP_RUNS:-}" ]; then STUB_PLAN=$STUB_RETRY_PLAN; fi',
+    '  echo "plan ${STUB_PLAN:-full}"; exit 0',
+    'fi',
+    'echo "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"',
+    'case "$PWD" in *offlease-tree|*door-proof-tree) ;; *) [ "${STUB_SLOW_ON_LEASE:-0}" = 1 ] && sleep 6 ;; esac',
+    'echo "stub ship-check green"; exit 0',
+  ].join('\n') + '\n');
   const stub = q(['land', '--branch', 'change/stub-ship', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
   check('(the fixture lands its stub ship check)', stub.status === 0, stub.stdout + stub.stderr);
   git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
@@ -49,6 +58,19 @@ async function wholeSuiteShip() {
   check('a narrow ship stopped at the bound is proven on its own plan at the door and lands', slowShip.status === 0 && /checks_overrun/.test(o2) && /ran past the holder bound; proving its own plan/.test(o2), o2);
   check('...one on-lease run (stopped), one door run, nothing after', ran2.length === 2 && !/(offlease|static|door-proof)-tree$/.test(ran2[0]) && /door-proof-tree$/.test(ran2[1]), JSON.stringify(ran2));
   check('...and it is on main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-narrow.sh']).status === 0);
+
+  // If the planner falls back to full on re-entry, the door's successful run still proves that merge.
+  // Forcing the ship off the lease must not also force the very same proof in an offlease-tree.
+  const retryRuns = path.join(WORK, 'retry-full-runs');
+  branch('change/retry-full', 'scripts/retry-full.sh', 'echo retry\n');
+  const retry = q(['land', '--branch', 'change/retry-full', '--owner', SESSION], {env: {
+    STUB_SHIP_RUNS: retryRuns, STUB_PLAN: 'narrow 1 row(s)', STUB_RETRY_PLAN: 'full', STUB_SLOW_ON_LEASE: '1', WA_LANDING_CHECKS_BOUND: '2',
+  }});
+  const retryOut = retry.stdout + retry.stderr;
+  const attempts = fs.readFileSync(retryRuns, 'utf8').trim().split('\n');
+  check('a forced full plan proven at the door is not run a second time off the lease',
+    retry.status === 0 && /ran past the holder bound; proving its own plan \(plan full\)/.test(retryOut)
+    && attempts.length === 2 && /door-proof-tree$/.test(attempts[1]), retryOut + JSON.stringify(attempts));
 }
 
 // A LANDING-PATH SHIP ARRIVES PROVEN (Fable 01/12, #262: 978 s of lease to learn two reds). A narrow ship that

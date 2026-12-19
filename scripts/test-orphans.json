@@ -3,10 +3,6 @@
   "why": "The lean-tree ledger (scripts/test-orphan-tests.mjs, ARCHITECTURE.md law 21). entries: tracked scripts, Lua modules and jobs that nothing names, each with the reason it is kept. retired_mentions: code files allowed to spell a name lua/core/retired.lua retires, each with its reason. The check fails on a new undeclared orphan or mention, a declared file that is gone, or a declared one that no longer is (delete that entry - the lists only shrink).",
   "entries": [
     {
-      "file": "scripts/stage-windows-client.py",
-      "reason": "manual GitHub release staging command documented in docs/INSTALL.md; publication is not a test side effect"
-    },
-    {
       "file": "lua/core/canaries/remote-call.lua",
       "reason": "a feature canary: lua/core/feature_canary.lua loads every file under M.DIR (lua/core/canaries) by listing the directory, never by name"
     },

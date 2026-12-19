@@ -92,7 +92,7 @@ M.EVENTS = {
     when = 'a due self-wake is claimed and before its turn runs',
     fields = { 'session_id', 'run_id', 'wake_id', 'reason', 'due_at', 'attempts', 'cwd' } },
   { name = 'PreDeploy', matcher = false, may = { 'block', 'systemMessage' },
-    when = 'a deploy request is about to be written for the sentinel',
+    when = 'a source deploy is approved locally, before backup and sentinel admission',
     fields = { 'session_id', 'run_id', 'commit', 'reason', 'cwd' } },
   { name = 'PostDeploy', matcher = false, may = { 'context', 'systemMessage' },
     when = 'the sentinel accepted a deploy request (queued, not installed)',

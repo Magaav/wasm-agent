@@ -172,7 +172,7 @@ local function file_secret_values()
     -- `/vault` keys (lua/core/keys.lua): stored precisely so the agent can use them without the
     -- value ever reaching a transcript, so each is an exact-value secret here.
     for _, key in ipairs(dofile("lua/core/keys.lua").values()) do
-      out[#out + 1] = { name = key.name, escape = escape_pattern(key.value), value = key.value }
+      out[#out + 1] = { name = key.name, escape = escape_pattern(key.value), value = key.value, mask = key.mask }
     end
     -- The node's Codex CLI sign-in, legacy ChatGPT credentials and Pi auth are all exact-value secrets.
     local paths_ok, paths = pcall(dofile, "lua/core/paths.lua")
@@ -200,6 +200,23 @@ function M.secret_values()
   if host and host.read_file then
     for _, secret in ipairs(file_secret_values()) do values[#values + 1] = secret end
   end
+  -- A prefix must not leave the tail of a longer credential visible.
+  table.sort(values, function(a,b) return #a.value > #b.value end)
+  -- Never insert another credential as part of a replacement. Otherwise a
+  -- second pass can expand the first mask again (including in field names).
+  local function safe(marker)
+    for _, item in ipairs(values) do
+      if marker:find(item.value, 1, true) then return false end
+    end
+    return true
+  end
+  local fallback = safe("[hidden]") and "[hidden]" or (safe("***") and "***" or "")
+  local checked = {}
+  for _, item in ipairs(values) do
+    local marker = item.mask or "<redacted>"
+    if checked[marker] == nil then checked[marker] = safe(marker) and marker or fallback end
+    item.mask = checked[marker]
+  end
   return values
 end
 
@@ -221,7 +238,7 @@ end
 function M.secrets(value)
   local text, hits = tostring(value or ""), {}
   for _, secret in ipairs(M.secret_values()) do
-    local replaced, count = text:gsub(secret.escape, "<redacted>")
+    local replaced, count = text:gsub(secret.escape, secret.mask or "<redacted>")
     if count > 0 then
       text = replaced
       hits[secret.name] = (hits[secret.name] or 0) + count
@@ -274,27 +291,49 @@ end
 -- displayed. Tables are copied; the caller's table is left alone. Returns the copy and the
 -- aggregated `{NAME = count, ...}` of what was found.
 -- `ctx` (optional) is `{tool = name, args = table}`: the call the result came from.
+local schema_fields = { ok=true, stdout=true, stderr=true, code=true, status=true,
+  error=true, message=true, result=true, value=true, name=true, tool=true, args=true }
+
 function M.value(v, ctx)
   local secrets = M.secret_values()
   local hits = {}
   local key_file = touches_key_file(ctx)
-  local function walk(x)
+  local function walk(x, field)
     if type(x) == "string" then
       for _, secret in ipairs(secrets) do
-        local replaced, count = x:gsub(secret.escape, "<redacted>")
+        local replaced, count = x:gsub(secret.escape, secret.mask or "<redacted>")
         if count > 0 then
           x = replaced
           hits[secret.name] = (hits[secret.name] or 0) + count
         end
       end
-      if ctx then
+      if ctx and not field then
         x = mask_shapes(x, hits)
         if key_file then x = mask_key_file(x, hits) end
       end
       return x
     elseif type(x) == "table" then
       local out = {}
-      for key, item in pairs(x) do out[key] = walk(item) end
+      for key, item in pairs(x) do
+        -- Legacy short credentials can be a single letter in a protocol field.
+        -- Only exempt known schema names from partial matches, never an exact key.
+        local safe = key
+        if type(key) == "string" then
+          if schema_fields[key] then
+            for _, secret in ipairs(secrets) do
+              if key == secret.value then safe = walk(key, true); break end
+            end
+          else
+            safe = walk(key, true)
+          end
+        end
+        if out[safe] ~= nil then
+          local i = 2
+          while out[safe .. "#" .. i] ~= nil do i = i + 1 end
+          safe = safe .. "#" .. i
+        end
+        out[safe] = walk(item)
+      end
       -- Preserve only payload-free JSON shape tags. Never copy __json_raw or
       -- arbitrary metatables: all actual strings must pass through walk above.
       local tag=getmetatable(x)

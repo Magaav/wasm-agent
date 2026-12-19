@@ -69,8 +69,7 @@ local command = string.format(
   "printf 'start\\n' >> '%s'; printf 'gh=[%%s]\\n' \"$GH_TOKEN\" > '%s'; sleep 8; printf 'end\\n' >> '%s'",
   marker, envfile, marker)
 
-local started = tools.dispatch(memory, "operation",
-  { action = "start", command = command, cwd = dir, timeout_seconds = 30 }, "master", ctx)
+local started = tools.supervise(memory, { action = "start", command = command, cwd = dir, timeout_seconds = 30 }, "master", ctx)
 row("start", started)
 local id = type(started) == "table" and started.operation_id or nil
 if type(id) ~= "string" or id == "" then
@@ -99,17 +98,16 @@ ok(ran:find("start", 1, true) ~= nil, "the child ran before the cancel (marker "
 -- record says running.
 local status
 for _ = 1, 100 do
-  status = tools.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+  status = tools.supervise(memory, { action = "status", id = id }, "master", ctx)
   if type(status) == "table" and status.state == "running" then break end
   os.execute("sleep 0.05")
 end
 row("status", status)
-row("cancel", tools.dispatch(memory, "operation", { action = "cancel", id = id }, "master", ctx))
+row("cancel", tools.supervise(memory, { action = "cancel", id = id }, "master", ctx))
 -- `await` is the settlement boundary: it answers when the operation settled or when its own bound ran out,
 -- so this is a wait on the fact, not a sleep long enough to hope.
-row("await", tools.dispatch(memory, "operation",
-  { action = "await", id = id, wait_for = "settled", wait_ms = 8000 }, "master", ctx))
-local settled = tools.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+row("await", tools.supervise(memory, { action = "await", id = id, wait_for = "settled", wait_ms = 8000 }, "master", ctx))
+local settled = tools.supervise(memory, { action = "status", id = id }, "master", ctx)
 row("settled", settled)
 
 local marks = read(marker)

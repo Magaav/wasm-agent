@@ -11,13 +11,13 @@
 -- or sent to the provider. The shape rules there also mask any output of a call that names a `.key`.
 --
 -- The value itself never passes through anything that remembers: not the transcript (the CLI echoes
--- `/vault <name> ••••`), not the editor's history (terminal_editor.rs skips `/vault ` lines), not
+-- `/vault <name> xxxx[...value_masked]`), not the editor's history (terminal_editor.rs skips `/vault ` lines), not
 -- steering (a slash line is never steered), not a model turn. The window posts it to `/vault/key`
 -- from a password field; its composer refuses to send a `/vault` line as a message.
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
 
-local M = {}
+local M = { MASK = "xxxx[...value_masked]" }
 
 -- Short enough to type, safe as a file name and as a shell word: no path, no dot, no space.
 M.NAME = "^[%a_][%w_%-]*$"
@@ -49,10 +49,37 @@ function M.set(name, value)
   if value == "" then return { error = "key_value_required", note = "usage: /vault <name> <value>" } end
   if #value > M.MAX_VALUE then return { error = "key_value_too_long" } end
   if value:find("[\r\n]") then return { error = "key_value_multiline", note = "a key is one line" } end
+  if #value < 4 then return { error = "key_value_too_short", note = "a vault key must be at least four bytes" } end
   local path = M.path(name)
   local replaced = type(host.read_file(path)) == "string"
   if not host.write_file(path, value) then return { error = "key_write_failed", path = path } end
   return { ok = true, name = name, path = path, replaced = replaced }
+end
+
+-- Operator-only CLI. Never parse a value from a management command. Recheck
+-- after the prompt so a concurrent replacement is not silently overwritten.
+function M.manage(line, ask)
+  local action, name = line:match('^/vault%s+%-%-(%a+)%s+(%S+)%s*$')
+  if not M.valid_name(name) or (action ~= 'add' and action ~= 'update' and action ~= 'remove') then
+    return 'usage: /vault --add|--update|--remove <name>'
+  end
+  local path = M.path(name)
+  local before = host.read_file(path)
+  if action == 'add' and before ~= nil then return 'key already exists' end
+  if action ~= 'add' and before == nil then return 'key not found' end
+  local removing = action == 'remove'
+  local answer = ask({ title = action .. ' key ' .. name, input = 'secret',
+    lines = { removing and 'Type the key name to confirm removal.' or 'Enter the value here, never in a tool argument.' },
+    placeholder = removing and 'key name' or 'value' })
+  if not answer or answer == '' or (removing and answer ~= name) then return 'cancelled' end
+  if host.read_file(path) ~= before then return 'key changed; retry' end
+  if removing then
+    if not host.remove_file or not host.remove_file(path) then return 'key removal failed' end
+    return 'removed ' .. name
+  end
+  local result = M.set(name, answer)
+  if not result.ok then return result.error end
+  return (result.replaced and 'updated ' or 'added ') .. name
 end
 
 -- The stored keys' names, sorted. Names only: this is what the prompt and the UI list.
@@ -75,7 +102,7 @@ function M.values()
     local value = host.read_file(M.path(name))
     if type(value) == "string" then
       value = value:gsub("^%s+", ""):gsub("%s+$", "")
-      if #value >= 4 then values[#values + 1] = { name = "VAULT_KEY:" .. name, value = value } end
+      if #value > 0 then values[#values + 1] = { name = "VAULT_KEY:" .. name, value = value, mask = M.MASK } end
     end
   end
   return values
@@ -94,7 +121,7 @@ end
 function M.masked(line)
   local name, value = M.parse(line)
   if not name then return line end
-  return "/vault " .. name .. ((value and value ~= "") and " \226\128\162\226\128\162\226\128\162\226\128\162" or "")
+  return "/vault " .. name .. ((value and value ~= "") and " " .. M.MASK or "")
 end
 
 -- The prompt's line about keys: the names and how to use one, or nil when there are none.

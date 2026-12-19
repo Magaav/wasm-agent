@@ -254,15 +254,11 @@ local function generic_sections(role, declared, available)
   -- spent 248 steps and 40 minutes because nothing said how long work is run here, what to verify first,
   -- or when to stop and ask. They are stated once in the frozen prefix, so they cost their bytes on the
   -- first request of a session and nothing after that (docs/AGENT-LOOP.md, docs/PROMPT-CACHE.md).
-  local operation, bash = ref("operation"), ref("bash")
+  local bash = ref("bash")
   local log = bash and (" and whose log the next " .. bash .. " call cannot see") or ""
-  if operation then
-    s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
-      .. " whose process dies with the call that started it" .. log .. ": start it with " .. operation
-      .. ", then read, await or cancel it."
-  elseif bash and (declared.run or declared.codemode) then
-    -- ONE COMMAND TOOL (bash contract step 5): a script's model has no `operation` in its list, so the same rule
-    -- names the one handle it does have - started by bash, resumed by the sandbox's own wait/read/cancel.
+  if bash and (declared.run or declared.codemode) then
+    -- ONE COMMAND TOOL (bash contract step 5; the `operation` tool is retired, mission peer-is-local P2): the rule
+    -- names the one handle there is - started by bash, resumed by the sandbox's own wait/read/cancel.
     s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
       .. " whose process dies with the call that started it" .. log .. ": start it with `tools.bash({command, wait_s:0})`,"
       .. " then wait(op), read(op) or cancel(op) it."
@@ -942,10 +938,6 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
       lines[#lines+1]='Connector tools (MCP servers, peers) are found with tool_search.'
       if #deferred>0 then lines[#lines+1]='On demand:\n'..table.concat(deferred,'\n') end
     end
-    if available.remote then
-      lines[#lines+1]='A peer call is one flat object: tool_call(name="remote", arguments={"node":"<name>","capability":"bash","command":"..."})'
-        ..(session_options.codemode and ', or tools.remote(...) inside a script.' or '.')
-    end
     tools_text=table.concat(lines,'\n')
   elseif tool_list and #tool_list>0 then
     tools_text=tool_index(tool_list,'Available tools:')..'\n\nIn addition to the tools above, you may have access to other tools depending on the project.'
@@ -1186,7 +1178,7 @@ local function install_stream_forwarder(agent)
     elseif kind == "commentary_delta" then
       agent.emit({ type = "commentary_delta", text = text })
     elseif kind == "reasoning" then
-      agent.emit({ type = "reasoning_delta", text = text })
+      agent.emit({ type = "reasoning_delta", text = text, subscription_summary = event.subscription_summary })
     end
   end)
   -- The call announced itself as a `tool` event: its arguments are complete, so a name that was
@@ -1428,7 +1420,7 @@ local function take_tool_images(name,output)
     for _, reference in ipairs(value._images or {}) do images[#images + 1] = reference end
     value._images = nil
   end
-  if name == "read" or name == "run" or name == "codemode" or name == "remote" then
+  if name == "read" or name == "run" or name == "codemode" then
     take(output)
   end
   return images
@@ -3188,6 +3180,7 @@ function M:run_body(text, images)
     end
     local budget_opts, budget_reserved = child_call_budget(context_tokens, context_source, round)
     local call_opts = {session_id=self.session_id,run_id=self.run_id,round=round,context_tokens=context_tokens,
+       on_provider_event=self.emit,
        on_call_start=self.on_call_start,on_call_end=self.on_call_end,context={estimate_source=context_source,summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}}
     for key, value in pairs(budget_opts or {}) do call_opts[key] = value end
     if round == 1 and self.preflight then
@@ -3671,7 +3664,7 @@ function M:run_body(text, images)
     if (result.reasoning or "") ~= "" then
       -- Stream consumers may already have painted partial reasoning. `complete` makes this
       -- authoritative copy replace that buffer instead of appending the whole text a second time.
-      self.emit({ type = "reasoning", text = result.reasoning, round = round, complete = true })
+      self.emit({ type = "reasoning", text = result.reasoning, subscription_summary = result.subscription_summary, round = round, complete = true })
     end
 
     -- Commentary is a separate assistant message in OpenAI Responses. Keep it
