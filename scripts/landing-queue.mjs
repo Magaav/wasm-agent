@@ -2060,6 +2060,49 @@ function noteProveSlot(slot, facts) {
   try { fs.writeFileSync(file, JSON.stringify({...current, ...facts})); } catch { /* the record survives without it */ }
 }
 
+// Early feedback on the clean worker tip, never a verdict: main can introduce or repair a finding,
+// and the ship plan and baseline still own attribution. No proof, round or static-door state here.
+function adviseStructure(tree, tip, branch, quiet) {
+  const start = Date.now();
+  const warn = message => console.error(`landing-queue: prove ${branch}@${tip.slice(0, 12)} structural preflight (advisory; proof continues): ${message}`);
+  try {
+    // No rename detection: both ends affect ownership. The orphan scan costs ~7 s here;
+    // target candidate/runner edits and removed readers. Other reference edits are still
+    // covered by the authoritative merged-tree scan.
+    const diff = gitOk(tree, ['diff', '--name-status', '-z', '--no-renames', `origin/main...${tip}`, '--']).split('\0');
+    let locks = false, map = false, orphans = false;
+    for (let i = 0; i + 1 < diff.length; i += 2) {
+      const file = diff[i + 1];
+      locks ||= /^(scripts|factory)\/.*\.(sh|mjs|cjs)$/.test(file) || file === 'scripts/factory-locks.tsv';
+      map ||= diff[i] !== 'M' || file === 'factory/module-map.json' || file === 'scripts/check-module-map.mjs';
+      orphans ||= /^(scripts|lua|jobs)\//.test(file)
+        || (diff[i] === 'D' && !/^(docs|records|review|releases)\//.test(file));
+    }
+    const checks = [
+      [locks, 'factory-locks', 'scripts/test-factory-locks.mjs'],
+      [map, 'module-map', 'scripts/check-module-map.mjs'],
+      [orphans, 'orphan-tests', 'scripts/test-orphan-tests.mjs'],
+    ].filter(([needed]) => needed);
+    if (!checks.length) return;
+    const tracked = new Set(gitOk(tree, ['ls-tree', '--name-only', tip, '--', ...checks.map(c => c[2])]).split('\n'));
+    const ran = [];
+    for (const [, name, file] of checks) {
+      if (!tracked.has(file)) continue;
+      const timeout = name === 'orphan-tests' ? 15000 : 5000;
+      const result = spawnSync(process.execPath, [file], {cwd: tree, encoding: 'utf8', timeout, killSignal: 'SIGKILL'});
+      ran.push(name);
+      if (result.status === 0) continue;
+      const lines = `${result.stdout || ''}\n${result.stderr || ''}`.trim().split(/\r?\n/);
+      const first = lines.findIndex(line => /^FAIL/.test(line));
+      const detail = lines.slice(Math.max(0, first)).slice(0, 4).join(' | ').slice(0, 600);
+      warn(`${name} (${result.error?.code || result.signal || 'exit ' + result.status}): ${detail} [node ${file}]`);
+    }
+    if (ran.length) quiet(`prove ${branch}: structural preflight (advisory) ${ran.join(', ')} in ${Date.now() - start} ms`);
+  } catch (error) {
+    warn(`incomplete: ${error.message}`);
+  }
+}
+
 async function commandProve(options) {
   if (!options.branch) throw new QueueError('prove needs --branch <name> (the branch your worktree holds)', 75, 'usage');
   const {repo, canonical, dir, db} = open(options);
@@ -2148,6 +2191,7 @@ async function commandProve(options) {
   }
   fs.mkdirSync(path.join(items, 'prove-branches'), {recursive: true});
   try { fs.writeFileSync(path.join(items, 'prove-branches', proveSlug(branch) + '.json'), JSON.stringify({branch, pid: process.pid, owner: owner.id, since: now()})); } catch {}
+  adviseStructure(worktree.path, tip, branch, quiet);
   const slot = await takeProveSlot(items, branch).catch((error) => { releaseLease(branchLease); throw error; });
   if (!slot) releaseLease(branchLease);
   if (!slot) throw new QueueError('prove_no_slot: ' + branch + ' waited 4 h for one of ' + proveSlots() + ' prove slots on ' + canonical + '; nothing was merged, proven, enqueued or pushed (the holders are in ' + proveSlotDir(items) + ')', 75, 'prove_no_slot');
