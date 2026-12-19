@@ -151,7 +151,9 @@ check(#outside(record) > 15, 'and the record is untouched by the allow-list: ' .
 -- 6. A handle nobody waited for settles, and the row that announces it is the same shape.
 local orphan = script('const h = await tools.bash({command:"sleep 1; echo nobody watched", wait_s:0});'
   .. ' text(JSON.stringify(h));')
-if host.sleep then host.sleep(2600) else dispatch('bash', { command = 'sleep 2.6' }) end
+-- Observe only the underlying operation; leave the handle unread for the very next script.
+local status = tools.supervise(memory, { action = 'status', id = orphan.op, wait_ms = 2600 }, 'master', ctx) or {}
+check(status.settled == true, 'the un-waited operation settled before announcement: ' .. json.encode(status):sub(1, 300))
 local announced = select(2, script('text(JSON.stringify({ok:true}));'))
 local rows = type(announced) == 'table' and type(announced.pending_settled) == 'table'
   and announced.pending_settled or {}

@@ -11,10 +11,10 @@
 //!
 //! WHAT IT REFUSES. A module the release stages with no fixtures to check is NAMED (a module nobody can verify is a
 //! module to add tests to, not to hide); a fixture that does not hold turns the whole verification red, naming the module.
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::lock::Lock;
 use crate::release;
@@ -76,22 +76,20 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
         // is then caught by the pin AND by the fixtures failing, which is the point.
         fs::write(scratch.join(format!("{id}.wasm.sha256")), format!("{}{}", crate::digest_of(&bytes), "\n").as_bytes())
             .map_err(|error| crate::Error::Io(wasm.clone(), error))?;
-        // The manifest travels with the artifact: the loader reads the grant from it.
-        if let Some(module) = map.get(id) {
-            if let Some(dir) = module.paths.first().map(|pattern| pattern.trim_end_matches("/**")) {
-                let manifest = PathBuf::from(dir).join("manifest.json");
-                let _ = fs::copy(manifest, scratch.join(format!("{id}.json")));
-            }
-        }
         let tracked = crate::tracked_files(root)?;
         let fixtures = prove::load_fixtures(root, map, id, &tracked)?;
         if fixtures.is_empty() {
             untested.push(format!("{id} (staged, but the module declares no fixtures to check it with)"));
             continue;
         }
-        // The module directory is only used for the manifest lookup inside run_one; the artifact is already staged in scratch.
-        let module_dir = root.join(map.get(id).and_then(|module| module.paths.first()).map(|pattern| pattern.trim_end_matches("/**")).unwrap_or("."));
-        let outcomes: Vec<prove::Outcome> = fixtures.iter().map(|(_, fixture)| prove::run_one_with(id, fixture, &module_dir, Some(&scratch))).collect();
+        // Resolve against --tree, never the verifier's cwd. A missing manifest must
+        // not silently turn a staged proof into a run with an empty grant.
+        let module_dir = root.join(map.get(id).and_then(|module| module.paths.first())
+            .context("module declares no directory pattern")?.trim_end_matches("/**"));
+        fs::copy(module_dir.join("manifest.json"), scratch.join(format!("{id}.json")))
+            .with_context(|| format!("verify: cannot stage manifest for {id}"))?;
+        let candidate = prove::Candidate::load(id, &module_dir, &scratch)?;
+        let outcomes: Vec<_> = fixtures.iter().map(|(_, fixture)| candidate.run(fixture)).collect();
         let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
         modules.push(Verified {
             module: id.clone(),
