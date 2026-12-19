@@ -121,6 +121,11 @@ age_items()
 check(inbox.idle().scheduled == 0, 'D: no second turn for a carried item')
 
 -- E. A RESULT READ BY THE MODEL IS NEVER DELIVERED.
+-- A second process can schedule its already-settled copy after wait returned.
+local early = { session = sid, op = 'op-early-' .. host.uuid(), tool = 'bash' }
+pending.read_mark(early, 'wait')
+check(handle_wake.schedule(sid, scope, early), 'E: late sweep sees the consumed result')
+check(item(early.op).read_by == 'wait' and inbox.waiting(sid) == 0, 'E: late sweep cannot restore a waiting badge')
 local waited_op = start('sleep 1; mkdir -p ' .. scratch .. '/w; echo waited')
 settle_and_sweep()
 check(item(waited_op) and item(waited_op).read_at == nil, 'E: the settle is an unread item first')
