@@ -212,10 +212,18 @@ try {
   // The banner names the level the provider defaulted to: the one the held request must keep.
   check('the model line names the level in force', new RegExp(MODEL + '\\u00b7high').test(screen()), screen());
 
+  // Open before any turn can publish a snapshot. Cancel must not leave an opener in
+  // the queue or in the draft that the next Enter will submit.
+  tmux(['send-keys', '-t', SESSION, '/reasoning', 'Enter']);
+  await waitFor(() => /Reasoning/.test(screen()) && /\bmax\b/.test(screen()), 'idle reasoning', OPEN_MS);
+  tmux(['send-keys', '-t', SESSION, 'Escape']);
+  await waitFor(() => !/Reasoning/.test(screen()), 'idle reasoning close', 3000);
+
   // ---- turn A: an ordinary turn, so the REPL has run one ----------------------------------
   tmux(['send-keys', '-t', SESSION, 'say something', 'Enter']);
   await waitFor(() => screen().includes(ANSWERS[0]), 'the first answer');
-  check('a first turn lands', (await requests()).length === 1);
+  check('after idle cancel the next message lands once without reopening',
+    (await requests()).length === 1 && !/Reasoning/.test(screen()));
 
   // ---- the /model catalogue is read BETWEEN runs, which is what makes its page drawable mid-run --
   tmux(['send-keys', '-t', SESSION, '/model', 'Enter']);
