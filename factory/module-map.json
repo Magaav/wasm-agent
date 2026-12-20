@@ -5912,6 +5912,28 @@
       "note": "run by the fast.sh check scratch-live: changing it re-runs only that check"
     },
     {
+      "id": "row-vault-scratch-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-vault-scratch.sh"
+      ],
+      "checks": [
+        "vault-scratch"
+      ],
+      "note": "run by the fast.sh check vault-scratch: changing it re-runs only that check"
+    },
+    {
+      "id": "row-vault-composer-cjs",
+      "kind": "test",
+      "paths": [
+        "scripts/test-vault-composer.cjs"
+      ],
+      "checks": [
+        "vault-composer"
+      ],
+      "note": "run by the fast.sh check vault-composer: changing it re-runs only that check"
+    },
+    {
       "id": "row-fast-skip-count-sh",
       "kind": "test",
       "paths": [
@@ -65098,6 +65120,8 @@
       ],
       "checks": [
         "scripts/test-native-subscription.lua",
+        "scripts/test-native-steering-progress.lua",
+        "scripts/test-native-stream-progress.lua",
         "scripts/test-openai-sub.lua",
         "scripts/test-provider-management.lua",
         "scripts/test-model-route-servability.lua"
@@ -65108,10 +65132,14 @@
       "kind": "test",
       "paths": [
         "scripts/test-native-subscription.lua",
+        "scripts/test-native-steering-progress.lua",
+        "scripts/test-native-stream-progress.lua",
         "scripts/test-openai-sub.lua"
       ],
       "checks": [
         "scripts/test-native-subscription.lua",
+        "scripts/test-native-steering-progress.lua",
+        "scripts/test-native-stream-progress.lua",
         "scripts/test-openai-sub.lua"
       ]
     },
@@ -65194,28 +65222,6 @@
         "scripts/test-wake-mission-context.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-vault-scratch-sh",
-      "kind": "test",
-      "paths": [
-        "scripts/test-vault-scratch.sh"
-      ],
-      "checks": [
-        "vault-scratch"
-      ],
-      "note": "run by the fast.sh check vault-scratch: changing it re-runs only that check"
-    },
-    {
-      "id": "row-vault-composer-cjs",
-      "kind": "test",
-      "paths": [
-        "scripts/test-vault-composer.cjs"
-      ],
-      "checks": [
-        "vault-composer"
-      ],
-      "note": "run by the fast.sh check vault-composer: changing it re-runs only that check"
     }
   ]
 }

@@ -103,7 +103,10 @@ local steering = cli_input.new({ deps = {
   end,
   held = function(text) held_reports[#held_reports + 1] = text end,
 } })
+steering:interrupt()
+ok(steering:has_steering() and steering:waiting() == 4, "a pending check does not take the line")
 local notes = steering:take_steering()
+ok(not steering:has_steering(), "a queued command fences subsequent steering")
 ok(#notes == 1 and notes[1] == "first note", "a waiting message steers the next model round")
 -- The editor lists what is still queued above the status line; what Lua took but holds is told back.
 ok(held_reports[1] == '["/new","after command"]', "the held command stays listed as queued: " .. tostring(held_reports[1]))
@@ -113,6 +116,9 @@ ok(held_reports[#held_reports] == "[]", "and once used, nothing is listed: " .. 
 
 -- A `!command` typed during a run is the reader's own (bash mode): it waits for the run, like a
 -- slash command, and is never handed to the model as a steer.
+local other = cli_input.new({read=false})
+other.pending = {{text='  '}, {text='another thread',for_session='other'}, {text='later'}}
+ok(not other:has_steering() and #other:take_steering()==0, "a different session cannot preempt inference")
 local bang_supplied = 0
 local bang = cli_input.new({ deps = {
   start = function() return '{"started":true}' end,
@@ -123,6 +129,8 @@ local bang = cli_input.new({ deps = {
   end,
   held = function() end,
 } })
+bang:interrupt()
+ok(not bang:has_steering(), "a bang line cannot preempt inference on behalf of later text")
 ok(#bang:take_steering() == 0, "a ! line is not steered into the run")
 ok(bang:poll(0) == "!git status", "it stays queued for the REPL, in order")
 

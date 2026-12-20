@@ -3738,7 +3738,9 @@ function METHODS:event(event)
       self:topic(false)
       self:line(paint(DOT .. " " .. M.clip(tostring(event.reason
         or "the provider stopped talking mid-answer"), self.limit)
-        .. " - the text above was cut off; the same question is being asked again", "muted", self.live))
+        .. (event.steering and " - the text above was cut off for queued input"
+          or event.exhausted and " - the text above was cut off; no retry remains"
+          or " - the text above was cut off; the same question is being asked again"), "muted", self.live))
     end
     return
   end

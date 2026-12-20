@@ -233,6 +233,21 @@ end
 -- it in the queue so ordering is preserved. Never block the model waiting for a key. A command whose
 -- effect applies at the next request (`/reasoning`, `/model`) is taken by `chat.lua`'s own mid-turn door
 -- (`take_switches`) instead, which is the one place that knows what may be applied while a turn runs.
+local function steerable(entry)
+  if entry.for_session then return false end
+  local lead = entry.text:match('%S')
+  return lead ~= '/' and lead ~= '!'
+end
+
+-- Peek only. The round boundary still owns removal and durable recording.
+function METHODS:has_steering()
+  for _, entry in ipairs(self.pending) do
+    if not steerable(entry) then return false end
+    if entry.text:find('%S') then return true end
+  end
+  return false
+end
+
 function METHODS:take_steering()
   if self.supported and not self.eof then
     local lines, eof, _, kinds, ats = M.arrived(0, self.deps)
@@ -248,13 +263,8 @@ function METHODS:take_steering()
   end
   local steering = {}
   while #self.pending > 0 do
+    if not steerable(self.pending[1]) then break end
     local text = self.pending[1].text:gsub("^%s+", ""):gsub("%s+$", "")
-    -- `!command` (bash mode) is the reader's own, run after the turn like a slash command.
-    local lead = text:sub(1, 1)
-    if lead == "/" or lead == "!" then break end
-    -- A line typed while another session was on screen (lua/core/chat.lua steer_lines tags it) runs there, after
-    -- the turn - never as steering for this one.
-    if self.pending[1].for_session then break end
     table.remove(self.pending, 1)
     if text ~= "" then steering[#steering + 1] = text end
   end

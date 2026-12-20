@@ -750,6 +750,21 @@ reads through the existing 250ms cancellation slices. Risk: the streaming path
 owns this phase transition because ureq 3 carries the preceding header timeout
 into its body timing; ordinary HTTP calls retain their existing policy.
 
+**Native Responses progress.** A socket that keeps delivering lines can still be stuck. In one
+incident, a peer sent 134,706 lines over 900 seconds, mostly whitespace in an unfinished `run`
+argument. It took a peer disconnect to trigger recovery. The Lua Responses adapter now stops
+an unfinished tool argument at 16 KiB consecutive whitespace across streamed deltas for that
+item (`subscription_argument_padding`). This is a heuristic: even intentional padding of that
+size can be cut off. It is not a total size limit on arguments or on normal answer text.
+
+At a safe interruption the adapter checks for queued steering before regenerating the request.
+It also checks between incoming frames after 30 seconds without new visible text or a decision
+preview, at most once a second. Only pending input makes that quiet check yield. A new round
+reads the queue; incomplete tools never dispatch. Without input, padding uses the existing
+bounded subscription retry budget and original deadline. Unsafe attempts are not replayed.
+This does not poll a silent socket or shorten the HTTP idle bound. See
+`scripts/test-native-stream-progress.lua` and `scripts/test-native-steering-progress.lua`.
+
 It exists because `host.http_stream` reads exactly *one* SSE dialect: OpenAI-compatible chunks whose
 content lives at `choices[0].delta`, which it maps to the UI's `delta`/`commentary_delta`/`reasoning`
 events itself - and, from the same deltas, to the provisional `decision` rows the UI shows while a

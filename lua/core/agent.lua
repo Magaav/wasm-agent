@@ -3179,7 +3179,18 @@ function M:run_body(text, images)
       if capacity>0 and context_tokens>=capacity then error('context_overflow: steering exceeds capacity; transcript preserved') end
     end
     local budget_opts, budget_reserved = child_call_budget(context_tokens, context_source, round)
+    -- A private control result, not a provider error string a remote response can forge.
+    -- Do not drain the queue inside the SSE callback: the next round owns it.
+    local boundary = setmetatable({}, {__tostring=function() return 'steering_boundary' end})
+    local function steering_boundary()
+      if self.steering_pending and self.steering_pending() then return boundary end
+      if not self.steering_unavailable then
+        local checked, pending = pcall(steering.pending, self.user, self.session_id, self.steering_run_id)
+        if checked and pending then return boundary end
+      end
+    end
     local call_opts = {session_id=self.session_id,run_id=self.run_id,round=round,context_tokens=context_tokens,
+       steering_boundary=steering_boundary,
        on_provider_event=self.emit,
        on_call_start=self.on_call_start,on_call_end=self.on_call_end,context={estimate_source=context_source,summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}}
     for key, value in pairs(budget_opts or {}) do call_opts[key] = value end
@@ -3552,6 +3563,10 @@ function M:run_body(text, images)
           summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}
         ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
       end
+    end
+    if not ok and result == boundary and not foreground_cancelled() then
+      telemetry.event(self.session_id,self.run_id,'','step','end',{outcome='steering_boundary'})
+      goto next_round
     end
     if not ok then
       -- A cancel can land *during* the provider call (the socket is shut down to wake a

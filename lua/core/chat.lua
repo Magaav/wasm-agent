@@ -559,6 +559,13 @@ function M.run(argv)
     last_switch_check = now
     take_switches()
   end
+  -- Unlike ordinary stream events, an unfinished decision can keep arriving without
+  -- drawing anything. Poll the same input path, including session and command fences.
+  local function steering_pending()
+    take_switches()
+    return not view.turn_hidden and input:has_steering()
+  end
+  agent.steering_pending = steering_pending
   local function steer_lines()
     local lines = {}
     if not view.turn_hidden then
@@ -1692,6 +1699,7 @@ function M.run(argv)
       agent = agentlib.new(id, printer(view), "master", USER, NODE)
       -- The REPL is the operator: `/new` cannot be reached by a script (`--once` never reads a line).
       agent.operator_present = true
+      agent.steering_pending = steering_pending
       agent.steer = function()
         if refresh_status then refresh_status() end
         publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = views_session(), ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
