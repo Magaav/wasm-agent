@@ -1,0 +1,18 @@
+package wa:journal@0.1.0;
+
+interface state {
+    enum failure { unavailable, denied }
+    record incident-state { revision: u64, occurrences: u64 }
+    load: func() -> result<incident-state, failure>;
+    reporter-authorized: func() -> bool;
+    // A trusted verifier, not the reporter, attests recovery for this exact revision.
+    recovery-verified: func(revision: u64) -> bool;
+    // Success means durable. Reject stale revisions and unauthorized writes.
+    commit: func(previous: u64, next: incident-state) -> result<_, failure>;
+}
+
+world journal {
+    import state;
+    export report;
+    export read;
+}

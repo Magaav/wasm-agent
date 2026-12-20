@@ -85,7 +85,11 @@ in the node's own state (key `lessons`), bounded to 200 entries with a visible `
 ## 4. `fleetview` — one read-only call for the whole fabric (`lua/core/fleetview.lua`, `rust/wa-fleetview`)
 
 Per node: `online`, `last_seen_ms` (+ `last_seen_age_s`), `role`, `version`, `commit`, `health`, `disk`,
-`components` and the `features` they carry, `operations`, `jobs`, and `incidents` (telemetry + lessons).
+`components` and the `features` they carry, `operations`, `jobs`, and `incidents` (telemetry + lessons). The optional
+`whatsapp_media_journal` field on the account node reports `warning` or `no_open_incident` from
+Journal. Disabled, unreadable, interrupted, and unsampled peer sources are listed
+in `missing`. No open incident is not a health verdict. The sample contains no
+attachment details.
 The local node answers first, then peers by name; lists are bounded and say what they trimmed.
 
 **Unknown is named, never faked.** Every field a node could not answer is absent *and* listed in its
@@ -102,11 +106,13 @@ Known limit, stated rather than papered over: a **peer's** health, components an
 read that does not exist yet. A peer observation carries the registry's facts (reachability, `last_seen`,
 the last resource sample) and names the rest in `missing` with the reason `peer_read_not_performed`.
 
-**Agent Journal** (admin/master): `journal({})` defaults to the newest local Fleetview telemetry
-incident summaries. Results contain only incident class, time and a fixed summary; they omit resource
-keys, operation IDs, lesson prose and raw logs. Fleetview telemetry is best-effort, and the separate
-WASI incident source is explicitly `unknown` while no reader is available. An empty list is not an
-all-clear. `journal({view="runs"})` explicitly selects local turnfeed gate counts for the past 24
+**Agent Journal** (admin/master): `journal({})` reports only the approved WhatsApp media-storage
+warning. Local telemetry and lessons remain in Fleetview, not this feed. A node without a local
+sample may ask the declared or uniquely identified WhatsApp owner via one signed `journal` call.
+The remote node reports only its local WASI incident status, never runs, and does not forward.
+Only `warning` or `no_open_incident` from an available source is accepted; missing, refused or
+unreadable sources remain `unknown`. No attachment data or raw peer text is forwarded. An empty
+list is not an all-clear. `journal({view="runs"})` explicitly selects local turnfeed gate counts for the past 24
 hours (or `unknown` if unreadable), not run notes or transcripts. Neither view changes `wa turns`.
 
 ## 5. The shipped default guard (`lua/core/hooks_defaults.lua`)

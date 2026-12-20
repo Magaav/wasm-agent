@@ -210,6 +210,7 @@ local function observation(index, name, local_node)
     operations = { { id = 'op-1', state = 'running', kind = 'bash' } },
     jobs = { { id = 'job-1', state = 'queued' } },
     incidents = {},
+    whatsapp_media_journal = "warning", -- only the local sample is trusted
   }
 end
 local fabric = { observation(0, 'laptop', true), observation(1, 'nextcloud', false), observation(2, 'mail', false) }
@@ -223,7 +224,11 @@ for _, node in ipairs(view.nodes) do
   for _, field in ipairs(fleetview.FIELDS) do
     ok(node[field] ~= nil, node.name .. ' answers ' .. field)
   end
-  ok(node.missing == nil, node.name .. ' names nothing as missing when everything was read')
+  if node.local_node then
+    ok(node.missing == nil and node.whatsapp_media_journal == 'warning', 'local Journal warning is visible')
+  else
+    ok(node.whatsapp_media_journal == nil and node.missing[1] == 'whatsapp_media_journal', 'peer Journal was not read')
+  end
   ok(node.health.state == 'ok', node.name .. ' reports its health state')
   ok(node.disk.used_percent == 40.0, node.name .. ' reports its disk')
   ok(#node.components == 2, node.name .. ' lists its components')
@@ -237,7 +242,7 @@ ok(view.read_only == true, 'the view says it is read-only')
 local partial = fleetview.node({ name = 'mail', node_id = 'id-mail', local_node = false, online = false,
   last_seen_ms = now - 600000, health_reason = 'peer_offline_no_sample' }, { now_ms = now })
 ok(partial.online == false and partial.last_seen_age_s == 600, 'what was read is answered')
-for _, field in ipairs({ 'version', 'commit', 'disk', 'components', 'operations', 'jobs' }) do
+for _, field in ipairs({ 'version', 'commit', 'disk', 'components', 'operations', 'jobs', 'whatsapp_media_journal' }) do
   ok(partial[field] == nil and partial.missing and count(table.concat(partial.missing, ','), field) == 1,
     'a field nobody read is named: ' .. field)
 end

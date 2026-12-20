@@ -58,11 +58,22 @@ const MAX_PAGE: u32 = 10_000;
 
 /// A component's kv as `wa:kernel/kv` is allowed to see it: the store, with the host's `__wa/` keys
 /// filtered, hidden or refused. Both runners hold one of these instead of a bare [`KvStore`].
-pub struct GuestKv(KvStore);
+pub struct GuestKv(KvStore, Option<WhatsAppMedia>);
+
+struct WhatsAppMedia {
+    journal: Option<crate::media_journal::Adapter>,
+}
 
 impl GuestKv {
     pub fn new(inner: KvStore) -> GuestKv {
-        GuestKv(inner)
+        GuestKv(inner, None)
+    }
+
+    pub(crate) fn with_media_journal(mut self, name: &str, journal: Option<crate::media_journal::Adapter>) -> Self {
+        if name == "wa-whatsapp" {
+            self.1 = Some(WhatsAppMedia { journal });
+        }
+        self
     }
 
     /// The store, for a host-side caller that is not a guest. Nothing in the runners uses this; it
@@ -82,6 +93,21 @@ impl GuestKv {
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
         if is_reserved(&key) {
             return Err(RESERVED.to_string());
+        }
+        if let Some(media) = self.1.as_ref().filter(|_| crate::media_journal::Adapter::is_slot(&key)) {
+            let store = &mut self.0;
+            let mut write = || {
+                store.set_durable(&key, &value)?;
+                // Recovery needs a read through the worker's own connection, not just a write receipt.
+                if store.get(key.clone())?.as_deref() != Some(value.as_slice()) {
+                    return Err("media_cache_readback_failed".into());
+                }
+                Ok(())
+            };
+            return match &media.journal {
+                Some(journal) => journal.publish(&key, &value, write),
+                None => write(),
+            };
         }
         self.0.set(key, value)
     }
@@ -149,6 +175,111 @@ impl GuestKv {
 mod tests {
     use super::*;
     use crate::service_io::Kv as KvStore;
+
+    #[test]
+    #[ignore = "requires built Journal WASI and Lua; see journal-pilot README"]
+    fn media_journal_composed_fleetview() {
+        use crate::media_journal::{runtime_info, Adapter};
+        let (dir, _) = store("media-journal-composed");
+        let artifact = std::env::var_os("WA_TEST_JOURNAL_WASM").expect("WA_TEST_JOURNAL_WASM");
+        let journal = dir.join("whatsapp-media-journal.sqlite");
+        let cache = dir.join("cache.sqlite");
+        let config = r#"{"index_media_intake":true,"index_media_journal":true}"#;
+        let open = || GuestKv::new(KvStore::new(Some(cache.clone())))
+            .with_media_journal("wa-whatsapp", Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), true));
+        let fleet = |expected: &str| {
+            let mut info = serde_json::json!({});
+            runtime_info(&mut info);
+            let result = std::process::Command::new("lua")
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+                .args(["scripts/test-media-journal-fleetview.lua", &info.to_string(), expected])
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            print!("{}", String::from_utf8_lossy(&result.stdout));
+        };
+        assert!(Adapter::for_service_in(&dir, "wa-whatsapp", Some("{}"), true).is_none());
+        assert!(Adapter::for_service_in(&dir, "other", Some(config), true).is_none());
+        assert!(Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), false).is_none());
+        let slot = |owner: u8| format!("ix/media-cache/{}{:02x}", "07".repeat(31), owner).into_bytes();
+        let key = slot(1);
+        let value = |owner, bytes: &[u8]| { let mut v = vec![7; 32]; v[31] = owner; v.extend(bytes); v };
+        let exact = value(1, b"same");
+        let mut missing = open();
+        assert_eq!(missing.set(key.clone(), exact.clone()).unwrap_err(), "media_journal_unavailable");
+        assert!(!cache.exists());
+        fleet("missing");
+        drop(missing);
+        let bytes = std::fs::read(artifact).unwrap();
+        let sha = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        std::fs::write(dir.join("journal-pilot.wasm"), bytes).unwrap();
+        std::fs::write(dir.join("journal-pilot.wasm.sha256"), sha).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        let mut first = open();
+        assert_eq!(first.set(key.clone(), exact.clone()).unwrap_err(), "media_cache_storage_stalled");
+        fleet("warning");
+        // Repeat one refusal, then fail another generation. Both must survive restart.
+        assert!(first.set(key.clone(), exact.clone()).is_err());
+        let second = value(3, b"second");
+        assert!(first.set(slot(3), second.clone()).is_err());
+        let inspect = rusqlite::Connection::open(&journal).unwrap();
+        assert_eq!(inspect.query_row("SELECT count(*),sum(occurrences) FROM journal", [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (2, 3));
+        drop(inspect);
+        drop(first);
+        fleet("missing");
+        std::fs::remove_dir(&cache).unwrap();
+        let mut restarted = open();
+        fleet("warning");
+        for wrong in [value(2, b"same"), value(1, b"diff")] {
+            let other = slot(wrong[31]);
+            restarted.set(other.clone(), wrong.clone()).expect("unrelated verified publication proceeds");
+            assert_eq!(restarted.get(other).unwrap(), Some(wrong));
+            fleet("warning");
+        }
+        restarted.set(slot(3), second).unwrap();
+        fleet("warning");
+        let db = rusqlite::Connection::open(&journal).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM journal", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        db.execute_batch("CREATE TRIGGER refuse_outcome BEFORE UPDATE OF revision ON journal
+            BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert_eq!(restarted.set(key.clone(), exact.clone()).unwrap_err(), "media_journal_unavailable");
+        assert_eq!(restarted.get(key.clone()).unwrap(), Some(exact.clone()));
+        fleet("missing");
+        drop(restarted);
+        db.execute_batch("DROP TRIGGER refuse_outcome").unwrap();
+        drop(db);
+        let mut restarted = open();
+        fleet("missing");
+        restarted.set(key.clone(), exact.clone()).unwrap();
+        assert_eq!(restarted.get(key.clone()).unwrap(), Some(exact.clone()));
+        fleet("no_open_incident");
+        // A successful SQL statement is insufficient when the bytes cannot be read back.
+        let corrupt = rusqlite::Connection::open(&cache).unwrap();
+        corrupt.execute_batch("CREATE TRIGGER lose_write AFTER UPDATE ON kv
+            BEGIN DELETE FROM kv WHERE k=NEW.k; END;").unwrap();
+        assert_eq!(restarted.set(key.clone(), exact.clone()).unwrap_err(), "media_cache_storage_stalled");
+        fleet("warning");
+        corrupt.execute_batch("DROP TRIGGER lose_write").unwrap();
+        drop(corrupt);
+        restarted.set(key.clone(), exact.clone()).unwrap();
+        assert_eq!(restarted.get(key.clone()).unwrap(), Some(exact.clone()));
+        fleet("no_open_incident");
+        // Three owners already present. Fill the remaining slots with small fixture values.
+        let db = rusqlite::Connection::open(&cache).unwrap();
+        db.execute_batch("WITH RECURSIVE fill(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM fill WHERE i<4093)
+            INSERT INTO kv(k,v) SELECT CAST('ix/media-cache/test-' || i AS BLOB),zeroblob(33) FROM fill").unwrap();
+        let fourth = value(4, b"fourth");
+        assert_eq!(restarted.set(slot(4), fourth.clone()).unwrap_err(), "media_cache_storage_stalled");
+        assert_eq!(restarted.get(key).unwrap(), Some(exact));
+        assert!(restarted.get(slot(4)).unwrap().is_none());
+        fleet("warning");
+        restarted.delete(slot(2)).unwrap();
+        restarted.set(slot(4), fourth).unwrap();
+        fleet("no_open_incident");
+        drop(db);
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A store in a directory of its own, with a pre-seeded host-owned part: exactly what a
     /// component's `kv.sqlite` looks like after one host install.

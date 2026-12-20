@@ -358,6 +358,9 @@ pub struct Request {
     pub limit: Option<u32>,
     /// `download` only: how many plaintext bytes the caller will accept.
     pub max_bytes: Option<u64>,
+    /// Download only from the verified intake cache; never fetch from the CDN.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cached_only: bool,
     /// `search` only: `relevance` (best match first) or `newest` (newest message first). Absent is the
     /// default the op decides: a search of one chat, or one with no query terms, answers newest first
     /// (23/11: a search of old audios answered them by relevance, and a reader took the list for the
@@ -397,6 +400,7 @@ pub struct Verified {
     /// The effective count: a page size, or (for `backfill`) the messages per chat, clamped.
     pub limit: u32,
     pub max_bytes: u64,
+    pub cached_only: bool,
     /// How a `search` orders its hits (`None` = the op's default, see [`Request::order`]).
     pub order: Option<Order>,
     /// The caller asked for the whole text rather than the snippet (`text: "full"`).
@@ -566,7 +570,7 @@ impl Request {
         };
         let limit_asked = self.limit.filter(|asked| *asked > cap);
         let names = self.names.unwrap_or(false);
-        Ok(Verified { op, q, chat, chat_name, id, kind, from, from_name, since, until, before, limit, max_bytes, order, full, names, limit_asked })
+        Ok(Verified { op, q, chat, chat_name, id, kind, from, from_name, since, until, before, limit, max_bytes, cached_only: self.cached_only, order, full, names, limit_asked })
 
     }
 
@@ -629,7 +633,7 @@ impl Verified {
     /// which build answers" - a CLI with no registry - and it is still a stable key for that caller.
     pub fn dedupe_key_in(&self, build: &str) -> String {
         let material = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}{}",
             self.op.as_str(),
             self.q.as_deref().unwrap_or(""),
             self.chat.as_deref().unwrap_or_default(),
@@ -644,6 +648,7 @@ impl Verified {
             self.max_bytes,
             self.order.map(Order::as_str).unwrap_or(""),
             build,
+            if self.cached_only { "|cached_only" } else { "" },
         );
         hex(&Sha256::digest(material.as_bytes()))
     }
@@ -666,6 +671,7 @@ impl Verified {
             names: None,
             limit: Some(self.limit),
             max_bytes: Some(self.max_bytes),
+            cached_only: self.cached_only,
             order: self.order.map(|order| order.as_str().to_string()),
             // The validated form carries the decision, not the caller's word, so a job payload always
             // says which cap answered it: `full` goes back on the wire as `text: "full"`.

@@ -10,6 +10,17 @@
 -- codemode loop uses.
 local json = dofile("lua/vendor/json.lua")
 local pending = dofile("lua/core/codemode_pending.lua")
+do
+  local wa = dofile('lua/core/whatsapp.lua')
+  local download = wa.by_verb.download
+  assert(download.parameters.properties.cached_only.type == 'boolean')
+  local original = host.whatsapp_file
+  local seen
+  host.whatsapp_file = function(payload) seen = json.decode(payload); return '{}' end
+  wa.invoke(download, { chat = '12345@lid', id = 'receipt', cached_only = true, __job = 42 })
+  assert(seen.op == 'download' and seen.cached_only == true and seen.__job == 42)
+  host.whatsapp_file = original
+end
 
 local failed, checks = 0, 0
 local function ok(condition, label)

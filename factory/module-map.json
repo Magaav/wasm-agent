@@ -17666,7 +17666,10 @@
     {
       "id": "lua-core-journal",
       "kind": "lua",
-      "paths": ["lua/core/journal.lua", "scripts/test-journal.lua"],
+      "paths": [
+        "lua/core/journal.lua",
+        "scripts/test-journal.lua"
+      ],
       "note": "Read-only Journal views and focused proof"
     },
     {
@@ -65356,6 +65359,19 @@
         "scripts/test-wake-mission-context.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "journal-pilot",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/journal-pilot/**",
+        "scripts/test-media-journal-fleetview.lua"
+      ],
+      "wit": [
+        "rust/components/journal-pilot/wit/"
+      ],
+      "note": "Separately provisioned Journal pilot, with its runtime proof and Fleetview assertion.",
+      "checks": []
     }
   ]
 }

@@ -827,6 +827,72 @@ bigger one answers `download_too_large` with its `size` instead of pretending.
 | - | - | what leaves the window is archived by the node, not the component: `docs/WHATSAPP-ARCHIVE.md` |
 | `index_prune_budget` | `200` | records one pass may delete |
 | `index_download_max_bytes` | `524288` | most plaintext `whatsapp_download` will decrypt |
+| `index_media_intake` | `false` | stage and drain eligible live/history media references; serve verified cached downloads |
+| `index_media_journal` | `false` | track verified cache publication stalls in the node Journal; requires the index and intake |
+
+**Media intake (opt-in).** Intake requires the index and accepts only eligible
+non-view-once, non-revoked records with a nonzero declared size and plaintext
+SHA-256. The size ceiling is the lower of `index_download_max_bytes` and 512 KiB.
+The writer stages the reference in `ix/media-intake/<chat>/<id>` before making
+the indexed record visible through its ID pointer. The worker drops orphan
+references. At most 64 wait; a full queue or refused enqueue does not prevent
+indexing, so those misses need a replay with capacity. There is no sweep to
+backfill previously indexed rows. Disabling intake pauses staging, work and
+cache reads; revocation and retention still attempt cleanup.
+
+One reference is considered per two-second turn, in rotating key order. The
+worker persists at most three fetch attempts per intent, uses the library's
+unauthenticated default CDN route (references needing refreshed media auth may
+fail), and allows 15 seconds per guest fetch. Its HTTP adapter bounds encrypted
+bytes assembled by the guest to the declared size plus 32 bytes. The existing
+kernel HTTP exchange still buffers up to its separate 96 MiB host limit; the
+guest timeout does not cancel a host thread already inside that exchange.
+
+Only bytes matching both size and SHA-256 become a single durable KV value,
+addressed by the full hash of the message identity. The host enforces 128 MiB
+including owner tags and 4,096 entries in the same transaction as the write;
+capacity refusal never evicts another attachment. Retention and revocation
+purge by owner. A crash after storing but before removing the intent reuses
+the verified value. This is bounded retention, not a permanent archive. Failed reads and writes are not successful delivery. Revoke flags the
+record before cache cleanup; reads fail closed against current record and
+known revocation fences even if cleanup did not finish. A notice that never
+committed is not durably replayed by intake.
+
+**Journal (separately opt-in).** The WASI 0.3 runner observes only verified intake
+slot writes from `wa-whatsapp`, after the existing KV authorization check. It
+loads the separate `journal-pilot.wasm` using the installed-component hash check.
+Both artifacts are pinned by `components.lock`. A matching node and component
+set must be installed before opting in. Installation is not activation. See the
+[Journal build and proof](../rust/components/journal-pilot/README.md).
+Missing, mismatched or incompatible Journal bytes do not fall back to native
+incident policy or unobserved cache writes when Journal is enabled.
+
+The host records an in-flight attempt in an independent SQLite ledger before the
+cache commit. Journal WASI opens/coalesces a warning on storage refusal and
+resolves it only with host evidence of durable publication for the same bound
+generation and exact incident revision. No queue miss, delete, download, network
+failure or heartbeat clears it. After interrupted acknowledgement the worker
+revalidates the cached value against the index and republishes it before removing
+the intent. A ledger from the pre-WASI native prototype is refused rather than
+silently resetting its incident; there is no automatic migration.
+
+The ledger tracks at most 4,096 unresolved generations. An unrelated publication
+can proceed without clearing another warning. Recovery needs a committed write
+and exact byte readback through the worker connection. Resolved rows are removed.
+An expired or revoked generation can leave an open incident. An interrupted
+acknowledgement prevents an all-clear; other confirmed warnings remain visible.
+Fleetview and Journal show only `warning` or `no_open_incident` from a successful
+sample of the local or remote account node. The latter means only that
+Journal has no open warning, not that intake is healthy.
+
+With a matching node and component build, `whatsapp_download({chat, id,
+cached_only: true})` returns `not_cached` on an eligible miss or when intake is
+off, without contacting the CDN. A cache hit uses the existing bounded progress
+transport, with current eligibility rechecked before streaming chunks. The
+node checks size and digest before materializing the requested file. Copies
+already delivered (including queue progress and downloaded files) are not
+retracted on revoke. Normal downloads still have the existing explicit-fetch
+fallback.
 
 **Transcripts and OCR.** The transcription pipeline attaches the transcript to its message record
 (`index::attach_text(…, Source::Transcript)`), so a voice note is found by what was said in it; the

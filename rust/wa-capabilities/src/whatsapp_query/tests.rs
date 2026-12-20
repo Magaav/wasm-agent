@@ -973,3 +973,31 @@ fn a_continuation_on_the_text_door_reads_the_answered_job_instead_of_asking_agai
     assert!(q.job(wa_queue::JobId(id + 1)).unwrap().is_none(), "a continuation never queues the question again");
 }
 
+
+#[test]
+fn a_download_poll_collects_the_same_terminal_job_and_never_enqueues() {
+    let (_host, q) = queue("download-poll");
+    let mut args = json!({"chat":"5511999999999@lid", "id":"receipt", "cached_only":true});
+    let first = ask_download_in(&q, &args, 1, BUILD);
+    let id = first["id"].as_u64().expect("pending job");
+    let wa_queue::TakeOutcome::Job(job) = q.take(seam::queue(), COMPONENT, None).unwrap() else {
+        panic!("expected download");
+    };
+    assert_eq!(job.id.0, id);
+    assert_eq!(serde_json::from_slice::<Value>(&job.payload).unwrap()["cached_only"], true);
+    q.done_by(job.id, COMPONENT, br#"{"ok":false,"code":"not_cached"}"#).unwrap();
+    args["__job"] = json!(id);
+    for poll in [&args, &json!({"__job":id})] {
+        let result = ask_download_in(&q, poll, 1, BUILD);
+        assert_eq!(result["error"], "whatsapp_download_not_cached", "{result}");
+        assert_eq!(result["job"], id);
+    }
+    args["cached_only"] = json!(false);
+    assert_eq!(ask_download_in(&q, &args, 1, BUILD)["error"], "whatsapp_download_job_mismatch");
+    assert_eq!(ask_download_in(&q, &json!({"__job":id+1}), 1, BUILD)["error"], "whatsapp_download_job_lost");
+    assert_eq!(ask_download_in(&q, &json!({"__job":"bad"}), 1, BUILD)["error"], "whatsapp_download_invalid_request");
+    assert!(q.job(JobId(id + 1)).unwrap().is_none());
+    let other = ask_text_in(&q, "contacts", &json!({}), 1, BUILD);
+    let mismatched = ask_download_in(&q, &json!({"__job":other["id"]}), 1, BUILD);
+    assert_eq!(mismatched["error"], "whatsapp_download_job_mismatch");
+}

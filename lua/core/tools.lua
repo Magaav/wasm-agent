@@ -476,7 +476,7 @@ M.shared = {
 
 -- Admin only: the pi-style environment tools.
 M.admin = {
-  schema('journal', 'Read the local Journal: incident summaries by default, or view="runs" for aggregate run-journal gate counts over the last 24 hours. Reports unknown sources explicitly; never returns raw logs, notes or private identifiers.', {
+  schema('journal', 'Read approved WhatsApp storage warnings from the local or remote account node, or view="runs" for local aggregate run-journal gate counts over the last 24 hours. Reports unknown sources explicitly; never returns raw logs, notes or private identifiers.', {
     view = { type = 'string', enum = { 'incidents', 'runs' } },
   }, nil, { additionalProperties = false }),
   -- Master only: deleting is destructive, and memory is shared across roles, so a
@@ -2952,8 +2952,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     for key in pairs(args) do
       if key ~= 'view' then return { error = 'journal_unknown_argument', effect = 'none' } end
     end
-    return dofile('lua/core/journal.lua').read(args, { memory = memory, role = role,
-      user_id = user_id, session = ctx.session_id })
+    return dofile('lua/core/journal.lua').read(args, { peer_call = ctx.peer_call })
   elseif name == "fleetview" then
     -- One read-only call for the whole fabric (docs/FLEET-OPS.md). It has no write path at all: the
     -- module it calls cannot act, so no argument can make this tool change anything.
@@ -2967,7 +2966,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- session go in. The module's node-scope grant needs a store to write its audit line to and a role to
     -- check; a hard-coded 'master' with no store was neither audited nor refused, so the read answered as
     -- a sessionless caller and showed a fraction of the node's work as if it were all of it.
-    local view = fleetview.view({ lessons = lessons, memory = memory, role = role,
+    local view = fleetview.view({ lessons = lessons, memory = memory, role = role, peer_call = ctx.peer_call,
       user_id = user_id, session = ctx.session_id })
     return view
   elseif name == "lessons" then

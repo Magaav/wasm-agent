@@ -1,37 +1,58 @@
--- Agent-facing read projections. Neither journal's persistence is owned here.
+-- One approved, low-cardinality warning. Never copy telemetry, identifiers or peer prose.
+local json = dofile('lua/vendor/json.lua')
 local M = {}
 
-local summaries = {
-  operation_failed = 'An operation failed.',
-  operation_unknown = 'An operation outcome is unknown.',
-  operation_cancelled = 'An operation was cancelled.',
-  resource_unknown = 'A resource claim is unresolved.',
-}
+local function valid(value)
+  if value == 'warning' or value == 'no_open_incident' then return value end
+end
+
+local function local_sample()
+  local info = json.decode(host.runtime_info())
+  return valid(info.whatsapp_media_journal)
+end
+
+-- Peer reads are signed, owner-only, single hop. Unknown, old or unavailable peers
+-- are not evidence of recovery. Do not forward failure text or identifiers.
+function M.owner()
+  local whatsapp = dofile('lua/core/whatsapp.lua')
+  if whatsapp.holds_account() then return nil end
+  local name = whatsapp.owner()
+  if name and name ~= whatsapp.self_name() then return name end
+end
+
+function M.peer_sample(name, call)
+  local ok, reply = pcall(function()
+    return (call or dofile('lua/core/nodes.lua').remote_call)(name, 'journal', {view = 'incidents'})
+  end)
+  if ok and type(reply) == 'table' and not reply.error and reply.view == 'incidents'
+      and type(reply.sources) == 'table' and reply.sources.wasi == 'available' then
+    return valid(reply.whatsapp_media_journal)
+  end
+end
 
 function M.read(args, scope)
+  scope = scope or {}
   local view = args.view
   if view == nil then view = 'incidents' end
   if view == 'incidents' then
-    local fleetview = dofile('lua/core/fleetview.lua')
-    -- Read only Fleetview's incident feed, not its node/work inventory or the lesson seeder.
-    local ok, rows = pcall(fleetview.telemetry_incidents, scope)
-    local incidents = {}
-    if ok then
-      for _, row in ipairs(rows) do
-        local summary = summaries[row.kind]
-        if summary then
-          -- The original summary and ID may contain a resource key. Only export class and time.
-          incidents[#incidents + 1] = { kind = row.kind, at = row.at, summary = summary }
-        end
+    local node, sample = 'local', nil
+    local ok, value = pcall(local_sample)
+    if ok then sample = value end
+    if not sample and not scope.peer_call then
+      local resolved, owner = pcall(M.owner)
+      if resolved and owner then
+        node, sample = owner, M.peer_sample(owner, scope.remote_call)
       end
-      table.sort(incidents, function(a, b) return (a.at or 0) > (b.at or 0) end)
     end
-    local truncated = #incidents > fleetview.MAX_INCIDENTS
-    while #incidents > fleetview.MAX_INCIDENTS do table.remove(incidents) end
-    return { view = view, incidents = incidents, truncated = truncated,
-      sources = { fleetview = ok and 'best_effort' or 'unknown', wasi = 'unknown' },
-      wasi_reason = 'incident_source_unavailable' }
-  elseif view == 'runs' then
+    local incidents = {}
+    if sample == 'warning' then
+      incidents[1] = {kind = 'whatsapp_media_storage_stalled', severity = 'warning', node = node,
+        summary = 'Verified WhatsApp media could not be stored.', evidence = 'fleetview.whatsapp_media_journal'}
+    end
+    return {view = view, incidents = incidents, truncated = false, node = node,
+      sources = {wasi = sample and 'available' or 'unknown'}, whatsapp_media_journal = sample,
+      wasi_reason = not sample and 'incident_source_unavailable' or nil}
+  elseif view == 'runs' and not scope.peer_call then
     local turnfeed = dofile('lua/core/turnfeed.lua')
     local since = host.now() - 86400
     local stats = turnfeed.gate_stats({ since = since })

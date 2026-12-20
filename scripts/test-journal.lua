@@ -25,18 +25,42 @@ assert(call({}, 'guest').error == 'forbidden_for_role:guest')
 assert(call({ view = 'write' }).error == 'journal_unknown_view')
 local extra = call({ unexpected = true }); assert(extra.error, json.encode(extra))
 assert(reads.resources == 0 and reads.runs == 0)
+local sample
+host.runtime_info = function() return json.encode({whatsapp_media_journal=sample}) end
+host.service = function() return '[{"name":"wa-whatsapp","state":"running"}]' end
 local incidents = call({})
 assert(incidents.view == 'incidents' and incidents.sources.wasi == 'unknown')
-assert(incidents.truncated and #incidents.incidents == 5 and incidents.incidents[1].at == 6)
-assert(incidents.incidents[1].summary == 'A resource claim is unresolved.')
+assert(not incidents.truncated and #incidents.incidents == 0)
+sample = 'warning'
+incidents = call({})
+assert(incidents.sources.wasi == 'available' and #incidents.incidents == 1)
+assert(incidents.incidents[1].kind == 'whatsapp_media_storage_stalled')
 assert(not json.encode(incidents):find('PRIVATE', 1, true))
-assert(reads.resources == 1 and reads.runs == 0)
+assert(reads.resources == 0 and reads.runs == 0)
 assert(json.encode(incidents) == json.encode(call({ view = 'incidents' })))
+sample = 'no_open_incident'
+assert(#call({}).incidents == 0 and call({}).sources.wasi == 'available')
+local journal = dofile('lua/core/journal.lua')
+sample = nil
+journal.owner = function() return 'fixture-owner' end
+local calls = 0
+local scope = {remote_call = function(node, name, args)
+  assert(node == 'fixture-owner' and name == 'journal' and args.view == 'incidents')
+  calls = calls + 1
+  return {view='incidents', sources={wasi='available'}, whatsapp_media_journal='warning', extra='PRIVATE'}
+end}
+local remote = journal.read({}, scope)
+assert(calls == 1 and remote.incidents[1].node == 'fixture-owner' and not json.encode(remote):find('PRIVATE'))
+scope.peer_call = true
+assert(journal.read({}, scope).sources.wasi == 'unknown' and calls == 1)
+assert(journal.read({view='runs'}, scope).error and reads.runs == 0)
+assert(not journal.peer_sample('other', function() error('unreachable') end))
+assert(not journal.peer_sample('other', function() return { error='refused' } end))
 local runs = call({ view = 'runs' })
 assert(runs.view == 'runs' and runs.status == 'available' and runs.events == 1)
 assert(runs.state_changing_turns == 1 and runs.done_checks == 0)
 assert(not json.encode(runs):find('PRIVATE', 1, true))
-assert(reads.resources == 2 and reads.runs == 1)
+assert(reads.resources == 0 and reads.runs == 1)
 unreadable = true
 runs = call({ view = 'runs' })
 assert(runs.status == 'unknown' and runs.events == nil)
