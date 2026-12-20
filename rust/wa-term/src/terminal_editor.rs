@@ -234,7 +234,7 @@ pub struct Editor {
     /// characters are one step up to a word boundary, a paste is one step, and every delete, kill,
     /// completion or history recall is a step of its own.
     undo: Vec<Snapshot>, redo: Vec<Snapshot>, group: Option<Group>, group_cursor: usize, restored: bool,
-    /// Bash mode, Claude Code's `!`: typed as the first character of an empty draft it is taken as the
+    /// A `!` typed or pasted at the start of the draft (even before existing text) is taken as the
     /// mode rather than as text - the prompt and the dividers turn pink and the line is submitted as
     /// `!<command>`. Backspace on the empty draft or Esc leaves it.
     pub bash: bool,
@@ -249,7 +249,7 @@ pub struct Editor {
 }
 
 #[derive(Clone)]
-struct Snapshot { chars: Vec<char>, cursor: usize }
+struct Snapshot { chars: Vec<char>, cursor: usize, bash: bool }
 #[derive(Clone, Copy, PartialEq)]
 enum Group { Typing, Paste }
 /// The most undo steps kept; older ones are dropped first.
@@ -273,7 +273,20 @@ fn discard_long_control(seq: &mut Vec<u8>, byte: u8) -> bool {
 impl Editor {
     fn text(&self) -> String { self.chars.iter().collect() }
     fn replace(&mut self, text: &str) { self.chars = text.chars().collect(); self.cursor = self.chars.len(); }
-    fn insert(&mut self, ch: char) { self.delete_selection(); self.chars.insert(self.cursor, ch); self.cursor += 1; }
+    fn insert(&mut self, ch: char) {
+        self.delete_selection();
+        // Typing, bracketed paste and clipboard paste all insert here. Consume only
+        // the mode prefix: the cursor still points before the original first cell.
+        if ch == '!' && self.cursor == 0 && !self.bash {
+            self.bash = true;
+            return;
+        }
+        self.chars.insert(self.cursor, ch);
+        self.cursor += 1;
+    }
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { chars: self.chars.clone(), cursor: self.cursor, bash: self.bash }
+    }
     /// The selected range `[start, end)`, when there is one.
     /// The draft as it stands (its text, without bash mode's `!`): what the node shows and what the
     /// wire reads (`editor_state`).
@@ -387,11 +400,11 @@ impl Editor {
         let word_break = byte == b' ' && self.cursor > 0 && !self.chars[self.cursor - 1].is_whitespace();
         let extends = kind.is_some() && kind == self.group && self.cursor == self.group_cursor
             && !(kind == Some(Group::Typing) && word_break) && self.selection().is_none();
-        let snapshot = if extends { None } else { Some(Snapshot { chars: self.chars.clone(), cursor: self.cursor }) };
+        let snapshot = if extends { None } else { Some(self.snapshot()) };
         let was_pasting = self.paste;
         let action = self.feed_inner(byte);
         if std::mem::take(&mut self.restored) { self.group_cursor = self.cursor; return action; }
-        if let Some(snapshot) = snapshot.filter(|s| s.chars != self.chars) {
+        if let Some(snapshot) = snapshot.filter(|s| s.chars != self.chars || s.bash != self.bash) {
             if self.undo.len() == UNDO_MAX { self.undo.remove(0); }
             self.undo.push(snapshot);
             self.redo.clear();
@@ -413,7 +426,10 @@ impl Editor {
         self.anchor = None;
         let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(snapshot) = from.pop() else { return };
-        to.push(Snapshot { chars: std::mem::replace(&mut self.chars, snapshot.chars), cursor: self.cursor });
+        to.push(Snapshot {
+            chars: std::mem::replace(&mut self.chars, snapshot.chars), cursor: self.cursor,
+            bash: std::mem::replace(&mut self.bash, snapshot.bash),
+        });
         self.cursor = snapshot.cursor.min(self.chars.len());
         self.history_at = None;
         self.group = None;
@@ -478,7 +494,7 @@ impl Editor {
 
     /// The commands that match the draft: it starts with `/` and holds no space yet.
     fn menu_items(&self) -> Vec<usize> {
-        if self.menu_hidden || self.commands.is_empty() || self.chars.first() != Some(&'/')
+        if self.bash || self.menu_hidden || self.commands.is_empty() || self.chars.first() != Some(&'/')
             || self.chars.iter().any(|c| c.is_whitespace()) { return Vec::new(); }
         let typed = self.text();
         let mut items: Vec<usize> = (0..self.commands.len()).filter(|&i| self.commands[i].name.starts_with(&typed)).collect();
@@ -753,6 +769,9 @@ impl Editor {
     fn perform(&mut self, act: keymap::DraftAct) -> Action {
         use keymap::DraftAct as A;
         match act {
+            // Some terminals paste line breaks as CR. A paste can enter bash mode,
+            // but it must not run a command before the reader presses Enter.
+            A::Submit | A::SubmitNow if self.paste => { self.insert('\n'); Action::None }
             A::Submit => {
                 let line = self.line(); self.chars.clear(); self.cursor = 0; self.history_at = None; self.bash = false; self.anchor = None;
                 if !line.is_empty() && line != "!" && !carries_secret(&line) { self.history.push(line.clone()); }
@@ -821,7 +840,12 @@ impl Editor {
             A::Undo => { self.restore(true); Action::None } // raw mode turned SIGTSTP off
             A::Redo => { self.restore(false); Action::None }
             A::Paste => if self.paste { Action::None } else { Action::Paste },
-            A::PasteStart => { self.delete_selection(); self.paste = true; self.paste_from = self.cursor; Action::None }
+            A::PasteStart => {
+                // Replace the selection with the first pasted character, in the same undo step.
+                self.paste_from = self.selection().map_or(self.cursor, |(a, _)| a);
+                self.paste = true;
+                Action::None
+            }
             A::PasteEnd => { self.paste = false; Action::Pasted(self.paste_from.min(self.cursor)) }
             // A plain movement ends a selection; Left/Right land on its edge, as every editor does.
             A::Left => {
@@ -870,8 +894,7 @@ impl Editor {
             A::PageDown => Action::PageDown,
             A::Bottom => Action::Bottom,
             A::Nav => Action::Nav,
-            // The first `!` of an empty draft is the mode; anywhere else it is a character.
-            A::BashMode => { if self.chars.is_empty() && !self.bash && !self.paste { self.bash = true; } else { self.insert('!'); } Action::None }
+            A::BashMode => { self.insert('!'); Action::None }
             // feed_key types the byte itself: the row is what makes "any other character" a fact the
             // list can state, not a behaviour this match has to re-state.
             A::Type => Action::None,
@@ -918,7 +941,7 @@ impl Editor {
     }
     /// Text the host puts in the draft at the cursor (an `[Image #n]` token), as one undo step.
     pub fn insert_text(&mut self, text: &str) {
-        let snapshot = Snapshot { chars: self.chars.clone(), cursor: self.cursor };
+        let snapshot = self.snapshot();
         self.scroll = None;
         for ch in text.chars() { self.insert(ch); }
         if self.undo.len() == UNDO_MAX { self.undo.remove(0); }
@@ -933,7 +956,7 @@ impl Editor {
     /// as it does for a dropped one (`Action::Pasted`).
     pub fn paste(&mut self, text: &str) -> Action {
         if text.is_empty() { return Action::None; }
-        let from = self.cursor.min(self.chars.len());
+        let from = self.selection().map_or(self.cursor, |(a, _)| a);
         self.insert_text(text);
         Action::Pasted(from.min(self.cursor))
     }
@@ -1109,7 +1132,7 @@ impl Editor {
             let index = first + visual;
             let text = lines.get(index).map(String::as_str).unwrap_or("");
             frame.push_str(&format!("\x1b[{};1H\x1b[2K", top + 1 + visual));
-            if index == 0 && self.bash { frame.push_str(&format!("{BASH}! {RESET}")); }
+            if index == 0 && self.bash { frame.push_str(&format!("{BASH}\x1b[1m!{RESET} ")); }
             else { frame.push_str(if index == 0 { PROMPT } else { "  " }); }
             if self.chars.is_empty() && index == 0 {
                 let placeholder = if self.bash { BASH_PLACEHOLDER } else { PLACEHOLDER };
@@ -2015,6 +2038,52 @@ mod tests {
         assert_eq!(type_bytes(&mut e, b"[27;5;13~"), Action::SubmitNow("xterm".into()),
             "and so is xterm's modifyOtherKeys form");
         assert_eq!(e.text(), "", "a send-now line clears the draft exactly as Enter does");
+    }
+
+    #[test]
+    fn bang_inserted_before_existing_text_is_the_mode_not_an_extra_cell() {
+        let mut e = Editor::default();
+        type_bytes(&mut e, b"df -h\x1b[H!");
+        assert!(e.bash && e.text() == "df -h" && e.cursor() == 0);
+        e.feed(26);
+        assert!(!e.bash && e.text() == "df -h", "undo the prefix without losing the command");
+        e.feed(25);
+        assert_eq!(e.feed(b'\r'), Action::Submit("!df -h".into()));
+    }
+
+    #[test]
+    fn bang_pastes_are_drafts_until_enter_and_undo_in_one_step() {
+        for clipboard in [true, false] {
+            let mut e = Editor::default();
+            let action = if clipboard { e.paste("!echo yes\necho ok") }
+                else { type_bytes(&mut e, b"\x1b[200~!echo yes\necho ok\x1b[201~") };
+            assert_eq!(action, Action::Pasted(0));
+            assert!(e.bash && e.text() == "echo yes\necho ok");
+            e.feed(26);
+            assert!(e.draft_empty());
+            e.feed(25);
+            assert_eq!(e.feed(b'\r'), Action::Submit("!echo yes\necho ok".into()));
+        }
+        let mut e = Editor::default();
+        type_bytes(&mut e, b"say ");
+        e.paste("!hello");
+        assert!(!e.bash && e.text() == "say !hello");
+        e.select(0, e.cursor());
+        e.paste("!!again");
+        assert!(e.bash && e.text() == "!again", "only the first bang changes mode");
+    }
+
+    #[test]
+    fn bang_paste_over_a_selection_never_submits_on_a_pasted_return() {
+        let mut e = Editor::default();
+        type_bytes(&mut e, b"old text");
+        e.select(0, e.cursor());
+        type_bytes(&mut e, b"\x1b[200~!echo first");
+        assert_eq!(e.feed(b'\r'), Action::None);
+        assert_eq!(type_bytes(&mut e, b"echo second\x1b[201~"), Action::Pasted(0));
+        assert!(e.bash && e.text() == "echo first\necho second");
+        e.feed(26);
+        assert!(!e.bash && e.text() == "old text");
     }
 
     #[test]

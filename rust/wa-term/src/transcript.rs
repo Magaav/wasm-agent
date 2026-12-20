@@ -1583,7 +1583,7 @@ pub fn expand_rule(line: &str, width: usize) -> String {
 fn band_row(line: &str) -> Option<(&str, &str)> { blocks::band(line) }
 
 /// The reader's line as a request bubble, the shape `lua/core/cli_view.lua` `METHODS:accepted` writes:
-/// `❯ ` then the line, continuation rows indented two, every row a white-on-grey band to the end of
+/// `❯ ` (bold `! ` for a shell command), continuation rows indented two, a white-on-grey band to the end of
 /// the row, wrapped at `width - 3` by words (`codemode_block.wrap`). It is PROVISIONAL - drawn at
 /// Enter and replaced by the turn's own rows when it adopts them - so a rare difference in where a wide
 /// character wraps lasts one frame, never a second copy.
@@ -1591,11 +1591,16 @@ pub fn request_rows(said: &str, width: usize) -> String {
     let limit = width.saturating_sub(3).max(10);
     let mut shown = Vec::new();
     let mut first = true;
-    for line in said.split('\n') {
+    // Match cli_view:accepted. Only the presentation changes: adoption still keys on `said`.
+    let (prompt, body) = match said.strip_prefix('!') {
+        Some(command) => ("\x1b[1m!\x1b[22m ", command.trim_start_matches(' ')),
+        None => ("\u{276f} ", said),
+    };
+    for line in body.split('\n') {
         let mut pieces = word_wrap(line, limit);
         if pieces.is_empty() { pieces.push(String::new()); }
         for piece in pieces {
-            let lead = if first { "\u{276f} " } else { "  " };
+            let lead = if first { prompt } else { "  " };
             shown.push(format!("\x1b[38;2;255;255;255m\x1b[48;2;68;68;68m{lead}{piece}\x1b[K\x1b[0m"));
             first = false;
         }
@@ -4021,6 +4026,18 @@ mod request_at_enter {
         assert!(t.request_adopt("inspect", "accepted\n"));
         let frame = plain(&t.render(80, 12));
         assert!(frame.contains("accepted") && !frame.contains("inspect"));
+    }
+
+    #[test]
+    fn bang_echo_has_its_own_bold_prompt_before_adoption() {
+        let mut t = Transcript::default();
+        t.request_pending("!df -h", 80);
+        let shown = t.render(80, 12);
+        assert!(shown.contains("\x1b[1m!\x1b[22m df -h"), "{shown:?}");
+        assert!(!plain(&shown).contains("\u{276f}"));
+        assert!(t.request_adopt("!df -h", "! df -h\n\n"), "match on the original line");
+        assert_eq!(plain(&t.render(80, 12)).matches("! df -h").count(), 1);
+        assert!(plain(&request_rows("! df -h", 80)).contains("! df -h"));
     }
 
     #[test]

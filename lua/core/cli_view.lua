@@ -2624,17 +2624,23 @@ function METHODS:accepted(text)
   -- made: a window maximised or split before the reader sends a line must wrap that line at the
   -- new width (item E, the same read every other framed component makes).
   if self.stdout then self:refresh_limit() end
-  -- `❯ what you typed`, greyed, the way Claude Code keeps your message in the transcript.
+  -- The shell prefix takes the prompt's two cells, not a third cell of command text.
+  -- Keep `text` intact for the host to match the row it drew at Enter.
+  local prompt, body_text = PROMPT, text
+  if text:sub(1, 1) == "!" then
+    prompt = self.live and "\27[1m!\27[22m " or "! "
+    body_text = text:sub(2):gsub("^ +", "")
+  end
   -- White on a grey bar the width of the screen, the way the message stands out from the replies.
   local shown, first = {}, true
   -- Every word the reader sent, wrapped - never clipped with `…` (operator 17/11: "user input sent to the
   -- cli chat content should render fully 100% what he said"). One column is left for the scrollbar.
   local width = math.max(10, self.limit - 3)
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+  for line in (body_text .. "\n"):gmatch("([^\n]*)\n") do
     local pieces = codemode_block.wrap(line, width, { columns = columns })
     if #pieces == 0 then pieces = { "" } end
     for _, piece in ipairs(pieces) do
-      local body = (first and PROMPT or "  ") .. piece
+      local body = (first and prompt or "  ") .. piece
       if self.live then
         -- The grey goes to the end of the ROW by EL (ESC[K), not by a run of spaces: padding is
         -- characters, so a narrow terminal re-wraps them and a resize turns a painted row into
@@ -4363,7 +4369,7 @@ function METHODS:replay(rows, opts)
       self:context_event(addition)
     elseif role == "user" and row.phase == "bash" and dofile("lua/core/bash_mode.lua").parse(row.content) then
       local command, stdout, stderr = dofile("lua/core/bash_mode.lua").parse(text_of(row.content))
-      if self.screen then self:accepted("!" .. command) else self:line("!" .. command) end
+      if self.screen then self:accepted("!" .. command) else self:line("! " .. command) end
       self:bash_result({ stdout = stdout, stderr = stderr })
     elseif role == "user" then
       local text = text_of(row.content)

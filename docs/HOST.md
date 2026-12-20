@@ -702,8 +702,9 @@ for it (foot multiplies them by its `[scrollback] multiplier`) - and PageUp/Page
 of it. Shift+drag still makes the terminal's own selection where the terminal honours it (foot,
 xterm). The pure part - decoding reports, slicing cells, the copied text - is `src/selection.rs`.
 
-`!` as the first character of an empty draft is bash mode (Claude Code's): the prompt and dividers
-turn pink, Backspace on the empty draft, Esc or Ctrl+C leave it, and the line is submitted as
+Type or paste `!` at the start of a draft, even before existing text, to enter bash mode. The prompt
+and dividers turn pink. Pasting does not run the command. Esc leaves bash mode; Backspace or Ctrl+C
+also leave it when the draft is empty. Enter shows **!** followed by a space and the command, and submits
 `!<command>`. `lua/core/bash_mode.lua` hands it the terminal (`host.exec` when no terminal is
 available). The transcript shows the output under the command, keeping its columns, without a
 second tool heading. For more than 40 lines, click the count or use Ctrl+O to expand. The native
