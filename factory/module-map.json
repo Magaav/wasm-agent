@@ -17666,7 +17666,10 @@
     {
       "id": "lua-core-journal",
       "kind": "lua",
-      "paths": ["lua/core/journal.lua", "scripts/test-journal.lua"],
+      "paths": [
+        "lua/core/journal.lua",
+        "scripts/test-journal.lua"
+      ],
       "note": "Read-only Journal views and focused proof"
     },
     {
@@ -65354,6 +65357,17 @@
       ],
       "checks": [
         "scripts/test-wake-mission-context.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-subscribe",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subscribe.lua"
+      ],
+      "checks": [
+        "scripts/test-subscribe.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     }
