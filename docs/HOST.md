@@ -704,7 +704,11 @@ xterm). The pure part - decoding reports, slicing cells, the copied text - is `s
 
 `!` as the first character of an empty draft is bash mode (Claude Code's): the prompt and dividers
 turn pink, Backspace on the empty draft, Esc or Ctrl+C leave it, and the line is submitted as
-`!<command>`. `lua/core/bash_mode.lua` runs it with `host.exec`, draws it as a tool result and records
+`!<command>`. `lua/core/bash_mode.lua` hands it the terminal (`host.exec` when no terminal is
+available). The transcript shows the output under the command, keeping its columns, without a
+second tool heading. For more than 40 lines, click the count or use Ctrl+O to expand. The native
+transcript keeps the first and last 2,000 lines of each oversized stream and marks the omitted middle.
+Separately, the session records
 `<bash-input>…</bash-input>` + `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>` as one user
 message (`phase = "bash"`, redacted) for the next turn. No model turn is started.
 

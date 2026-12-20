@@ -1377,6 +1377,13 @@ do
   local drawn = table.concat(bash_written)
   ok(drawn:find("!git status", 1, true) and drawn:find("clean tree", 1, true), "a bash row is replayed as its command and output")
   ok(not drawn:find("<bash-input>", 1, true), "without its tags")
+  ok(not drawn:find("Bash(", 1, true) and not drawn:find("exit 0", 1, true), "no duplicate tool heading or success footer in replay")
+  local output, captured = capture({ live = false, limit = 24 })
+  output:bash_result({ code = 7, stdout = "  size   used\r\n\nabc\tvalue\n", stderr = "\27[31moops\27[0m\n" })
+  eq(table.concat(captured), "  size   used\n\nabc     value\noops\nexit 7\n\n", "shell spacing, both streams and failure status, without controls")
+  local plain, all = capture({ live = false, limit = 24 })
+  plain:bash_result({ code = 0, stdout = string.rep("line\n", 241) .. "last" })
+  eq(table.concat(all), string.rep("line\n", 241) .. "last\n\n", "plain output has no unreachable fold or tool preview cap")
 end
 
 -- A turn that ran ELSEWHERE (the node, a sentinel wake) is drawn with the same blocks a typed turn uses

@@ -135,6 +135,41 @@ try {
   try { await waitFor(() => screen().includes('after-42'), 'a second command', 15000); }
   catch { after = false; }
   check('the chat is usable after it: a second ! command runs and draws its output', after, screen());
+  // Reproduce the two !df rows: the accepted command is the only heading, and
+  // the transcript must never draw the internal status marker as a literal 'c'.
+  type('!wa-missing-command-for-test');
+  await waitFor(() => screen().includes('exit 127') && screen().includes('Type a message'), 'failure status');
+  check('failure has a clean diagnostic, no tool heading or timer',
+    !/Bash\(|exit 127 ·|c\/bin\/bash/.test(screen()), screen());
+  type("!printf 'Filesystem      Size  Used\\ndev              16G    0G\\n'");
+  await waitFor(() => /^dev +16G/m.test(screen()) && screen().includes('Type a message'), 'column-aligned output');
+  check('table aligned under one command without a tool footer',
+    /^Filesystem      Size  Used/m.test(screen()) && /^dev              16G    0G/m.test(screen())
+      && !/Bash\(|exit 0|cFilesystem/.test(screen()), screen());
+
+  // A result longer than the old 200-line preview: exercise the actual native
+  // click target and the keyboard, not just the printed count.
+  type('!seq 1 245');
+  const folded = () => screen().split('\n').findIndex(line => line.includes('+205 lines'));
+  await waitFor(() => folded() >= 0 && screen().includes('Type a message'), 'clickable count');
+  const at = folded() + 1;
+  tmux(['send-keys', '-t', SESSION, '-l', `\x1b[<0;5;${at}M\x1b[<0;5;${at}m`]);
+  const open = () => /^245\s*[│┃]?$/m.test(screen()) && folded() < 0;
+  await waitFor(open, 'click expands to the last row');
+  const tail = screen().split('\n').filter(line => /^24[0-5] /.test(line));
+  check('expanded output has only the chat scrollbar at the right edge',
+    tail.length === 6 && tail.every(line => /^\d+ +[│┃]$/.test(line) && line.length === COLS), screen());
+  tmux(['send-keys', '-t', SESSION, 'C-o']);
+  await waitFor(() => folded() >= 0, 'Ctrl+O closes');
+  tmux(['send-keys', '-t', SESSION, 'C-o']);
+  await waitFor(open, 'Ctrl+O reopens');
+  check('click and Ctrl+O expose the entire result', true);
+
+  type('!seq 1 4100; echo tail-$((7*6)) >&2; exit 9');
+  await waitFor(() => /^exit 9 /m.test(screen()) && screen().includes('+3962 lines'), 'bounded result and visible failure');
+  tmux(['send-keys', '-t', SESSION, 'C-o']);
+  await waitFor(() => /^tail-42 /m.test(screen()), 'the error after large stdout');
+  check('large output keeps the last stdout row and the final diagnostic', /^4100 /m.test(screen()), screen());
   check('! never starts a model turn', requests === 0, 'provider requests: ' + requests);
 } catch (error) {
   failed += 1;

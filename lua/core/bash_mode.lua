@@ -1,8 +1,7 @@
 -- `!command` in the CLI: Claude Code's bash mode.
 --
--- The command runs here, in the chat's working directory, through the same `host.exec` the `bash`
--- tool uses (same bounds, same containment). Its output is drawn in the transcript the way a tool
--- result is, and the command with its output is recorded in the session as one user message in
+-- The command runs in the chat's working directory. Its output belongs under the reader's
+-- command, not a second agent tool heading. The command and output are recorded as one user message in
 -- Claude Code's shape - `<bash-input>…</bash-input>` then `<bash-stdout>…</bash-stdout>
 -- <bash-stderr>…</bash-stderr>` - so the model sees it on the next turn. Like Claude Code it does
 -- not start a turn: the reader runs a command, looks at it, and then asks.
@@ -15,7 +14,7 @@ local redact = dofile("lua/core/redact.lua")
 
 local M = {}
 
--- The most output kept in the context; the transcript shows the usual clipped preview either way.
+-- Per stream in the model context. The live transcript has its own folding control.
 M.MAX_CONTEXT = 30000
 
 local function clip(text)
@@ -57,7 +56,6 @@ function M.run(command, opts)
   opts = opts or {}
   local view = opts.view
   local args = { command = command }
-  if view then view:event({ type = "tool", name = "bash", arguments = args, quiet = true }) end
   -- The reader's own command gets the reader's terminal (`host.terminal_run`): a password prompt is asked and
   -- answered there, as in a shell. It answers nil where there is no live console to hand over (a pipe, an older
   -- binary), and the supervised exec runs the command as before - with no terminal, so a prompt fails at once
@@ -77,7 +75,7 @@ function M.run(command, opts)
     result = (decoded and type(value) == "table") and value or { stdout = raw }
   else result = type(raw) == "table" and raw or {} end
   local clean = redact.value(result, { tool = "bash", args = args })
-  if view then view:event({ type = "tool_result", name = "bash", result = clean, quiet = true }) end
+  if view then view:bash_result(clean) end
   local content = M.context(command, clean)
   local record = opts.record or function(session_id, turn) return dofile("lua/core/memory.lua").append_turn(session_id, turn) end
   if opts.session_id then record(opts.session_id, { role = "user", phase = "bash", content = content }) end
