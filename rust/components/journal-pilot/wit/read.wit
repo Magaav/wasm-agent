@@ -1,0 +1,8 @@
+package wa:journal@0.1.0;
+
+interface read {
+    use state.{failure};
+    record media-storage-stalled { occurrences: u64 }
+    // None is a successful empty snapshot; unavailable is not healthy.
+    open-media-storage-stalled: func() -> result<option<media-storage-stalled>, failure>;
+}

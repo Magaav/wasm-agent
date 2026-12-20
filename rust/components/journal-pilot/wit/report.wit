@@ -1,0 +1,10 @@
+package wa:journal@0.1.0;
+
+interface report {
+    use state.{failure};
+    enum severity { warning, error }
+    enum outcome { opened, coalesced }
+    media-storage-stalled: func(level: severity) -> result<outcome, failure>;
+    // False means there was no open incident. A heartbeat is not evidence.
+    resolve-media-storage-stalled: func() -> result<bool, failure>;
+}

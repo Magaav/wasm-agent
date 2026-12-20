@@ -1,0 +1,10 @@
+[package]
+name = "journal-runtime-proof"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+wasmtime = {version = "=50.0.1", default-features = false, features = ["component-model-async", "cranelift", "runtime", "std"]}
