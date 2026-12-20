@@ -947,6 +947,19 @@
       "checks": []
     },
     {
+      "id": "journal-pilot",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/journal-pilot/**",
+        "scripts/test-media-journal-fleetview.lua"
+      ],
+      "wit": [
+        "rust/components/journal-pilot/wit/"
+      ],
+      "note": "Separately provisioned Journal pilot, with its runtime proof and Fleetview assertion.",
+      "checks": []
+    },
+    {
       "id": "jobs",
       "kind": "data",
       "paths": [
