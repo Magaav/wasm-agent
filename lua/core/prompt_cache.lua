@@ -133,7 +133,7 @@ local PART_REASON={workflow='orchestration',skills='skills',project='instruction
  environment='platform',workdir='platform',keys='keys',tools='policy',guidelines='policy',
  safety='policy',codemode='policy',generic='prompt',role='prompt'}
 
-local REASON_ORDER={'native','orchestration','skills','tools','policy','instructions','platform','keys','prompt'}
+local REASON_ORDER={'native','orchestration','skills','tools','policy','instructions','platform','keys','interface','prompt'}
 -- The mode a thread was FROZEN in, when this build no longer has it. Victor 21/11: a thread frozen in
 -- a removed mode moves to the native run tool, with ONE note that names the change, and its earlier
 -- rows stay untouched. `native` is the one word that needs no note; "off" (no code channel) and every
@@ -188,6 +188,9 @@ function M.classify(frozen,current)
   for _,name in ipairs(redefined) do if not orchestration[name] then only_orchestration=false end end
   add(only_orchestration and 'orchestration' or 'tools')
  end
+ -- A session can leave the TUI and return to it. Compare against the last interface
+ -- we described, not the original prefix, which stays frozen across both switches.
+ if frozen.interface_noted~=current.interface then add('interface') end
  local before_parts=frozen.parts or {}
  local after_parts=current.parts or {}
  detail.parts={}
@@ -211,12 +214,13 @@ end
 local function current_state(current)
  local system=tostring(current.system or '')
  local tools_json=json.encode(current.tools or {})
+ local facts=current.facts or (current.parts or {}).facts or {}
  -- `tools` travels beside its encoded form because `classify` compares the two lists by name: without it
  -- every catalogue change was reported as "removed: <every tool>" and named no addition (found 2026-11-10
  -- while proving that an `/mcp` toggle reaches a running session with the tool names it added).
  return {system=system,tools_json=tools_json,tools=current.tools or {},system_sha256=sha(system),tools_sha256=sha(tools_json),
    parts=current.parts or {},orchestration=current.orchestration==true,
-   facts=current.facts or (current.parts or {}).facts or {},
+   facts=facts,interface=facts.interface and sha(facts.interface),
    raw_mode=current.raw_mode, raw_decided=(current.raw_decided==true) or nil}
 end
 
@@ -237,7 +241,7 @@ function M.enforce(ctx,current)
   local value={v=M.VERSION,at=host.now(),system=now.system,system_sha256=now.system_sha256,
     tools=now.tools_json,tools_sha256=now.tools_sha256,parts=now.parts,
     orchestration=now.orchestration and true or false,
-    orchestration_noted=now.orchestration and true or false,
+    orchestration_noted=now.orchestration and true or false,interface_noted=now.interface,
     -- Recorded once, at the freeze, and never rewritten: it is why a thread keeps the mode it started in.
     -- A caller that SUPPLIED a decision (build_context always does) has it written as one string, with
     -- "off" standing for "no raw channel"; a record frozen from {system=,tools=} alone - a test fixture
@@ -261,7 +265,7 @@ function M.enforce(ctx,current)
  local report={created=false,state=state,frozen_state=record.state,changed=state~=record.state,
    note_required=state~=record.noted,orchestration=now.orchestration,
    orchestration_frozen=record.orchestration==true,orchestration_noted=told==true,
-   facts=now.facts}
+   facts=now.facts,interface=now.interface}
  -- ONE path (Victor 21/11): a thread frozen in a mode this build removed is told, by name, in the same
  -- note that reports the tool list change - and only once, because the note is durable.
  local gone=removed_mode(record)
@@ -295,7 +299,8 @@ function M.enforce(ctx,current)
   local moved={v=record.v,at=record.at,system=record.system,system_sha256=record.system_sha256,
     tools=now.tools_json,tools_sha256=now.tools_sha256,parts=now.parts,
     orchestration=record.orchestration,state=state,noted=record.noted,
-    orchestration_noted=record.orchestration_noted,raw_mode='native',moved_from=gone}
+    orchestration_noted=record.orchestration_noted,interface_noted=record.interface_noted,
+    raw_mode='native',moved_from=gone}
   local written=select(1,cas_row(k,record.raw_value,moved))
   -- The move happens in this process whether or not the row was rewritten: the turn must ACT. A failed
   -- CAS is reported (the next turn tries again, and the report says so) rather than refusing the run.
@@ -416,6 +421,9 @@ local function compose(report,frozen,opts)
  if set.keys then
   add('The vault key names changed: '..tostring(facts.keys or 'ask the operator')..'.')
  end
+ if set.interface then
+  add(facts.interface or 'The TUI is no longer active. Do not assume its controls are available.')
+ end
  if set.prompt then
   add('The agent instructions themselves changed on disk; the copy above is frozen for this session.')
  end
@@ -471,7 +479,7 @@ function M.notes(ctx,frozen,report,opts)
  local updated={v=record.v,at=record.at,system=record.system,system_sha256=record.system_sha256,
    tools=record.tools,tools_sha256=record.tools_sha256,parts=record.parts,
    orchestration=record.orchestration,state=record.state,noted=report.state,
-   orchestration_noted=report.orchestration and true or false,
+   orchestration_noted=report.orchestration and true or false,interface_noted=report.interface,
    -- The thread's recorded raw-code mode travels with the row (rel review r3, item 1). This rewrite
    -- only moves the already-delivered marker, and a mode lost here was measured the hard way: a thread
    -- read back as LEGACY one turn later, moved to only, and skipped the empty-list refusal it owed.

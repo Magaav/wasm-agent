@@ -304,4 +304,41 @@ for _,event in ipairs(telemetry.events(g_sid,0,100).events or {}) do
 end
 ok(guard_events==1,'the mismatch is logged once as prefix_changed reason=system')
 
+-- The TUI belongs to the current client, not every master session. A client switch
+-- moves the guidance via one note, even when returning to the original interface.
+ok(not frozen.system:find('<interface ',1,true),'plain clients see no TUI guidance')
+local tui_sid=memory.start_session('','TUI fixture',{user_id='master'})
+local tui=agent.new(tui_sid,function()end,'master','master','')
+local function send(editor)
+  tui.tui=editor
+  turn(tui,{{content='answered'}},'test the interface')
+  return requests[request_count()].body.messages[1].content
+end
+local initial=send(true)
+local interface=initial:match('<session>.-(<interface type="tui">.-</interface>).-</session>')
+ok(interface and interface:find('!git status',1,true) and interface:find('/vault NAME',1,true),
+  'top-level TUI prompt describes its controls inside the session')
+ok(send(false)==initial and last_message(request_count()).content:find('TUI is no longer active',1,true),
+  'leaving the TUI withdraws its controls without changing the prefix')
+ok(send(true)==initial and last_message(request_count()).content:find(interface,1,true),
+  'returning to the original TUI restores its controls')
+send(true)
+ok(#notes_in_transcript(tui_sid)==2,'one note per switch, not per turn')
+
+-- A chat created without the editor (including an older, frozen prompt) can later
+-- enter it. The interface must reach the model without rewriting that first prompt.
+local plain_sid=memory.start_session('','plain fixture',{user_id='master'})
+local plain=agent.new(plain_sid,function()end,'master','master','')
+local before=plain:build_context()[1].content
+plain.tui=true
+local entered=plain:build_context()
+ok(not before:find('<interface ',1,true) and entered[1].content==before
+  and entered[#entered].content:find(interface,1,true),'first TUI attachment updates a plain session')
+
+local child_sid=memory.start_session('','child fixture',{user_id='master',parent_session_id=tui_sid})
+local child=agent.new(child_sid,function()end,'master','master','')
+child.tui=true
+ok(not child:build_context()[1].content:find('<interface ',1,true),
+  'a child session never advertises top-level TUI controls')
+
 print(string.format('prompt cache ok (%d checks, 0 skipped, %d captured requests)',checks,#requests))
