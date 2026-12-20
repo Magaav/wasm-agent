@@ -1365,7 +1365,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
   if not executor then return dispatch(name, params, raw) end
   if executor.applies and not executor.applies(params) then return dispatch(name, params, raw) end
   local scope = opts.scope
-  local index = M.open(scope)
+  local index = opts.read_batch or M.open(scope)
   if index.count >= M.MAX_OPEN then
     return { error = "codemode_pending_limit", limit = M.MAX_OPEN, open = index.count, effect = "none",
       note = "wait for, cancel or collect a handle you already have before starting another (" ..
@@ -1411,37 +1411,47 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow, node)
     -- instead of throwing it, as the direct call would have (M.thrown, lua/core/bash_fails.lua).
     nothrow = nothrow == true or nil }
   index.ops[record.op] = record
-  -- ONE DEADLINE (mission peer-is-local P4): the call's wait is spent once, from the moment it started. A peer start
-  -- already waited on that node (it carries wait_s and answers its handle when the transport's hold ends - the
-  -- peer's own RELAY_PEER_BUDGET_MS); what is left of the caller's wait is polled here, so a peer bash and a local one
-  -- answer a handle after the same wait_s. Before P4 the poll spent the whole budget again after a peer start.
-  local asked_ms = budget
-  if clock and host.monotonic_ms then
-    budget = math.max(0, budget - math.max(0, math.floor(host.monotonic_ms() - clock)))
-  end
-  local state, reason = executor_poll(executor, dispatch, opts, record, budget)
-  if not state then
-    record.state = "unknown"
-    record.error = tostring(reason)
+  local function collect()
+    -- ONE DEADLINE (mission peer-is-local P4): the call's wait is spent once, from the moment it started. A peer start
+    -- already waited on that node (it carries wait_s and answers its handle when the transport's hold ends - the
+    -- peer's own RELAY_PEER_BUDGET_MS); what is left of the caller's wait is polled here, so a peer bash and a local one
+    -- answer a handle after the same wait_s. Before P4 the poll spent the whole budget again after a peer start.
+    local asked_ms = budget
+    if clock and host.monotonic_ms then
+      budget = math.max(0, budget - math.max(0, math.floor(host.monotonic_ms() - clock)))
+    end
+    local state, reason = executor_poll(executor, dispatch, opts, record, budget)
+    if not state then
+      record.state = "unknown"
+      record.error = tostring(reason)
+      M.save(scope, index)
+      local out = handle(record, 0, nil)
+      out.progress = { state = "unknown", reason = tostring(reason) }
+      out.reason = tostring(reason)
+      return out
+    end
+    if state.settled == true then
+      local result = settle(executor, dispatch, opts, scope, index, record, state)
+      read_mark(record)
+      M.save(scope, index)
+      return result
+    end
+    record.progress = executor_progress(executor, dispatch, opts, record, state)
+    record.reason = reason
     M.save(scope, index)
-    local out = handle(record, 0, nil)
-    out.progress = { state = "unknown", reason = tostring(reason) }
-    out.reason = tostring(reason)
-    return out
+    -- The script is being told "not yet": that is the fact the script_cut_at_cap counter counts, once
+    -- per script (opts is this script's own table), never once per call (lua/core/counters.lua).
+    opts.cut_at_cap = true
+    return handle(record, math.floor(asked_ms / 1000), state)
   end
-  if state.settled == true then
-    local result = settle(executor, dispatch, opts, scope, index, record, state)
-    read_mark(record)
+  -- The native scheduler may start a bounded wave of foreground Bash reads. Register each
+  -- before starting its neighbour, sharing ONE index so a later save never loses a sibling.
+  -- Only polling moves: the original wait, clock, stop ownership and settlement all stay here.
+  if opts.read_batch then
     M.save(scope, index)
-    return result
+    return nil, collect
   end
-  record.progress = executor_progress(executor, dispatch, opts, record, state)
-  record.reason = reason
-  M.save(scope, index)
-  -- The script is being told "not yet": that is the fact the script_cut_at_cap counter counts, once
-  -- per script (opts is this script's own table), never once per call (lua/core/counters.lua).
-  opts.cut_at_cap = true
-  return handle(record, math.floor(asked_ms / 1000), state)
+  return collect()
 end
 
 -- ---------------------------------------------------------------------------- background(scope)
