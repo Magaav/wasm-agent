@@ -1,4 +1,4 @@
-//! A bounded intent queue and private, replaceable cache. A slot is one atomic KV value;
+//! A bounded intent queue and private per-message storage. A slot is one atomic KV value;
 //! its owner tag prevents a collision from returning (or purging) another message's bytes.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -37,8 +37,8 @@ pub(super) async fn enqueue<S: Store>(store: &S, record: &Record) -> Result<bool
 }
 
 fn slot(chat: &str, id: &str) -> (String, [u8; 32]) {
-    let owner: [u8; 32] = Sha256::digest(media_intake_key(chat, id)).into();
-    (format!("ix/media-cache/{:02x}", owner[0]), owner)
+    let owner = Sha256::digest(media_intake_key(chat, id));
+    (format!("ix/media-cache/{owner:x}"), owner.into())
 }
 
 pub(super) async fn purge_media<S: Store>(store: &S, chat: &str, id: &str) -> Result<(), String> {
@@ -227,15 +227,39 @@ mod tests {
     }
 
     #[test]
+    fn media_intake_keeps_two_owners_with_the_same_first_byte() {
+        block_on(async {
+            let store = Memory::new();
+            let mut seen = std::collections::HashMap::new();
+            let (a, b) = (0..=256)
+                .find_map(|n| {
+                    let id = n.to_string();
+                    seen.insert(slot(CHAT, &id).1[0], id.clone())
+                        .map(|first| (first, id))
+                })
+                .unwrap();
+            for id in [&a, &b] {
+                put(&store, &message(id)).await.unwrap();
+                publish(&store, CHAT, id, DATA).await.unwrap();
+            }
+            assert!(retrieve(&store, CHAT, &a, 100).await.unwrap().is_some());
+            purge_media(&store, CHAT, &a).await.unwrap();
+            assert!(retrieve(&store, CHAT, &b, 100).await.unwrap().is_some());
+        });
+    }
+
+    #[test]
     fn media_intake_reopens_after_publish_before_ack_and_fails_closed() {
         block_on(async {
             let mut store = Memory::new();
             store.media_intake_limit = Some(100);
             let row = message("one");
             put(&store, &row).await.unwrap();
-            tick(&store, &mut None, 100, false, |_| async { Ok(DATA.to_vec()) })
-                .await
-                .unwrap();
+            tick(&store, &mut None, 100, false, |_| async {
+                Ok(DATA.to_vec())
+            })
+            .await
+            .unwrap();
             // Reconstruct the persistent state at the crash boundary (value committed, ack absent).
             store
                 .set(media_intake_key(CHAT, &row.id).as_bytes(), &[1])

@@ -215,7 +215,15 @@ impl Adapter {
         let mut readable = self.0.readable.lock().map_err(|_| UNAVAILABLE)?;
         if value.len() <= 32
             || value.len() > 32 + 512 * 1024
-            || key != format!("ix/media-cache/{:02x}", value[0]).as_bytes()
+            || key
+                != format!(
+                    "ix/media-cache/{}",
+                    value[..32]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                )
+                .as_bytes()
         {
             return Err("media_journal_invalid_slot".into());
         }

@@ -592,9 +592,20 @@ impl Kv {
         let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| e.to_string())?;
         wa_sqlite::tune_wait(&db).map_err(|e| e.to_string())?;
-        db.execute_batch("PRAGMA synchronous=FULL").map_err(|e| e.to_string())?;
+        // Reserve capacity and publish in one writer transaction. Never displace
+        // another attachment. length(BLOB) reads SQLite metadata, not its payload.
+        db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+        let (count, used): (usize, usize) = db.query_row(
+            "SELECT count(*),coalesce(sum(length(v)),0) FROM kv WHERE k>=?1 AND k<?2 AND k!=?3",
+            rusqlite::params![b"ix/media-cache/".as_slice(), b"ix/media-cache0".as_slice(), key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(|e| e.to_string())?;
+        if count >= 4096 || used.saturating_add(value.len()) > 128 * 1024 * 1024 {
+            return Err("media_storage_full".into());
+        }
         db.execute("INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![key, value])
-            .map(|_| ()).map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        db.execute_batch("COMMIT").map_err(|e| e.to_string())
     }
 
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), String> {

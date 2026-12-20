@@ -848,11 +848,12 @@ bytes assembled by the guest to the declared size plus 32 bytes. The existing
 kernel HTTP exchange still buffers up to its separate 96 MiB host limit; the
 guest timeout does not cancel a host thread already inside that exchange.
 
-Only bytes matching both size and SHA-256 become a single durable KV value in
-one of 256 private owner-tagged slots (128 MiB of payload maximum). Slot collisions
-replace old values, not queue entries. A crash after storing but before removing
-the intent reuses the verified value. This is a bounded cache, not a permanent
-archive. Failed reads and writes are not successful delivery. Revoke flags the
+Only bytes matching both size and SHA-256 become a single durable KV value,
+addressed by the full hash of the message identity. The host enforces 128 MiB
+including owner tags and 4,096 entries in the same transaction as the write;
+capacity refusal never evicts another attachment. Retention and revocation
+purge by owner. A crash after storing but before removing the intent reuses
+the verified value. This is bounded retention, not a permanent archive. Failed reads and writes are not successful delivery. Revoke flags the
 record before cache cleanup; reads fail closed against current record and
 known revocation fences even if cleanup did not finish. A notice that never
 committed is not durably replayed by intake.

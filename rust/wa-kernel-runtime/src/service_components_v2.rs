@@ -863,7 +863,7 @@ pub fn run_once(installed: &Installed, grant: &Grant, component: &Component, sha
         net: grant.net.clone(),
         shared: shared.clone(),
         kv: GuestKv::new(KvStore::new(storage.then(|| crate::components::component_dir().join(format!("{}.state", installed.name)).join("kv.sqlite"))))
-            .with_media_journal(crate::media_journal::Adapter::for_service(&installed.name, grant.config.as_deref(), storage)),
+            .with_media_journal(&installed.name, crate::media_journal::Adapter::for_service(&installed.name, grant.config.as_deref(), storage)),
         log: Some(log_file),
         secrets,
         stt,

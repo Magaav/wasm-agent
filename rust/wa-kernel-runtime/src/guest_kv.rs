@@ -58,15 +58,21 @@ const MAX_PAGE: u32 = 10_000;
 
 /// A component's kv as `wa:kernel/kv` is allowed to see it: the store, with the host's `__wa/` keys
 /// filtered, hidden or refused. Both runners hold one of these instead of a bare [`KvStore`].
-pub struct GuestKv(KvStore, Option<crate::media_journal::Adapter>);
+pub struct GuestKv(KvStore, Option<WhatsAppMedia>);
+
+struct WhatsAppMedia {
+    journal: Option<crate::media_journal::Adapter>,
+}
 
 impl GuestKv {
     pub fn new(inner: KvStore) -> GuestKv {
         GuestKv(inner, None)
     }
 
-    pub(crate) fn with_media_journal(mut self, journal: Option<crate::media_journal::Adapter>) -> Self {
-        self.1 = journal;
+    pub(crate) fn with_media_journal(mut self, name: &str, journal: Option<crate::media_journal::Adapter>) -> Self {
+        if name == "wa-whatsapp" {
+            self.1 = Some(WhatsAppMedia { journal });
+        }
         self
     }
 
@@ -88,16 +94,20 @@ impl GuestKv {
         if is_reserved(&key) {
             return Err(RESERVED.to_string());
         }
-        if let Some(journal) = self.1.as_ref().filter(|_| crate::media_journal::Adapter::is_slot(&key)) {
+        if let Some(media) = self.1.as_ref().filter(|_| crate::media_journal::Adapter::is_slot(&key)) {
             let store = &mut self.0;
-            return journal.publish(&key, &value, || {
+            let mut write = || {
                 store.set_durable(&key, &value)?;
                 // Recovery needs a read through the worker's own connection, not just a write receipt.
                 if store.get(key.clone())?.as_deref() != Some(value.as_slice()) {
                     return Err("media_cache_readback_failed".into());
                 }
                 Ok(())
-            });
+            };
+            return match &media.journal {
+                Some(journal) => journal.publish(&key, &value, write),
+                None => write(),
+            };
         }
         self.0.set(key, value)
     }
@@ -176,7 +186,7 @@ mod tests {
         let cache = dir.join("cache.sqlite");
         let config = r#"{"index_media_intake":true,"index_media_journal":true}"#;
         let open = || GuestKv::new(KvStore::new(Some(cache.clone())))
-            .with_media_journal(Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), true));
+            .with_media_journal("wa-whatsapp", Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), true));
         let fleet = |expected: &str| {
             let mut info = serde_json::json!({});
             runtime_info(&mut info);
@@ -190,7 +200,8 @@ mod tests {
         assert!(Adapter::for_service_in(&dir, "wa-whatsapp", Some("{}"), true).is_none());
         assert!(Adapter::for_service_in(&dir, "other", Some(config), true).is_none());
         assert!(Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), false).is_none());
-        let key = b"ix/media-cache/07".to_vec();
+        let slot = |owner: u8| format!("ix/media-cache/{}{:02x}", "07".repeat(31), owner).into_bytes();
+        let key = slot(1);
         let value = |owner, bytes: &[u8]| { let mut v = vec![7; 32]; v[31] = owner; v.extend(bytes); v };
         let exact = value(1, b"same");
         let mut missing = open();
@@ -209,7 +220,7 @@ mod tests {
         // Repeat one refusal, then fail another generation. Both must survive restart.
         assert!(first.set(key.clone(), exact.clone()).is_err());
         let second = value(3, b"second");
-        assert!(first.set(key.clone(), second.clone()).is_err());
+        assert!(first.set(slot(3), second.clone()).is_err());
         let inspect = rusqlite::Connection::open(&journal).unwrap();
         assert_eq!(inspect.query_row("SELECT count(*),sum(occurrences) FROM journal", [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (2, 3));
@@ -220,11 +231,12 @@ mod tests {
         let mut restarted = open();
         fleet("warning");
         for wrong in [value(2, b"same"), value(1, b"diff")] {
-            restarted.set(key.clone(), wrong.clone()).expect("unrelated verified publication proceeds");
-            assert_eq!(restarted.get(key.clone()).unwrap(), Some(wrong));
+            let other = slot(wrong[31]);
+            restarted.set(other.clone(), wrong.clone()).expect("unrelated verified publication proceeds");
+            assert_eq!(restarted.get(other).unwrap(), Some(wrong));
             fleet("warning");
         }
-        restarted.set(key.clone(), second).unwrap();
+        restarted.set(slot(3), second).unwrap();
         fleet("warning");
         let db = rusqlite::Connection::open(&journal).unwrap();
         assert_eq!(db.query_row("SELECT count(*) FROM journal", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -250,8 +262,21 @@ mod tests {
         corrupt.execute_batch("DROP TRIGGER lose_write").unwrap();
         drop(corrupt);
         restarted.set(key.clone(), exact.clone()).unwrap();
-        assert_eq!(restarted.get(key).unwrap(), Some(exact));
+        assert_eq!(restarted.get(key.clone()).unwrap(), Some(exact.clone()));
         fleet("no_open_incident");
+        // Three owners already present. Fill the remaining slots with small fixture values.
+        let db = rusqlite::Connection::open(&cache).unwrap();
+        db.execute_batch("WITH RECURSIVE fill(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM fill WHERE i<4093)
+            INSERT INTO kv(k,v) SELECT CAST('ix/media-cache/test-' || i AS BLOB),zeroblob(33) FROM fill").unwrap();
+        let fourth = value(4, b"fourth");
+        assert_eq!(restarted.set(slot(4), fourth.clone()).unwrap_err(), "media_cache_storage_stalled");
+        assert_eq!(restarted.get(key).unwrap(), Some(exact));
+        assert!(restarted.get(slot(4)).unwrap().is_none());
+        fleet("warning");
+        restarted.delete(slot(2)).unwrap();
+        restarted.set(slot(4), fourth).unwrap();
+        fleet("no_open_incident");
+        drop(db);
         drop(restarted);
         std::fs::remove_dir_all(dir).unwrap();
     }
