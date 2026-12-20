@@ -40,6 +40,7 @@ local json = dofile('lua/vendor/json.lua')
 -- used to draw the VALUE only, so a script that console.logged its finding drew `undefined` and the row
 -- the operator was looking at (03/12) held the guest's word for "no value" instead of the output.
 local run_answer = dofile('lua/core/run_answer.lua')
+local bash_result = dofile('lua/core/bash_result.lua')
 
 -- The script's rows under the heading, before the fold names the rest (`… +N lines`).
 M.CODE_ROWS = 6
@@ -693,9 +694,8 @@ function M.operation_note(operation, o, hidden)
   local parts = { "operation " .. tostring(operation.operation_id):sub(1, 11) }
   local state = operation.state or (operation.ok == false and "failed" or nil)
   if state then parts[#parts + 1] = tostring(state) end
-  local exit = operation.process_exit_code
-  if exit == nil then exit = operation.code end
-  if exit ~= nil then parts[#parts + 1] = "exit " .. tostring(exit) end
+  local label = bash_result.exit_label(operation)
+  if label then parts[#parts + 1] = label end
   local ms = operation.elapsed_ms or (type(operation.timing) == "table" and operation.timing.measured_ms) or nil
   if ms ~= nil then parts[#parts + 1] = o.elapsed(tonumber(ms) or 0) end
   local text = table.concat(parts, " \194\183 ")
@@ -1155,9 +1155,7 @@ function M.failed(model)
   if model.value == nil then return model.error ~= nil end
   local operation = M.operation_of(model.value)
   if operation then
-    local exit = operation.process_exit_code
-    if exit == nil then exit = operation.code end
-    if tonumber(exit) ~= nil and tonumber(exit) ~= 0 then return true end
+    if (tonumber(operation.code) or 0) ~= 0 or (tonumber(operation.process_exit_code) or 0) ~= 0 then return true end
     if tostring(operation.state or "") == "failed" then return true end
   end
   return model.error ~= nil

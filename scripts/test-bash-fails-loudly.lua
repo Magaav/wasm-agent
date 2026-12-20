@@ -49,7 +49,7 @@ local function text_of(result)
 end
 -- A script that reports what happened to ONE call: returned (with its code) or threw (with its fields).
 local function probe(call)
-  local code = 'try { const r = await ' .. call .. '; text(JSON.stringify({returned:true, code:r.code, stdout:r.stdout})); }'
+  local code = 'try { const r = await ' .. call .. '; text(JSON.stringify({returned:true, code:r.code, stdout:r.stdout, stderr:r.stderr})); }'
     .. ' catch (e) { text(JSON.stringify({threw:true, code:e.code, stdout:e.stdout, stderr:e.stderr, command:e.command,'
     .. ' message:String(e && e.message || e)})); }'
   local result = run(code)
@@ -92,6 +92,26 @@ local notlast = probe('tools.bash({command:"grep zzz ' .. dir .. '/a; false"})')
 check(notlast.threw == true and notlast.code == 1, '2: exit 1 from a command after the grep throws: ' .. json.encode(notlast):sub(1, 300))
 local ok0 = probe('tools.bash({command:"echo fine"})')
 check(ok0.returned == true and ok0.code == 0 and has(ok0.stdout, 'fine'), '2: exit 0 is as before: ' .. json.encode(ok0):sub(1, 300))
+
+-- A wait collects the shell's answer; it did not time out. A final search can be skipped by &&.
+local function collected(command, opts)
+  return probe('wait((await tools.bash({command:' .. json.encode('sleep 0.2; ' .. command)
+    .. ',wait_s:0})).op,' .. (opts or '{}') .. ')')
+end
+local one = collected('echo diagnostic >&2; exit 1')
+check(one.threw and one.code == 1 and has(one.stderr, 'diagnostic') and has(one.message, 'exited 1'),
+  'wait preserves a settled exit 1 and its stderr: ' .. json.encode(one):sub(1, 400))
+local skipped = collected('echo precondition >&2; false && grep alpha ' .. dir .. '/a')
+check(skipped.threw and skipped.code == 1 and has(skipped.stderr, 'precondition'),
+  'a skipped search cannot turn an earlier failure into no matches: ' .. json.encode(skipped):sub(1, 400))
+local quiet_one = collected('echo diagnostic >&2; exit 1', '{nothrow:true}')
+check(quiet_one.returned and quiet_one.code == 1 and has(quiet_one.stderr, 'diagnostic'),
+  'nothrow keeps both facts: ' .. json.encode(quiet_one):sub(1, 400))
+local success = collected('false; echo last-ok')
+check(success.returned and success.code == 0 and has(success.stdout, 'last-ok'),
+  'a successful last command still reports its own exit: ' .. json.encode(success):sub(1, 400))
+local no = collected('grep nonmatching ' .. dir .. '/a')
+check(no.returned and no.code == 1, 'a real no-match still returns through wait: ' .. json.encode(no):sub(1, 400))
 
 -- 3. nothrow AND THE CAUGHT FIELDS.
 local quiet = probe('tools.bash({command:"echo out; echo err >&2; exit 3", nothrow:true})')
@@ -138,6 +158,11 @@ if ok_mod and type(fails) == 'table' then
     ['grep q f; true'] = 'true', ['git status'] = 'git status' }) do
     check(fails.last_command(line) == want, '7: last command of `' .. line .. '` is ' .. want .. ': ' .. tostring(fails.last_command(line)))
   end
+  check(fails.expected_no('echo "a && b"; grep q f', 1, 'warning')
+      and fails.expected_no('false && true; grep q f', 1, 'warning')
+      and fails.expected_no('cd dir && git diff --quiet', 1, '')
+      and not fails.expected_no('build && cat log | grep q', 1, 'build failed'),
+    '7: only a diagnostic in a conditional final list makes a no-match ambiguous')
   local n = 0; for _ in pairs(fails.EXPECTED_NO) do n = n + 1 end
   check(n == 10, '7: the list holds exactly the ten names the contract rules: ' .. n)
   check(fails.expected_no('grep q f', 1) and not fails.expected_no('grep q f', 2) and not fails.expected_no('ls x', 1),

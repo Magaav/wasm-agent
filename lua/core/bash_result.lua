@@ -19,7 +19,7 @@
 --   * drop what only describes the call - clocks (timing, *_elapsed_ms, elapsed_ms, last_output_elapsed_ms),
 --     ownership (owner, owner_boot, owner_process_id, session), the launch directory (cwd, cwd_requested,
 --     cwd_source, effective_cwd), containment and priority (containment, cpu_priority), cleanup
---     bookkeeping (cleanup, cleanup_budget_ms), duplicate state (state, status, process_exit_code,
+--     bookkeeping (cleanup, cleanup_budget_ms), duplicate state (state, status, matching process_exit_code,
 --     process_exit_elapsed_ms, promoted, adopted, overdue, output_streams_closed) and the record's own
 --     file paths (stdout_path, stderr_path - the peer's layout, on a remote call).
 -- A result that is not a command envelope (no stdout and no code - a transport refusal, an admission
@@ -72,8 +72,16 @@ local function envelope(value)
     and (type(value.stdout) == 'string' or type(value.code) == 'number')
 end
 
--- The caller's copy: the kept keys, in a fresh table, so nothing else in the process can be reached
--- through the answer it hands out.
+-- The same exit label in the transcript and in a wake, for either a record or a slim answer.
+function M.exit_label(value)
+  if type(value) ~= 'table' then return nil end
+  local code, exit = tonumber(value.code), tonumber(value.process_exit_code)
+  if exit and code and exit ~= code then
+    return 'shell exit ' .. exit .. ', supervisor ' .. code
+  end
+  if code or exit then return 'exit ' .. tostring(math.floor(code or exit)) end
+end
+
 -- `rg -r n` IS A REPLACEMENT, NOT A FLAG PAIR (23/11). Two workers spelled grep's `-rn` (recursive,
 -- line numbers) into ripgrep, where -r IS --replace: the answer came back with every match replaced by the
 -- letter n, one of them read rewritten code as if it were the file and built conclusions on it (ledger
@@ -117,11 +125,14 @@ function M.slim(value, args)
   if not envelope(value) then return value end
   local out = {}
   for key, item in pairs(value) do if M.KEEP[key] then out[key] = item end end
-  -- ONE NAME FOR THE EXIT (refusals-that-help (j)). KEEP keeps `code` and drops `process_exit_code` as a
-  -- duplicate of it, but a PEER's bash answer carries only `process_exit_code` - so on the remote path the
-  -- exit was dropped while the same command run here kept it, and a command that exited 1 reached the
-  -- caller as a success. The fact is kept under the one name KEEP declares for it.
-  if out.code == nil and type(value.process_exit_code) == 'number' then out.code = value.process_exit_code end
+  -- Usually one exit, sometimes two facts: the shell exited 0 but the supervisor failed
+  -- cleanup (-1). Never turn that into success, and never report -1 as the shell's exit.
+  -- Old peers can send just process_exit_code. This projection also runs on its own output.
+  local exit = value.process_exit_code
+  if type(exit) == 'number' then
+    if out.code == nil then out.code = exit
+    elseif out.code ~= exit then out.process_exit_code = exit end
+  end
   -- THE HINT FOLLOWS THE TEXT (mission bash-is-true, 04/12): with both streams on the answer, the hint is what
   -- the facts say - a call that reads the part left out, or nothing. An answer whose body another layer OMITTED
   -- (a stream absent) keeps that layer's own hint untouched.
@@ -366,7 +377,7 @@ function M.wake_view(record, value)
   if node ~= nil and tostring(node) ~= '' then facts[#facts + 1] = 'on ' .. tostring(node) end
   facts[#facts + 1] = 'op ' .. op
   local code = type(value) == 'table' and tonumber(value.code) or nil
-  facts[#facts + 1] = code and ('exit ' .. tostring(math.floor(code))) or tostring(record.state or 'settled')
+  facts[#facts + 1] = M.exit_label(value) or tostring(record.state or 'settled')
   local started, settled = tonumber(record.started_at), tonumber(record.settled_at)
   if started and settled and settled >= started then
     facts[#facts + 1] = string.format('%ds', math.floor(settled - started + 0.5))

@@ -77,6 +77,13 @@ check(child.threw == true, 'a shell that leaves a background child still raises 
 check(has(child.text, 'background_descendants'), 'with its code')
 check(has(child.text, 'RAN, and its shell exited leaving a background process') and not has(child.text, 'refused bash'),
   'and the sentence says what happened: ' .. child.text:sub(1, 400))
+check(child.object and child.object.code == -1 and child.object.process_exit_code == 0,
+  'the supervisor stopped a descendant, but the shell itself exited zero: ' .. child.text:sub(1, 650))
+local view = dofile('lua/core/bash_result.lua')
+local kept = view.slim(child.object)
+local wake = view.wake_view({ op = 'op-child', tool = 'bash', state = 'failed', error = kept.error }, kept)
+check(kept.ok == false and kept.process_exit_code == 0 and has(wake, 'shell exit 0, supervisor -1')
+    and has(wake, 'background_descendants'), 'cleanup survives a second projection and a wake: ' .. wake:sub(1, 300))
 check(has(child.text, 'started'), 'what it printed is on the answer')
 check(has(child.text, 'wait_s: 0'), 'and the fix names the call that keeps a process: ' .. child.text:sub(1, 900))
 
