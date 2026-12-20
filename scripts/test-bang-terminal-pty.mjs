@@ -130,7 +130,21 @@ try {
   await waitFor(() => screen().includes('Type a message'), 'the prompt again', 10000).catch(() => null);
   check('the chat\'s input box is back', screen().includes('Type a message'), screen());
 
-  type('!echo after-$((40+2))');
+  // A terminal paste and a prefix typed at Home both switch the draft itself,
+  // before Enter. Neither should run until explicitly submitted.
+  tmux(['send-keys', '-t', SESSION, '-l', '\x1b[200~!echo paste-$((21*2))\x1b[201~']);
+  await waitFor(() => screen().includes('! echo paste-') && screen().includes('esc to exit'), 'pasted shell draft');
+  check('pasting enters shell mode without running', !screen().includes('paste-42'), screen());
+  tmux(['send-keys', '-t', SESSION, 'Enter']);
+  await waitFor(() => /^paste-42 *[│┃]?$/m.test(screen()) && screen().includes('Type a message'), 'the pasted command');
+  check('the shell prompt replaces the chevron exactly once',
+    screen().split('\n').filter(row => row.includes('echo paste-')).join('\n').trimEnd() === '! echo paste-$((21*2))', screen());
+  tmux(['send-keys', '-t', SESSION, '-l', 'echo after-$((40+2))']);
+  tmux(['send-keys', '-t', SESSION, 'Home', '!']);
+  await waitFor(() => screen().includes('! echo after-') && screen().includes('esc to exit'), 'shell prefix at Home');
+  check('typing ! at Home preserves the command', !screen().includes('after-42'), screen());
+  tmux(['send-keys', '-t', SESSION, 'Enter']);
+
   let after = true;
   try { await waitFor(() => screen().includes('after-42'), 'a second command', 15000); }
   catch { after = false; }
