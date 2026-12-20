@@ -2037,9 +2037,11 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       scope=host.sha256(json.encode({kind='routed_read_batch',user=ctx.user_id or user_id,role=role,
         session=ctx.session_id or '',workspace=workspace,profile=ctx.subagent and ctx.subagent.allowed or nil}))
     end
-    return dofile('lua/core/routed_calls.lua').invoke(routed_catalog() or M.all(role),args,ctx,scope,function(target,parameters,fragment)
-      local original=ctx.tool_arguments_json;ctx.tool_arguments_json=fragment
-      local ok,result=pcall(M.dispatch,memory,target,parameters,role,ctx);ctx.tool_arguments_json=original
+    return dofile('lua/core/routed_calls.lua').invoke(routed_catalog() or M.all(role),args,ctx,scope,function(target,parameters,fragment,read_budget)
+      local original,prior=ctx.tool_arguments_json,ctx.batch_read_bytes
+      ctx.tool_arguments_json,ctx.batch_read_bytes=fragment,read_budget
+      local ok,result=pcall(M.dispatch,memory,target,parameters,role,ctx)
+      ctx.tool_arguments_json,ctx.batch_read_bytes=original,prior
       if not ok then error(result) end;return result
     end)
   end
@@ -2616,7 +2618,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     args.path = resolve_path(memory, ctx, args.path)
     -- The scope is what lets a later edit refuse an anchor it can prove came from a partial page
     -- (file_tools.page_key): the session is the unit that was served the bytes.
-    local read = file_tools.read(args,function(entry) return memory.store_image(entry) end,nil,
+    local read = file_tools.read(args,function(entry) return memory.store_image(entry) end,ctx.batch_read_bytes,
       ctx and ctx.session_id)
     -- A caller on ANOTHER node can ask for the picture's bytes (lua/core/remote_image.lua): a reference
     -- whose path is a file on this machine is useless there, and refusing it was the whole answer until

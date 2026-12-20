@@ -105,6 +105,7 @@ function M.invoke(catalog,args,ctx,scope,dispatch)
   plans[i]=plan
  end
  local results,failed,executed={},0,0
+ local read_budget
  for i,plan in ipairs(plans)do
   local canceled=host.run_cancelled and json.decode(host.run_cancelled()).cancelled
   if canceled then
@@ -117,7 +118,8 @@ function M.invoke(catalog,args,ctx,scope,dispatch)
    for j=i+1,#plans do results[j]={error='batch_stopped_after_authority_drift',executed=false};failed=failed+1 end
    break
   end
-  local ok,result=pcall(dispatch,plan.name,plan.arguments,plan.raw)
+  if plan.name=='read' then read_budget=read_budget or pages.read_budget(count,'tool_call') end
+  local ok,result=pcall(dispatch,plan.name,plan.arguments,plan.raw,plan.name=='read' and read_budget or nil)
   results[i]=ok and result or {error=tostring(result),executed=true};executed=executed+1
   if type(results[i])~='table' then results[i]={result=results[i]} end
   if results[i].error or results[i].ok==false then failed=failed+1 end
