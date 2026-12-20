@@ -920,20 +920,32 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
   local tools_text
   if envelope_mode=='progressive' then
     local catalog=session_options.catalog or tool_list
-    local deferred=deferred_index(tool_list,catalog)
     local lines={}
     if session_options.codemode then
       -- Code mode is the default path (operator's decision, 11/11): the rule is stated instead of left
       -- to a preference, and discovery is a call rather than a seventy-line catalogue every request
       -- pays for - that catalogue was ~37% of the envelope (5,686 B, ~1,400 tokens) while telling the
       -- model nothing about how to work.
-      lines[#lines+1]='More than one call, or any filtering or looping, is ONE codemode script that returns only what you need. A single trivial call, or an effect that needs approval or a receipt (a send, a deploy), is a direct call. If code mode refuses a name, fall back to the direct call.'
-      lines[#lines+1]='Every tool is a member of `tools`; `ALL_TOOLS` lists them, `capabilities()` is the grant list with each tool\'s workspace status; `searchTools(query)` returns an array of {name, description, callable, route}; `searchTools("select:a,b")` adds each one\'s full schema. Example: `const [a,b]=await Promise.all([tools.read({path:"a"}),tools.read({path:"b"})]); return {a:a.content.length,b:b.content.length};`'
-      if #deferred>0 then
-        lines[#lines+1]='The '..#deferred..' other tools this role may call are found with `capabilities()` or `searchTools(query)`'
-          ..'; any of them is also callable directly.'
+      lines[#lines+1]='More than one call, filtering or looping is ONE codemode script returning only what you need. Use direct calls for trivial work, approvals, receipts (send, deploy) or names code mode refuses.'
+      lines[#lines+1]='`ALL_TOOLS` lists `tools`; `capabilities()` shows grants and workspace status. `searchTools(query)` returns an array of {name, description, callable, route}; `searchTools("select:a,b")` adds each one\'s full schema.'
+      if available.read then
+        lines[#lines+1]='Independent reads: `const [a,b]=await Promise.all([tools.read({path:"a"}),tools.read({path:"b"})]); return [a.content.length,b.content.length]`'
+      end
+      -- Spend the repeated discovery line on the first call instead. Only show examples the
+      -- current catalogue accepts, using the same one-line script as a direct call.
+      local policy=dofile('lua/core/codemode_policy.lua')
+      local function example(label,name,args)
+        local schema=schema_of(catalog,name)
+        if schema and json_contract.validate(schema,json.encode(args)) then
+          lines[#lines+1]=label..': `'..policy.one_line(name,args)..'`'
+        end
+      end
+      example('Shell example','bash',{command='pwd',cwd='.',timeout_seconds=30})
+      if available.read then
+        example('Edit example (read first)','edit',{path='sum.txt',edits={{old_text='a-b',new_text='a+b'}}})
       end
     else
+      local deferred=deferred_index(tool_list,catalog)
       lines[#lines+1]='Tools outside your declared list are called with tool_call(name, arguments); tool_search(query) finds one you do not know and loads its definition.'
       lines[#lines+1]='Connector tools (MCP servers, peers) are found with tool_search.'
       if #deferred>0 then lines[#lines+1]='On demand:\n'..table.concat(deferred,'\n') end

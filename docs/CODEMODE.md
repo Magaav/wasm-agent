@@ -437,6 +437,12 @@ day book and its bound, and the command itself read from another process on the 
 
 ## Peers and discovery (29/10)
 
+New progressive code-mode sessions show runnable shell and exact-text edit examples when the
+catalogue allows them. `agent.lua` checks the sample arguments against the current schemas,
+including the edit array, then uses `codemode_policy.one_line` to render each script. These
+examples replace repeated discovery guidance; they grant nothing. Read the file before editing.
+An existing session keeps its [frozen prefix](PROMPT-CACHE.md).
+
 Where that policy lives - keep these four in step, and `scripts/test-codemode-boundary.lua` asserts both the
 behaviour and the wording: the refused-name list and the multi-action seam are `lua/core/codemode.lua`
 (`forbidden`, `action_refusal`); a peer call has no fence of its own since mission peer-is-local P5 (the `calls`
