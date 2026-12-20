@@ -3515,6 +3515,8 @@
       "kind": "native",
       "paths": [
         "rust/wa-mesh/**",
+        "scripts/fleet-bootstrap.py",
+        "scripts/test-fleet-bootstrap.py",
         "scripts/test-fleet-first-enroll.py"
       ],
       "wit": [

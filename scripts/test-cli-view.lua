@@ -526,8 +526,21 @@ for _, summary in ipairs({false, true}) do
       v:event({type="commentary_delta", pending_id="gap", text="now"})
     end
     v:event({type="commentary", pending_id="gap", text="Checking now"})
-    ok(has(sink.text(), "Considering\n\nChecking now"), "one blank line before commentary: " .. string.format("%q", sink.text()))
+    ok(has(sink.text(), "Considering\nChecking now"), "one newline before commentary: " .. string.format("%q", sink.text()))
   end
+end
+
+do
+  local sink = recorder()
+  local v = view_lib.new({out=sink.out, live=false, now=function() return 7 end, limit=80})
+  v.paint = function() end -- status is a separate row in the interactive transcript
+  v:replay({{role="assistant", reasoning="**One**\n\n**Two**",
+      reasoning_items={{type="reasoning", summary={{text="**One**"}, {text="**Two**"}}}},
+      phase="commentary", content="Checking.\n\nStill checking.",
+      tool_calls={{name="run", arguments={code="return 8;"}}}},
+    {role="tool", name="run", content="8"}})
+  ok(has(sink.text(), "One\nTwo\nChecking.\n\nStill checking.\nreturn 8;"),
+    "replay keeps paragraph breaks inside commentary, not between steps: " .. string.format("%q", sink.text()))
 end
 
 -- ---- the commentary, as its own block, like the UI's ✦ commentary topic ----------------

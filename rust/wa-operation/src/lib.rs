@@ -276,6 +276,38 @@ pub(crate) fn scrub_inherited_env(command: &mut std::process::Command) {
 }
 
 const CLEANUP_MS: u64 = 1000;
+
+/// The longest a stopped operation may take to settle after its own deadline - and the reason a waiter's
+/// alarm (the `overdue` flag below) is not allowed to ring before it has run out
+/// (change/bash-field-parity-timeout-race, #286).
+///
+/// ONE OWNER NAMES THE TIMEOUT OUTCOME: the operation's own settle answers `deadline_exceeded`, and this is
+/// the whole allowance it is given to do that once the deadline has passed, built from the parts the
+/// supervisor actually spends, so it cannot drift from them:
+///   * the poll that notices the deadline (at most one idle poll, IDLE_POLL_CEILING_MS),
+///   * stopping the process group (STOP_GRACE_MS, then the survivor look, SURVIVOR_LOOK_MS),
+///   * draining what the command left behind (CLEANUP_MS, measured from the stop).
+const SETTLE_AFTER_DEADLINE_MS: u64 =
+    IDLE_POLL_CEILING_MS + process::STOP_GRACE_MS + process::SURVIVOR_LOOK_MS + CLEANUP_MS;
+
+/// How long past that allowance a waiter may call the supervisor stuck.
+///
+/// The flag it feeds (`overdue`) is relayed as `operation_supervisor_overdue` by the foreground bash loop
+/// (rust/wa-operations-runner), the `operation` await, and lua/core/codemode_pending.lua. It used to be
+/// CLEANUP_MS alone - that is, `deadline + CLEANUP_MS`, which is EARLIER than the settle allowance above by
+/// the whole cost of the stop - so a command that used its drain allowance answered "the supervisor is
+/// overdue" to one poll and `deadline_exceeded` to the next. MEASURED 01/12 (mission
+/// bash-field-parity-timeout-race, #286): the `timeout_seconds = 1` row of scripts/test-bash-field-parity.lua
+/// got one code on one route and the other code on the next, red twice in the landing queue and green
+/// twice on main. The alarm keeps its meaning - the supervisor has stopped making progress - and only its
+/// ORDER changes: a whole further cleanup allowance, so a busy machine can lose a second of wall time to
+/// other work and the operation still names its own outcome first.
+const OVERDUE_MARGIN_MS: u64 = CLEANUP_MS;
+
+/// The ceiling of the supervisor's idle poll (see the backoff in `execute`): 5 ms while output flows,
+/// backing off to this while a long command is silent.
+const IDLE_POLL_CEILING_MS: u64 = 25;
+
 /// How many operations one node tracks at once, live or not yet retired (18/11 round 2, finding 6).
 ///
 /// The registry used to grow until nothing could be retired and then answer no bound at all: a settled
@@ -1162,11 +1194,15 @@ impl Manager {
                         json!((elapsed.as_millis() as u64).saturating_sub(last));
                 }
             }
+            // ONE OWNER NAMES THE TIMEOUT OUTCOME (#286): the operation itself answers `deadline_exceeded`
+            // within SETTLE_AFTER_DEADLINE_MS of its deadline, so the waiter's alarm may only ring once
+            // that allowance is spent. Both used to be `deadline + CLEANUP_MS`, which made the code a
+            // caller got depend on whether its poll fell before or after the operation's own settle.
             state["overdue"] = json!(
                 !state["settled"].as_bool().unwrap_or(false)
                     && elapsed
                         > Duration::from_millis(entry.deadline_ms.load(Ordering::Acquire))
-                            + Duration::from_millis(CLEANUP_MS)
+                            + Duration::from_millis(SETTLE_AFTER_DEADLINE_MS + OVERDUE_MARGIN_MS)
             );
             return Ok(state);
         }
@@ -1714,7 +1750,7 @@ fn execute(spec: &Spec, dir: &Path, entry: &Entry, secrets: &[Vec<u8>]) -> io::R
         }
         // 5 ms while output is flowing, backing off to 25 ms while a long command is silent, so a
         // day-long build does not cost 200 wakeups a second.
-        idle_ms = if bytes == idle_bytes { (idle_ms * 2).min(25) } else { 5 };
+        idle_ms = if bytes == idle_bytes { (idle_ms * 2).min(IDLE_POLL_CEILING_MS) } else { 5 };
         idle_bytes = bytes;
         std::thread::sleep(Duration::from_millis(idle_ms));
     }

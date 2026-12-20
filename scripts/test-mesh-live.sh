@@ -25,11 +25,9 @@
 # every port is picked fresh and is never 8799, and the one node this starts is killed by the pid it
 # recorded. (AGENTS.md, the hard rule after the 07/11 incident.)
 #
-# The target is *not* a managed guest (the hard rule keeps this at `WASM_AGENT_MANAGED=0`), so the
-# call's last hop — the node's own `/node/admitted` — still verifies the caller the way it always has
-# and answers `unknown_caller` with no rendezvous there. That is docs/MESH.md §9's open item 2, and it
-# is reported, not hidden: what this script proves is the mesh's own path (mount, roster, verdict,
-# signed answer), and `scripts/test-mesh-attest.lua` proves the managed node's verb admission.
+# The target is unmanaged and has no rendezvous. Its only basis for executing the inner call
+# is the mount's one-shot admission and attestation. Verify both the outer mesh reply and the
+# actual status result signed over this request (docs/MESH.md §9 item 2).
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
@@ -138,9 +136,12 @@ case "$REFUSED" in
   *key_path_in_node_home*) good "a path inside the node home is refused" ;;
   *) bad "keygen accepted a path inside the node home: $REFUSED" ;;
 esac
-REFUSED="$("$bin" fleet keygen --out "$ROOT/fleet.key")"
+# A linked worktree can itself live inside the operator's node home. Exercise
+# just the Git guard in scratch; never ask keygen to write into the source tree.
+git init -q "$WORK/checkout" || exit 2
+REFUSED="$(WASM_AGENT_HOME="$(native "$HOME_OP")" "$bin" fleet keygen --out "$WORK/checkout/fleet.key")"
 case "$REFUSED" in
-  *key_path_in_git_checkout*) good "a path inside this checkout is refused" ;;
+  *key_path_in_git_checkout*) good "a path inside a git checkout is refused" ;;
   *) bad "keygen accepted a path inside a git checkout: $REFUSED" ;;
 esac
 
@@ -225,13 +226,19 @@ local pairs_list = {}
 for name, value in pairs(headers) do pairs_list[#pairs_list + 1] = { name, tostring(value) } end
 local raw = host.mesh_call(json.encode({ node = target, capability = 'status', args = {},
   inner_body = body, inner_headers = pairs_list }))
-print(raw or '{"error":"mesh_unavailable"}')
+local answer = json.decode(raw or '{"error":"mesh_unavailable"}')
+local peer = { node_id = target, public_key = host.getenv('WA_MESH_TARGET_PUB') }
+local result, problem, refusal = nodes.verified_reply(peer, headers, answer.body or '')
+-- Keep output small and never let fields in the body satisfy an outer check by substring.
+print(json.encode({ decision = answer.decision, transport = answer.transport, verified = answer.verified,
+  status_ok = result ~= nil and not result.error and result.serving ~= nil,
+  error = answer.error or (refusal and refusal.reason) or problem or (result and result.error) }))
 LUA
 
 # ---- 2/3. one running node, three enable/disable cycles -------------------------------------------
 step "a running node, started with the mesh off"
 env -u WASM_AGENT_RENDEZVOUS -u WASM_AGENT_RELAY \
-  WASM_AGENT_HOME="$(native "$HOME_TGT")" WASM_AGENT_RENDEZVOUS="" WASM_AGENT_RELAY="" WASM_AGENT_MANAGED=0 \
+  WASM_AGENT_HOME="$(native "$HOME_TGT")" WASM_AGENT_LUA_ROOT="$(native "$ROOT")" WASM_AGENT_RENDEZVOUS="" WASM_AGENT_RELAY="" WASM_AGENT_MANAGED=0 \
   WASM_AGENT_LLM_BASE_URL="http://127.0.0.1:1/v1" WASM_AGENT_LLM_API_KEY="fixture-only" NO_PROXY="127.0.0.1,localhost,::1" \
   "$bin" --db "$(native "$HOME_TGT/.wasm-agent/memory.db")" serve --port "$NPORT" --client-port "$CPORT" --ui "$(native "$ROOT/ui")" \
   > "$WORK/target.log" 2>&1 &
@@ -258,7 +265,7 @@ for cycle in 1 2 3; do
 
   CALL="$(WASM_AGENT_HOME="$(native "$HOME_OP")" WASM_AGENT_LUA_ROOT="$(native "$ROOT")" \
     WASM_AGENT_RENDEZVOUS="" WASM_AGENT_RELAY="" WASM_AGENT_MANAGED=0 \
-    WA_MESH_TARGET="$TGT_ID" WA_SCRIPT="$(native "$WORK/call.lua")" \
+    WA_MESH_TARGET="$TGT_ID" WA_MESH_TARGET_PUB="$TGT_PUB" WA_SCRIPT="$(native "$WORK/call.lua")" \
     "$bin" --db "$(native "$HOME_OP/.wasm-agent/memory.db")" 2>>"$WORK/caller.log" | tail -1)"
   case "$CALL" in
     *'"decision":"allow"'*) good "a mesh call was admitted by the roster: $(printf '%s' "$CALL" | cut -c1-120)…" ;;
@@ -272,12 +279,9 @@ for cycle in 1 2 3; do
     *'"verified":true'*) good "the answer is signed by the target" ;;
     *) bad "the answer is not verified: $CALL" ;;
   esac
-  # The documented last hop: the target is not a managed guest and there is no rendezvous here, so the
-  # node's own `/node/admitted` refuses the caller it cannot verify. Reported, not hidden.
   case "$CALL" in
-    *unknown_caller*) good "the last hop refused as documented (no rendezvous, target not managed): unknown_caller" ;;
-    *'"body"'*) echo "  note: the capability answered: $(printf '%s' "$CALL" | cut -c1-160)" ;;
-    *) bad "the call produced no understandable answer: $CALL" ;;
+    *'"status_ok":true'*) good "the target executed status and signed the inner result" ;;
+    *) bad "no verified status result: $CALL" ;;
   esac
   grep -aq "mesh recv from=${OP_ID:0:8} to=${TGT_ID:0:8} levels=0->1 verb=read decision=allow" "$WORK/target.log" \
     && good "the target audited the admitted call" || bad "the target wrote no mesh recv audit line"

@@ -167,6 +167,22 @@ do
     "the answer is signed over the caller's own request signature and the reply bytes")
 end
 
+-- The native and component call_string bridges pass the mount's proof as JSON text.
+-- A signed outer mesh response alone can still contain an unsigned unknown_caller.
+do
+  local call = sign_call("read", { path = marker_path })
+  local proof = json.encode(rust_attestation(identity.node_id, "read", "read", call.signature))
+  local inner, outer = present(call, proof)
+  ok(reason_of(inner, outer) == nil and json.encode(inner):find(MARKER, 1, true) ~= nil,
+    "the JSON proof from the host admits the actual read")
+  local repeated, envelope = present(call, proof)
+  eq(reason_of(repeated, envelope), "unknown_caller", "a JSON proof is single use")
+  for _, invalid in ipairs({ "", "{", "null", "42", "{}", json.encode(proof) }) do
+    local refused, reply = attempt("read", { path = marker_path }, { attestation = invalid })
+    eq(reason_of(refused, reply), "unknown_caller", "invalid bridge proof grants nothing")
+  end
+end
+
 -- ---- 3. a `control` capability by its control verb (the operator's `bash` case, without a shell) ----
 do
   local target = paths.config() .. "/trust-written.txt"
