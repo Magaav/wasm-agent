@@ -26,7 +26,7 @@
 --
 -- SUBSCRIBING WITHOUT POLLING. Every row is also published on the bus as the topic `<kind>.<step>`
 -- (selfloop.publish), which is the mechanism the wake table already has: a session asks once
--- (`wake {on = {"land.*"}}`) and is woken by the event, with the event's identity and never its text
+-- (`subscribe {event = "land.*", timeout_seconds = 600}`) and is woken by the event, with the event's identity and never its text
 -- (docs/SELF-LOOP.md). No new wake mechanism is built here; the existing rows do the work.
 --
 -- WHAT IT IS NOT. It is not a second journal: `wa land`'s journal is the state machine of ONE run (what
@@ -101,7 +101,7 @@ local function slug(value) return tostring(value or ""):gsub("%s+", "-") end
 -- HOW MANY WAKES ARE WAITING FOR AN EVENT (the subscription, docs/SELF-LOOP.md). A table that does not exist
 -- (a ledger nobody has woken in) answers 0, and 0 is not an error: nothing is subscribed.
 function M.subscribers()
-  local ok, rows = pcall(query, "SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND due_at IS NULL AND on_topics<>'[]'", {})
+  local ok, rows = pcall(query, "SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND (due_at IS NULL OR id LIKE 'sub-%') AND on_topics<>'[]' AND event_json=''", {})
   if not ok or type(rows) ~= "table" then return 0 end
   return tonumber(rows[1] and rows[1].n) or 0
 end

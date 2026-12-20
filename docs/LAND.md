@@ -66,7 +66,7 @@ of inventing steps. A landing whose install was skipped says `(the checkout only
 
 EVERY STEP IS AN EVENT. Each settled step writes one row to the ledger (`lua/core/event_ledger.lua`, one
 schema, kind `land`) and publishes `<kind>.<step>` on the bus, so a terminal follows it with `wa events
---follow --kind land` and a session is woken by it (`wake {on = ["land.*"]}`) - docs/EVENTS.md. The steps
+--follow --kind land` and a session is woken by it (`subscribe {event = "land.*", timeout_seconds = 600}`) - docs/EVENTS.md. The steps
 are: `started`, `collected`, `planned`, `merged`, `tests`, `pushed`, `main`, `installed`, `install-verified`,
 `main-health`, `reported`, `done`, and the red ones `install-failed`, `refused`, `stopped`.
 

@@ -3,7 +3,7 @@
 Every fact about a branch's life is ONE ROW with ONE schema, written by the thing that did it, in the node's
 own database: a worker that finished, a preflight that went green or red, a landing that merged, pushed,
 installed and verified the install, main's health after it. Reading them is a command; subscribing to them is
-the wake that already existed.
+a bounded wait on the existing wake scheduler.
 
 ```bash
 wa events                                   # the last 20 rows
@@ -64,9 +64,17 @@ Every row is published on the bus as the topic `<kind>.<step>`, which is the wak
 has (docs/SELF-LOOP.md). A session asks once:
 
 ```
-wake {reason = "the landing is installed", on = ["land.*"]}          every landing fact
-wake {reason = "the install is done", on = ["land.install-verified"]} one of them
-wake {reason = "the worker finished", on = ["mission.finished"]}      a branch is ready
+subscribe {event = "land.*", timeout_seconds = 600}                   next landing fact
+subscribe {event = "land.install-verified", timeout_seconds = 600}    one step
+subscribe {event = "mission.finished", timeout_seconds = 600}         a branch is ready
+```
+
+These are one-shot waits. A timeout means no matching fact arrived in time, not that the
+step failed. Each ledger row has its own event `id`, not a shared branch or mission ID.
+Check the row before acting. For a separate failure topic, for example:
+
+```js
+await tools.subscribe({event: 'land.install-verified', failure_event: 'land.install-failed', timeout_seconds: 600})
 ```
 
 A wake stores the topic and the event's identity, never the row's text, and no publish happens when nothing

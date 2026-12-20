@@ -82,6 +82,15 @@ M.scope_memo = scope_memo
 -- failed or stale sweep leaves the stopped-loop watchdog free to recover.
 local RESULT_TICK = "__wa_handle_wake_result_tick"
 local RESULT_TTL_S = 2 -- one placement interval
+
+-- Reuse the supervisor observations made by this console's existing sweep. A
+-- redraw never walks handle files or polls processes. Replace, don't accumulate:
+-- a settled handle disappears on the very sweep that delivers its result.
+function M.bash_deadlines(session_id, now)
+  local tick = rawget(_G, RESULT_TICK)
+  if not tick or not tick.deadlines or now < tick.at or now - tick.at > 2 * RESULT_TTL_S then return {} end
+  return tick.deadlines[session_id] or {}
+end
 function M.expected_result_since(session_id, now)
   local tick = rawget(_G, RESULT_TICK)
   if not tick or now < tick.at or now - tick.at > RESULT_TTL_S then return nil end
@@ -101,7 +110,7 @@ function M.sweep(opts)
   rawset(_G, RESULT_TICK, nil)
   local pending, memory, tools = dep("codemode_pending"), dep("memory"), dep("tools")
   local out = { scopes = 0, settled = 0, skipped = 0 }
-  local starts = {}
+  local starts, deadlines = {}, {}
   local listing = host.list_dir and host.list_dir(pending.dir()) or nil
   if type(listing) == "string" then
     local decoded_ok, decoded = pcall(json.decode, listing)
@@ -145,6 +154,12 @@ function M.sweep(opts)
         -- for this exact handle can stand in for a recovery wake. Quiet results never arm a turn.
         local function observe_running(record, answer, op)
           local at = tonumber(record.started_at)
+          if record.tool == 'bash' and record.session == session_id and answer.operation_id == op
+              and answer.session == session_id and not answer.error and tonumber(answer.remaining_ms) then
+            local list = deadlines[session_id] or {}
+            list[#list+1] = {id=record.op, due_at=now + answer.remaining_ms / 1000, quiet=M.quiet(record)}
+            deadlines[session_id] = list
+          end
           if not answer.error and answer.operation_id == op and answer.session == session_id
             and answer.overdue == false and (tonumber(answer.remaining_ms) or 0) > 0
             and at and at > 0 and at <= now and record.session == session_id
@@ -166,7 +181,7 @@ function M.sweep(opts)
   local idle_ok, idle = pcall(function() return dep("session_inbox").idle() end)
   if idle_ok and type(idle) == "table" then
     out.inbox_turns = idle.scheduled
-    rawset(_G, RESULT_TICK, { at = now, starts = starts })
+    rawset(_G, RESULT_TICK, { at = now, starts = starts, deadlines = deadlines })
   elseif not idle_ok then pcall(host.log, "inbox idle door failed: " .. tostring(idle)) end
   return out
 end

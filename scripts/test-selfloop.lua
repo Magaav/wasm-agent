@@ -122,7 +122,7 @@ eq(listed.count, 1, "the pending wake is listed")
 eq(listed.wakes[1].in_seconds, 30, "the list says how long is left")
 eq(listed.next_at, T0 + 60, "the list names the next due")
 contains(selfloop.footer_text(session, { now = T0 + 30 }), "1 wake", "the footer counts the pending wake")
-contains(selfloop.footer_text(session, { now = T0 + 30 }), "next", "the footer names the next due")
+contains(selfloop.footer_text(session, { now = T0 + 30 }), "wake 0:30", "the footer counts down to the next due")
 
 local due = selfloop.tick({ now = T0 + 60, dispatch = fake_dispatch })
 eq(due.dispatched, 1, "a due wake is dispatched")

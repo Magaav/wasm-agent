@@ -10365,6 +10365,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-subscribe",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subscribe.lua"
+      ],
+      "checks": [
+        "scripts/test-subscribe.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-subscription-limits",
       "kind": "test",
       "paths": [

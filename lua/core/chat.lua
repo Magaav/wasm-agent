@@ -1619,19 +1619,31 @@ function M.run(argv)
         local listed = selfloop.list({}, ctx)
         if listed.error then
           ui.say("  " .. tostring(listed.error))
-        elseif listed.count == 0 then
-          -- The same words the footer draws (selfloop.count_text, R4), from the same summary.
-          ui.say("  " .. selfloop.count_text(selfloop.summary(agent.session_id), { empty = "no pending wakes" }))
         else
-          local rows = { selfloop.count_text(selfloop.summary(agent.session_id)) }
-          for _, wake in ipairs(listed.wakes) do
-            local when = wake.due_at and os.date("%Y-%m-%d %H:%M", math.floor(wake.due_at))
-              or ("on " .. table.concat(wake.on, ", "))
-            rows[#rows + 1] = string.format("%s  %s  %s%s%s", wake.id, wake.status, when,
-              wake.every_seconds and (" every " .. wake.every_seconds .. "s") or "",
-              wake.last_error ~= "" and ("  ! " .. wake.last_error) or "")
+          local summary = selfloop.summary(agent.session_id)
+          local timers = selfloop.countdowns(agent.session_id, host.now(), summary)
+          local rows, by_id = {}, {}
+          for _, wake in ipairs(listed.wakes) do by_id[wake.id] = wake end
+          local function append(id, when)
+            local wake = by_id[id]
+            if not wake then rows[#rows+1] = when .. '  ' .. id; return end
+            by_id[id] = nil
+            if #wake.on > 0 then when = when .. ' on ' .. table.concat(wake.on, ', ') end
+            rows[#rows+1] = string.format('%s  %s  %s%s%s', when, id, wake.status,
+              wake.every_seconds and (' every ' .. wake.every_seconds .. 's') or '',
+              wake.last_error ~= '' and ('  ! ' .. wake.last_error) or '')
           end
-          ui.show(balloon.paged("Wakes", rows, { per = 14, nowrap = true }))
+          for _, timer in ipairs(timers) do append(timer.id, timer.text) end
+          for _, wake in ipairs(listed.wakes) do
+            if by_id[wake.id] then append(wake.id, wake.due_at and os.date('%Y-%m-%d %H:%M', math.floor(wake.due_at)) or '') end
+          end
+          if #rows == 0 then
+            ui.say('  ' .. selfloop.count_text(summary, {empty='no pending wakes'}))
+          else
+            local count = selfloop.count_text(summary)
+            if count ~= '' then table.insert(rows, 1, count) end
+            ui.show(balloon.paged('Wakes', rows, {per=14, nowrap=true}))
+          end
         end
       end
     elseif line == "/status" then
