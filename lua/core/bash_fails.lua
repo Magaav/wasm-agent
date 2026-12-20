@@ -30,6 +30,7 @@ local GIT_VALUE = { ['-C'] = true, ['-c'] = true, ['--git-dir'] = true, ['--work
 function M.last_command(command)
   if type(command) ~= 'string' then return nil end
   local last, current, quote = '', {}, nil
+  local conditional, last_conditional = false, false
   local i, n = 1, #command
   while i <= n do
     local c = command:sub(i, i)
@@ -40,13 +41,21 @@ function M.last_command(command)
     elseif c == '\\' then current[#current + 1] = command:sub(i, i + 1); i = i + 1
     elseif c == ';' or c == '|' or c == '&' or c == '\n' then
       local text = table.concat(current)
-      if text:match('%S') then last = text end
+      if text:match('%S') then last, last_conditional = text, conditional end
+      -- Only an unquoted && in the final AND-list can skip its last pipeline on failure.
+      if command:sub(i, i + 1) == '&&' then
+        conditional, i = true, i + 1
+      elseif command:sub(i, i + 1) == '||' then
+        conditional, i = false, i + 1
+      elseif c == ';' or (c == '\n' and text:match('%S')) then
+        conditional = false
+      end
       current = {}
     else current[#current + 1] = c end
     i = i + 1
   end
   local text = table.concat(current)
-  if text:match('%S') then last = text end
+  if text:match('%S') then last, last_conditional = text, conditional end
   local words = {}
   for word in last:gmatch('%S+') do words[#words + 1] = word end
   local at = 1
@@ -54,18 +63,21 @@ function M.last_command(command)
   local first = words[at]
   if not first then return nil end
   first = first:gsub('^[({]+', ''):match('([^/]+)$') or first
-  if first ~= 'git' then return first end
+  if first ~= 'git' then return first, last_conditional end
   local k = at + 1
   while words[k] and words[k]:sub(1, 1) == '-' do
     if GIT_VALUE[words[k]] then k = k + 1 end
     k = k + 1
   end
-  return words[k] and ('git ' .. words[k]) or 'git'
+  return words[k] and ('git ' .. words[k]) or 'git', last_conditional
 end
 
-function M.expected_no(command, code)
+function M.expected_no(command, code, stderr)
   if code ~= 1 then return false end
-  local name = M.last_command(command)
+  local name, conditional = M.last_command(command)
+  -- A diagnostic plus a conditional search is ambiguous, not proof of a miss. Preserve the
+  -- exit and stderr instead of suppressing the failure on the strength of a command name.
+  if conditional and type(stderr) == 'string' and stderr:match('%S') then return false end
   return name ~= nil and M.EXPECTED_NO[name] == true
 end
 
@@ -107,7 +119,7 @@ function M.thrown(tool, params, value, nothrow)
   if code == nil or code == 0 or value.error ~= nil or value.timed_out == true or value.cancelled == true
     or value.output_complete == false then return nil end
   local command = tostring(params.command or '')
-  if M.expected_no(command, code) then return nil end
+  if M.expected_no(command, code, value.stderr) then return nil end
   local out = {}
   for key, item in pairs(value) do out[key] = item end
   out.code, out.ok, out.status = code, false, nil
