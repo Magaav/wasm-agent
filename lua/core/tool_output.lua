@@ -267,6 +267,20 @@ local function handle_views(value)
   return out
 end
 
+-- Ordinary Lua decoding loses null fields and creates holes in arrays. Use the contract's
+-- typed values for these shapes, not opaque JSON: pending handles still need filtering.
+local contract = dofile('lua/core/pure.lua')('lua/core/json_contract.lua')
+local function script_value(text)
+  if text:find('null', 1, true) or text:find('{%s*}') then
+    local node = contract.parse(text)
+    if node then return contract.materialize(node) end
+  else
+    local ok, value = pcall(json.decode, text)
+    if ok and value ~= nil then return value end
+  end
+  return text
+end
+
 function M.project(name, output)
   -- Encode a non-table only through pcall: a decoded scalar can be `inf` (a numeric
   -- literal too large for a float), and json.encode throws on that *before* the
@@ -314,8 +328,7 @@ function M.project(name, output)
     -- lua/core/run_answer.lua reads as absence. Without this the answer's body was that word.
     lean.value = run_answer.returned(output)
     if type(lean.value) == 'string' then
-      local parsed_ok, parsed = pcall(json.decode, lean.value)
-      lean.returned = parsed_ok and parsed ~= nil and parsed or lean.value
+      lean.returned = script_value(lean.value)
       lean.value = nil
     elseif lean.value ~= nil then
       lean.returned = lean.value; lean.value = nil

@@ -31,6 +31,20 @@ local function result(fields)
   return r
 end
 local function model_view(r) return output.project('run',r) end
+
+-- The view must not turn a JSON null into a hole, shorten an array, or silently drop a key.
+-- Check the text, not a second ordinary Lua decode (which would lose the same values).
+for _, value in ipairs({'[null,2]', '[1,null,3]', '[1,null]', '[null,null]',
+    '{"a":null,"b":[{},[],false,null]}', 'null', 'false', '{}', '[]'}) do
+  local shown=model_view(result({value=value}))
+  check(shown:match('\n\n(.*)$')==value,'exact return shape: '..value..' in '..shown)
+end
+local mixed=model_view(result({value='[null,{"state":"pending","op":"op-x","next":"resume","log_path":"omit"},null]'}))
+check(mixed:find('[null,{',1,true) and mixed:find('},null]',1,true) and not mixed:find('log_path',1,true),
+  'typed return values keep pending-handle filtering')
+local failed_view=model_view(result({ok=false,error='example',summary='bash 500',value='{"field":null}'}))
+check(failed_view:find('"returned":{"field":null}',1,true),'structured failures also retain nulls')
+
 local function screen_rows(r)
   local model=block.new({code='...'},0)
   block.finish(model,r,1)
