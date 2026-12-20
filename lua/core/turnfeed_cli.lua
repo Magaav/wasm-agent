@@ -3,7 +3,7 @@
 -- WHY. The `<turn>` note every session ends with is the best evidence this fleet has about its own
 -- harness - every real fix began with one - and it was readable only by opening a transcript. This is
 -- the reader: collect the notes (this node's own, and every peer's that answers), group the ones that
--- describe the same problem, rank the groups by frequency x cost x recency, and print a mission brief
+-- describe the same problem, rank the groups by session reach, measured cost and recency, and print a mission brief
 -- skeleton per group. The engine is `lua/core/turnfeed.lua`; this file is only the words, the flags and
 -- the exit status.
 --
@@ -31,7 +31,8 @@ wa turns - the model's own harness complaints, grouped into a queue
 
 Every session ends with a `<turn>` note (what hurt / what it buys / focus). This reads them out of the
 ledger - here and, over the mesh, on every peer that answers - and prints the top groups: how many
-notes, which nodes, what they name, one quoted line, and a brief (problem / evidence / acceptance).
+notes, which nodes and models, one quoted line, and a brief (problem / evidence / acceptance).
+The model counts include quiet notes. --top only limits ranked groups, not those totals.
 A group marked fixed shows whether new notes about it are still arriving after that commit.
 Notes are redacted at collection: quoted third-party text, addresses, numbers and connector payloads
 never reach the report, the digest or a peer.
@@ -119,21 +120,18 @@ local function ranked(args)
   -- Quiet notes ("nothing hurt") are counted and named in the report, never ranked: core.split_quiet.
   local loud, quiet = core.split_quiet(notes)
   local clusters = core.rank(core.clusters_of(loud), {})
-  return { notes = notes, failures = failures, since_text = since_text, markers = markers,
-    clusters = clusters, nodes = node_names(notes), quiet = quiet, capped = capped }, nil
+  return { note_count = #notes, failures = failures, since_text = since_text, markers = markers,
+    clusters = clusters, nodes = node_names(notes), quiet_count = quiet, capped = capped,
+    models = core.models_of(notes) }, nil
 end
 
 local function report(args)
   local bundle, problem = ranked(args)
   if not bundle then return refused(problem) end
   local top = tonumber(flag(args, "--top") or "") or 10
-  local lines = core.report({
-    clusters = bundle.clusters, markers = bundle.markers, note_count = #bundle.notes,
-    nodes = bundle.nodes, failures = bundle.failures, since_text = bundle.since_text, top = top,
-    quiet_count = bundle.quiet, capped = bundle.capped,
-  })
-  -- `has`, not `flag`: `flag` answers the word AFTER the option, so `wa turns --since 24h --json` (the
-  -- option last, nothing after it) read as "no --json" and printed text (measured 08/12).
+  local path, written
+  if not has(args, "--no-digest") then path, written = core.digest(bundle) end
+  -- Machine mode writes exactly one document, even when it also writes a digest.
   if has(args, "--json") then
     local records = {}
     for index, cluster in ipairs(bundle.clusters) do
@@ -144,34 +142,28 @@ local function report(args)
           score = cluster.score, recency = cluster.recency, newest = cluster.newest,
           named = cluster.named, files = cluster.files,
           quote = cluster.notes[#cluster.notes].quote,
-          sessions = cluster.sessions,
+          sessions = cluster.sessions, models = cluster.models, measured = cluster.measured,
+          rank_cost = cluster.rank_cost, claimed_delta = cluster.delta,
           status = status.state, after = status.after, sha = status.sha,
         }
       end
     end
-    print(json.encode({ schema = core.SCHEMA, node = core.node_name(), notes = #bundle.notes,
-      nodes_seen = bundle.nodes, clusters = records, failures = bundle.failures,
-      quiet = bundle.quiet, capped = bundle.capped }))
+    print(json.encode({ schema = core.SCHEMA, node = core.node_name(), notes = bundle.note_count,
+      nodes_seen = bundle.nodes, models = bundle.models, clusters = records, failures = bundle.failures,
+      quiet = bundle.quiet_count, capped = bundle.capped,
+      digest = written and path or nil, digest_error = not written and path or nil }))
   else
-    for _, line in ipairs(lines) do print(line) end
-  end
-  if not has(args, "--no-digest") then
-    local path, written = core.digest({ clusters = bundle.clusters, markers = bundle.markers,
-      note_count = #bundle.notes, nodes = bundle.nodes, since_text = bundle.since_text })
-    if written then
-      print("digest: " .. path)
-    else
-      print("digest: not written (" .. tostring(path) .. ")")
-    end
+    bundle.top = top
+    for _, line in ipairs(core.report(bundle)) do print(line) end
+    if path then print(written and "digest: " .. path or "digest: not written (" .. tostring(path) .. ")") end
   end
   return 0
 end
 
 local function digest(args)
   local bundle, problem = ranked(args)
-  if not bundle then return refused(problem) end
-  local path, written = core.digest({ clusters = bundle.clusters, markers = bundle.markers,
-    note_count = #bundle.notes, nodes = bundle.nodes, since_text = bundle.since_text })
+  if problem then return refused(problem) end
+  local path, written = core.digest(bundle)
   if not written then return refused("digest not written: " .. tostring(path)) end
   print(path)
   return 0
@@ -313,8 +305,14 @@ local function day_report(args)
     rounds token tokens context line lines code block blocks file files wasm agent harness]]):gmatch("%S+") do STOP[word] = true end
   local themes, order = {}, {}
   local by_build, by_mode, by_session = {}, {}, {}
+  -- Adapt the journal column names once. Count every row, but only mine complaints for themes.
   for _, row in ipairs(notes) do
-    local text = tostring(row.hurts or "") .. " " .. tostring(row.focus or "")
+    row.session, row.hurt = tostring(row.session_id or ""), tostring(row.hurts or "")
+  end
+  local loud, quiet = core.split_quiet(notes)
+  local models = core.models_of(notes)
+  for _, row in ipairs(loud) do
+    local text = row.hurt .. " " .. tostring(row.focus or "")
     local seen = {}
     for word in text:lower():gmatch("[%a][%w_%-%./]+") do
       local key = word:gsub("[%.,;:]+$", "")
@@ -324,11 +322,13 @@ local function day_report(args)
         themes[key] = themes[key] + 1
       end
     end
+  end
+  for _, row in ipairs(notes) do
     local build = tostring(row.build or "")
     by_build[build ~= "" and build or "(unknown build)"] = (by_build[build ~= "" and build or "(unknown build)"] or 0) + 1
     local mode = tostring(row.mode or "")
     by_mode[mode ~= "" and mode or "(no code mode)"] = (by_mode[mode ~= "" and mode or "(no code mode)"] or 0) + 1
-    by_session[tostring(row.session_id or "")] = true
+    by_session[row.session] = true
   end
   local ranked = {}
   for _, key in ipairs(order) do ranked[#ranked + 1] = { word = key, count = themes[key] } end
@@ -348,7 +348,7 @@ local function day_report(args)
   -- and the text report was printed instead (found 19/11 while checking item 2).
   if has(args, "--json") then
     print(json.encode({ day = day, notes = #notes, total = total, truncated = stopped or nil,
-      sessions = sessions, themes = ranked, builds = counts(by_build), modes = counts(by_mode) }))
+      sessions = sessions, quiet = quiet, models = models, themes = ranked, builds = counts(by_build), modes = counts(by_mode) }))
     return 0
   end
   local lines = {}
@@ -357,6 +357,7 @@ local function day_report(args)
     lines[#lines + 1] = string.format(
       "read the newest %d of %d note(s) that day (--limit raises the page, up to 500)", #notes, total)
   end
+  for _, line in ipairs(core.model_lines(models)) do lines[#lines + 1] = line end
   if #ranked == 0 then
     -- Item 4: a day whose notes carry no countable word is a day, not a crash. The old loop indexed
     -- ranked[1] and failed with "attempt to index a nil value" on a note of only stop words.

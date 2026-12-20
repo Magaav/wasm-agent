@@ -16,7 +16,7 @@ still records the row (session, mission, build, mode, the three fields and the b
 the readers below work from.
 
 `wa turns` is the reader. It parses the notes out of the ledger on this node and, over the mesh, on every
-peer that answers; groups the ones that describe the same problem; ranks the groups by frequency x cost x
+peer that answers; groups the ones that describe the same problem; ranks the groups by session reach, observed cost and
 recency; and prints a brief per group: **problem**, **evidence**, **acceptance**.
 
 ```text
@@ -42,19 +42,15 @@ The block, in the message that closes a turn:
 </turn>
 ```
 
-The reader accepts every spelling the models here have used: `**what hurt** —`, `- **what hurt** -`,
-`• what hurt —`, `**what hurt:**`, `1. **what hurt** —`. A `<turn>` block has to **open a line**: a
-message that mentions the tag inside a sentence ("every answer ends with a `<turn>` note") is talking
-about the section, not writing one, and one real message that did exactly that was collected as a note
-that quoted itself.
+`turn_journal.split` owns the grammar for both the journal and the report. Tags open a line,
+close outside code fences and never change the answer. `what buys` and `what it buys` name the
+same field; lean `tool`/`cost`/`hurt` notes and unlabelled one-line notes also parse. A fenced
+example or an incomplete block is not feedback. No prompt or model-specific instructions are needed.
 
-A block with no labels is read as a note only when it is closed with `</turn>` - the shape the prompt
-itself asks for when nothing hurt ("say so in one line and stop").
-
-That note is **counted, not ranked**. A note that names no point (an empty focus, or one that says
-none) and whose first words say nothing hurt is quiet: the report states how many there were on a
-`quiet:` line under the header, and `--json` carries the same number as `quiet`. A complaint that merely
-begins with the word ("nothing told me ...") stays ranked.
+**Quiet is counted, not ranked.** `turnfeed.is_quiet` recognizes whole abstentions, including
+`none`, “No new harness friction to report” and “Nothing in wa got in my way this turn”. A specific
+focus or an unrecognized qualification stays in the queue. This is conservative language matching,
+not semantic classification: review mixed replies and novel wording. Missing notes are not quiet notes.
 
 A window holds at most 2,000 notes on one node, and when it holds more **the newest are the ones read**.
 The report then says so on a `capped:` line ("the newest 2000 of N"), and `--json` carries `capped`
@@ -66,22 +62,21 @@ The record is **derived from the ledger on every run**, not copied into a second
 already stored there (with its session, its time and its model in the turn's own trace), and a
 normalized copy would be a stale replica of the source of truth - the failure this repository's memory
 rule is written against. What persists is what the ledger cannot hold: the daily digest
-(`<config>/reports/turns-<date>.md`, the normalized records of that day) and the fix markers
-(`<config>/turns/fixed.json`). `wa turns --json` is the same records in machine form, for anything that
-wants to archive them.
-
+(`<config>/reports/turns-<date>.md`) and the fix markers (`<config>/turns/fixed.json`).
+`wa turns --json` returns one document, including the digest path or error unless `--no-digest`.
+The following fields belong to individual observations, not a transcript export.
 
 | field | where it comes from |
 | --- | --- |
 | `node`, `session`, `message`, `seq`, `at` | the ledger row the note was found in |
-| `model` | the turn's own trace (`context.model`), else the session's last `model_call` event |
+| `model` | the last non-failed `model_call` in this reply's trace, or a direct `model`/`context.model`; `unknown` if absent or unsafe |
 | `hurt`, `buys`, `focus`, `quote` | the note, **redacted** (see below), capped at 1200 bytes |
 | `measured.steps`, `.tool_calls`, `.tool_errors`, `.retries`, `.tokens` | the turn's span in `messages`: every row after the user's message up to and including the answer |
-| `cost`, `delta` | `tool_errors + retries + floor(steps/10) + delta`; `delta` is the note's own "5 → 2" when it states one |
+| `cost`, `delta` | `tool_errors + retries + floor(steps/10)`; separately, the largest stated numeric `5 → 2` or `5 -> 2` difference in the note |
 
-`cost` is measured, not estimated from prose: a failed tool call is a call the model had to pay for
-again, and a provider retry is a whole model call. The one number the note contributes is the step delta
-it states itself, whichever of its three parts says it.
+`steps` here counts assistant rows in the span. The counters measure work **around** the report,
+not time wasted or work attributable to a defect. `delta` is a claim, not a measured saving; zero
+can mean no arrow was present. A claim cannot affect priority.
 
 ## Grouping: deterministic, explainable, no model call
 
@@ -104,13 +99,25 @@ node or another month answers with the same id, which is what makes a `fixed` ma
 
 ## Ranking
 
-`score = count × (1 + summed cost) × recency`, all three printed:
+`score = (distinct sessions + rank_cost) × recency`.
 
-* `count` - how many notes describe the problem;
-* `cost` - the sum of the notes' measured cost, so a cheap annoyance seen ten times does not outrank an
-  expensive one seen five times;
-* `recency` - `1 + 1/(1 + age_days/7)`: 2.0 for a note written today, approaching 1.0 as it ages. A
-  problem nobody has hit in a month is not the top of today's queue.
+* `rank_cost` sums each session's **peak** observed cost for this issue. Repeating an observation
+  forty times in one session does not create forty independent witnesses. A new occurrence can
+  refresh recency or raise the peak. Session IDs are not people; child sessions count separately.
+* `count` and `cost` still sum all observations and their measured costs. JSON also exposes
+  `measured` totals and `claimed_delta` separately. Even from older peers, rank uses counters,
+  not a cost field that may include a claim. Missing counters contribute no measured weight.
+* `recency` is `1 + 1/(1 + age_days/7)`, from the most recent occurrence (2 today, approaching 1).
+
+`wa turns --since 7d --json --no-digest` includes a sorted `models` array for the whole collected
+window before `--top` and in each cluster. Each row has `model`, `notes`, `quiet` and distinct
+`sessions`; cluster counts cover ranked notes only. A session switching models can appear in both.
+The terminal and digest show window coverage too. `--day YYYY-MM-DD` reports the same
+model fields and excludes quiet notes from themes. It counts the **journal page** (session/tool/hurt
+repetitions are suppressed at write time; at most 500 per day), not the transcript window. These are reported observations, **not** failure
+rates: there is no denominator of all model calls, and task mixes and builds differ. Attribution
+uses the recorded trace label, not verification of what a provider served. Older peers can report
+older attribution rules. Check `capped` and `failures` before comparing windows.
 
 A tie in score breaks towards the newer cluster, then by id, so two runs over the same ledger print the
 same order.

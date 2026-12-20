@@ -123,7 +123,9 @@ assistant(B, table.concat({
   "- **what it buys** - better context: the schema is one fact, not a guess.",
   "- **focus** - an empty connector schema must be refused by name (`empty_connector_schema`).",
   "</turn>",
-}, "\n"), base + 5 * DAY + 20, MODEL)
+}, "\n"), base + 5 * DAY + 20, json.encode({
+  {kind='model_call', model='old-attempt', ok=false}, {kind='model_call', model='op-b'},
+  {kind='tool', model='not-an-author'} }))
 
 -- C: a different problem, high cost but only one note.
 user(C, "the range edit was wrong", base + 2 * DAY)
@@ -140,10 +142,39 @@ assistant(C, table.concat({
 
 -- D: nothing hurt, one line, still a note (the section asks for exactly this shape).
 user(D, "thanks", base + 3 * DAY)
-assistant(D, "<turn>\nNothing hurt this turn; no harness change is owed.\n</turn>", base + 3 * DAY + 5, MODEL)
+assistant(D, "<turn>\nNothing hurt this turn; no harness change is owed.\n</turn>", base + 3 * DAY + 5, "[]")
 
 -- --------------------------------------------------------------------------- 1. the note itself
 local parse = core.parse
+-- The reader and journal have one grammar. A display example or an interrupted reply is not a note.
+do
+  local journal = dofile('lua/core/turn_journal.lua')
+  local block = '<turn>\n**what hurt** — missing cursor\n**what buys** — one read\n**focus** — return it\n</turn>'
+  eq(parse(block).buys, 'one read', 'alternate benefit label is not swallowed by hurt')
+  eq(journal.split(block).note.buys, 'one read', 'the live journal agrees with the feed')
+  eq(journal.split(block).visible, block, 'feedback never changes the reply')
+  eq(parse('```text\n' .. block .. '\n```'), nil, 'a code sample stays out of the queue')
+  eq(parse('<turn>\nwhat hurt: interrupted'), nil, 'an unclosed block stays out of the queue')
+  for _, text in ipairs({ 'none', 'No harness friction this turn.', 'No harness increment warranted.',
+    'No new harness friction to report.', 'No harness friction worth incrementing.',
+    'No harness friction requiring a change.', 'No additional harness friction observed this turn.',
+    'No additional harness friction to increment.', 'No harness friction identified; nothing to increment.',
+    'Nothing in wa got in my way this turn; nothing to report.', 'Nothing in the wa harness hurt this turn.',
+    'Nothing new hurt this turn.', 'No harness friction identified this turn.',
+    'Nothing in wa hurt this turn: one call sufficed.' }) do
+    check(core.is_quiet(parse('<turn>' .. text .. '</turn>')), 'quiet: ' .. text)
+  end
+  for _, text in ipairs({ 'No harness friction except for a missed wake.', 'No friction, but stderr disappeared.',
+    'Nothing in wa hurt this turn, apart from an old wake.', 'Nothing told me how to poll.',
+    'Nothing in wa hurt this turn: one call gave a false success.',
+    'None of the tools returned the handle.', 'Nothing hurt this turn; the report still lost a cursor.',
+    'No harness friction identified. The backup wake repeated.' }) do
+    check(not core.is_quiet({hurt=text}), 'retain qualified evidence: ' .. text)
+  end
+  check(not core.is_quiet({hurt='Nothing.', focus='Nothing blocks a second dispatch; deduplicate it.'}),
+    'a specific proposal starting with nothing is still evidence')
+end
+
 local spellings = {
   ["**what hurt** — a\n**what it buys** — b\n**focus** — c"] = { "a", "b", "c" },
   ["- **what hurt** - a\n- **what it buys** - b\n- **focus** - c"] = { "a", "b", "c" },
@@ -180,7 +211,8 @@ eq(by_session[A].model, "deepseek-v4.1-flash", "the model is read from the turn'
 eq(by_session[A].measured.tool_calls, 3, "the turn's tool calls are measured from the ledger")
 eq(by_session[A].measured.tool_errors, 1, "the turn's failed tool calls are measured, not guessed")
 eq(by_session[A].measured.steps, 1, "the turn's model calls are measured")
--- cost = tool_errors + retries + floor(steps/10) + its own stated delta
+eq(by_session[B].model, 'op-b', 'the last answering model, not the first attempt or a tool')
+eq(by_session[C].cost, 3, 'a hypothetical step saving is not measured cost')
 eq(by_session[A].cost, 1, "one failed call is one unit of cost")
 eq(by_session[B].cost, 6, "six failed calls are six, and the note states no delta")
 eq(by_session[C].delta, 3, "a note's own `5 → 2` is read as 3 steps saved")
@@ -249,14 +281,38 @@ eq(ranked[1], connector, "the problem two sessions hit ranks above the one-obser
 local order = {}
 for _, cluster in ipairs(ranked) do order[#order + 1] = cluster.id end
 eq(#order, 3, "every cluster is ranked")
--- The formula, checked against itself: count * (1 + cost) * recency.
+-- Replaying one session is not independent evidence. Even old peers with estimated
+-- cost already included must not buy rank by writing down a larger estimate.
+do
+  local function note(s)
+    return {node='here',session=s,at=100,cost=1000,delta=999,measured={tool_errors=1, retries=0, steps=1}}
+  end
+  local many = {id='repeats', notes={}}
+  for _=1,40 do table.insert(many.notes,note('repeat')) end
+  local pair = {id='two', notes={note('other'), note('another')}}
+  local ranked_pair = core.rank({many,pair},{now=100})
+  eq(ranked_pair[1], pair, 'two sessions beat forty copies in one')
+  eq(many.count,40,'repetitions stay visible')
+  eq(many.cost,40,'all measured costs stay visible')
+  eq(many.score,4,'one session with one observed error, today')
+  eq(pair.score,8,'linear in independent sessions')
+  eq(many.models[1].model,'unknown','missing attribution stays unknown')
+  eq(many.models[1].sessions,1,'per-model counts deduplicate sessions')
+  local private = core.models_of({{session='s', model='private@example.com', hurt='none'}})
+  eq(private[1].model,'unknown','model summaries never display a payload as an identity')
+  eq(many.measured.tool_errors,40,'underlying telemetry remains auditable')
+  eq(many.delta,39960,'claimed savings stay separate')
+  many.notes[1].measured.tool_errors=3
+  eq(core.rank({many},{now=100})[1].score,8,'peak within session, not first or last')
+end
+-- These fixture clusters have one observation per session.
 for _, cluster in ipairs(ranked) do
   local age = (base + 6 * DAY - cluster.newest) / DAY
   local recency = 1 + 1 / (1 + age / 7)
-  local expected = cluster.count * (1 + cluster.cost) * recency
+  local expected = (#cluster.sessions + cluster.cost) * recency
   checks = checks + 1
   if math.abs(cluster.score - expected) > 1e-6 then
-    error(string.format("TURN FEED CHECK FAILED: score is frequency x cost x recency (%s: %.6f vs %.6f)",
+    error(string.format("TURN FEED CHECK FAILED: score is session evidence x recency (%s: %.6f vs %.6f)",
       cluster.id, cluster.score, expected))
   end
   eq(cluster.count, #cluster.notes, "count is the cluster's notes")
@@ -477,6 +533,7 @@ contains(text, "brief:", "a cluster prints a brief")
 contains(text, "acceptance:", "the brief has an acceptance line")
 contains(text, "problem:", "the brief has a problem line")
 contains(text, "evidence:", "the brief has an evidence line")
+contains(text, "op-b: 1 note, 0 quiet, 1 session", "text reports per-model coverage")
 contains(text, "digest:", "and names the digest it wrote")
 absent(text, "boleto", "the command's own output is redacted too")
 
@@ -488,11 +545,36 @@ local machine = json.decode(table.concat(printed, "\n"))
 check(machine ~= nil, "`wa turns --json` prints one JSON document")
 eq(machine.schema, 1, "with its schema")
 check(machine.notes >= 4, "and how many notes it read")
+do
+  local total, quiet, models = 0,0,{}
+  for _, m in ipairs(machine.models) do
+    total,quiet=total+m.notes,quiet+m.quiet
+    models[m.model]=m
+  end
+  eq(total,machine.notes,'model summary accounts for every note even with top filtering')
+  eq(quiet,machine.quiet,'model summary includes quiet notes')
+  eq(models.unknown.quiet,1,'unknown authors are not borrowed from a previous turn')
+  eq(models['op-b'].sessions,1,'model-specific session reach')
+end
 local where = nil
 for _, record in ipairs(machine.clusters) do
   if record.count > 1 then where = record end
 end
 check(where ~= nil and where.count >= 2, "a cluster of more than one note is in the machine form")
+do
+  local lines = {}
+  print = function(line) lines[#lines+1] = line end
+  local rc = cli.run({"turns", "--no-peers", "--json", "--top", "1"})
+  print = real_print
+  eq(rc, 0, "JSON with default digest succeeds")
+  local result = json.decode(table.concat(lines, "\n"))
+  check(result and result.digest, "digest receipt inside one JSON document")
+  eq(#result.clusters, 1, "--top limits clusters")
+  eq(json.encode(result.models), json.encode(machine.models), "--top never truncates model evidence")
+end
+check(where.measured.tool_errors>=7,'JSON exposes observed errors')
+check(#where.models>=2,'JSON ties independent model observations to the cluster')
+check(where.rank_cost<=where.cost,'JSON exposes cost actually used in the score')
 check(where and where.status == "unfixed", "an unmarked cluster says unfixed in the machine form")
 
 eq(cli.run({ "turns", "fixed", connector_id }), 2, "marking fixed without a commit is refused")

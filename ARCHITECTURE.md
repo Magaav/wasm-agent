@@ -389,6 +389,7 @@ or the brief that will.
 | law 21a. lean tree: no orphan, no retired name reachable outside `lua/core/retired.lua` | `scripts/test-orphan-tests.mjs` (fast row `orphan-tests`; its ledger `scripts/test-orphans.json` only shrinks) |
 | law 21b. "done" means on main | `scripts/test-mission-queue-done.sh` (fast row `mission-queue-done`: `scripts/mission.sh queue` refuses a done row whose commits or branch are not on main; also run on the real `docs/missions/QUEUE.md`) |
 | law 22. a trap that catches twice gets a root fix | the recurring-trap rows: `scripts/test-queue-code-closure.mjs` (the queue snapshot carries every file its code imports or reads); `scripts/lib/merge-drivers.mjs` + `test-module-map-merge.sh` (module map merged by regeneration, trap-guards 15/12); `test-import-shadow.mjs` (factory-root); the rest is NOT ENFORCED YET - `recurring-trap-ledger` |
+| law 22. quiet retrospectives ranked as defects (29 of 35 sampled abstentions from one model; 7 of 8 from another), benefit heading lost 7 times | `scripts/test-turnfeed.lua`: shared journal grammar, qualified vs quiet notes, measured cost per session and model attribution |
 
 **The honest count, in laws: 16 clauses. 3 are enforced by a row that tests the law itself** (1, 8, 11; the async lint, 12,
 is enforced on a branch that has not landed). **3 are enforced in part** (2, 3a, 6a: a landed row covers one clause and

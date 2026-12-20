@@ -6,7 +6,7 @@
 -- envelope, `json_number_invalid` from a no-argument call, nameless tool calls, a comment asserting a
 -- fix on the path not taken. But they were found by a human reading transcripts by chance, because
 -- nothing collected them. This module is the collection: it reads the notes out of the ledger, groups
--- the ones that describe the same problem, ranks the groups by frequency x cost x recency, and answers
+-- the ones that describe the same problem, ranks the groups by session reach, observed cost and recency, and answers
 -- with a mission brief skeleton an operator can hand to a session.
 --
 -- The three parts are the model's OWN words about the harness (that is what the section asks for), so a
@@ -131,95 +131,10 @@ end
 
 -- --------------------------------------------------------------------------- the note itself
 
-local HEADINGS = {
-  { key = "hurt", label = "what hurt" },
-  { key = "buys", label = "what it buys" },
-  { key = "focus", label = "focus" },
-}
-
--- Which part a line opens, if any. The label can be fenced in `**`, followed by `—`, `-`, `:` or
--- nothing: every spelling this fleet's models have used, and the prompt's own line is one of them.
-local function heading(line)
-  -- The spellings this fleet's models have used, all of them already in the ledger: `**what hurt** —`,
-  -- `- **what hurt** —`, `• what hurt —`, `1. what hurt:`, `_what hurt_`. A list marker or a fence in
-  -- front of the label is formatting, not a different heading, and reading it as prose is how a note
-  -- once arrived with its whole block as a single "what hurt".
-  local bare = trim(line)
-  for _ = 1, 3 do
-    local stripped = bare:gsub("^[%-%*%+•–—]%s*", ""):gsub("^#+%s*", ""):gsub("^%d+[%.)]%s*", "")
-    if stripped == bare then break end
-    bare = stripped
-  end
-  local lower = bare:lower()
-  for _, entry in ipairs(HEADINGS) do
-    if lower:sub(1, #entry.label) == entry.label then
-      local rest = bare:sub(#entry.label + 1)
-      if rest == "" or rest:match("^[%*_%s]") or rest:match("^[—%-–:]") then
-        -- `**focus:** text`, `**focus** — text`, `focus: text`: the fence can sit on either side of
-        -- the separator, so both are peeled until neither is left.
-        local tail = rest
-        for _ = 1, 4 do
-          local stripped = tail:gsub("^[%*_%s]+", ""):gsub("^[—%-–:]+", "")
-          if stripped == tail then break end
-          tail = stripped
-        end
-        return entry.key, trim(tail)
-      end
-    end
-  end
-  return nil
-end
-
--- The `<turn>` block of one message, as its three parts. `nil` when the message carries no block:
--- a session that answered without a retrospective is not a note, and inventing one would put the
--- model's ordinary prose into a queue about the harness.
--- Where the block starts, or nil. The tag has to OPEN A LINE: a message that mentions `<turn>` in a
--- sentence ("every session ends with a `<turn>` note") is talking about the section, not writing one,
--- and parsing it turned a session's ordinary prose into a note about the harness (measured on the real
--- ledger: 1 of 51 notes was such a mention, quoting the sentence that named the tag).
-local function block_start(content)
-  local from = 1
-  while true do
-    local at = content:find("<turn>", from, true)
-    if not at then return nil end
-    local line_start = (content:sub(1, at - 1):match(".*()\n") or 0) + 1
-    if content:sub(line_start, at - 1):match("^%s*$") then return at end
-    from = at + 1
-  end
-end
-
+-- The journal owns tags, fenced examples, headings and completeness for both readers.
+local journal = dofile("lua/core/turn_journal.lua")
 function M.parse(content)
-  if type(content) ~= "string" then return nil end
-  local start = block_start(content)
-  if not start then return nil end
-  local body = content:sub(start + 6)
-  local stop = body:find("</turn>", 1, true)
-  if stop then body = body:sub(1, stop - 1) end
-  local parts = { hurt = {}, buys = {}, focus = {} }
-  local order, current = {}, nil
-  for line in (body .. "\n"):gmatch("([^\n]*)\n") do
-    local key, first = heading(line)
-    if key then
-      current = key
-      if parts[key][1] == nil then order[#order + 1] = key end
-      if first and first ~= "" then parts[key][#parts[key] + 1] = first end
-    elseif current then
-      if trim(line) ~= "" then parts[current][#parts[current] + 1] = trim(line) end
-    end
-  end
-  local out = { hurt = trim(table.concat(parts.hurt, " ")), buys = trim(table.concat(parts.buys, " ")),
-    focus = trim(table.concat(parts.focus, " ")) }
-  if #order == 0 then
-    -- One line and no headings - the shape the section itself asks for when nothing hurt
-    -- ("say so in one line and stop"). It is still a note, but only when the block is closed: an
-    -- opening tag with no close and no labels is a mention, not a retrospective.
-    if not stop then return nil end
-    local flat = trim((body:gsub("<[^>]->", " ")))
-    if flat == "" then return nil end
-    out.hurt = flat
-  end
-  if out.hurt == "" and out.buys == "" and out.focus == "" then return nil end
-  return out
+  return journal.split(content).note
 end
 
 -- --------------------------------------------------------------------------- signals
@@ -451,7 +366,7 @@ end
 
 -- What one turn cost, measured in the ledger rather than estimated from the note's prose: the span is
 -- "after the user asked, up to and including the answering message", the way `runs` counts a turn.
--- `steps` is the model calls the turn took, `tool_calls` what it asked for, `tool_errors` the ones that
+-- `steps` counts assistant rows, `tool_calls` what it asked for, `tool_errors` the ones that
 -- came back failed (a redo the model had to pay for) and `retries` the provider retries it ate.
 local function turn_cost(session_id, seq)
   local from = previous_user_seq(session_id, seq)
@@ -476,28 +391,37 @@ local function stated_delta(text)
   local from, to = value:match("(%d+)%s*\226\134\146%s*(%d+)")
   if not from then from, to = value:match("(%d+)%s*%-%->%s*(%d+)") end
   from, to = tonumber(from), tonumber(to)
-  if from and to and from > to then return from - to end
+  if from and to and from > to and from <= math.maxinteger then return from - to end
   return 0
 end
 
--- The cost of one note, as an integer, from the two places it is visible: the ledger (failed calls,
--- provider retries, model calls the turn needed) and the note itself (its own "N → M" claim).
-function M.cost(measured, parts)
-  -- One statement per note, wherever it was written: a model that puts "5 → 2" in what it buys has said
-  -- the same thing as one that puts it in what hurt, and summing the three would count it three times.
-  local delta = math.max(stated_delta(parts.hurt), stated_delta(parts.buys or ""), stated_delta(parts.focus))
-  local cost = measured.tool_errors + measured.retries + math.floor(measured.steps / 10) + delta
-  if cost < 0 then cost = 0 end
-  return cost, delta
+-- A model's estimate is a separate observation, not a credit against measured work.
+local function measured_cost(measured)
+  return (measured.tool_errors or 0) + (measured.retries or 0) + math.floor((measured.steps or 0) / 10)
 end
 
-local function model_of(content, session_id, seq)
-  local from_trace = M.one_line(content):match('"model"%s*:%s*"([^"%s]+)"')
-  if from_trace then return from_trace end
-  local rows = query([[SELECT payload FROM harness_events WHERE session_id=? AND kind='model_call' AND seq<?
-    ORDER BY seq DESC LIMIT 1]], { session_id, seq })
-  local payload = rows[1] and rows[1].payload or ""
-  return payload:match('"model"%s*:%s*"([^"%s]+)"') or ""
+function M.cost(measured, parts)
+  local delta = math.max(stated_delta(parts.hurt), stated_delta(parts.buys or ""), stated_delta(parts.focus))
+  return measured_cost(measured), delta
+end
+
+-- A trace is either an ordered span list or a direct model/context record. Never
+-- assign an untraced reply to a different turn just because it was in the same session.
+local function model_of(content)
+  local ok, trace = pcall(json.decode, content)
+  if not ok or type(trace) ~= "table" then return nil end
+  for i = #trace, 1, -1 do
+    local span = trace[i]
+    if type(span) == "table" and span.kind == "model_call" and span.ok ~= false then
+      return span.model
+    end
+  end
+  return trace.model or (type(trace.context) == "table" and trace.context.model or nil)
+end
+
+local function model_name(value)
+  if type(value) ~= "string" or #value > 160 or not value:match("^[%w_./:+%-]+$") then return "unknown" end
+  return M.redact(value) == value and value or "unknown"
 end
 
 local function node_name()
@@ -570,7 +494,7 @@ function M.notes(opts)
         seq = tonumber(row.seq) or 0,
         at = tonumber(row.created_at) or 0,
         title = cap(row.title or "", 120),
-        model = model_of(row.trace or "", row.session_id, tonumber(row.seq) or 0),
+        model = model_name(model_of(row.trace or "")),
         hurt = hurt, buys = buys, focus = focus,
         quote = cap(focus ~= "" and focus or hurt, M.QUOTE),
         quote_field = focus ~= "" and "focus" or "hurt",
@@ -582,42 +506,75 @@ function M.notes(opts)
   return out, capped
 end
 
--- A QUIET NOTE IS COUNTED, NOT RANKED (08/12). "Nothing hurt this turn" is still a note - the section asks
--- for exactly that line, and `M.parse` keeps it - but it is not a problem to queue: on avell it was
--- ranked beside real friction and each one opened a cluster of its own. The rule is narrow on purpose,
--- because a wrongly quiet note is a complaint nobody reads: the note must NAME NO POINT (an empty focus,
--- or one that says none) and its first words must say nothing hurt. "nothing told me the grant
--- semantics" is a complaint that begins with the same word, and it stays ranked.
-local function first_words(text)
-  return (tostring(text or ""):lower():gsub("^[^%a]+", ""))
-end
-local QUIET_FOCUS = { "none", "nothing", "no increment", "no change", "no point", "n/a" }
-function M.is_quiet(note)
-  if type(note) ~= "table" then return false end
-  local focus = first_words(note.focus)
-  if focus ~= "" then
-    local says_none = false
-    for _, word in ipairs(QUIET_FOCUS) do
-      if focus:sub(1, #word) == word then says_none = true end
-    end
-    if not says_none then return false end
-  end
-  local hurt = first_words(note.hurt)
-  -- Match whole stock replies, not "no harness friction except ...".
-  local stock = hurt:gsub('[%s%p]+$', '')
-  if stock == 'no harness friction' or stock == 'no harness friction identified'
-    or stock == 'no harness friction worth tracking' then return true end
-  return hurt:match("^nothing[%s%p]*$") ~= nil or hurt:match("^nothing%p") ~= nil
-    or hurt:match("^nothing%s+[^%a]") ~= nil or hurt:match("^nothing%s+hurt") ~= nil
-    or hurt:match("^nothing%s+in%s+this%s+turn") ~= nil or hurt:match("^nothing%s+this%s+turn") ~= nil
-    or hurt:match("^nothing%s+to%s") ~= nil or hurt:match("^none") ~= nil
-    or hurt:match("^no%s+friction") ~= nil
+-- Abstention is a whole statement, not a prefix: "none of the tools worked"
+-- and "no friction, but ..." are not silence. Unknown prose is kept for review.
+local function words(value)
+  return trim(tostring(value or ""):lower():gsub("[%s%p]+", " "))
 end
 
--- The notes a ranking reads, and how many were left out as quiet. Order is kept.
+local function no_point(value)
+  value = value:gsub(" this turn$", ""):gsub(" on the harness side$", "")
+  return value == "none" or value == "n a" or value == "no change" or value == "no point"
+    or value == "no increment" or value == "nothing" or value == "nothing new"
+    or value == "nothing to increment" or value == "nothing to improve" or value == "nothing to report"
+    or value == "nothing to add" or value == "nada a incrementar neste turno"
+end
+
+local function abstains(value)
+  value = value:gsub("^no new ", "no "):gsub("^no additional ", "no "):gsub("^nothing new ", "nothing ")
+  value = value:gsub(" in the wa harness ", " "):gsub(" in wa ", " "):gsub(" from wa ", " ")
+  value = value:gsub("^no harness ", "no "):gsub(" this turn$", "")
+  if no_point(value) or value == "nada no harness neste turno" then return true end
+  if value == "nothing hurt" or value == "nothing hurt my reasoning" or value == "nothing got in my way"
+    or value == "no change warranted" or value == "no increment warranted" or value == "nothing in this turn" then return true end
+  local tail = value:match("^no friction (.+)$")
+  return value == "no friction" or tail == "identified" or tail == "to report" or tail == "to increment"
+    or tail == "worth tracking" or tail == "worth incrementing" or tail == "requiring changes"
+    or tail == "requiring a change" or tail == "observed" or tail == "affected this answer"
+end
+
+function M.is_quiet(note)
+  if type(note) ~= "table" then return false end
+  local focus = words(note.focus)
+  if focus ~= "" and not no_point(focus) then return false end
+  local text = tostring(note.hurt or ""):lower()
+  local first, rest = text:match("^([^;:]+)[;:](.+)$")
+  if not first then first, rest = text:match("^(.-) and (.+)$") end
+  if not first then return abstains(words(text)) end
+  if not abstains(words(first)) then return false end
+  local tail = words(rest)
+  return abstains(tail) or tail == "no harness change is owed" or tail == "no harness change needed"
+    or tail == "there s nothing to improve" or tail == "a direct reply needed no tools"
+    or tail == "one call sufficed" or tail == "no tools needed"
+end
+
+-- One aggregation for a whole window (including abstentions) and for a problem.
+-- Use the same session identity as the ledger; a peer copy is not independent.
+function M.models_of(notes)
+  local by_name, list = {}, {}
+  for _, note in ipairs(notes) do
+    local name = model_name(note.model)
+    local m = by_name[name]
+    if not m then
+      m = { model = name, notes = 0, quiet = 0, sessions = 0, seen = {} }
+      by_name[name] = m
+      list[#list + 1] = m
+    end
+    m.notes = m.notes + 1
+    if M.is_quiet(note) then m.quiet = m.quiet + 1 end
+    if not m.seen[note.session] then
+      m.sessions = m.sessions + 1
+      m.seen[note.session] = true
+    end
+  end
+  for _, m in ipairs(list) do m.seen = nil end
+  table.sort(list, function(a, b) return a.model < b.model end)
+  return list
+end
+
 function M.split_quiet(notes)
   local loud, quiet = {}, 0
-  for _, note in ipairs(notes or {}) do
+  for _, note in ipairs(notes) do
     if M.is_quiet(note) then quiet = quiet + 1 else loud[#loud + 1] = note end
   end
   return loud, quiet
@@ -789,24 +746,32 @@ local function clusters_of(notes)
 end
 M.clusters_of = clusters_of
 
--- Frequency x cost x recency, each visible in the record: `count` notes, `cost` their summed integer
--- cost, and a recency weight that is 2.0 for a note written today and approaches 1.0 as it ages (a
--- problem nobody has hit in a month is not the top of today's queue).
+-- Each session contributes once, weighted by its highest observed cost here.
+-- Raw counts and summed telemetry still describe the entire cluster.
 function M.rank(clusters, opts)
   opts = opts or {}
   local now = opts.now or host.now()
   for _, cluster in ipairs(clusters) do
     local nodes, sessions, newest, cost, deltas = {}, {}, 0, 0, 0
+    local measured = { tool_calls = 0, tool_errors = 0, retries = 0, steps = 0, tokens = 0 }
     for _, note in ipairs(cluster.notes) do
       nodes[note.node] = (nodes[note.node] or 0) + 1
-      sessions[note.session] = true
+      local facts = type(note.measured) == "table" and note.measured or {}
+      for key in pairs(measured) do measured[key] = measured[key] + (facts[key] or 0) end
+      -- Older peers included their claimed delta in cost. Use only the counters.
+      local observed = measured_cost(facts)
+      sessions[note.session] = math.max(sessions[note.session] or 0, observed)
       if note.at > newest then newest = note.at end
-      cost = cost + (note.cost or 0)
+      cost = cost + observed
       deltas = deltas + (note.delta or 0)
     end
     local names, sessions_list = {}, {}
     for name in pairs(nodes) do names[#names + 1] = name end
-    for session in pairs(sessions) do sessions_list[#sessions_list + 1] = session end
+    local rank_cost = 0
+    for session, peak in pairs(sessions) do
+      sessions_list[#sessions_list + 1] = session
+      rank_cost = rank_cost + peak
+    end
     table.sort(names)
     table.sort(sessions_list)
     local age_days = math.max(0, (now - newest) / 86400)
@@ -819,7 +784,10 @@ function M.rank(clusters, opts)
     cluster.newest = newest
     cluster.age_days = age_days
     cluster.recency = recency
-    cluster.score = cluster.count * (1 + cost) * recency
+    cluster.rank_cost = rank_cost
+    cluster.measured = measured
+    cluster.models = M.models_of(cluster.notes)
+    cluster.score = (#sessions_list + rank_cost) * recency
   end
   table.sort(clusters, function(a, b)
     if math.abs(a.score - b.score) > 1e-9 then return a.score > b.score end
@@ -983,6 +951,14 @@ local function plural(count, word) return tostring(count) .. " " .. word .. (cou
 local function when(at) return os.date("%Y-%m-%d %H:%M", math.floor(tonumber(at) or 0)) end
 M.when = when
 
+function M.model_lines(models)
+  local lines = {}
+  for _, m in ipairs(models or {}) do
+    lines[#lines + 1] = string.format("  %s: %s, %d quiet, %s", m.model, plural(m.notes, "note"), m.quiet, plural(m.sessions, "session"))
+  end
+  return lines
+end
+
 local function brief(cluster, status)
   local listed, seen = {}, {}
   for _, token in ipairs(cluster.named or {}) do
@@ -1025,7 +1001,8 @@ local function brief(cluster, status)
   local evidence = {}
   for index = #cluster.notes, math.max(1, #cluster.notes - 2), -1 do
     local note = cluster.notes[index]
-    evidence[#evidence + 1] = string.format("%s#%s %s: %s", note.node, note.session:sub(1, 8), when(note.at), note.quote)
+    evidence[#evidence + 1] = string.format("%s#%s %s %s: %s", note.node, note.session:sub(1, 8),
+      when(note.at), model_name(note.model), note.quote)
   end
   local acceptance = string.format(
     "no note whose focus names `%s` after the fix commit for %d days, and the notes already in this cluster re-read as old",
@@ -1036,8 +1013,9 @@ local function brief(cluster, status)
   end
   return {
     named = named,
-    problem = string.format("%d note(s) on %s describe the same harness cost (cost %d, newest %s)",
-      cluster.count, table.concat(cluster.nodes, ","), cluster.cost, when(cluster.newest)),
+    problem = string.format("%d note(s) from %d session(s) on %s (cost %d, ranked cost %d, claimed delta %d, newest %s)",
+      cluster.count, #cluster.sessions, table.concat(cluster.nodes, ","), cluster.cost, cluster.rank_cost,
+      cluster.delta, when(cluster.newest)),
     evidence = table.concat(evidence, " | "),
     acceptance = acceptance,
   }
@@ -1084,6 +1062,7 @@ function M.report(opts)
     lines[#lines + 1] = string.format("  quiet: %s said nothing hurt and %s not ranked",
       plural(quiet_count, "note"), quiet_count == 1 and "is" or "are")
   end
+  for _, line in ipairs(M.model_lines(opts.models)) do lines[#lines + 1] = line end
   if #clusters == 0 then
     lines[#lines + 1] = "  no <turn> note matches: nothing to rank"
     return lines
@@ -1131,6 +1110,8 @@ function M.digest(opts)
   out[#out + 1] = ""
   out[#out + 1] = "Notes are the model's own `<turn>` retrospectives, redacted at collection: quoted third-party"
   out[#out + 1] = "text, addresses, numbers and connector payloads are stripped before they reach this file."
+  out[#out + 1] = ""
+  for _, line in ipairs(M.model_lines(opts.models)) do out[#out + 1] = "-" .. line end
   out[#out + 1] = ""
   if #clusters == 0 then
     out[#out + 1] = "No `<turn>` note matched, so there is nothing to rank."
