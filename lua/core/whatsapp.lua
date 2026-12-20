@@ -118,11 +118,12 @@ M.TOOLS = {
   },
   {
     verb = 'download', capability = 'whatsapp_file', effect = 'write',
-    description = 'Decrypt the media of one indexed WhatsApp message on the node that holds the account and answer with the file path there (mime, filename, bytes and sha256 included). The decrypted file lands in the bounded download folder of the node that holds the account, and the decrypt is bounded by max_bytes (524288 at most): a video larger than the bound answers download_too_large with its size instead of pretending; view-once and revoked media is never downloadable. Feed the path to OCR or transcription tools.',
+    description = 'Decrypt the media of one indexed WhatsApp message on the node that holds the account and answer with the file path there (mime, filename, bytes and sha256 included). The decrypted file lands in the bounded download folder of the node that holds the account, and the decrypt is bounded by max_bytes (524288 at most): a video larger than the bound answers download_too_large with its size instead of pretending; view-once and revoked media is never downloadable. On matching nodes cached_only=true requires a verified cache hit, without fetching from the CDN. Feed the path to OCR or transcription tools.',
     parameters = { type = 'object', properties = {
       chat = { type = 'string', maxLength = 160 }, id = { type = 'string', maxLength = 128 }, max_bytes = { type = 'integer', minimum = 1, maximum = 524288 },
+      cached_only = { type = 'boolean' },
     }, required = { 'chat', 'id' }, additionalProperties = false },
-    request = function(args) return { chat = args.chat, id = args.id, max_bytes = args.max_bytes } end,
+    request = function(args) return { chat = args.chat, id = args.id, max_bytes = args.max_bytes, cached_only = args.cached_only } end,
   },
   {
     verb = 'backfill', capability = 'whatsapp_request', effect = 'write',

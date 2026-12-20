@@ -676,13 +676,39 @@ fn ask_download(args: &Value) -> Value {
 }
 
 fn ask_download_in(q: &wa_queue::Queue, args: &Value, wait_ms: u64, build: &str) -> Value {
-    let verified = match request_of(seam::Op::Download, args, build) {
-        Ok(verified) => verified,
-        Err(refusal) => return seam::refusal(seam::Op::Download, &refusal.code, &refusal.detail),
-    };
-    let id = match enqueue(q, &verified, build) {
-        Ok(id) => id,
-        Err(answer) => return answer,
+    let op = seam::Op::Download;
+    // A routed poll carries the original arguments; codemode keeps only the job id.
+    // In-flight dedupe ends at settlement. Enqueuing here would hide the terminal
+    // result and start another CDN fetch. Both paths must still verify the file below.
+    let id = if let Some(handle) = args.get("__job") {
+        let Some(id) = handle.as_u64().filter(|id| *id > 0) else {
+            return seam::refusal(op, "invalid_request", "invalid download handle");
+        };
+        let job = match q.job(JobId(id)) {
+            Ok(Some(job)) => job,
+            Ok(None) => return seam::refusal(op, "job_lost", "the download job is no longer available"),
+            Err(_) => return seam::refusal(op, "queue_failed", "cannot read the download job"),
+        };
+        let original = serde_json::from_slice::<Value>(&job.payload).unwrap_or(Value::Null);
+        if job.queue != seam::queue() || original["op"] != op.as_str() {
+            return seam::refusal(op, "job_mismatch", "not a download job");
+        }
+        if ["chat", "id", "max_bytes", "cached_only"].iter().any(|key| args.get(*key).is_some()) {
+            let same = request_of(op, args, build).is_ok_and(|asked| asked.request == job.payload);
+            if !same {
+                return seam::refusal(op, "job_mismatch", "different download request");
+            }
+        }
+        id
+    } else {
+        let verified = match request_of(op, args, build) {
+            Ok(verified) => verified,
+            Err(refusal) => return seam::refusal(op, &refusal.code, &refusal.detail),
+        };
+        match enqueue(q, &verified, build) {
+            Ok(id) => id,
+            Err(answer) => return answer,
+        }
     };
     let answer = settle(q, seam::Op::Download, id, wait_ms);
     if answer["ok"] != Value::Bool(true) {
