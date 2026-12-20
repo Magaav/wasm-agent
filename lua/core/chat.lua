@@ -450,6 +450,8 @@ function M.run(argv)
     editor = view.live and view.stdout and height and height >= 7
       and host.getenv("WASM_AGENT_CLI_FRAME") ~= "off" })
   view.editor = input.editor
+  -- Only the native editor has the transcript and clipboard controls described in the prompt.
+  agent.tui = input.editor
   refresh_model()
   -- On Windows the native editor enables VT output. Without it, keep cooked
   -- line input and use the plain view rather than drawing ANSI controls.
@@ -1713,6 +1715,7 @@ function M.run(argv)
       agent = agentlib.new(id, printer(view), "master", USER, NODE)
       -- The REPL is the operator: `/new` cannot be reached by a script (`--once` never reads a line).
       agent.operator_present = true
+      agent.tui = input.editor
       agent.steering_pending = steering_pending
       agent.steer = function()
         if refresh_status then refresh_status() end
