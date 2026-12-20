@@ -65118,6 +65118,8 @@
       ],
       "checks": [
         "scripts/test-native-subscription.lua",
+        "scripts/test-native-steering-progress.lua",
+        "scripts/test-native-stream-progress.lua",
         "scripts/test-openai-sub.lua",
         "scripts/test-provider-management.lua",
         "scripts/test-model-route-servability.lua"
@@ -65128,10 +65130,14 @@
       "kind": "test",
       "paths": [
         "scripts/test-native-subscription.lua",
+        "scripts/test-native-steering-progress.lua",
+        "scripts/test-native-stream-progress.lua",
         "scripts/test-openai-sub.lua"
       ],
       "checks": [
         "scripts/test-native-subscription.lua",
+        "scripts/test-native-steering-progress.lua",
+        "scripts/test-native-stream-progress.lua",
         "scripts/test-openai-sub.lua"
       ]
     },
