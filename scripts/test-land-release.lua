@@ -166,11 +166,29 @@ contains(tostring(release_plan.steps.artifacts.why or ""), "nextcloud",
   "the plan names the node that forced it")
 contains(tostring(release_plan.steps.deploy.why or ""), "nextcloud:release",
   "and the deploy says which node takes the release")
+-- A factory cut applies the host-cover decision AFTER building the ring-aware plan.
+-- Cover lets tree nodes keep a binary; it cannot deliver the new Lua files to a release node.
+local cut = land.release_steps(release_plan, cover)
+eq(cut.steps.artifacts.kind, "node-release", "host cover does not remove a release node's package")
+eq(cut.lua_only, nil, "the cut does not claim a tree-only release")
+for _, step in ipairs({ "sign", "ship", "publish", "linux", "fresh" }) do
+  eq(cut.steps[step].action, "run", "a release node still requires the " .. step .. " step")
+end
+contains(cut.steps.artifacts.why, "nextcloud", "the cut retains the reason for packaging")
+contains(cut.steps.deploy.why, "nextcloud:release", "the cut retains the release mode")
+eq(cut.steps.windows.action, "skip", "the ring does not force a Windows build")
+land.no_deploy_plan(cut, { no_deploy = true })
+eq(cut.steps.deploy.action, "skip", "--no-deploy does not install the package")
+eq(cut.steps.canaries.action, "skip", "--no-deploy does not run live canaries")
+eq(cut.steps.publish.action, "run", "--no-deploy still publishes the package")
 local tree_ring = { { node = "work", mode = "tree" } }
 local tree_plan = land.build_plan({ id = "case31b", journal = { repo = tree_root } }, lua_paths, nil, tree_ring)
 eq(tree_plan.steps.artifacts.kind, "lua-tree", "a ring of tree nodes keeps the Lua-tree record")
 eq(tree_plan.steps.ship.action, "skip", "and ships no node release")
 eq(tree_plan.steps.publish.action, "skip", "and publishes none")
+local tree_cut = land.release_steps(tree_plan, cover)
+eq(tree_cut.steps.artifacts.kind, "lua-tree", "host cover still saves a tree-only ring the build")
+eq(tree_cut.lua_only, cover, "a tree-only cut retains its host cover evidence")
 eq(land.build_plan({ id = "case31c", journal = { repo = tree_root } }, lua_paths, nil, nil).steps.artifacts.kind and
   land.build_plan({ id = "case31c", journal = { repo = tree_root } }, lua_paths, nil, nil).steps.ship.action,
   "skip", "no ring named: the configured ring decides, and it is all tree nodes")
