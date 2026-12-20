@@ -233,10 +233,9 @@ end
 -- What a settled nested call says: its state, how long it took, and the error code the row shows in
 -- red (`web_http_429`, not "failed"). `{state:"pending", op}` is its own state - a call that
 -- outlived its wait is not a failure and not a success.
-local function live_settled(ctx, id, name, result, called, started)
+local function live_settled(ctx, id, name, result, success, ms)
   local r = type(result) == 'table' and result or nil
-  local state = 'ok'
-  if not called or (r and (r.error or r.ok == false)) then state = 'failed' end
+  local state = success and 'ok' or 'failed'
   if r and r.state == 'pending' then state = 'pending' end
   -- The call's own CONTENT, so the reader sees what the command said under its row (Victor 21/11).
   -- An allow-list of the two output strings and nothing else: the operation envelope around them
@@ -249,7 +248,7 @@ local function live_settled(ctx, id, name, result, called, started)
       stderr = type(r.stderr) == 'string' and r.stderr or '' }
   end
   live(ctx, { type = 'codemode_call', id = id, name = name, state = state,
-    ms = math.floor(((tonumber(host.now()) or started) - started) * 1000),
+    ms = ms,
     error = r and r.error or nil, code = r and (r.code or r.error) or nil, op = r and r.op or nil,
     output = output })
 end
@@ -873,7 +872,7 @@ local function settle_call(s,call)
      live(ctx,{type='codemode_call',id=call.id,name=call.tool,node=at_node,arguments=params,state='running'})
      local live_started=tonumber(host.now()) or 0
      local called,result=pcall(pending_calls.invoke,s.dispatch,s.popts,call.tool,params,stripped,wait_s,nothrow,at_node);admitted=true
-     live_settled(ctx,call.id,call.tool,result,called,live_started)
+     local live_ms=math.floor(((tonumber(host.now()) or live_started)-live_started)*1000)
      if called then pending_now=pending_calls.open_view(result) end
      -- The stop's sentence, kept on this run's ctx for the cancel error below (see cancel_error).
      if called and type(result)=='table' and type(result.stop_note)=='string' and type(ctx)=='table' then
@@ -923,6 +922,9 @@ local function settle_call(s,call)
      if at_node and type(params)=='table' then thrown_params={};for key,item in pairs(params)do thrown_params[key]=item end;thrown_params.node=at_node end
      local thrown=bash_fails.thrown(call.tool,thrown_params,value,nothrow)
      if thrown then value,success=thrown,false end
+     -- Keep the command's output and timing, but use the journal's verdict: an expected
+     -- grep miss or a nothrow exit is an answer even when the process reported ok=false.
+     live_settled(ctx,call.id,call.tool,result,success,live_ms)
      -- The shape the SCRIPT saw, recorded once per change (lua/core/return_shapes.lua never raises).
      if success and connector_name(call.tool) then return_shapes.learn(call.tool,current['function'].parameters,value) end
      -- Item 4 (round 3): a bash/shell call the DIRECT path would call a read (git status, rg, ls) is
