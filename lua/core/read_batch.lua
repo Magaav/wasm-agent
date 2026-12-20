@@ -3,7 +3,6 @@
 -- it: the paging is a property of the batch, not of one tool name.
 local json=dofile('lua/vendor/json.lua')
 local output=dofile('lua/core/pure.lua')('lua/core/tool_output.lua')
-local paths=dofile('lua/core/paths.lua')
 local M={}
 local PREFIX='batch.cursor.v2:'
 local function decode(raw)local ok,value=pcall(json.decode,tostring(raw or ''));return ok and type(value)=='table' and value or nil end
@@ -15,7 +14,7 @@ local function save(record)
 end
 local function artifact(ref,owner)
  if type(ref)~='table' or type(ref.sha256)~='string' or not ref.sha256:match('^%x+$') or #ref.sha256~=64 then return nil,'batch_snapshot_invalid' end
- local text=host.read_file(paths.data()..'/tool-results/'..ref.sha256:lower()..'.txt')
+ local text=host.read_file(output.artifact_path(ref.sha256:lower()))
  if not text or #text~=ref.bytes or host.sha256(text)~=ref.sha256 then return nil,'batch_snapshot_changed' end
  local value=decode(text);if not value or type(value.results)~='table' then return nil,'batch_snapshot_invalid' end
  if owner=='tool_call' then
@@ -35,14 +34,30 @@ local function artifact(ref,owner)
  end
  return value
 end
+local function envelope(total,first,owner,ref,original)
+ local outcomes={}
+ for i=1,total do
+  local item=original and original.results[i]
+  outcomes[i]={index=i,ok=item~=nil and item.error==nil and item.ok~=false}
+ end
+ return {ok=original and original.ok or false,failed=original and original.failed or total,
+  results={},outcomes=outcomes,total=total,first_index=first,last_index=first-1,
+  complete=false,has_more=true,full_result=ref,next_cursor=string.rep('0',36),
+  note='Whole results packed within the unchanged view budget. Follow next_cursor with '..owner..'; cached originals are not refetched. Item positions start at first_index. Versions, errors, images and edit receipts remain exact.'}
+end
+-- Reserve the largest one-slot wrapper before file_tools.read creates its byte cursor and
+-- edit receipt. All outcomes false, widest byte count, real escaped artifact path. Each slot
+-- may fill its own page; dividing by the number of reads would needlessly split small files.
+function M.read_budget(total,owner)
+ local ref=output.reference(string.rep('0',64),math.maxinteger)
+ local view=envelope(total,total,owner,ref)
+ return output.MAX_BYTES-#json.encode(view)
+end
 local function page(original,scope,ref,first,owner)
  owner=owner or 'tool_call'
  local total=#original.results
  if type(first)~='number' or first%1~=0 or first<1 or first>total then return {error='batch_cursor_invalid'} end
- local outcomes={};for i,item in ipairs(original.results)do outcomes[i]={index=i,ok=item.error==nil and item.ok~=false} end
- local view={ok=original.ok,failed=original.failed,results={},outcomes=outcomes,total=total,first_index=first,last_index=first-1,
-  complete=false,has_more=true,full_result=ref,next_cursor=string.rep('0',36),
-  note='Whole results packed within the unchanged view budget. Follow next_cursor with '..owner..'; cached originals are not refetched. Item positions start at first_index. Versions, errors, images and edit receipts remain exact.'}
+ local view=envelope(total,first,owner,ref,original)
  for i=first,total do
   view.results[#view.results+1]=original.results[i];view.last_index=i
   if #json.encode(view)>output.MAX_BYTES then view.results[#view.results]=nil;view.last_index=i-1;break end

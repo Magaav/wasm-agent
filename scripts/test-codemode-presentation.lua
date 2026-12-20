@@ -66,6 +66,70 @@ assert(host.write_file(reference.path,cache)) -- restored deliberately, for the 
 memory.meta_set('presentation-cursor',batch.next_cursor)
 memory.meta_set('presentation-session',sid)
 
+-- A native read can fit alone but overflow once the batch adds its reference and cursor.
+-- Keep two independent byte-column cursors, even for a read on a later cached page.
+do
+ local long=root..'/'..string.rep('p',100)..'.txt'
+ local other=root..'/other.txt'
+ local small=root..'/small.txt'
+ local source={ [long]=('🐋abc'):rep(16000)..'\nlast line\n', [other]=('café🚀'):rep(13000)..'\r\ntail' }
+ for path,bytes in pairs(source)do assert(host.write_file(path,bytes)) end
+ assert(host.write_file(small,'original'))
+ local function read(path) return {name='read',arguments={path=path}} end
+ local group={read(long),read(other)}
+ for i=3,8 do group[i]=read(small) end
+ -- The outer limit is not a second raw-content reserve. A near-limit whole file
+ -- whose encoded receipt fits still gets the exact same bytes and edit address.
+ local fitting=root..'/fits.txt'
+ local payload=string.rep('x',output.MAX_BYTES-2500)
+ assert(host.write_file(fitting,payload))
+ local single=tools.dispatch(memory,'read',{path=fitting},'master',ctx)
+ local pair=tools.dispatch(memory,'tool_call',{calls={read(fitting),read(fitting)}},'master',ctx)
+ check(single.selection and pair.results and pair.results[1].content==payload and pair.results[1].selection==single.selection,
+  'a whole result that fits with its receipt must not turn into a partial read')
+ local standalone=tools.dispatch(memory,'read',{path=long},'master',ctx)
+ local function page(args)
+  local b=tools.dispatch(memory,'tool_call',args,'master',ctx)
+  check(not b.error and b.results,'full-sized read fits the batch wrapper: '..tostring(b.error))
+  check(#json.encode(b)<=output.MAX_BYTES and #b.outcomes==8,'bounded page, every outcome visible')
+  return json.decode(output.project('tool_call',b))
+ end
+ local first=page({calls=group})
+ check(first.next_cursor and first.first_index==1,'oversized group starts with one complete native page')
+ assert(host.write_file(small,'changed after first page'))
+ local seen=0
+ while true do
+  for _,item in ipairs(first.results)do
+   seen=seen+1
+   if seen<=2 then
+    local bytes=assert(source[item.path]);local parts={item.content}
+    check(item.truncated and item.next_offset==1 and item.next_column==1+#item.content and not item.selection,'partial line carries its exact byte column, not an edit receipt')
+    while not item.eof do
+     local next_read=assert(item.truncation.next)
+     check(next_read.version==host.sha256(bytes) and next_read.column==item.next_column and next_read.offset==item.next_offset,'version-pinned continuation of this read')
+     item=tools.dispatch(memory,'read',next_read,'master',ctx)
+     check(not item.error and #item.content>0 and #parts<64,'continuation advances')
+     parts[#parts+1]=item.content
+    end
+    check(table.concat(parts)==bytes,'UTF-8, CRLF and final bytes reconstruct exactly')
+   else
+    check(item.content=='original' and item.selection,'later slots retain cached bytes and edit receipts')
+   end
+  end
+  if not first.next_cursor then break end
+  first=page({cursor=first.next_cursor})
+  check(first.first_index==seen+1,'batch resumes at the next slot without repeating a read')
+ end
+ check(seen==8,'all eight slots accounted for')
+ -- A refused read is its own outcome; it neither poisons its neighbor nor leaks a limit.
+ local refused=read(long);refused.arguments.version=string.rep('0',64)
+ local mixed=tools.dispatch(memory,'tool_call',{calls={read(small),refused}},'master',ctx)
+ check(mixed.failed==1 and mixed.results[1].content=='changed after first page'
+  and mixed.results[2].error=='file_changed','one stale version leaves the neighboring read intact')
+ local again=tools.dispatch(memory,'read',{path=long},'master',ctx)
+ check(again.content==standalone.content and again.next_column==standalone.next_column,'standalone budget unchanged after batch')
+end
+
 -- 4. Presentation of a script's own call: a big single read, `text` versus `showCall`. The live file is
 -- restored first: the cache above proved it answers the CAPTURED bytes, and this step reads live bytes.
 local big=root..'/doc1.txt'

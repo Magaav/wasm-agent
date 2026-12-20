@@ -451,7 +451,10 @@ function M.read(args,store_image,view_bytes,scope)
   -- back "omitted" and the model loses the exact-cursor contract that makes pagination
   -- work at all. Deriving it here is what keeps the two from drifting apart again.
   local view_budget=math.min(output.MAX_BYTES,tonumber(view_bytes) or output.MAX_BYTES)
-  local capacity=view_budget-2048
+  -- Try the ordinary page first: a complete read with its edit receipt can fit even if
+  -- subtracting the outer wrapper from the raw byte allowance would split it.
+  local reserve=2048
+  local capacity=output.MAX_BYTES-reserve
   local part,next_byte=output.slice(text:sub(1,last),first,capacity)
   -- envelope() writes the byte range it actually produced here, so the page recorded after the shrink
   -- loop is the page that is RETURNED (a whole-file page carries no range{} field).
@@ -532,7 +535,10 @@ function M.read(args,store_image,view_bytes,scope)
   end
   local result=envelope()
   while #json.encode(result)>view_budget and capacity>4 do
-    capacity=math.floor(capacity/2);part,next_byte=output.slice(text:sub(1,last),first,capacity);result=envelope()
+    -- On a routed read, account for the batch wrapper before halving for JSON escaping.
+    local reduced=math.max(4,view_budget-reserve)
+    capacity=capacity>reduced and reduced or math.floor(capacity/2)
+    part,next_byte=output.slice(text:sub(1,last),first,capacity);result=envelope()
   end
   if #json.encode(result)>view_budget or (#part==0 and next_byte<=#text) then return {error='read_envelope_exceeds_budget',version=hash} end
   -- Record the page that is ACTUALLY RETURNED, once, and only here (review r1 MUST 1). This used to

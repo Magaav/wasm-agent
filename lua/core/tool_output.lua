@@ -41,18 +41,26 @@ function M.slice(text, from, count)
   return text:sub(from,last), last + 1
 end
 
+function M.artifact_path(hash)
+  return paths.data() .. "/tool-results/" .. hash .. ".txt"
+end
+
+-- The batch pager sizes this exact reference before dispatch, without writing an artifact.
+function M.reference(hash,bytes)
+  return {sha256=hash,path=M.artifact_path(hash),bytes=bytes}
+end
+
 function M.store(text)
-  local hash = host.sha256(text)
-  local path = paths.data() .. "/tool-results/" .. hash .. ".txt"
-  if host.read_file(path) ~= text then
-    if not host.write_file(path, text) then error("tool_output_store_failed:" .. path) end
+  local ref = M.reference(host.sha256(text),#text)
+  if host.read_file(ref.path) ~= text then
+    if not host.write_file(ref.path, text) then error("tool_output_store_failed:" .. ref.path) end
   end
-  return {sha256=hash,path=path,bytes=#text}
+  return ref
 end
 
 function M.read(id, offset, limit)
   if type(id) ~= "string" or #id ~= 64 or id:find("[^0-9a-fA-F]") then return {error="invalid_output_id"} end
-  local path = paths.data() .. "/tool-results/" .. id:lower() .. ".txt"
+  local path = M.artifact_path(id:lower())
   local text = host.read_file(path)
   if not text then return {error="output_not_found"} end
   if host.sha256(text) ~= id:lower() then return {error="output_hash_mismatch"} end
@@ -551,7 +559,7 @@ function M.context_view(name, content)
       local ref=decoded.full_result
       local id=ref.sha256
       local valid=type(id)=="string" and #id==64 and not id:find("[^0-9a-fA-F]")
-      local original=valid and host.read_file(paths.data().."/tool-results/"..id:lower()..".txt") or nil
+      local original=valid and host.read_file(M.artifact_path(id:lower())) or nil
       if original and host.sha256(original)==id:lower() then
         local read_ok,full=pcall(json.decode,original)
         if read_ok then decoded=full end

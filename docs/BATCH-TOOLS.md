@@ -43,7 +43,15 @@ retired: batch in code mode - Promise.all(items.map(x => tools.<single>(x)))
   facade's batch and stays. It is the paging surface in
   [CODEMODE-PRESENTATION.md](CODEMODE-PRESENTATION.md): a reply that exceeds the view budget keeps every
   item's outcome visible and returns `next_cursor`.
-- `lua/core/read_batch.lua` stays, as the pager behind that `tool_call` batch.
+- A local text `read` in this batch gets the space left after the pager reserves the encoded
+  wrapper for one slot, not a fraction of the page shared with its neighbors. A native page that
+  fits keeps its bytes and edit receipt. The file reader shortens an oversized page **before**
+  recording its range. A partial line is not an editable selection.
+- There are two different continuations. `tool_call({cursor: next_cursor})` returns **later slots**
+  from the original snapshot without re-executing the batch. Within one file, pass the item's
+  `truncation.next` to `read` for **later bytes** (line, UTF-8 byte column and version). If the
+  file changed, that read refuses rather than mixing versions. Non-text results and metadata
+  too large to fit even without content are outside this text-paging guarantee.
 - The peer protocol keeps its read set (`read`, `ls`, `grep`, `sessions`, `session`,
   `search_messages`, `recall`, read-only `bash`), and `remote` with `capability:"batch"` runs up to eight
   peer reads in one signed round trip. A retired batch name sent to a peer is answered with the one
