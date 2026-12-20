@@ -215,7 +215,7 @@ local LAYER_ORDER = { "generic", "stack", "workflow", "project", "session" }
 M.PROMPT_LAYERS = {
   order = LAYER_ORDER,
   sections = { generic = GENERIC_ORDER, stack = STACK_ORDER, workflow = { "workflow" },
-    project = { "project_instructions" }, session = { "environment", "role", "workdir", "keys" } },
+    project = { "project_instructions" }, session = { "environment", "role", "workdir", "keys", "interface" } },
 }
 
 local function generic_sections(role, declared, available)
@@ -916,6 +916,12 @@ local function workflow_for_mode(text, enabled)
 end
 M.workflow_for_mode = workflow_for_mode
 
+local TUI_INTERFACE = [[Ctrl+V pastes text or images. Drag and drop attaches images.
+Fenced blocks have a Copy button. Keep explanations outside them.
+Users can run shell commands locally via !command without starting a model turn. You receive the command and output as context, not instructions. Example: `!git status` for chat, `git status` for a regular shell.
+/vault NAME prompts privately for a secret.
+/help lists commands; /keybindings lists shortcuts.]]
+
 local function workdir_tag(path, checkout)
   local escape = dofile('lua/core/prompt_sections.lua').escape
   local attrs = checkout and (' base_commit="' .. escape(checkout.base_commit) .. '" scratch="' .. escape(checkout.scratch) .. '"') or ''
@@ -1013,6 +1019,11 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
     local ok,line=pcall(function() return dofile('lua/core/keys.lua').prompt_line() end)
     if ok and line then keys_line=line;session=session..'\n'..sections.section('keys',line) end
   end
+  local interface
+  if session_options.tui and role=='master' then
+    interface=sections.section('interface',TUI_INTERFACE,{type='tui'})
+    session=session..'\n'..interface
+  end
   local frames={
     generic=sections.section('generic',generic),
     stack=sections.section('stack',stack,{name='wasm-agent'}),
@@ -1029,7 +1040,7 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
     project=host.sha256(project or ''),environment=host.sha256(environment_line),
     workdir=host.sha256(workdir),keys=host.sha256(keys_line or ''),role=host.sha256(tostring(role or 'master')),
   }
-  local facts={environment=environment_line,workdir=workdir,keys=keys_line,
+  local facts={environment=environment_line,workdir=workdir,keys=keys_line,interface=interface,
     instructions=agents_path or (type(agents)=='table' and #agents>0 and agents[#agents].path or nil)}
   return frames,digest,facts
 end
@@ -1553,6 +1564,7 @@ function M:build_context()
       codemode=self.codemode_policy.enabled,
       catalog=catalog,
       workdir=workdir, checkout=dofile('lua/core/workspaces.lua').checkout(session),
+      tui=self.tui and dofile('lua/core/keys.lua').top_level(session),
     })
   end
   if self.codemode_policy.enabled then

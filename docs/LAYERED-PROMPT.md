@@ -24,7 +24,7 @@ not a new incremental provider protocol.
 - `<stack>`: `safety`, `tools`, `guidelines`, `skills`
 - `<workflow>`: `workflow`
 - `<project>`: `project_instructions`
-- `<session>`: `environment`, `role`, `workdir`, `keys`
+- `<session>`: `environment`, `role`, `workdir`, `keys`, `interface`
 <!-- /generated -->
 
 - `<generic>`: who the agent is and how it works (identity, completion and verification, style,
@@ -62,7 +62,9 @@ not a new incremental provider protocol.
   It sits after `<config>/AGENTS.md` and before the project chain, so neither of those two ordering
   contracts moves.
 - `<session>`: environment, `<role name="..."/>`, `<workdir path="..."/>` (the session worktree
-  when one is bound) and the vault key names for a master.
+  when one is bound) and the vault key names for a master. Top-level chats in the native terminal
+  editor also get `<interface type="tui">` with paste, copy, `!command`, vault and help guidance.
+  Switching clients updates that guidance via a session note, not a prefix rewrite.
 
 Existing checkpoint summaries and unanswered-turn recovery notices get an explicit
 `<onSessionStart_injection source="session.summary|resume_notice">` frame in their
