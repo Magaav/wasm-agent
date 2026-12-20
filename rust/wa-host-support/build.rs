@@ -31,8 +31,10 @@ fn main() {
         build.file(path);
     }
     build.compile("lua");
-    // libm and libdl are Unix libraries; on Windows the C runtime provides both.
-    if target_os != "windows" {
+    // musl supplies math and dl symbols in libc. Rust's self-contained musl
+    // targets do not ship the empty libm/libdl archives some toolchains add.
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os != "windows" && target_env != "musl" {
         println!("cargo:rustc-link-lib=m");
         println!("cargo:rustc-link-lib=dl");
     }
