@@ -213,6 +213,13 @@ vu.last_seq = prompt
 vu:follow_checkpoint(sid_user, prompt, mine_user)
 eq(#vu.drawn, 0, "a user line this view already drew (its own Enter, its own checkpoint) is never drawn again")
 
+local compact = memory.append_turn(sid_user, {role='summary', content='a compaction checkpoint'})
+vu.last_seq = answer
+mine_user[compact] = true
+vu:follow_checkpoint(sid_user, compact, mine_user)
+vu:follow_checkpoint(sid_user, compact, mine_user)
+eq(table.concat(vu.drawn, ','), tostring(compact), 'a followed compaction is drawn once from its stored row')
+
 -- 10. The finished line of an unknown end.
 local line = cli_view.methods.run_numbers({ turn = { rounds = 1 }, totals = {}, context = 0 }, nil, "0:01",
   { ok = false, state = "unknown", at = 0 })
