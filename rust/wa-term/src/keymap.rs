@@ -116,7 +116,7 @@ pub enum DraftAct {
     PageUp, PageDown, Bottom, Nav,
     /// Hand the keys to the spawned-agents strip (Up/Down then move its window), or take them back.
     StripFocus,
-    /// The first `!` of an empty draft: the line is a shell command.
+    /// A `!` at the start of the draft: the line is a shell command.
     BashMode,
     /// Any other printable character: it goes into the draft at the cursor.
     Type,
@@ -315,7 +315,7 @@ pub const BINDINGS: &[Binding] = &[
     d("Sending", "Esc Esc", Trigger::Seq(b"\x1b\x1b"), DraftAct::Escape,
       "one Esc, for a terminal that sends the key twice"),
     d("Sending", "!", Trigger::Byte(b'!'), DraftAct::BashMode,
-      "on an empty draft: the line is run here as a bash command, its output kept as context"),
+      "type or paste at the start of the draft for bash mode; Enter runs the command and keeps its output as context"),
 
     // ---- the draft: running a turn ---------------------------------------------------------
     d("Running a turn", "Ctrl+C", Trigger::Byte(3), DraftAct::Interrupt,
