@@ -114,6 +114,18 @@ ok(contacts.ok ~= false and contacts.served_by == "openclaw" and contacts.asked_
   "the answer is the account node's, and it says so: " .. json.encode(contacts))
 ok(contacts.state == nil and contacts.retry == nil, "no queued local job reaches the model: " .. json.encode(contacts))
 
+-- A projection must not degrade to an unfiltered reply from an older owner.
+local filtered = { chat = "5551@s.whatsapp.net", has = { "media" }, direction = "outgoing", view = "compact" }
+local legacy = tools.dispatch(memory, "mcp_whatsapp_read", filtered, "master", routed_ctx({ "openclaw" }, function()
+  return { ok = true, messages = { { text = "unrequested body" } } }
+end))
+ok(legacy.error == "whatsapp_query_options_unsupported" and legacy.messages == nil, "a legacy owner cannot leak the full thread")
+local projected = tools.dispatch(memory, "mcp_whatsapp_read", filtered, "master", routed_ctx({ "openclaw" }, function(_, _, args)
+  ok(args.direction == "outgoing" and args.has[1] == "media" and args.view == "compact", "list filters reach the owner")
+  return { ok = true, messages = { { id = "A" } }, matched = 1, returned = 1, has_more = false }
+end))
+ok(projected.returned == 1 and projected.messages[1].id == "A", "a projected page is delivered")
+
 -- Every read verb routes, not only contacts: the same door, the same answer shape.
 calls.remote = {}
 local verbs = {

@@ -53,8 +53,66 @@ M.COMPONENT = 'wa-whatsapp'
 -- is told the truth, and a caller that passes more is clamped by the same number in Rust
 -- (`wa_whatsapp_index::SEARCH_MAX`, `READ_MAX`, `CONTACTS_MAX`).
 local function string_of() return { type = 'string' } end
-local function integer_of() return { type = 'integer' } end
 local function bounded(minimum, maximum) return { type = 'integer', minimum = minimum, maximum = maximum } end
+
+-- One schema is also the allowlist for each queued request. No caller-supplied
+-- op can change the door, and new projections travel unchanged to the owner.
+local kinds = { 'text', 'image', 'video', 'audio', 'voice', 'document', 'sticker', 'location', 'contact',
+  'poll', 'reaction', 'edit', 'delete', 'other' }
+local function selection(values, description)
+  return { type = 'array', minItems = 1, maxItems = #values, uniqueItems = true,
+    items = { type = 'string', enum = values }, description = description }
+end
+local function time_bound()
+  return { anyOf = { { type = 'integer' }, { type = 'string', pattern = '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' } },
+    description = 'Inclusive. Epoch seconds or milliseconds, or YYYY-MM-DD at UTC midnight.' }
+end
+local function list_parameters(verb, maximum)
+  local read, search = verb == 'read', verb == 'search'
+  local fields = { 'chat', 'name', 'type', 'confidence', 'matched', 'matched_source', 'messages', 'last_at', 'at_local', 'at_iso' }
+  local p = {
+    limit = bounded(1, maximum),
+    cursor = { type = 'string', maxLength = 1024, description = 'Pass next_cursor with the same filters and ordering while has_more is true.' },
+    view = { type = 'string', enum = { 'count', 'compact', 'full' },
+      description = 'count: matched only, no rows. compact: identifiers and essential metadata. full: full public rows with stored text (bounded). Omit for the original response.' },
+  }
+  if read or search then
+    p.chat = { type = 'string', maxLength = read and 80 or 160, description = 'Exact JID or a name. Use contacts to disambiguate names.' }
+    p.direction = { type = 'string', enum = { 'incoming', 'outgoing', 'any' }, description = 'Filter on account ownership. Default any.' }
+    p['from'] = { type = 'string', maxLength = 160, description = 'Sender: exact JID, person name (best matching people or group member name), or "me" for this account (direction:outgoing). Use a JID for a contact named me.' }
+    p.kind = { type = 'string', enum = kinds, description = 'One kind instead of kinds. voice is push-to-talk; audio is a file. Read folds reactions onto messages.' }
+    p.kinds = selection(kinds, 'Match any listed kind; do not also pass kind.')
+    p.has = selection({ 'media' }, 'Require an attachment with indexed media metadata, not just text, links or locations.')
+    p.since, p['until'] = time_bound(), time_bound()
+    p.group_by = { type = 'string', enum = { 'kind' }, description = 'Return groups:{kind:count} over all matches, without rows. Counts take no fields or cursor.' }
+    fields = { 'id', 'chat', 'at', 'at_local', 'at_iso', 'kind', 'from', 'direction', 'own', 'text', 'media', 'filename', 'size', 'mime', 'edited', 'deleted', 'reply_to' }
+    if read then
+      fields[#fields+1] = 'reactions'
+      p.before = { type = 'string', maxLength = 128, description = 'Legacy next_before message id, instead of cursor.' }
+    else
+      for _, field in ipairs({ 'chat_name', 'chat_newest_ts', 'score' }) do fields[#fields+1] = field end
+      p.q = { type = 'string', maxLength = 200, description = 'All words, accent-folded. Searches text, captions, filenames, OCR and transcripts.' }
+      p.order = { type = 'string', enum = { 'newest', 'relevance' }, description = 'Defaults to newest in a chat or without q, otherwise best match first.' }
+    end
+  else
+    p.q = { type = 'string', maxLength = 80, description = 'Saved name, part of a name or formatted phone number. Omit to list chats.' }
+  end
+  p.fields = selection(fields, 'Only these public fields per row, overriding compact defaults. Missing values omitted. Not for counts.')
+  local schema = { type = 'object', properties = p, additionalProperties = false }
+  if read then schema.required = { 'chat' } end
+  return schema
+end
+local function list_request(schema)
+  return function(args)
+    local request = {}
+    for key in pairs(schema.properties) do request[key] = args[key] end
+    return request
+  end
+end
+local contacts_params = list_parameters('contacts', 20)
+local read_params = list_parameters('read', 100)
+local search_params = list_parameters('search', 50)
+local page_note = ' Filters combine before paging. matched is the total; returned is this page. While has_more, pass next_cursor as cursor. Check as_of and index for freshness.'
 
 -- The verbs, in the order a reader needs them: find the chat, read it, look inside one message, then
 -- the three that leave this node. `capability` is the host capability the answer comes from;
@@ -63,46 +121,21 @@ local function bounded(minimum, maximum) return { type = 'integer', minimum = mi
 M.TOOLS = {
   {
     verb = 'contacts', capability = 'whatsapp_index', effect = 'read',
-    description = 'Which WhatsApp chat a name means. Answers from every name this node knows for a chat, best match first: the name the phone\'s address book saved for the contact (the one you typed when you saved them - case, accents and emoji do not matter, so "laura" finds "Laura ❤️"), the name the contact writes on their own messages, a business account\'s own name, a group subject when one was fetched, and the chat\'s phone number in any formatting ("+55 19 99482-7533", "5519994827533", "(19) 99482-7533"). Each candidate carries its exact JID, whether it is a person or a group, how many messages, when it was last heard from, a confidence (exact, prefix, partial), which name matched (matched) and where that name came from (matched_source: address_book, push_name, profile, contact_card, group_subject, number). One exact match also fills chat; several matches are listed as candidates and marked ambiguous, never resolved, because picking the wrong Laura is the mistake this exists to prevent. When nothing matches, index says how many chats and address-book contacts the node knows - 0 address_book means no address book has synced to it yet, which is a different fact from "nobody by that name". No query lists the chats the index knows, newest first. An older name for this question - whatsapp_contacts, mcp_whatsapp_native_lookup_self_<hash>, mcp_whatsapp_native_list_chats_<hash>, or peer_<node>__whatsapp_contacts - is refused with this one.',
-    parameters = { type = 'object', properties = {
-      q = { type = 'string', maxLength = 80, description = 'The name to resolve - the one you saved on your phone, part of it, or a phone number in any formatting. Omit it to list the chats the index knows.' },
-      limit = bounded(1, 20),
-    }, additionalProperties = false },
-    request = function(args) return { q = args.q, limit = args.limit } end,
-    -- What a script reads from the answer (rust/components/wa-whatsapp/src/index.rs `contacts`,
-    -- `candidate_json`); the connector index prints it after the arguments (lua/core/return_shapes.lua).
-    returns = '{chat,ambiguous,candidates:[{chat,name,type,confidence,at_local}],count,matched,truncated,next,limit_asked}',
+    description = 'Which WhatsApp chat a name means. Answers from every name this node knows for a chat, best match first: the name the phone\'s address book saved for the contact (the one you typed when you saved them - case, accents and emoji do not matter, so "laura" finds "Laura ❤️"), the name the contact writes on their own messages, a business account\'s own name, a group subject when one was fetched, and the chat\'s phone number in any formatting ("+55 19 99482-7533", "5519994827533", "(19) 99482-7533"). Each candidate carries its exact JID, whether it is a person or a group, how many messages, when it was last heard from, a confidence (exact, prefix, partial), which name matched (matched) and where that name came from (matched_source: address_book, push_name, profile, contact_card, group_subject, number). One exact match also fills chat; several matches are listed as candidates and marked ambiguous, never resolved, because picking the wrong Laura is the mistake this exists to prevent. When nothing matches, index says how many chats and address-book contacts the node knows - 0 address_book means no address book has synced to it yet, which is a different fact from "nobody by that name". No query lists the chats the index knows, newest first. An older name for this question - whatsapp_contacts, mcp_whatsapp_native_lookup_self_<hash>, mcp_whatsapp_native_list_chats_<hash>, or peer_<node>__whatsapp_contacts - is refused with this one.' .. ' Example: {q:"Laura",view:"compact"}. Pass next_cursor as cursor to continue.',
+    parameters = contacts_params, request = list_request(contacts_params),
+    returns = '{chat,ambiguous,candidates:[{chat,name,type,confidence,at_local}],matched,returned,has_more,next_cursor}',
   },
   {
     verb = 'search', capability = 'whatsapp_index', effect = 'read',
-    description = 'Search every WhatsApp message this account has indexed: text, captions, document filenames and voice-note transcripts, accent-folded, so "acao" finds "Ação" and "relatorio" finds "Relatório.pdf". Messages of every kind are indexed (text, image, video, audio, voice note, document, sticker, location, contact card, poll) and so are edits and deletions. Narrow with at least one of q, chat, kind or from; the filters combine (since/until is a time window in epoch milliseconds, seconds accepted). Every hit carries the chat name, the sender name, the time three ways (at, at_local, at_iso) and the message shape, and a long body is a pointer to whatsapp_message. The best match comes first; a search that matched more than it could return says truncated=true and matched=N. The answer says how it is sorted (order) and how fresh it is (as_of, index, last_received_s, connected); every hit carries its time and chat.',
-    parameters = { type = 'object', properties = {
-      q = { type = 'string', maxLength = 200, description = 'Literal text, accent-folded.' },
-      chat = { type = 'string', maxLength = 160 }, ['from'] = { type = 'string', maxLength = 160 },
-      -- The kinds the index distinguishes (`wa_whatsapp_index::KINDS`): `voice` is a push-to-talk note,
-      -- `audio` a music file, and `edit`/`delete` are the events a source mutation produces.
-      kind = { type = 'string', enum = { 'text', 'image', 'video', 'audio', 'voice', 'document', 'sticker',
-        'location', 'contact', 'poll', 'reaction', 'edit', 'delete', 'other' },
-        description = 'Only this message kind. voice is a push-to-talk note; audio is a music file.' },
-      ['since'] = integer_of(), ['until'] = integer_of(), limit = bounded(1, 50),
-    }, additionalProperties = false },
-    request = function(args)
-      return { q = args.q, chat = args.chat, kind = args.kind, ['from'] = args['from'], ['since'] = args['since'], ['until'] = args['until'], limit = args.limit, order = args.order }
-    end,
-    -- index.rs `search` + `hit_json` (a hit is `view::message` plus chat_name/score).
-    returns = '{hits:[{id,chat,chat_name,at_local,from:{own,name},text,chat_newest_ts}],count,matched,truncated,limit_asked}',
+    description = 'Search indexed WhatsApp messages by words, chat, sender, direction, kind(s) or attachments. Give at least one of these. "acao" finds "Ação". Count sent attachments across chats: {from:"me",has:["media"],group_by:"kind"}. For text: {q:"invoice",kinds:["document","image"],view:"compact"}.' .. page_note,
+    parameters = search_params, request = list_request(search_params),
+    returns = '{hits:[{id,chat,chat_name,at_local,from:{own,name},text}],matched,returned,has_more,next_cursor,groups}',
   },
   {
     verb = 'read', capability = 'whatsapp_index', effect = 'read',
-    description = 'Read one WhatsApp chat, newest message first. chat is an exact JID (<digits>@s.whatsapp.net, <digits>@lid, <digits>@g.us) OR a name: a name is resolved through the same ranking the contacts tool uses, and an ambiguous name answers with the candidates instead of reading the wrong chat. The answer starts with a header - the chat name, whether it is a person or a group, a group\'s participant names, and the unread count when the index has one - then the messages: id, time three ways, from (name and jid), text (a snippet, with full for the whole stored body), reply_to (the quoted message), reactions folded on, media metadata, and edited/deleted flags. Pass next_before back as before to read the older page. An older name for this question - whatsapp_read, mcp_whatsapp_native_read_newest_<hash>, mcp_whatsapp_native_inspect_chat_<hash>, or peer_<node>__whatsapp_read - is refused with this one, so a name from an older build still finds the tool that answers it. The answer says how fresh it is (as_of, index, pending) and whether a quiet answer is this chat or a stuck pipe (last_received_s, connected); read again in a second when pending is not empty. One person under @lid and phone is one history.',
-    parameters = { type = 'object', properties = {
-      chat = { type = 'string', maxLength = 80, description = 'An exact chat JID, or a name to resolve (ambiguous names answer with candidates).' },
-      before = { type = 'string', maxLength = 128, description = 'The next_before cursor from the previous page.' },
-      limit = bounded(1, 100),
-    }, required = { 'chat' }, additionalProperties = false },
-    request = function(args) return { chat = args.chat, before = args.before, limit = args.limit } end,
-    -- index.rs `read`: `view::chat_header` + messages in `view::message`'s shape + the page cursor.
-    returns = '{header:{chat,name,type},messages:[{id,at_local,from:{own,name},text,reply_to:{id,quote}}],has_more,next_before}',
+    description = 'Read one WhatsApp chat, newest first. Exact JID or name; ambiguous names return candidates. Linked phone and @lid share one history. Defaults to a header and messages with text snippets, quotes, reactions, media and edits. For sent attachments only: {chat:"Laura",direction:"outgoing",has:["media"],since:"2026-12-01",fields:["id","at","kind","filename","size"],limit:100}. Legacy next_before still works as before. Replaces mcp_whatsapp_native_inspect_chat and mcp_whatsapp_native_read_newest. Retry if pending is nonempty.' .. page_note,
+    parameters = read_params, request = list_request(read_params),
+    returns = '{header:{chat,name,type},messages:[{id,at_local,from:{own,name},text}],matched,returned,has_more,next_cursor,groups}',
   },
   {
     verb = 'reactions', capability = 'whatsapp_index', effect = 'read',
@@ -805,6 +838,19 @@ function M.route(ctx, strict)
   return nil, evidence
 end
 
+-- A rolling upgrade must not turn a small projection into a conversation dump.
+-- Older owners silently drop unknown arguments and never report `returned`.
+local function checked_page(tool, args, answer)
+  if type(answer) ~= 'table' or answer.error or answer.state == 'pending' or answer.returned ~= nil then return answer end
+  local list = tool.verb == 'read' or tool.verb == 'search' or tool.verb == 'contacts'
+  if list and (args.view or args.fields or args.cursor or args.direction or args.has or args.kinds or args.group_by
+      or args['from'] == 'me' or args.order or (tool.verb == 'read' and (args.kind or args['from'] or args.since or args['until']))) then
+    return { ok = false, error = 'whatsapp_query_options_unsupported', effect = 'none', served_by = answer.served_by,
+      detail = 'The account node did not confirm list options. Update its host and WhatsApp component before using these filters.' }
+  end
+  return answer
+end
+
 --- One capability call of the account surface, decoded and never routed: routing is the caller's step.
 function M.invoke(tool, args)
   local capability = host[tool.capability]
@@ -832,7 +878,7 @@ function M.invoke(tool, args)
   if not decode_ok or type(decoded) ~= 'table' then
     return { ok = false, error = tool.name .. '_answer_unreadable', effect = 'none' }
   end
-  return decoded
+  return checked_page(tool, args, decoded)
 end
 
 --- The owner a routed call must ask, or the refusal that says why nobody can answer.
@@ -987,7 +1033,7 @@ function M.routed(owner, tool, args, ctx)
     answer.note = 'the account node has not finished this read yet; ask again naming __job=' .. tostring(answer.id)
       .. ' - it reads that job on ' .. owner .. ', and nothing is queued on this node'
   end
-  return answer
+  return checked_page(tool, args, answer)
 end
 
 --- Did the run ask us to stop? Stop, steer and cancellation are one answer: stop waiting now.

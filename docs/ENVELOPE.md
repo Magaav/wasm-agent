@@ -98,8 +98,8 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `integrate`: Land an orchestration worker's tested tip; never deploy
 - `resource`: Inspect resource ownership and reconcile interrupted effects
 - `mcp_whatsapp_contacts`: Which WhatsApp chat a name means, with the candidates when a name is ambiguous
-- `mcp_whatsapp_search`: Search every indexed WhatsApp message by text, chat, kind, sender or time window
-- `mcp_whatsapp_read`: Read one WhatsApp chat by JID or name, newest first, with a header and a cursor
+- `mcp_whatsapp_search`: Search or count WhatsApp messages by text, chat, sender, direction, media, kinds and dates
+- `mcp_whatsapp_read`: Read one WhatsApp chat by JID or name, filter sent attachments, select fields or count by kind
 - `mcp_whatsapp_reactions`: Who reacted to one WhatsApp message, with which emoji
 - `mcp_whatsapp_media`: The media metadata of one WhatsApp message: mime, filename, size, sha256, duration
 - `mcp_whatsapp_download`: Decrypt one WhatsApp message's media on the account node and return its file path there
@@ -184,9 +184,9 @@ runs on the client too, while `bash` runs on this node.
 | `wave_autoflush` | `action` `binary_receipt?` `child_id?` `digest?` `evidence?` `request_id?` `revision?` `sha?` `tip?` `tree?` | Control coordinator acceptance and durable wave-end installation obligation |
 | `integrate` | - | Land an orchestration worker's tested tip; never deploy |
 | `resource` | `action` `evidence?` `key?` `principal?` `run?` | Inspect resource ownership and reconcile interrupted effects |
-| `mcp_whatsapp_contacts` | `limit?` `q?` | Which WhatsApp chat a name means, with the candidates when a name is ambiguous |
-| `mcp_whatsapp_search` | `chat?` `from?` `kind?` `limit?` `q?` `since?` `until?` | Search every indexed WhatsApp message by text, chat, kind, sender or time window |
-| `mcp_whatsapp_read` | `chat` `before?` `limit?` | Read one WhatsApp chat by JID or name, newest first, with a header and a cursor |
+| `mcp_whatsapp_contacts` | `cursor?` `fields?` `limit?` `q?` `view?` | Which WhatsApp chat a name means, with the candidates when a name is ambiguous |
+| `mcp_whatsapp_search` | `chat?` `cursor?` `direction?` `fields?` `from?` `group_by?` `has?` `kind?` `kinds?` `limit?` `order?` `q?` `since?` `until?` `view?` | Search or count WhatsApp messages by text, chat, sender, direction, media, kinds and dates |
+| `mcp_whatsapp_read` | `chat` `before?` `cursor?` `direction?` `fields?` `from?` `group_by?` `has?` `kind?` `kinds?` `limit?` `since?` `until?` `view?` | Read one WhatsApp chat by JID or name, filter sent attachments, select fields or count by kind |
 | `mcp_whatsapp_reactions` | `chat` `id` | Who reacted to one WhatsApp message, with which emoji |
 | `mcp_whatsapp_media` | `chat` `id` | The media metadata of one WhatsApp message: mime, filename, size, sha256, duration |
 | `mcp_whatsapp_download` | `chat` `id` `cached_only?` `max_bytes?` | Decrypt one WhatsApp message's media on the account node and return its file path there |

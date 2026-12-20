@@ -137,6 +137,25 @@ ok((schemas.mcp_whatsapp_read.description or ""):find("name", 1, true) ~= nil,
   "read says a name is resolved, not only a JID")
 ok((schemas.mcp_whatsapp_read.description or ""):find("next_before", 1, true) ~= nil,
   "the read tool documents its cursor")
+for _, verb in ipairs({ "read", "search", "contacts" }) do
+  local name = "mcp_whatsapp_" .. verb
+  local tool = whatsapp.tool(name)
+  local props = schemas[name].parameters.properties
+  local args = { cursor = "page", view = "compact", fields = { "chat" }, op = "send", ignored = true }
+  if verb ~= "contacts" then
+    args.direction, args.has, args.kinds = "outgoing", { "media" }, { "image", "document" }
+    args.since, args["until"], args["from"] = "2026-12-01", 1797770000, "me"
+    ok(props["from"].description:find('"me"', 1, true) ~= nil, name .. " documents self-selection")
+    ok(props.group_by.enum[1] == "kind" and tool.request({ group_by = "kind" }).group_by == "kind", name .. " groups by kind")
+  end
+  local request = tool.request(args)
+  ok(not request.op and not request.ignored, name .. " only forwards schema keys")
+  for key, value in pairs(args) do
+    if key ~= "op" and key ~= "ignored" then
+      ok(props[key] ~= nil and request[key] == value, name .. " advertises and forwards " .. key)
+    end
+  end
+end
 for _, name in ipairs({ "mcp_whatsapp_reactions", "mcp_whatsapp_media", "mcp_whatsapp_download" }) do
   local params = schemas[name].parameters
   ok(params.properties.chat ~= nil and params.properties.id ~= nil, name .. " takes chat and id")

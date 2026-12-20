@@ -32,6 +32,21 @@ hold the account, or two of them. Connector tools run only inside code mode: one
 refuses them. There is no second send route: `peer_<peer>__whatsapp_operator` is retired and answers
 one sentence.
 
+For attachments, filter **before** reading bodies. For example:
+
+```js
+await tools.mcp_whatsapp_read({chat:"Laura", direction:"outgoing", has:["media"],
+  since:"2026-12-01", fields:["id","at","kind","filename","size"], limit:100})
+await tools.mcp_whatsapp_search({from:"me", has:["media"], group_by:"kind"})
+```
+
+`from` accepts a JID, person name, or `me` (the account's outgoing flag, never a name guess).
+Filters combine; `kinds` matches any listed kind. Dates are UTC midnight or epoch seconds/ms,
+with inclusive ends. `view:"compact"` skips bodies, `fields` picks row keys, `view:"full"`
+requests bounded full text. `view:"count"` returns `matched` without rows; `group_by:"kind"`
+also returns `groups`. For read, search and contacts, `matched` is the total, `returned` is this
+page. While `has_more`, repeat with the same filters and `cursor: page.next_cursor`.
+
 `mcp_whatsapp_send` waits for WhatsApp's own answer and returns it in the same step:
 `{state: "done", id, message_id, served_by}` once the message left, or
 `{state: "failed", id, reason, served_by}` with the reason it did not. It waits `wait_s` seconds (default

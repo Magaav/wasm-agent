@@ -333,10 +333,87 @@ impl Order {
     }
 }
 
+/// Options shared by the list operations. The host only forwards these; this
+/// component validates them before a scan or a projection can take place.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl ListOptions {
+    pub fn count_only(&self) -> bool {
+        self.view.as_deref() == Some("count") || self.group_by.is_some()
+    }
+
+    fn validate(&self, op: Op, kind: Option<&str>, before: Option<&str>) -> Result<(), Refusal> {
+        let messages = matches!(op, Op::Read | Op::Search);
+        if !messages && op != Op::Contacts && self != &Self::default() {
+            return Err(Refusal::new("bad_view", "list options require read, search or contacts"));
+        }
+        if !messages && (self.direction.is_some() || self.has.is_some() || self.kinds.is_some() || self.group_by.is_some()) {
+            return Err(Refusal::new("bad_filter", "message filters require read or search"));
+        }
+        if !matches!(self.direction.as_deref(), None | Some("incoming" | "outgoing" | "any")) {
+            return Err(Refusal::new("bad_direction", "direction must be incoming, outgoing or any"));
+        }
+        if self.has.as_ref().is_some_and(|h| h.len() != 1 || h[0] != "media") {
+            return Err(Refusal::new("bad_has", "has must be [\"media\"]"));
+        }
+        if let Some(kinds) = &self.kinds {
+            if kind.is_some() || kinds.is_empty() || kinds.len() > KINDS.len() || kinds.iter().any(|k| !KINDS.contains(&k.as_str())) {
+                return Err(Refusal::new("bad_kind", "pass kind or a non-empty list of message kinds, not both"));
+            }
+        }
+        if !matches!(self.view.as_deref(), None | Some("count" | "compact" | "full")) {
+            return Err(Refusal::new("bad_view", "view must be count, compact or full"));
+        }
+        if self.group_by.as_ref().is_some_and(|s| s != "kind") {
+            return Err(Refusal::new("bad_group_by", "group_by must be kind"));
+        }
+        if self.count_only() && (self.fields.is_some() || self.cursor.is_some() || before.is_some()) {
+            return Err(Refusal::new("bad_view", "a count or grouping has no rows: omit fields, cursor and before"));
+        }
+        if let Some(fields) = &self.fields {
+            let allowed: &[&str] = match op {
+                Op::Contacts => &["chat", "name", "type", "confidence", "matched", "matched_source", "messages", "last_at", "at_local", "at_iso"],
+                _ => &["id", "chat", "at", "at_local", "at_iso", "kind", "from", "direction", "own", "text", "media", "filename", "size", "mime", "edited", "deleted", "reply_to"],
+            };
+            if fields.is_empty() || fields.len() > 24 || fields.iter().any(|field| {
+                !allowed.contains(&field.as_str()) && !matches!((op, field.as_str()),
+                    (Op::Read, "reactions") | (Op::Search, "score" | "chat_name" | "chat_newest_ts"))
+            }) {
+                return Err(Refusal::new("bad_fields", "fields must be a non-empty list of public result fields for this operation"));
+            }
+        }
+        if let Some(cursor) = &self.cursor {
+            if before.is_some() || cursor.is_empty() || cursor.len() > 1024 || cursor.chars().any(char::is_control) {
+                return Err(Refusal::new("bad_cursor", "pass only cursor from the previous page"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One query as it travels in the job payload.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Request {
+    #[serde(flatten)]
+    pub list: ListOptions,
     pub op: String,
     pub q: Option<String>,
     pub chat: Option<String>,
@@ -376,6 +453,7 @@ pub struct Request {
 /// A request that passed every check, with the bounds already applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verified {
+    pub list: ListOptions,
     pub op: Op,
     pub q: Option<String>,
     /// The exact JID, once `parse_chat` accepted it. A STRING and not `wa_whatsapp_outbox::Chat` (28/11):
@@ -439,9 +517,17 @@ impl Request {
         };
         // A sender is an exact JID, or - for `search`, which only reads - the name the caller knows them by
         // (15/12: `search {from:"Fernanda"}` was refused with "chat is not an address" while no chat was passed).
+        let mut list = self.list.clone();
         let (from, from_name) = match self.from.as_deref().map(str::trim) {
             None | Some("") => (None, None),
-            Some(text) if op == Op::Search && !text.contains('@') => {
+            Some("me") if matches!(op, Op::Read | Op::Search) => {
+                if !matches!(list.direction.as_deref(), None | Some("any" | "outgoing")) {
+                    return Err(Refusal::new("bad_direction", "from:me requires outgoing or any"));
+                }
+                list.direction = Some("outgoing".into());
+                (None, None)
+            }
+            Some(text) if matches!(op, Op::Read | Op::Search) && !text.contains('@') => {
                 (None, Some(parse_name(text).map_err(|refusal| Refusal::new("bad_from", refusal.detail.replace("chat", "from")))?))
             }
             Some(text) => (Some(parse_chat(text).map_err(|refusal| Refusal::new("bad_from", refusal.detail.replace("chat", "from")))?), None),
@@ -504,6 +590,7 @@ impl Request {
                 }
             }
         };
+        list.validate(op, kind.as_deref(), before.as_deref())?;
         let since = self.since.map(epoch_ms);
         let until = self.until.map(epoch_ms);
         if let (Some(since), Some(until)) = (since, until) {
@@ -516,8 +603,9 @@ impl Request {
                 let limit = clamp_limit(self.limit, SEARCH_DEFAULT, SEARCH_MAX);
                 // A search needs at least one narrowing: an unfiltered dump of the whole index is not
                 // a search, and it would be answered with the newest 20 messages and a lie.
-                if q.is_none() && chat.is_none() && from.is_none() && from_name.is_none() && kind.is_none() {
-                    return Err(Refusal::new("empty_query", "a search needs q, chat, kind or from"));
+                if q.is_none() && chat.is_none() && from.is_none() && from_name.is_none() && kind.is_none()
+                    && list.kinds.is_none() && list.has.is_none() && !matches!(list.direction.as_deref(), Some("incoming" | "outgoing")) {
+                    return Err(Refusal::new("empty_query", "a search needs q, chat, kind, kinds, from, has or direction"));
                 }
                 (limit, 0)
             }
@@ -550,7 +638,7 @@ impl Request {
         // `text` is `snippet` unless the caller asked for `full`; anything else is refused by name rather
         // than quietly answered with the shorter cap (whatsapp-read-slow-is-not-an-error, item 3).
         let full = match self.text.as_deref().map(str::trim) {
-            None | Some("") | Some("snippet") => false,
+            None | Some("") | Some("snippet") => list.view.as_deref() == Some("full"),
             Some("full") => true,
             Some(other) => {
                 return Err(Refusal::new(
@@ -570,7 +658,7 @@ impl Request {
         };
         let limit_asked = self.limit.filter(|asked| *asked > cap);
         let names = self.names.unwrap_or(false);
-        Ok(Verified { op, q, chat, chat_name, id, kind, from, from_name, since, until, before, limit, max_bytes, cached_only: self.cached_only, order, full, names, limit_asked })
+        Ok(Verified { list, op, q, chat, chat_name, id, kind, from, from_name, since, until, before, limit, max_bytes, cached_only: self.cached_only, order, full, names, limit_asked })
 
     }
 
@@ -650,13 +738,19 @@ impl Verified {
             build,
             if self.cached_only { "|cached_only" } else { "" },
         );
-        hex(&Sha256::digest(material.as_bytes()))
+        let mut digest = Sha256::new();
+        digest.update(material.as_bytes());
+        if self.list != ListOptions::default() || self.full {
+            digest.update(serde_json::to_vec(&(&self.list, self.full)).unwrap_or_default());
+        }
+        hex(&digest.finalize())
     }
 
     /// The request as the component reads it back out of the job payload. The verified form is the
     /// only one the worker acts on: `decide` in the component validates the payload it took.
     pub fn to_request(&self) -> Request {
         Request {
+            list: self.list.clone(),
             op: self.op.as_str().to_string(),
             q: self.q.clone(),
             // A name goes back on the wire as it was typed: the component re-validates the payload
@@ -838,7 +932,7 @@ where
 }
 
 fn epoch_ms(value: i64) -> i64 {
-    if value.abs() < 100_000_000_000 {
+    if value.unsigned_abs() < 100_000_000_000 {
         value.saturating_mul(1000)
     } else {
         value
@@ -940,8 +1034,8 @@ pub fn refusal(op: Op, code: &str, detail: impl AsRef<str>) -> serde_json::Value
 /// not duplicate them): it says what the op IS, on the side that answers it.
 pub fn summary(op: Op) -> &'static str {
     match op {
-        Op::Search => "search the index by text, chat, kind, sender or time window",
-        Op::Read => "read one chat newest-first, with reactions folded on and a cursor",
+        Op::Search => "search and count by text, chat, sender, direction, media, kinds or time window",
+        Op::Read => "read or count filtered messages in one chat newest-first, with projection and a cursor",
         Op::Message => "one exact message by chat and id, with its full stored text",
         Op::Reactions => "who reacted to one message, with which emoji",
         Op::Media => "the media metadata of one message, never the bytes",
@@ -1363,6 +1457,33 @@ mod tests {
         };
         assert_eq!(download.validate().unwrap().max_bytes, MAX_STORED_BYTES, "a video is a file, and the node keeps 64 MB of them");
         assert!(MAX_STORED_BYTES > MAX_DOWNLOAD_BYTES, "the file bound is looser than the transport bound, or this change would be pointless");
+    }
+
+    #[test]
+    fn message_list_options_round_trip_and_are_part_of_the_job() {
+        let query = |v: serde_json::Value| Request::decode(&v.to_string().into_bytes()).unwrap().validate();
+        let options = serde_json::json!({"op":"search", "from":"me", "has":["media"], "kinds":["image", "video"],
+            "since":"2026-12-01", "fields":["id", "size"], "view":"compact"});
+        let checked = query(options.clone()).unwrap();
+        assert_eq!(checked.list.direction.as_deref(), Some("outgoing"));
+        assert!(checked.from_name.is_none());
+        assert_eq!(checked.to_request().validate().unwrap(), checked);
+        let mut other = options;
+        other["fields"] = serde_json::json!(["id"]);
+        assert_ne!(query(other).unwrap().dedupe_key(), checked.dedupe_key());
+        for invalid in [
+            serde_json::json!({"op":"search", "from":"me", "direction":"incoming"}),
+            serde_json::json!({"op":"search", "kind":"image", "kinds":["video"]}),
+            serde_json::json!({"op":"search", "kinds":[]}),
+            serde_json::json!({"op":"search", "kinds":["gif"]}),
+            serde_json::json!({"op":"search", "has":["unknown"]}),
+            serde_json::json!({"op":"read", "chat":"Laura", "fields":["media_key"]}),
+            serde_json::json!({"op":"read", "chat":"Laura", "view":"count", "fields":["text"]}),
+            serde_json::json!({"op":"search", "from":"me", "group_by":"unbounded"}),
+            serde_json::json!({"op":"read", "chat":"Laura", "cursor":"a", "before":"b"}),
+        ] {
+            assert!(query(invalid.clone()).is_err(), "{invalid}");
+        }
     }
 
     #[test]
