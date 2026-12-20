@@ -827,26 +827,43 @@ bigger one answers `download_too_large` with its `size` instead of pretending.
 | - | - | what leaves the window is archived by the node, not the component: `docs/WHATSAPP-ARCHIVE.md` |
 | `index_prune_budget` | `200` | records one pass may delete |
 | `index_download_max_bytes` | `524288` | most plaintext `whatsapp_download` will decrypt |
-| `index_media_intake` | `false` | enqueue eligible newly indexed live/history media references; no downloader runs |
+| `index_media_intake` | `false` | stage and drain eligible live/history media references; serve verified cached downloads |
 
-**Media intake (opt-in).** After a successful index write, the service uses the
-same stored-record checks and node size limit as explicit download. It keeps at
-most 64 pending references in the component's existing KV under
-`ix/media-intake/<chat>/<id>`, with empty values: no attachment bytes, credentials
-or copied metadata. Replays of a pending chat/message pair reuse its slot. At
-capacity, existing work wins; an otherwise eligible new reference is not queued.
-A matched revoke purges references for known chat forms, and retention purges
-references to records it removes. Turning intake off stops new entries, not purge.
-The index keeps revoked records and their existing content as before.
+**Media intake (opt-in).** Intake requires the index and accepts only eligible
+non-view-once, non-revoked records with a nonzero declared size and plaintext
+SHA-256. The size ceiling is the lower of `index_download_max_bytes` and 512 KiB.
+The writer stages the reference in `ix/media-intake/<chat>/<id>` before making
+the indexed record visible through its ID pointer. The worker drops orphan
+references. At most 64 wait; a full queue or refused enqueue does not prevent
+indexing, so those misses need a replay with capacity. There is no sweep to
+backfill previously indexed rows. Disabling intake pauses staging, work and
+cache reads; revocation and retention still attempt cleanup.
 
-Individual KV operations persist across restart, but indexing and enqueue are
-not one transaction. A crash after writing the record, a full queue, or an
-enqueue KV failure can leave an indexed record without a reference. There is no
-startup sweep or automatic backfill: the history deduper skips records already
-indexed. A revoke purges before updating the indexed deletion flag, so a KV
-failure or crash can interrupt revocation; this feature does not durably replay
-notices. No consumer, download, or delivery guarantee is part of intake.
+One reference is considered per two-second turn, in rotating key order. The
+worker persists at most three fetch attempts per intent, uses the library's
+unauthenticated default CDN route (references needing refreshed media auth may
+fail), and allows 15 seconds per guest fetch. Its HTTP adapter bounds encrypted
+bytes assembled by the guest to the declared size plus 32 bytes. The existing
+kernel HTTP exchange still buffers up to its separate 96 MiB host limit; the
+guest timeout does not cancel a host thread already inside that exchange.
 
+Only bytes matching both size and SHA-256 become a single durable KV value in
+one of 256 private owner-tagged slots (128 MiB of payload maximum). Slot collisions
+replace old values, not queue entries. A crash after storing but before removing
+the intent reuses the verified value. This is a bounded cache, not a permanent
+archive. Failed reads and writes are not successful delivery. Revoke flags the
+record before cache cleanup; reads fail closed against current record and
+known revocation fences even if cleanup did not finish. A notice that never
+committed is not durably replayed by intake.
+
+With a matching node and component build, `whatsapp_download({chat, id,
+cached_only: true})` returns `not_cached` on an eligible miss or when intake is
+off, without contacting the CDN. A cache hit uses the existing bounded progress
+transport, with current eligibility rechecked before streaming chunks. The
+node checks size and digest before materializing the requested file. Copies
+already delivered (including queue progress and downloaded files) are not
+retracted on revoke. Normal downloads still have the existing explicit-fetch
+fallback.
 
 **Transcripts and OCR.** The transcription pipeline attaches the transcript to its message record
 (`index::attach_text(…, Source::Transcript)`), so a voice note is found by what was said in it; the

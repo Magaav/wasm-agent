@@ -911,49 +911,16 @@ pub async fn put<S: Store>(store: &S, record: &Record) -> Result<(), String> {
         _ => {
             let stored = put_message(store, record).await?;
             learn_subject(store, &stored).await?;
-            if let Some(limit) = store.media_intake_limit() {
-                if downloadable_media(&stored, limit).is_ok() {
-                    match enqueue_media(store, &stored).await {
-                        Ok(true) => {}
-                        Ok(false) => log::warn!("index media intake: full; eligible reference not queued"),
-                        Err(_) => log::warn!("index media intake: KV operation failed; eligible reference not queued"),
-                    }
-                }
-            }
             return Ok(());
         }
     }
     learn_subject(store, record).await
 }
 
-const MEDIA_INTAKE_PREFIX: &str = "ix/media-intake/";
-const MEDIA_INTAKE_CAP: usize = 64;
-
-fn media_intake_key(chat: &str, id: &str) -> String {
-    format!("{MEDIA_INTAKE_PREFIX}{chat}/{id}")
-}
-
-/// The guest serializes index producers on its service loop. Scan + set is not a transaction.
-/// Keep the existing work on overflow; store only the reference, not another copy of media metadata.
-async fn enqueue_media<S: Store>(store: &S, record: &Record) -> Result<bool, String> {
-    let key = media_intake_key(&record.chat, &record.id);
-    if store.get(key.as_bytes()).await?.is_some() {
-        return Ok(true);
-    }
-    if store.scan(MEDIA_INTAKE_PREFIX.as_bytes(), None, MEDIA_INTAKE_CAP).await?.len() >= MEDIA_INTAKE_CAP {
-        return Ok(false);
-    }
-    store.set(key.as_bytes(), b"").await?;
-    Ok(true)
-}
-
-async fn purge_media<S: Store>(store: &S, chat: &str, id: &str) -> Result<(), String> {
-    let key = media_intake_key(chat, id);
-    if store.get(key.as_bytes()).await?.is_some() {
-        store.del(key.as_bytes()).await?;
-    }
-    Ok(())
-}
+pub(crate) mod intake;
+use intake::purge_media;
+#[cfg(test)]
+use intake::{media_intake_key, MEDIA_INTAKE_CAP, MEDIA_INTAKE_PREFIX};
 
 /// The group subject a message carried, written beside the index when the card has none yet: the one source
 /// of a group's name the node does not have to ask for (`record::subject_of`). Never overwrites a subject
@@ -1015,6 +982,17 @@ async fn put_message<S: Store>(store: &S, record: &Record) -> Result<Record, Str
     // which nothing can rebuild, must not be the price of the name, which `backfill_cards` can.
     let named = card_touch(store, &record).await;
     let named = contact_cards(store, &record).await.and(named);
+    // Stage the intent before publishing the id pointer. The consumer discards intents
+    // that have no committed record (including a crash before the pointer write).
+    if let Some(limit) = store.media_intake_limit() {
+        if intake::eligible(&record, limit).is_some() {
+            match intake::enqueue(store, &record).await {
+                Ok(true) => {}
+                Ok(false) => log::warn!("index media intake: full; eligible reference not queued"),
+                Err(_) => log::warn!("index media intake: KV operation failed; eligible reference not queued"),
+            }
+        }
+    }
     write(store, &record).await?;
     // Do not consume a deletion fence before the deleted row is durable.
     if pending.is_some() || tombstone.is_some() {
@@ -1079,14 +1057,14 @@ async fn contact_cards<S: Store>(store: &S, record: &Record) -> Result<(), Strin
 
 /// Write (or rewrite) a record and every key that points at it.
 async fn write<S: Store>(store: &S, record: &Record) -> Result<(), String> {
+    let json = serde_json::to_vec(record).map_err(|error| format!("record encode: {error}"))?;
+    store.set(key_message(&record.chat, record.ts, &record.id).as_bytes(), &json).await?;
+    store.set(key_id(&record.chat, &record.id).as_bytes(), inv(record.ts).as_bytes()).await?;
     if record.deleted {
         for form in chat_forms(store, &record.chat).await {
             purge_media(store, &form, &record.id).await?;
         }
     }
-    let json = serde_json::to_vec(record).map_err(|error| format!("record encode: {error}"))?;
-    store.set(key_message(&record.chat, record.ts, &record.id).as_bytes(), &json).await?;
-    store.set(key_id(&record.chat, &record.id).as_bytes(), inv(record.ts).as_bytes()).await?;
     store.set(key_age(record.ts, &record.chat, &record.id).as_bytes(), source_word(record).as_bytes()).await?;
     store.set(key_sender(&record.sender, record.ts, &record.id, &record.chat).as_bytes(), b"").await?;
     store.set(key_kind(&record.kind, record.ts, &record.id, &record.chat).as_bytes(), b"").await?;

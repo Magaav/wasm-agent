@@ -375,6 +375,7 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
         "before": text("before"),
         "limit": limit.map(|value| value.min(u32::MAX as u64)),
         "max_bytes": args.get("max_bytes").and_then(Value::as_u64),
+        "cached_only": op == seam::Op::Download && args.get("cached_only").and_then(Value::as_bool).unwrap_or(false),
         // `search` only; the contract refuses it on any other op rather than ignoring it.
         "order": args.get("order").and_then(Value::as_str),
         "text": text("text"),
