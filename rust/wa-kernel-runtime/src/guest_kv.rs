@@ -160,58 +160,70 @@ mod tests {
     use crate::service_io::Kv as KvStore;
 
     #[test]
-    fn media_journal_records_storage_refusal_and_recovers_only_the_bound_generation() {
-        use crate::media_journal::{read, Adapter};
-        let (dir, _) = store("media-journal");
-        let journal = dir.join("journal.sqlite");
+    #[ignore = "requires built Journal WASI and Lua; see journal-pilot README"]
+    fn media_journal_composed_fleetview() {
+        use crate::media_journal::{runtime_info, Adapter};
+        let (dir, _) = store("media-journal-composed");
+        let artifact = std::env::var_os("WA_TEST_JOURNAL_WASM").expect("WA_TEST_JOURNAL_WASM");
+        let journal = dir.join("whatsapp-media-journal.sqlite");
         let cache = dir.join("cache.sqlite");
-        // A directory at the SQLite filename refuses a real cache write.
-        std::fs::create_dir(&cache).unwrap();
+        let config = r#"{"index_media_intake":true,"index_media_journal":true}"#;
         let open = || GuestKv::new(KvStore::new(Some(cache.clone())))
-            .with_media_journal(Some(Adapter::at(journal.clone())));
+            .with_media_journal(Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), true));
+        let fleet = |expected: &str| {
+            let mut info = serde_json::json!({});
+            runtime_info(&mut info);
+            let result = std::process::Command::new("lua")
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+                .args(["scripts/test-media-journal-fleetview.lua", &info.to_string(), expected])
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            print!("{}", String::from_utf8_lossy(&result.stdout));
+        };
+        assert!(Adapter::for_service_in(&dir, "wa-whatsapp", Some("{}"), true).is_none());
+        assert!(Adapter::for_service_in(&dir, "other", Some(config), true).is_none());
+        assert!(Adapter::for_service_in(&dir, "wa-whatsapp", Some(config), false).is_none());
         let key = b"ix/media-cache/07".to_vec();
         let value = |owner, bytes: &[u8]| { let mut v = vec![7; 32]; v[31] = owner; v.extend(bytes); v };
-        assert_eq!(read(&journal), None);
-        assert!(!journal.exists());
-        assert_eq!(open().set(key.clone(), value(1, b"same")).unwrap_err(), "media_cache_storage_stalled");
-        assert_eq!(read(&journal), Some("warning"));
+        let exact = value(1, b"same");
+        let mut missing = open();
+        assert_eq!(missing.set(key.clone(), exact.clone()).unwrap_err(), "media_journal_unavailable");
+        assert!(!cache.exists());
+        fleet("missing");
+        drop(missing);
+        let bytes = std::fs::read(artifact).unwrap();
+        let sha = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        std::fs::write(dir.join("journal-pilot.wasm"), bytes).unwrap();
+        std::fs::write(dir.join("journal-pilot.wasm.sha256"), sha).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        let mut first = open();
+        assert_eq!(first.set(key.clone(), exact.clone()).unwrap_err(), "media_cache_storage_stalled");
+        fleet("warning");
+        drop(first);
+        fleet("missing");
         std::fs::remove_dir(&cache).unwrap();
         let mut restarted = open();
+        fleet("warning");
         for wrong in [value(2, b"same"), value(1, b"diff")] {
             assert_eq!(restarted.set(key.clone(), wrong).unwrap_err(), "media_journal_generation_bound");
-            assert_eq!(read(&journal), Some("warning"));
             assert!(!cache.exists());
         }
-        let exact = value(1, b"same");
+        fleet("warning");
+        let db = rusqlite::Connection::open(&journal).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse_outcome BEFORE UPDATE OF revision ON journal
+            BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert_eq!(restarted.set(key.clone(), exact.clone()).unwrap_err(), "media_journal_unavailable");
+        assert_eq!(restarted.get(key.clone()).unwrap(), Some(exact.clone()));
+        fleet("missing");
+        drop(restarted);
+        db.execute_batch("DROP TRIGGER refuse_outcome").unwrap();
+        drop(db);
+        let mut restarted = open();
+        fleet("missing");
         restarted.set(key.clone(), exact.clone()).unwrap();
         assert_eq!(restarted.get(key).unwrap(), Some(exact));
-        assert_eq!(read(&journal), Some("no_open_incident"));
+        fleet("no_open_incident");
         drop(restarted);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn media_journal_fails_closed_if_the_outcome_or_store_is_unavailable() {
-        use crate::media_journal::{read, Adapter};
-        let (dir, _) = store("media-journal-interrupt");
-        let journal = dir.join("journal.sqlite");
-        let key = b"ix/media-cache/01";
-        let value = [1; 33];
-        let unavailable = Adapter::at(dir.join("missing").join("journal.sqlite"));
-        assert_eq!(unavailable.publish(key, &value, || panic!("touched cache without journal")).unwrap_err(), "media_journal_unavailable");
-        let adapter = Adapter::at(journal.clone());
-        let result = adapter.publish(key, &value, || {
-            // Simulate failure to record the outcome after the cache write.
-            rusqlite::Connection::open(&journal).unwrap().execute_batch(
-                "CREATE TRIGGER refuse_outcome BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'test'); END;"
-            ).unwrap();
-            Ok(())
-        });
-        assert_eq!(result.unwrap_err(), "media_journal_unavailable");
-        assert_eq!(read(&journal), None);
-        rusqlite::Connection::open(&journal).unwrap().execute_batch("DROP TRIGGER refuse_outcome").unwrap();
-        Adapter::at(journal.clone()).publish(key, &value, || Ok(())).unwrap();
-        assert_eq!(read(&journal), Some("no_open_incident"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

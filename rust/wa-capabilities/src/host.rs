@@ -4095,9 +4095,7 @@ pub extern "C-unwind" fn runtime_info(l: *mut LuaState) -> c_int {
     let mut value=identity.clone();
     value["binary_path"]=json!(std::env::current_exe().ok());
     value["run_origin"]=json!(crate::serve::current_run_origin());
-    if let Some(status) = wa_kernel_runtime::media_journal::status() {
-        value["whatsapp_media_journal"] = json!(status);
-    }
+    wa_kernel_runtime::media_journal::runtime_info(&mut value);
     push_json(l, &value);
     1
 }

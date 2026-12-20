@@ -1,8 +1,8 @@
 # Journal: first WASI slice
 
-An unshipped component and a pinned Wasmtime 50.0.1 proof host, based on the
-Journal WIT pilot at b60515677. No component pins, service grants, production
-callers, event sources or Fleetview changes are included.
+An independently built component based on the Journal WIT pilot at b60515677.
+The standalone Wasmtime 50.0.1 proof host is separate from the production
+composition described below. The component is not in the release bundle.
 
 - Report accepts only WhatsApp media-storage-stalled, at warning only.
   The pilot ABI retains error, but even a granted reporter cannot use it.
@@ -80,14 +80,30 @@ read integration. The proof reads Journal directly, not through Fleetview;
 an unwired source remains unknown. No production capture, grants, component
 pins, or wiring changed.
 
-### Production adapter (separate from this WASI proof)
+### Production composition (default off)
 
-Production uses the native warning-only adapter in
-`wa-kernel-runtime/src/media_journal.rs`, wired into the authorized `GuestKv`
-cache-publication path for `wa-whatsapp`. The WASI proof component remains
-unpinned. The production adapter binds a private attachment generation and
-records a durable in-flight revision before attempting the cache write. Only a
-successful durable write of that generation can resolve it. Fleetview sees a
-fixed read-only status via runtime info; missing or unavailable is unknown. See
-[service configuration](../../../docs/SERVICE-COMPONENTS.md) for opt-in and
-single-generation limits.
+The WhatsApp WASI 0.3 runner connects authorized `GuestKv` cache writes to this
+independent WASI component. The only component imports linked by the host are
+Journal state, reporter approval, and revision-scoped recovery evidence. The
+host stores state and private generation binding; the component decides warning
+open/coalesce/resolve and answers a read-only snapshot for Fleetview. See the
+[opt-in configuration and limits](../../../docs/SERVICE-COMPONENTS.md).
+
+For offline provisioning, build with the first command above. Provision the
+result as `journal-pilot.wasm` and its SHA-256 as `journal-pilot.wasm.sha256`
+through the node's trusted component provisioning path, before enabling the
+configuration. Use the artifact from this source, not an arbitrary component
+with the same interface. The node does not fetch it or enable it automatically.
+
+To prove the actual production adapter from the repository root, after building
+that artifact (requires `lua` on PATH):
+
+    export WA_TEST_JOURNAL_WASM="$PWD/rust/components/journal-pilot/target/wasm32-wasip2/release/journal_pilot.wasm"
+    WA_COMPONENT_CACHE=0 cargo test --offline --locked --manifest-path rust/Cargo.toml \
+      --target-dir target/media-journal-composed -p wa-kernel-runtime \
+      media_journal_composed_fleetview -- --ignored --nocapture
+
+The test provisions only scratch files and uses real SQLite cache writes and
+WASI calls. The production runtime-info projection feeds the real Lua Fleetview
+collector/assembler; other node data sources are absent. The test does not run a
+WhatsApp network session or install assets on a node.

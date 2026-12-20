@@ -859,20 +859,30 @@ committed is not durably replayed by intake.
 
 **Journal (separately opt-in).** The WASI 0.3 runner observes only verified intake
 slot writes from `wa-whatsapp`, after the existing KV authorization check. It
-records an in-flight revision in an independent, host-owned SQLite ledger before
-attempting a durable cache commit. A cache write refusal opens a warning; only a
-successful durable publication of the same owner and verified plaintext
-(size/digest) can clear it. No queue miss, delete, download, network failure, or
-heartbeat clears it. A cached value found after an interrupted acknowledgement
-is verified against the current index and republished before the intent is removed.
+loads the separate `journal-pilot.wasm` using the installed-component hash check.
+The opt-in needs a matching WhatsApp build with intake support and a separately
+provisioned `journal-pilot.wasm` and `journal-pilot.wasm.sha256` in the component
+directory. This slice does not add either artifact to a release bundle; see the
+[Journal build and proof](../rust/components/journal-pilot/README.md).
+Missing, mismatched or incompatible Journal bytes do not fall back to native
+incident policy or unobserved cache writes when Journal is enabled.
 
-This slice binds one generation at a time: while it is bound, other generations
-are refused before cache publication. Three-attempt intake limits still apply;
-if the bound intent expires, is revoked, or its generation changes, a warning
-can remain open. Journal storage refusal prevents publication; an interrupted or
-unrecordable outcome is unknown, not clear. Fleetview samples only the local
-runner and exposes `warning` or `no_open_incident`, never attachment details.
-The latter means only that Journal has no open warning, not that intake is healthy.
+The host records an in-flight attempt in an independent SQLite ledger before the
+cache commit. Journal WASI opens/coalesces a warning on storage refusal and
+resolves it only with host evidence of durable publication for the same bound
+generation and exact incident revision. No queue miss, delete, download, network
+failure or heartbeat clears it. After interrupted acknowledgement the worker
+revalidates the cached value against the index and republishes it before removing
+the intent. A ledger from the pre-WASI native prototype is refused rather than
+silently resetting its incident; there is no automatic migration.
+
+While one generation is bound, other generations are refused before publication.
+The intake retry limits still apply; an expired, revoked or changed bound intent
+can leave a warning open. Storage refusal in the Journal ledger, or an
+interrupted/unrecordable outcome, leaves the source unknown. Fleetview samples
+the local runner through the component's read export and exposes only `warning`
+or `no_open_incident`, never attachment details. The latter means only that
+Journal has no open warning, not that intake is healthy.
 
 With a matching node and component build, `whatsapp_download({chat, id,
 cached_only: true})` returns `not_cached` on an eligible miss or when intake is
