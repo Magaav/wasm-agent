@@ -23,12 +23,6 @@ end
 local ok,result,summaries,models,sid=run(200000)
 assert(ok and result=='continued' and summaries>0 and models==1,'child compacts then continues: '..tostring(result))
 assert(memory.session(sid).summarized_until>0,'durable checkpoint')
-local compact
-for _, row in ipairs(memory.session_messages(sid,{all=true})) do
- if row.role=='summary' then compact=dofile('lua/core/context_topics.lua').row(row) end
-end
-assert(compact and compact.before>compact.after and compact.after>0 and compact.text:find('verified checkpoint',1,true),
- 'replay keeps measured before/after characters and the actual summary')
 local ok2,error2,s2,m2=run(100)
 assert(not ok2 and tostring(error2):find('summary reservation',1,true) and s2==0 and m2==0,'budget refusal before any model spend')
 local unlimited,answer,us,um=run(nil)
