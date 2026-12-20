@@ -267,7 +267,12 @@ memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
 # `scripts/publish-components.sh --from <artifacts>` measured and printed. Every other pin is
 # unchanged and its bytes are the ones published in components-fcd4661c1eb2; nothing was published
 # for this lock.
-mesh e59495e4894b52cfb1e189eb51fff769db423ca4015446d25cd2ebb4c610fa0a 209983
+# 20/12 repin of mesh alone (change/mesh-guards-off): `wa-mesh-core` gains `mesh.guards: false` with a
+# single `mesh.owner` (policy.rs) and `Verdict::unguarded` (hierarchy.rs), the component path-depends on
+# `wa-mesh-core` so those sources are its inputs. Nothing else changed; wit/mesh is unchanged. Built
+# twice on avell by `scripts/build-components.sh mesh` into two scratch dirs with the lock's toolchain
+# (rustc 1.99.1, wasi-sdk 34.0, root /tmp/wa-component-build/src): both 210013 bytes, same sha256.
+mesh fc0e55e1f340b8290745ac63b540a6a3efba0f667362c9b2e00c777b18189ce4 210013
 model-gateway 827afeb60f67991c832acc6f5c62dc346582ee0cbb6fd0d89f4ca517bbcb40b8 404558
 # 24/11 repin of selfloop alone (change/selfloop-no-starve: the plan's own query excludes a held session's
 # rows, so a row this tick cannot dispatch never takes the slot a dispatchable row needs, and the
@@ -391,7 +396,7 @@ browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES hooks c2e4583da7364bc8963e3e0d79bc2749c6d93412eaabd3229e7b5422eed3a143
 # SOURCES journal-pilot d5a5ca031ce56049b381a42f2e5d04f09df15135dd94feab22fdddee0963501b
 # SOURCES memory 0f970ab90801c636a5ed6d7beeacabe43df5d725c068a08ad7f35517d26d9eeb
-# SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3
+# SOURCES mesh 39713b03fad736af4180570017708c5484342b190eec74ccc4accf1dc51efc50
 # SOURCES model-gateway 3f958b4c710cbd34113e9c38496c606098ea4a9df39c248a5adffd829644279e
 # SOURCES outbox 45364b3f980a1e6b9bd7fa42a554574abdd7bb446dbc9737345fcf5671ad585f
 # SOURCES selfloop c198705ceb7cceca0cc22ce30a0733aead8923db3c1bb72c25f777df6deb9587

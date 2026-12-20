@@ -3413,6 +3413,65 @@ function METHODS:oneline(text)
   return clip(flat, self.limit)
 end
 
+-- The editor already drew !command. Its output is terminal text, not a tool heading or
+-- Markdown: keep indentation, table columns and blank lines. Never replay control bytes
+-- (including the transcript's own private markers) onto the reader's terminal.
+local function shell_line(line)
+  line = line:gsub("\27%][^\7\27]*\7", ""):gsub("\27%][^\7\27]*\27\\", "")
+    :gsub("\27%[[0-?]*[ -/]*[@-~]", ""):gsub("[%z\1-\8\11-\31\127]", "")
+  if not line:find("\t", 1, true) then return line end
+  local parts, start = {}, 1
+  for at in line:gmatch("()\t") do
+    local part = line:sub(start, at - 1)
+    parts[#parts + 1] = part .. string.rep(" ", 8 - columns(part) % 8)
+    start = at + 1
+  end
+  return table.concat(parts) .. line:sub(start)
+end
+
+-- A newline-heavy command must not consume the native transcript's entire 20k-line
+-- history. Bound each stream separately, keeping diagnostics at the end as well.
+local SHELL_EDGE = 2000
+function METHODS:bash_result(result)
+  local lines = {}
+  local function append(text, style)
+    if not text or text == "" then return end
+    text = tostring(text):gsub("\r\n", "\n"):gsub("\r", "\n"):gsub("\n$", "")
+    local omitted = 0
+    if self:transcript() and #text >= 2 * SHELL_EDGE then
+      local _, breaks = text:gsub("\n", "")
+      omitted = breaks + 1 - 2 * SHELL_EDGE
+    end
+    local index = 0
+    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+      index = index + 1
+      if index <= SHELL_EDGE or index > SHELL_EDGE + omitted then
+        lines[#lines + 1] = paint(shell_line(line), style, self.live)
+      elseif index == SHELL_EDGE + 1 then
+        lines[#lines + 1] = paint("… " .. omitted .. " lines omitted from scrollback", "muted", self.live)
+      end
+    end
+  end
+  append(result.stdout, "mdCodeBlock")
+  append(result.stderr, "error")
+  if result.error and (not result.stderr or result.stderr == "") then append(result.error, "error") end
+  local code = tonumber(result.code)
+  local failed = code and code ~= 0 or result.ok == false or result.error
+  local body = #lines
+  if failed then append(code and ("exit " .. code) or "failed", "error")
+  elseif body == 0 then append("done", "muted") end
+
+  self:clear()
+  self:finish_line()
+  -- Use the same native counting row as long diff bodies. Unlike a tool topic's
+  -- three-line preview it responds to a click and Ctrl+O. Plain clients get all rows.
+  local fold = body > 40 and self.screen and self:transcript() and host.transcript_card ~= nil
+  self:topic(fold)
+  if fold then self:card_mark({ { from = 0, to = body - 1 } }) end
+  self:write(table.concat(lines, "\n") .. "\n\n")
+  self:topic(false)
+end
+
 function METHODS:call_heading(label, inside)
   return paint(label or "?", "bold", self.live) .. ((inside and inside ~= "") and ("(" .. inside .. ")") or "")
 end
@@ -3830,8 +3889,6 @@ function METHODS:event(event)
       if live then self:tool_live(live.text) end
     end
     if event.timeout_ms then self.pending.bound = tonumber(event.timeout_ms) / 1000 end
-    -- `quiet`: a `!command` the reader ran outside any run (lua/core/bash_mode.lua) - drawn like a
-    -- tool, but with no run there is no status line to name it on, and none must be started.
     if event.quiet then return end
     -- A routed call is phrased as the tool that runs (`Running bash`), not as `tool_call`.
     self.phase = self.pending.raw and "Running your script"
@@ -4232,8 +4289,7 @@ function METHODS:replay(rows, opts)
     elseif role == "user" and row.phase == "bash" and dofile("lua/core/bash_mode.lua").parse(row.content) then
       local command, stdout, stderr = dofile("lua/core/bash_mode.lua").parse(text_of(row.content))
       if self.screen then self:accepted("!" .. command) else self:line("!" .. command) end
-      self:event({ type = "tool", name = "bash", arguments = { command = command } })
-      self:event({ type = "tool_result", name = "bash", result = { code = 0, stdout = stdout, stderr = stderr } })
+      self:bash_result({ stdout = stdout, stderr = stderr })
     elseif role == "user" then
       local text = text_of(row.content)
       if self.screen then self:accepted(text)

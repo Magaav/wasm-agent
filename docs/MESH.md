@@ -813,3 +813,42 @@ even with its `fast` backend, which is the price of checking a signature without
 run of the same script moved `decide` between 151 and 169 µs p50 (~280–300 µs p95) and the peak RSS by a
 few hundred KB, so read the table as ±10% between runs on an idle machine, and do not read the last
 digit.
+
+
+## 11. Guards off: one owner, no roster (`mesh.guards: false`)
+
+When a fleet cannot re-sign its roster — the fleet key was lost, or the vault that held it is locked — the
+signed-roster guards cannot be satisfied by any new revision, and a node the roster does not name
+(`apps-vnic`, a fresh host) is refused `mesh_unknown_node`. The stopgap is a guard-less single-owner
+mode in the node's own `policy.json`, live on the next call without a restart:
+
+```json
+"mesh": {
+  "version": 1,
+  "enabled": true,
+  "guards": false,
+  "owner": "<32-hex node id of the one owner>"
+}
+```
+
+`guards: false` needs `owner` (a 32-hex node id); absent or `true` keeps the signed-roster rules
+exactly as §1–§10 describe them. With the guards off:
+
+- **No roster file, no roster key and no signature over one.** The roster is built in memory from the
+  nodes this node can see (its peer cache plus the rendezvous answer its own call carries) and itself;
+  `mesh.owner` is level 0 and every other member level 1. Nothing in that document is signed or verified,
+  and `/mesh/health` reports `"guards_off": true` with the owner instead of `"roster_verified": true`.
+- **No levels and no grants decide a call.** `seam::decide` answers `allow` with reason `unguarded`;
+  `authorize()`, the grant list and the revision chain are not consulted.
+- **What stays is authentication, not a guard:** the caller is the node id its own key derives
+  (`x-wa-node` must equal `x-wa-pub`'s derived id), the envelope signature must verify with that key,
+  the request must be fresh, unreplayed and addressed to this node. A caller claiming another node's id
+  is still refused `bad_signature`.
+- **A node no signed roster names is a target** — resolved from the peer cache or the rendezvous answer —
+  instead of `mesh_unknown_node`.
+
+This is a stopgap on purpose, not a security model: any node with a valid key pair is a member, and
+nothing revokes one. Better guards come back through a roster signed by a key the fleet holds again;
+until then the mode is switched off the same way it was switched on (`guards: true` or the field
+removed, with a verified roster and pinned `roster_key`).
+

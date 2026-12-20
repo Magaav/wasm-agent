@@ -173,6 +173,11 @@ pub fn replay_window_len() -> usize {
 /// to a running node is in force on the next call and not on the next restart.
 pub trait Source: Send + Sync {
     fn load(&self) -> Result<(Roster, MeshPolicy), String>;
+    /// The policy alone. A guard-less node (mesh.guards: false) has no roster file to load, so the
+    /// decision asks only for the section.
+    fn load_policy(&self) -> Result<MeshPolicy, String> {
+        self.load().map(|(_, policy)| policy)
+    }
 }
 
 /// The snapshot a caller already has in hand (the listener's own configuration, and every test).
@@ -200,6 +205,54 @@ impl Source for NodeFiles {
         let roster_path = policy.roster_path(&self.config).unwrap_or_else(|| self.roster.clone());
         let roster = Roster::from_file(&roster_path).map_err(|error| error.0)?;
         Ok((roster, policy))
+    }
+
+    fn load_policy(&self) -> Result<MeshPolicy, String> {
+        MeshPolicy::from_policy_file(&self.policy).map_err(|error| error.0)
+    }
+}
+
+/// The roster a guard-less node decides with (mesh.guards: false): no file, no signature. Every
+/// node it can see (its peer cache, and itself) is a member and mesh.owner names the one owner.
+/// Nothing here is signed or verified, because the guards are off (docs/MESH.md, "Guards off").
+pub fn unguarded_roster(identity: &Identity, policy: &MeshPolicy, cache: Option<&crate::cache::PeerCache>) -> Roster {
+    let owner = policy.owner_id().unwrap_or_default();
+    let level = |id: &str| if !owner.is_empty() && id == owner { 0 } else { 1 };
+    let mut nodes: Vec<crate::roster::RosterNode> = vec![crate::roster::RosterNode {
+        node_id: identity.node_id.clone(),
+        public_key: identity.public_key.clone(),
+        name: "this node".to_string(),
+        level: level(&identity.node_id),
+        addresses: Vec::new(),
+        revoked_at: 0,
+    }];
+    if let Some(cache) = cache {
+        for peer in cache.peers.values() {
+            if peer.node_id == identity.node_id
+                || peer.public_key.len() != 64
+                || nodes.iter().any(|node| node.node_id == peer.node_id)
+            {
+                continue;
+            }
+            nodes.push(crate::roster::RosterNode {
+                node_id: peer.node_id.clone(),
+                public_key: peer.public_key.clone(),
+                name: peer.name.clone(),
+                level: level(&peer.node_id),
+                addresses: peer.addresses.clone(),
+                revoked_at: 0,
+            });
+        }
+    }
+    Roster {
+        version: crate::roster::ROSTER_SCHEMA,
+        fleet: "guards-off".to_string(),
+        issued_at: 0,
+        expires_at: 0,
+        nodes,
+        revision: 0,
+        prev_hash: String::new(),
+        signature: String::new(),
     }
 }
 
@@ -250,11 +303,21 @@ impl Admitter {
     /// What this node's roster and policy are right now, for `/mesh/health`, `wa mesh status` and the
     /// bootstrap's own verification step.
     pub fn snapshot(&self) -> Result<(Roster, MeshPolicy), String> {
+        if let Ok(policy) = self.source.load_policy() {
+            if policy.guards_off() {
+                return Ok((unguarded_roster(&self.identity, &policy, None), policy));
+            }
+        }
         self.source.load()
     }
 
     /// `(in force, status word)`: the status word is `verified`, or the reason the roster is not.
     pub fn status(&self) -> (bool, String) {
+        if let Ok(policy) = self.source.load_policy() {
+            if policy.guards_off() {
+                return (in_force_verified(&policy, true), "guards_off".to_string());
+            }
+        }
         match self.source.load() {
             Err(error) => (false, error),
             Ok((roster, policy)) => match crate::seam::verify_roster(&roster, &policy.roster_key, wire::now_seconds()) {
@@ -276,6 +339,11 @@ impl Admitter {
         }
         let now_s = wire::now_seconds();
         let started = Instant::now();
+        if let Ok(policy) = self.source.load_policy() {
+            if policy.guards_off() {
+                return self.decide_unguarded(inbound, &policy, now_s, started);
+            }
+        }
         let (roster, policy) = match self.source.load() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -360,6 +428,90 @@ impl Admitter {
         }
         let Some(target) = roster.node(&self.identity.node_id).cloned() else {
             return unsigned(503, "handler_unavailable");
+        };
+        self.finish(inbound, call, caller, target, started, now_s)
+    }
+
+    /// The guard-less decision (mesh.guards: false): the caller is whoever its own node key says it
+    /// is; there is no roster file, no signature over one, no levels and no grants. Freshness, replay
+    /// and the target check stay: they are what makes a signed call a call to this node.
+    fn decide_unguarded(&self, inbound: &Inbound, policy: &MeshPolicy, now_s: u64, started: Instant) -> Admission {
+        let unsigned = |status: u16, code: &str| Admission::Refuse {
+            status,
+            headers: Vec::new(),
+            body: json!({"error": code}).to_string(),
+        };
+        let call = match MeshCall::parse(&inbound.body) {
+            Ok(call) => call,
+            Err(_) => return unsigned(400, "bad_request"),
+        };
+        let header_node = inbound.header("x-wa-node").unwrap_or_default();
+        if header_node != call.from_node_id {
+            return unsigned(400, "bad_request");
+        }
+        let public_key = inbound.header("x-wa-pub").unwrap_or_default().to_string();
+        // A caller is the node id its key derives: a node may not borrow another node's id.
+        if crate::identity::derive_node_id(&public_key).as_deref() != Some(call.from_node_id.as_str()) {
+            return unsigned(401, "bad_signature");
+        }
+        let ts = match inbound.header("x-wa-ts").and_then(|value| value.parse::<u64>().ok()) {
+            Some(ts) => ts,
+            None => return unsigned(400, "bad_request"),
+        };
+        let signature = inbound.header("x-wa-sig").unwrap_or_default();
+        let message = MeshCall::call_message(&call.from_node_id, ts, &inbound.body);
+        if !crate::identity::verify(&public_key, &message, signature) {
+            return unsigned(401, "bad_signature");
+        }
+        if !wire::is_fresh(ts, now_s) {
+            return unsigned(408, "stale_request");
+        }
+        if self.is_replayed(&call.from_node_id, ts, signature, now_s) {
+            return unsigned(409, "replayed_request");
+        }
+        if call.to_node_id != self.identity.node_id {
+            return unsigned(403, "wrong_target");
+        }
+        let owner = policy.owner_id();
+        let level = |id: &str| if Some(id) == owner { 0 } else { 1 };
+        let caller = crate::roster::RosterNode {
+            node_id: call.from_node_id.clone(),
+            public_key,
+            name: crate::audit::short(&call.from_node_id),
+            level: level(&call.from_node_id),
+            addresses: Vec::new(),
+            revoked_at: 0,
+        };
+        let target = crate::roster::RosterNode {
+            node_id: self.identity.node_id.clone(),
+            public_key: self.identity.public_key.clone(),
+            name: "this node".to_string(),
+            level: level(&self.identity.node_id),
+            addresses: Vec::new(),
+            revoked_at: 0,
+        };
+        self.finish(inbound, call, caller, target, started, now_s)
+    }
+
+    /// The tail both decisions share: the verdict, the signed refusal, or the allowed call.
+    fn finish(
+        &self,
+        inbound: &Inbound,
+        call: MeshCall,
+        caller: crate::roster::RosterNode,
+        target: crate::roster::RosterNode,
+        started: Instant,
+        now_s: u64,
+    ) -> Admission {
+        let policy = match self.source.load_policy() {
+            Ok(policy) => policy,
+            Err(error) => {
+                return Admission::Refuse {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: json!({"error": "mesh_unavailable", "detail": error}).to_string(),
+                }
+            }
         };
         let verb = crate::seam::verb_of(&call.capability);
         let verdict = crate::seam::decide(&policy, &caller, &target, verb, now_s);

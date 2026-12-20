@@ -44,10 +44,17 @@ ok(command and stdout == "one\ntwo" and stderr == "oops", "and it reads back for
 local failed = select(2, bash_mode.run("exit 3", { cwd = "", record = function() end }))
 ok(failed:find("<bash-stderr>exit code 3</bash-stderr>", 1, true), "a silent failure records its exit code", failed)
 local secret = "bash-mode-secret-value-4f9e"
-ok(keys.set("bash_test_key", secret).ok, "a /vault key to leak")
-local leaked = select(2, bash_mode.run("cat '" .. keys.path("bash_test_key") .. "'", { cwd = "", record = function() end }))
-ok(not leaked:find(secret, 1, true), "a key printed by a ! command never reaches the context", leaked)
-host.exec("rm -f '" .. keys.path("bash_test_key") .. "'", "")
+-- The redactor reads legacy key files; keys.set now writes to the sealed vault instead.
+local path = keys.path("bash_test_key_" .. host.uuid())
+ok(host.write_file(path, secret), "a temporary key for the redactor")
+local shown
+local clean, kept = bash_mode.run("cat '" .. path .. "'", {
+  view = { bash_result = function(_, result) shown = result.stdout end },
+})
+host.remove_file(path)
+ok(clean.code == 0 and shown and shown:find(keys.MASK, 1, true) and not shown:find(secret, 1, true),
+  "a key printed by a ! command is masked before display")
+ok(kept:find(keys.MASK, 1, true) and not kept:find(secret, 1, true), "the same key is masked in context")
 
 -- 4. The restart loop guard.
 local now = 1000000
