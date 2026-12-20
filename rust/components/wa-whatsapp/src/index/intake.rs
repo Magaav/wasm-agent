@@ -122,12 +122,20 @@ pub(crate) async fn retrieve<S: Store>(
     Ok(verified(&media, bytes).then(|| (media, bytes.to_vec())))
 }
 
+async fn publish<S: Store>(store: &S, chat: &str, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let (slot, owner) = slot(chat, id);
+    let mut value = owner.to_vec();
+    value.extend_from_slice(bytes);
+    store.set(slot.as_bytes(), &value).await
+}
+
 /// One reference per turn, rotating after each selection (including failures).
 /// Publish the verified value before acknowledging; a restart in between needs no CDN fetch.
 pub(crate) async fn tick<S, F, Fut>(
     store: &S,
     cursor: &mut Option<Vec<u8>>,
     limit: u64,
+    republish_verified: bool,
     fetch: F,
 ) -> Result<(), String>
 where
@@ -154,7 +162,12 @@ where
     let Some(media) = current(store, chat, id, limit).await? else {
         return store.del(&key).await;
     };
-    if retrieve(store, chat, id, limit).await?.is_some() {
+    if let Some((_, bytes)) = retrieve(store, chat, id, limit).await? {
+        // If the cache committed but the independent Journal outcome did not, retry
+        // publication with the same verified generation before acknowledging the intent.
+        if republish_verified {
+            publish(store, chat, id, &bytes).await?;
+        }
         return store.del(&key).await;
     }
     let attempts = match state.as_slice() {
@@ -170,10 +183,7 @@ where
     match fetch(media.clone()).await {
         Ok(bytes) if verified(&media, &bytes) => {
             if current(store, chat, id, limit).await?.as_ref() == Some(&media) {
-                let (slot, owner) = slot(chat, id);
-                let mut value = owner.to_vec();
-                value.extend_from_slice(&bytes);
-                store.set(slot.as_bytes(), &value).await?;
+                publish(store, chat, id, &bytes).await?;
             }
             store.del(&key).await
         }
@@ -223,7 +233,7 @@ mod tests {
             store.media_intake_limit = Some(100);
             let row = message("one");
             put(&store, &row).await.unwrap();
-            tick(&store, &mut None, 100, |_| async { Ok(DATA.to_vec()) })
+            tick(&store, &mut None, 100, false, |_| async { Ok(DATA.to_vec()) })
                 .await
                 .unwrap();
             // Reconstruct the persistent state at the crash boundary (value committed, ack absent).
@@ -235,7 +245,7 @@ mod tests {
                 keys: store.keys.clone(),
                 ..Default::default()
             };
-            tick(&reopened, &mut None, 100, |_| async {
+            tick(&reopened, &mut None, 100, true, |_| async {
                 panic!("duplicate CDN fetch")
             })
             .await
@@ -284,14 +294,14 @@ mod tests {
             let row = message("two");
             // Intent staged, then crash before the id pointer was committed.
             enqueue(&store, &row).await.unwrap();
-            tick(&store, &mut None, 100, |_| async {
+            tick(&store, &mut None, 100, false, |_| async {
                 panic!("orphan fetched")
             })
             .await
             .unwrap();
             put(&store, &row).await.unwrap();
             for _ in 0..ATTEMPTS {
-                tick(&store, &mut None, 100, |_| async {
+                tick(&store, &mut None, 100, false, |_| async {
                     Ok(vec![0; DATA.len()])
                 })
                 .await
@@ -304,7 +314,7 @@ mod tests {
                 .is_empty());
             assert!(retrieve(&store, CHAT, "two", 100).await.unwrap().is_none());
             put(&store, &row).await.unwrap();
-            tick(&store, &mut None, 100, |_| async {
+            tick(&store, &mut None, 100, false, |_| async {
                 notice(&store, &crate::notices::Notice::revoke(CHAT, "two"))
                     .await
                     .unwrap();

@@ -332,6 +332,13 @@ function M.node(observation, opts)
     incidents = kept
   end
   row.incidents = incidents
+  -- Independent of telemetry/lessons: lack of a Journal sample is not an empty Journal.
+  local journal = observation.whatsapp_media_journal
+  if row.local_node and (journal == 'warning' or journal == 'no_open_incident') then
+    row.whatsapp_media_journal = journal
+  else
+    missing[#missing + 1] = 'whatsapp_media_journal'
+  end
 
   if #missing > 0 then row.missing = missing end
   return row
@@ -440,6 +447,7 @@ function M.local_observation(opts)
   local runtime = host.runtime_info and decode((try(host.runtime_info)) or nil) or nil
   if runtime then
     observation.version = runtime.version
+    observation.whatsapp_media_journal = runtime.whatsapp_media_journal
     observation.commit = runtime.build_source_commit ~= '' and runtime.build_source_commit or nil
     observation.health = { state = 'ok', source = 'runtime_info' }
   else

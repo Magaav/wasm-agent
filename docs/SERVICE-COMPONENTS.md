@@ -828,6 +828,7 @@ bigger one answers `download_too_large` with its `size` instead of pretending.
 | `index_prune_budget` | `200` | records one pass may delete |
 | `index_download_max_bytes` | `524288` | most plaintext `whatsapp_download` will decrypt |
 | `index_media_intake` | `false` | stage and drain eligible live/history media references; serve verified cached downloads |
+| `index_media_journal` | `false` | track verified cache publication stalls in the node Journal; requires the index and intake |
 
 **Media intake (opt-in).** Intake requires the index and accepts only eligible
 non-view-once, non-revoked records with a nonzero declared size and plaintext
@@ -855,6 +856,23 @@ archive. Failed reads and writes are not successful delivery. Revoke flags the
 record before cache cleanup; reads fail closed against current record and
 known revocation fences even if cleanup did not finish. A notice that never
 committed is not durably replayed by intake.
+
+**Journal (separately opt-in).** The WASI 0.3 runner observes only verified intake
+slot writes from `wa-whatsapp`, after the existing KV authorization check. It
+records an in-flight revision in an independent, host-owned SQLite ledger before
+attempting a durable cache commit. A cache write refusal opens a warning; only a
+successful durable publication of the same owner and verified plaintext
+(size/digest) can clear it. No queue miss, delete, download, network failure, or
+heartbeat clears it. A cached value found after an interrupted acknowledgement
+is verified against the current index and republished before the intent is removed.
+
+This slice binds one generation at a time: while it is bound, other generations
+are refused before cache publication. Three-attempt intake limits still apply;
+if the bound intent expires, is revoked, or its generation changes, a warning
+can remain open. Journal storage refusal prevents publication; an interrupted or
+unrecordable outcome is unknown, not clear. Fleetview samples only the local
+runner and exposes `warning` or `no_open_incident`, never attachment details.
+The latter means only that Journal has no open warning, not that intake is healthy.
 
 With a matching node and component build, `whatsapp_download({chat, id,
 cached_only: true})` returns `not_cached` on an eligible miss or when intake is

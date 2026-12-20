@@ -58,11 +58,16 @@ const MAX_PAGE: u32 = 10_000;
 
 /// A component's kv as `wa:kernel/kv` is allowed to see it: the store, with the host's `__wa/` keys
 /// filtered, hidden or refused. Both runners hold one of these instead of a bare [`KvStore`].
-pub struct GuestKv(KvStore);
+pub struct GuestKv(KvStore, Option<crate::media_journal::Adapter>);
 
 impl GuestKv {
     pub fn new(inner: KvStore) -> GuestKv {
-        GuestKv(inner)
+        GuestKv(inner, None)
+    }
+
+    pub(crate) fn with_media_journal(mut self, journal: Option<crate::media_journal::Adapter>) -> Self {
+        self.1 = journal;
+        self
     }
 
     /// The store, for a host-side caller that is not a guest. Nothing in the runners uses this; it
@@ -82,6 +87,10 @@ impl GuestKv {
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
         if is_reserved(&key) {
             return Err(RESERVED.to_string());
+        }
+        if let Some(journal) = self.1.as_ref().filter(|_| crate::media_journal::Adapter::is_slot(&key)) {
+            let store = &mut self.0;
+            return journal.publish(&key, &value, || store.set_durable(&key, &value));
         }
         self.0.set(key, value)
     }
@@ -149,6 +158,62 @@ impl GuestKv {
 mod tests {
     use super::*;
     use crate::service_io::Kv as KvStore;
+
+    #[test]
+    fn media_journal_records_storage_refusal_and_recovers_only_the_bound_generation() {
+        use crate::media_journal::{read, Adapter};
+        let (dir, _) = store("media-journal");
+        let journal = dir.join("journal.sqlite");
+        let cache = dir.join("cache.sqlite");
+        // A directory at the SQLite filename refuses a real cache write.
+        std::fs::create_dir(&cache).unwrap();
+        let open = || GuestKv::new(KvStore::new(Some(cache.clone())))
+            .with_media_journal(Some(Adapter::at(journal.clone())));
+        let key = b"ix/media-cache/07".to_vec();
+        let value = |owner, bytes: &[u8]| { let mut v = vec![7; 32]; v[31] = owner; v.extend(bytes); v };
+        assert_eq!(read(&journal), None);
+        assert!(!journal.exists());
+        assert_eq!(open().set(key.clone(), value(1, b"same")).unwrap_err(), "media_cache_storage_stalled");
+        assert_eq!(read(&journal), Some("warning"));
+        std::fs::remove_dir(&cache).unwrap();
+        let mut restarted = open();
+        for wrong in [value(2, b"same"), value(1, b"diff")] {
+            assert_eq!(restarted.set(key.clone(), wrong).unwrap_err(), "media_journal_generation_bound");
+            assert_eq!(read(&journal), Some("warning"));
+            assert!(!cache.exists());
+        }
+        let exact = value(1, b"same");
+        restarted.set(key.clone(), exact.clone()).unwrap();
+        assert_eq!(restarted.get(key).unwrap(), Some(exact));
+        assert_eq!(read(&journal), Some("no_open_incident"));
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_journal_fails_closed_if_the_outcome_or_store_is_unavailable() {
+        use crate::media_journal::{read, Adapter};
+        let (dir, _) = store("media-journal-interrupt");
+        let journal = dir.join("journal.sqlite");
+        let key = b"ix/media-cache/01";
+        let value = [1; 33];
+        let unavailable = Adapter::at(dir.join("missing").join("journal.sqlite"));
+        assert_eq!(unavailable.publish(key, &value, || panic!("touched cache without journal")).unwrap_err(), "media_journal_unavailable");
+        let adapter = Adapter::at(journal.clone());
+        let result = adapter.publish(key, &value, || {
+            // Simulate failure to record the outcome after the cache write.
+            rusqlite::Connection::open(&journal).unwrap().execute_batch(
+                "CREATE TRIGGER refuse_outcome BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'test'); END;"
+            ).unwrap();
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "media_journal_unavailable");
+        assert_eq!(read(&journal), None);
+        rusqlite::Connection::open(&journal).unwrap().execute_batch("DROP TRIGGER refuse_outcome").unwrap();
+        Adapter::at(journal.clone()).publish(key, &value, || Ok(())).unwrap();
+        assert_eq!(read(&journal), Some("no_open_incident"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A store in a directory of its own, with a pre-seeded host-owned part: exactly what a
     /// component's `kv.sqlite` looks like after one host install.

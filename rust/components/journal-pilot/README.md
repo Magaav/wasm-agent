@@ -80,18 +80,14 @@ read integration. The proof reads Journal directly, not through Fleetview;
 an unwired source remains unknown. No production capture, grants, component
 pins, or wiring changed.
 
-### Production handoff from WhatsApp intake
+### Production adapter (separate from this WASI proof)
 
-`wa-whatsapp/src/index/intake.rs::tick` is the producer seam: classify a refused
-verified-slot `Store::set` separately from network, validation and eligibility
-failures. Persist a bounded warning-only transition keyed to a specific
-chat/message generation (size and digest), with retry and idempotent delivery to
-Journal. The current log is not a durable outbox; a KV outage can refuse that
-outbox too, so the production host must provide an independent persistence path.
-Do not make a cache miss or an evicted slot a recovery signal. Verify the same
-bound generation using `intake::retrieve` (or an equivalent permissioned host
-adapter) before resolving; don't grant Journal general access to WhatsApp KV,
-media keys, or download bytes. The production host still needs the grant and
-receipt verifier modeled in `runtime-proof/src/main.rs`. Fleetview needs a
-read-only Journal status adapter for the warning, with absence/unavailability
-reported as unknown, not healthy. Neither adapter is wired by intake.
+Production uses the native warning-only adapter in
+`wa-kernel-runtime/src/media_journal.rs`, wired into the authorized `GuestKv`
+cache-publication path for `wa-whatsapp`. The WASI proof component remains
+unpinned. The production adapter binds a private attachment generation and
+records a durable in-flight revision before attempting the cache write. Only a
+successful durable write of that generation can resolve it. Fleetview sees a
+fixed read-only status via runtime info; missing or unavailable is unknown. See
+[service configuration](../../../docs/SERVICE-COMPONENTS.md) for opt-in and
+single-generation limits.

@@ -1584,6 +1584,7 @@ struct IndexConfig {
     /// Most plaintext bytes one `whatsapp_download` will decrypt and hand back.
     download_max: u64,
     media_intake: bool,
+    media_journal: bool,
     /// The past: how much of a history sync may be indexed, and whether any of it may be.
     history: history::Budget,
 }
@@ -1609,6 +1610,7 @@ impl IndexConfig {
             prune_every: Duration::from_secs(config["index_prune_every_seconds"].as_u64().unwrap_or(300).clamp(30, 86_400)),
             prune_budget: config["index_prune_budget"].as_u64().unwrap_or(200).clamp(1, 5_000) as usize,
             media_intake: config["index_media_intake"].as_bool().unwrap_or(false),
+            media_journal: config["index_media_journal"].as_bool().unwrap_or(false),
             download_max: config["index_download_max_bytes"]
                 .as_u64()
                 .unwrap_or(seam::MAX_DOWNLOAD_BYTES)
@@ -3265,8 +3267,8 @@ async fn main_loop(language: &str, post: &posting::PostConfig, index: &IndexConf
             && last_intake.elapsed() >= Duration::from_secs(2)
         {
             last_intake = Instant::now();
-            if index::intake::tick(&IndexKv, &mut intake_cursor, index.download_max, fetch_intake).await.is_err() {
-                say!("index media intake: storage operation failed");
+            if index::intake::tick(&IndexKv, &mut intake_cursor, index.download_max, index.media_journal, fetch_intake).await.is_err() {
+                say!("index media intake: storage operation failed or Journal refused publication");
             }
         }
         if lifecycle::stopping() {

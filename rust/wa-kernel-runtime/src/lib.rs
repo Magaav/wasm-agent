@@ -38,6 +38,7 @@ pub mod fabric_node;
 // stopping the instance and retrying its job (docs/SERVICE-COMPONENTS.md).
 pub mod drain;
 pub mod guest_kv;
+pub mod media_journal;
 pub mod imports;
 pub mod install;
 pub mod limits;

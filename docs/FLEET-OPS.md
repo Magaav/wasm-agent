@@ -85,7 +85,11 @@ in the node's own state (key `lessons`), bounded to 200 entries with a visible `
 ## 4. `fleetview` — one read-only call for the whole fabric (`lua/core/fleetview.lua`, `rust/wa-fleetview`)
 
 Per node: `online`, `last_seen_ms` (+ `last_seen_age_s`), `role`, `version`, `commit`, `health`, `disk`,
-`components` and the `features` they carry, `operations`, `jobs`, and `incidents` (telemetry + lessons).
+`components` and the `features` they carry, `operations`, `jobs`, and `incidents` (telemetry + lessons). The optional
+local `whatsapp_media_journal` field reports `warning` or `no_open_incident` from
+Journal. Disabled, unreadable, interrupted, and unsampled peer sources are listed
+in `missing`. No open incident is not a health verdict. The sample contains no
+attachment details.
 The local node answers first, then peers by name; lists are bounded and say what they trimmed.
 
 **Unknown is named, never faked.** Every field a node could not answer is absent *and* listed in its

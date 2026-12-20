@@ -584,6 +584,19 @@ impl Kv {
             .map_err(|e| e.to_string())
     }
 
+    // Recovery requires a power-loss-durable cache commit. Normal KV writes keep
+    // their existing durability policy on the original connection.
+    pub(crate) fn set_durable(&mut self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        self.db()?;
+        let path = self.path.as_ref().ok_or("storage not declared")?;
+        let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| e.to_string())?;
+        wa_sqlite::tune_wait(&db).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA synchronous=FULL").map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![key, value])
+            .map(|_| ()).map_err(|e| e.to_string())
+    }
+
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), String> {
         self.db()?.execute("DELETE FROM kv WHERE k=?1", rusqlite::params![key]).map(|_| ()).map_err(|e| e.to_string())
     }
