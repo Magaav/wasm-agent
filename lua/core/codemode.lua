@@ -1018,27 +1018,41 @@ end
 -- Only a contiguous prefix of already-issued local reads may overlap. The ordinary read
 -- classifier is necessary but not sufficient: e.g. git reads can run repository helpers.
 -- Restrict further to literal argv, no shell syntax, hooks that can rewrite the command,
--- routes, extra fields or explicit waits. Any uncertainty is a serial barrier.
+-- routes, stdin or explicit waits. Any uncertainty is a serial barrier.
 local READ_WIDTH=4
-local literal_reads={cat=true,head=true,wc=true,ls=true,pwd=true,grep=true,echo=true}
+local literal_reads={cat=true,head=true,wc=true,ls=true,pwd=true,grep=true,echo=true,stat=true,sha256sum=true}
+local read_options={command='string',cwd='string',timeout_seconds='number',nothrow='boolean'}
 local hooks
 local function parallel_read(call)
  if not call or call.target~='tool' or call.name~='bash' then return false end
+ if (host.getenv('BASH_ENV') or '')~='' then return false end
  local root=contract.parse(normalize_args(call.args))
- if not root or root.kind~='object' or #root.keys~=1 then return false end
+ if not root or root.kind~='object' then return false end
+ for key,node in pairs(root.children) do
+  if read_options[key]~=node.kind then return false end
+ end
  local field=root.children.command
  if not field or field.kind~='string' then return false end
  local command=field.value
- if command:find('[^%w_./ -]') then return false end
  local verb=command:match('^ *([^ ]+)')
- if verb=='sleep' then
+ -- Only simple line selection. Never admit arbitrary sed programs, tail -f, or
+ -- config-dependent rg preprocessors just because the executable looks like a read.
+ if verb=='sed' then
+  local range=command:match("^ *sed +%-n +'([%d,]+p)' +[%w_./][%w_./-]* *$")
+  if not range or not (range:match('^%d+p$') or range:match('^%d+,%d+p$')) then return false end
+ elseif command:find('[^%w_./ -]') then return false
+ elseif verb=='tail' then
+  if not command:match('^ *tail +%-n +%d+ +[%w_./]+ *$') then return false end
+ elseif verb=='rg' then
+  if (host.getenv('RIPGREP_CONFIG_PATH') or '')~='' or not command:match('^ *rg +%-n +[%w_]+ +[%w_./]+ *$') then return false end
+ elseif verb=='sleep' then
   local seconds=tonumber(command:match('^ *sleep +([%d.]+) *$'))
   if not seconds or seconds>=pending_calls.DEFAULT_WAIT_S then return false end
  elseif not literal_reads[verb] then return false end
  orchestration_mode_lib=orchestration_mode_lib or dofile('lua/core/orchestration_mode.lua')
  if not orchestration_mode_lib.read_only_command(command) then return false end
  hooks=hooks or dofile('lua/core/hooks.lua')
- return not hooks.configured() and not hooks.guard_refuses('bash',{command=command})
+ return not hooks.configured() and not hooks.guard_refuses('bash',contract.materialize(root))
 end
 
 local function native_run(policy,memory,args,role,ctx,catalog,current_catalog,dispatch,execution,workspace,scope,popts)

@@ -87,6 +87,19 @@ for i,id in ipairs(ids) do assert(answers[i].operation_id==id and mixed.calls[i]
 local effects=run(all('sleep 0.2','sleep 0.2; echo A >> marker','echo B >> marker','cat marker'))
 assert(effects.ok and #ids==4 and peak==1,'an effect overlapped a predecessor')
 assert(json.decode(effects.value)[4].stdout=='A\nB\n' and host.read_file(root..'/marker')=='A\nB\n')
+-- Standard local execution options don't turn file reads into barriers. Explicit wait_s
+-- still owns its timing, and an input subcommand must never join the read wave.
+local local_reads=run('const cwd='..json.encode(root)..[=[;return await Promise.all([
+ tools.bash({cwd,command:"sed -n '1,2p' one",timeout_seconds:15}),
+ tools.bash({cwd,command:'tail -n 1 two',nothrow:true})]);]=])
+assert(local_reads.ok and events[2].state=='running' and #ids==2,'workspace reads did not overlap')
+local lines=json.decode(local_reads.value)
+assert(lines[1].stdout:match('^first') and lines[2].stdout=='second','lost workspace or result order')
+local explicit=run([[return await Promise.all([tools.bash({command:'cat one',wait_s:10}),tools.bash({command:'cat two'})]);]])
+assert(explicit.ok and events[2].state~='running','explicit waits must stay serial')
+local subcommand=run(all('cat one','echo $(cat two)'))
+assert(subcommand.ok and events[2].state~='running','command substitution must stay serial')
+
 -- Even an otherwise readable compound or a call a hook could rewrite stays serial.
 local compound=run(all('sleep 0.2','echo hi; cat one'))
 assert(compound.ok and events[2].state~='running')

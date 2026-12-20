@@ -62,10 +62,6 @@ function M.printed(result)
   return table.concat(texts, '\n')
 end
 
---- One returned value as the text a reader gets: a JSON string is read back to its own text, an object
---- or an array is compact JSON (the bytes the view has always carried), anything unparsable is itself.
---- Pure JSON, no pretty printing: the screen pretty-prints a table on its own (codemode_block.pretty),
---- and one answer must not be two different texts in two places.
 -- Ordinary Lua decoding loses null fields and creates holes in arrays. Use the contract's
 -- typed values for these shapes, not opaque JSON: pending handles still need filtering.
 local contract = dofile('lua/core/pure.lua')('lua/core/json_contract.lua')
@@ -80,6 +76,10 @@ function M.decode(text)
   return text
 end
 
+--- One returned value as the text a reader gets: a JSON string is read back to its own text, an object
+--- or an array is compact JSON (the bytes the view has always carried), anything unparsable is itself.
+--- Pure JSON, no pretty printing: the screen pretty-prints a table on its own (codemode_block.pretty),
+--- and one answer must not be two different texts in two places.
 function M.value_text(raw)
   if raw == nil then return nil end
   if type(raw) ~= 'string' then
