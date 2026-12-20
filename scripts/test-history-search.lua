@@ -142,4 +142,67 @@ end
 p=run({query='benchmark Pi'},'alice');host.sql_query=raw_query
 ok(view.get(memory,a,{around_seq=1,byte_offset=1}).error=='session_cursor_conflict','window byte cursor refused')
 ok(view.get(memory,a,{message_ids={rows[1].id},before=1}).error=='session_window_anchor_required','batch window parameters refused')
+-- Browse without guessing search terms. Known automated inputs are not requests,
+-- but a human discussing a notice must not disappear. Child assignments are explicit.
+local thread=memory.start_session('','chat',{user_id='alice'})
+for _,phase in ipairs({'session_update','done_gate','leak_net','finish_contract','fake_tool_result','bash'}) do
+ memory.append_turn(thread,{phase=phase,role='user',content='historyfixture generated'})
+end
+for _,tag in ipairs({'[self-wake · x]','[self-wake]','[Sentinel notice]','[run failure]','[Child completion notice]'}) do
+ add(thread,'user',tag..' historyfixture generated')
+end
+local request=add(thread,'user','historyfixture: explain [self-wake]')
+add(thread,'user','[session update] historyfixture written by a reader')
+add(thread,'assistant','historyfixture first reply')
+local latest_id=host.uuid()
+memory.append_turn(thread,{id=latest_id,role='assistant',content='historyfixture second reply',trace={{kind='model_call',model='actual',ok=true}}})
+local child=memory.start_session('subagent','child',{user_id='alice',parent_session_id=thread})
+local assignment=add(child,'user','historyfixture assignment')
+local assigned=view.get(memory,child,{view='dialogue'}).messages[1]
+ok(assigned.delegated and assigned.id==assignment,'delegation retained in child dialogue')
+ok(view.get(memory,child,{view='operator'}).returned==0,'child assignment is not a human request')
+local requests=run({scope='operator',query='historyfixture',group_by='message'},'alice')
+ok(requests.returned==2,'filter before ranking, including phases and child provenance')
+local all=run({scope='all',session_id=thread,query='*',limit=50},'alice')
+ok(all.returned==15 and all.match=='timeline' and all.group_by=='message' and all.sort=='newest','scoped wildcard retains originals')
+local original=memory.message(request)
+local dates=run({after=original.created_at,before=original.created_at,scope='operator'},'alice')
+local found=false
+for _,m in ipairs(dates.matches) do if m.id==request then found=m.content==original.content and m.at_local end end
+ok(found,'inclusive date-only browse and source text')
+local latest_page=run({session_id=thread,limit=2},'alice')
+ok(latest_page.returned==2 and latest_page.next_offset==2 and latest_page.matches[1].reason=='timeline','queryless browse')
+local earlier=run({session_id=thread,offset=latest_page.next_offset},'alice')
+ok(earlier.returned==2 and not earlier.has_more,'timeline has no two-per-session cap')
+ok(run({session_id=thread},'bob').returned==0 and run({session_id=foreign,query='*'},'alice').returned==0,'timeline ownership')
+ok(search.search(memory,{query='*'},'alice').error=='search_filter_required','unbounded wildcard names required filters')
+ok(search.search(memory,{},'alice').error=='search_filter_required','empty search needs a scope')
+local own={user_id='alice'}
+local function listed()
+ local selected=tools.dispatch(memory,'sessions',{limit=30},'guest',own)
+ for _,r in ipairs(selected.sessions) do
+  ok(r.id~=foreign,'listing did not expand guest scope')
+  if r.id==thread then return r end
+ end
+end
+local listing=listed()
+ok(listing.last_reply_seq==15 and listing.last_reply_model=='actual','discovery names model from that reply')
+add(thread,'assistant','historyfixture no trace')
+listing=listed()
+ok(listing.last_reply_seq==16 and not listing.last_reply_model,'no inferred model across turns')
+for _,model in ipairs({string.rep('x',5000),{key='not an identifier'}}) do
+ memory.append_turn(thread,{role='assistant',content='short reply',trace={{kind='model_call',model=model}}})
+ local small=view.get(memory,thread,{view='dialogue',limit=1,byte_limit=1024}).messages[1]
+ ok(small.content=='short reply' and not small.model and not listed().last_reply_model,'malformed model cannot crowd out a reply')
+end
+memory.append_turn(thread,{role='assistant',phase='commentary',content='commentaryfixture'})
+ok(run({session_id=thread,limit=1},'alice').matches[1].content=='short reply','browse skips commentary')
+ok(run({session_id=thread,query='commentaryfixture'},'alice').returned==1,'keyword search can still find commentary')
+local read=tools.dispatch(memory,'session',{session_id=thread,view='operator',after_seq=0,limit=1},'guest',own)
+ok(read.returned==1 and read.messages[1].id==request,'facade forward browse')
+ok(tools.dispatch(memory,'session',{session_id=foreign,view='dialogue'},'guest',own).error=='forbidden','guest dialogue ownership')
+local escaped=add(thread,'user',string.rep('"\\',400)..'escapeheavy')
+local small=run({query='escapeheavy',byte_limit=2048},'alice').matches[1]
+ok(small.id==escaped and small.evidence.message_id==escaped and #small.content>0,'escape-heavy first hit is still usable')
+ok(small.content==memory.message(escaped).content:sub(1,#small.content),'bounded prefix exact')
 print(json.encode({ok=true,checks=checks,skipped=0,paid_calls=0,contract='history-search',originals_preserved=true}))

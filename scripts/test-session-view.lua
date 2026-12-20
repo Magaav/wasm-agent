@@ -69,4 +69,59 @@ for i=1,32 do steering.control({session_id=sid,text='private text',idempotency_k
 local bounded=page({limit=8,byte_limit=2048})
 assert(bounded.steering_more and #bounded.steering<32 and bounded.messages[1],'pending metadata keeps encoded session budget and messages, omission explicit')
 assert(not json.encode(bounded.steering):find('private text',1,true),'queued view does not duplicate text')
+-- The request in the middle of a long tool run belongs on the first dialogue
+-- page. A short answer with opaque metadata is NOT a long answer.
+local long=memory.start_session('','chat',{user_id='owner'})
+local question,answer=host.uuid(),host.uuid()
+memory.transaction(function()
+  for i=1,1478 do
+    local r={role='tool',tool_name='bash',content='irrelevant tool result'}
+    if i==1 then r={role='user',phase='session_update',content='[session update] Automated node state'}
+    elseif i==581 then r={id=question,role='user',content='Can you check the result?',images={'fixture'}}
+    elseif i==600 then r={role='assistant',phase='commentary',content='checking'}
+    elseif i==700 then r={role='assistant',tool_calls={{id='call'}},content='looking up'}
+    elseif i==780 then r={role='user',content='[self-wake · task]\nDo the task'}
+    elseif i==1478 then r={id=answer,role='assistant',content='A short final report.',reasoning_items=string.rep('x',84000),
+      trace={{kind='model_call',ok=true,model='actual'},{kind='model_call',ok=false,model='failed'}}} end
+    memory.append_turn(long,r)
+  end
+end)
+local before=json.encode(memory.message(answer))
+local dialogue=view.get(memory,long,{view='dialogue',byte_limit=2048})
+assert(#json.encode(dialogue)<=2048 and dialogue.returned==2 and not dialogue.has_more_before and not dialogue.has_more_after)
+assert(dialogue.messages[1].seq==581 and dialogue.messages[1].image_count==1 and dialogue.messages[1].at_local)
+assert(dialogue.messages[2].content=='A short final report.' and dialogue.messages[2].model=='actual')
+assert(not dialogue.messages[2].content_truncated and dialogue.messages[2].evidence.message_id==answer)
+local projected=memory.session_messages(long,{view='dialogue',limit=1})[1]
+assert(not projected.trace and not projected.reasoning_items and not projected.tool_calls and not projected.images)
+local fallback=view.get(memory,long,{limit=1,byte_limit=2048}).messages[1]
+assert(fallback.omitted and not fallback.content_truncated and fallback.content=='A short final report.')
+local operators=view.get(memory,long,{view='operator',after_seq=0,limit=1})
+assert(operators.returned==1 and operators.messages[1].seq==581 and not operators.has_more_after)
+assert(view.get(memory,long,{view='operator',message_id=answer}).error=='unknown_message')
+assert(view.get(memory,long,{view='dialogue',around_seq=600}).error=='unknown_message')
+local anchored=view.get(memory,long,{view='dialogue',around_seq=581,before=0,after=1})
+assert(anchored.returned==2 and anchored.messages[2].id==answer,'neighbours selected after filtering')
+local first=view.get(memory,long,{view='dialogue',after_seq=0,limit=1})
+local last=view.get(memory,long,{view='dialogue',after_seq=first.next_after_seq,limit=1})
+assert(first.next_after_seq==581 and last.messages[1].seq==1478 and last.next_before_seq==1478 and not last.next_after_seq)
+local tight=view.get(memory,long,{around_seq=581,before=20,after=20,byte_limit=2048})
+assert(tight.returned>0 and tight.returned<41 and tight.requested==41 and #json.encode(tight)<=2048)
+assert(tight.next_before_seq<=581 and tight.next_after_seq>=581 and tight.messages[582-tight.next_before_seq].id==question)
+assert(json.encode(memory.message(answer))==before,'dialogue did not change the stored reply')
+local huge=page({view='dialogue',before_seq=24,limit=1,byte_limit=1024}).messages[1]
+assert(huge.omitted and huge.content_truncated and huge.content_bytes==120000 and utf8.len(huge.content)>0)
+assert(huge.evidence.tool=='subagent' and huge.evidence.view=='full' and huge.evidence.id=='child')
+local chunk=view.get(memory,long,{view='dialogue',message_id=answer,byte_offset=1,byte_limit=64})
+assert(chunk.encoding=='dialogue_message_json' and chunk.next_offset>1)
+assert(view.get(memory,long,{message_id=answer,byte_offset=1,message_version=chunk.message_version}).error=='message_changed')
+local ids={};for _,r in ipairs(memory.session_messages(sid,{limit=20})) do table.insert(ids,1,r.id) end
+local next_seq=5
+repeat
+  local batch=page({message_ids=ids,byte_limit=2048})
+  assert(batch.returned>0 and batch.requested==#ids)
+  for _,row in ipairs(batch.messages) do assert(row.seq==next_seq);next_seq=next_seq+1 end
+  ids=batch.remaining_message_ids
+until not ids
+assert(next_seq==25,'continued batch has neither holes nor duplicates')
 print('session view ok')
