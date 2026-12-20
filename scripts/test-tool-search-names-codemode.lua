@@ -104,6 +104,21 @@ check(table.concat(missing_of(mixed)[1].suggestions,','):find('read',1,true)~=ni
 local selected=run('select:read, grep')
 check(table.concat(names_of(selected),',')=='read,grep','searchTools("select:a,b,c") loads the same batch')
 
+-- The script can pass two extra Bash controls; neither belongs to the direct tool.
+do
+ local pending=dofile('lua/core/codemode_pending.lua')
+ local args=run('select:bash')[1].parameters
+ local p=args.properties
+ check(p.wait_s and p.wait_s.type=='number' and p.wait_s.default==pending.DEFAULT_WAIT_S
+  and p.wait_s.minimum==0 and p.wait_s.maximum==pending.MAX_WAIT_S and p.wait_s.description:find('seconds',1,true),
+  'select:bash gives the wait in seconds, separate from the command timeout')
+ check(p.nothrow and p.nothrow.type=='boolean' and p.nothrow.default==false,'select:bash gives the exit opt-out')
+ local direct
+ for _,tool in ipairs(all)do if tool['function'].name=='bash' then direct=tool['function'].parameters end end
+ p.wait_s,p.nothrow=nil,nil
+ check(json.encode(args)==json.encode(direct),'all other parameters match the unchanged direct schema')
+end
+
 -- 4. Refusals match the outer facade.
 local exclusive,exclusive_result=run({query='read',names={'grep'}})
 check(refusal(exclusive,exclusive_result)=='tool_search_arguments_exclusive','query and names are mutually exclusive in a script')

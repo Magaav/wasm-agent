@@ -32,13 +32,11 @@ M.BATCHING = "One run(code) can do a whole step: read, search, edit and check in
   .. "with Promise.all for the parts that do not depend on each other, and return only what you "
   .. "need to decide the next step. Prefer one script per step over many small calls."
 
--- Model-facing (operator-reviewed, verbatim). The ONE transport. These bytes are identical to the
--- sentence a native thread was already given, on purpose: the frozen prompt prefix of every thread
--- that already runs this way is what the cache compares (lua/core/prompt_cache.lua), and this branch
--- changes no prompt byte for them.
-M.GUIDANCE = "Work in code: call the run tool with `code` - it runs as one script in which every tool is "
-  .. "`tools.<name>(args)`, and its result comes back to you. Use `raw` to carry a file body or a "
-  .. "patch exactly. A message with no tool call is your answer. " .. M.BATCHING
+-- Keep first-call syntax in the one code-mode prompt, not repeated in the run tool schema.
+M.GUIDANCE = "Work in code: call the run tool with `code` (JavaScript). Use `await tools.<name>(args)`. "
+  .. "Node commands: `return await tools.bash({command:\"pwd\",timeout_seconds:30})` (seconds); "
+  .. "no `tools.exec`; `tools.shell` targets the UI client. Use `console.log`, not `print`. "
+  .. "Use `raw` to carry a file body or a patch exactly. A message with no tool call is your answer. " .. M.BATCHING
 
 function M.guidance_for() return M.GUIDANCE end
 

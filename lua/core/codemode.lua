@@ -484,9 +484,27 @@ local function global_answer(name)
   reason="'"..echo.."' is not a tool: it is a global of this sandbox, called exactly as "..g.form
    ..', without `tools.` in front - it '..g.what..'.'}
 end
+local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
+
+-- Both the native lookup and the component catalogue describe what a script can pass.
+-- Copy only the Bash schema path: dispatch and its pinned hash still use the original.
+local function discovery_schema(schema)
+ local f=schema['function']
+ if f.name~='bash' then return schema end
+ local shown=copy(schema)
+ shown['function']=copy(f)
+ local args=copy(f.parameters or {})
+ shown['function'].parameters=args
+ args.properties=copy(args.properties or {})
+ args.properties.wait_s={type='number',minimum=0,maximum=pending_calls.MAX_WAIT_S,default=pending_calls.DEFAULT_WAIT_S,
+  description='Script only: seconds to wait (clamped to range). 0 returns immediately; unfinished work returns {state:"pending", op}. Does not change timeout_seconds.'}
+ args.properties.nothrow={type='boolean',default=false,
+  description='Script only: true returns non-zero exits instead of throwing. Timeouts and refusals still fail.'}
+ return shown
+end
+
 local function tool_lookup(catalog,execution,dispatch)
  local builtins=builtin_entries()
- local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
  local function names()
   local list={}
   for _,schema in ipairs(catalog)do list[#list+1]=schema['function'].name end
@@ -527,8 +545,8 @@ local function tool_lookup(catalog,execution,dispatch)
    wanted=stem(wanted) or wanted
   end
   for _,schema in ipairs(catalog)do
-   local f=schema['function']
-   if f.name==wanted then
+   if schema['function'].name==wanted then
+    local f=discovery_schema(schema)['function']
     local status=execution(f.name)
     local fenced=forbidden[f.name] or status.status=='blocked' or status.status=='unknown'
     -- name/description/parameters ARE the schema: the whole `function` object is not sent a second time.
@@ -1129,7 +1147,7 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
  for _,schema in ipairs(catalog)do
   local f=schema['function']
   entries[#entries+1]={name=f.name,description=tostring(f.description or ''),
-   schema_json=json.encode(schema),execution=execution(f.name)}
+   schema_json=json.encode(discovery_schema(schema)),execution=execution(f.name)}
   hashes[f.name]=host.sha256(json.encode(schema))
  end
  local store_key='codemode-store.v1:'..scope
