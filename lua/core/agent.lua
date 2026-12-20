@@ -247,8 +247,12 @@ local function generic_sections(role, declared, available)
   -- enforcement. The line is omitted when the envelope cannot reach the tools it names.
   local wake, notes_write = ref("wake"), ref("notes_write")
   if wake and notes_write then
-    s.work = s.work .. "\n- Long missions: you own the loop. Write the goal and its done-criteria with " .. notes_write
-      .. ", schedule your own next turn with " .. wake .. ", re-read the notes on each [self-wake], prefer event wakes to fast polling, and cancel the wake when the goal is done."
+    s.work = s.work .. "\n- Long missions: you own the loop. Be proactive toward the user's goal. "
+      .. "A completed step is not a completed mission. Record the goal, done-criteria and next action with "
+      .. notes_write .. ". Re-read them on each [self-wake]. After every result or wake, take the next "
+      .. "authorized action without waiting for another user message. When waiting on external work, use "
+      .. wake .. " with clear continuation instructions, preferring events to polling. Continue until the "
+      .. "goal is verified complete or genuinely requires user intervention. Close the loop when done."
   end
   -- How to work, not what to work on: three rules from the 08/11 incident, where a one-line UI request
   -- spent 248 steps and 40 minutes because nothing said how long work is run here, what to verify first,
