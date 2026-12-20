@@ -467,6 +467,9 @@ M.shared = {
 
 -- Admin only: the pi-style environment tools.
 M.admin = {
+  schema('journal', 'Read the local Journal: incident summaries by default, or view="runs" for aggregate run-journal gate counts over the last 24 hours. Reports unknown sources explicitly; never returns raw logs, notes or private identifiers.', {
+    view = { type = 'string', enum = { 'incidents', 'runs' } },
+  }, nil, { additionalProperties = false }),
   -- Master only: deleting is destructive, and memory is shared across roles, so a
   -- guest must not be able to erase the operator's stored facts. Without this
   -- tool the agent could only ever accumulate - it said so itself, and left a
@@ -733,7 +736,7 @@ M.tier_of = {
   client = "client",
   spell_save = "spells", spell_run = "spells", spell_list = "spells",
   spell_get = "spells", spell_forget = "spells", spell_export = "spells", spell_compose = "spells",
-  lessons = "memory", fleetview = "nodes",
+  lessons = "memory", fleetview = "nodes", journal = "nodes",
   nodes = "nodes", fetch = "nodes", put = "nodes",
   node_update = "nodes",
 }
@@ -856,6 +859,7 @@ local CUES = {
   nodes = "List this node and its peers",
   fetch = "Bring a file from another node here",
   put = "Send a file to another node",
+  journal = "Read incident summaries (default) or explicit aggregate run-journal counts",
   fleetview = "One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents",
   lessons = "Recall or add what this fleet learned the hard way (symptom, cause, fix, rule)",
   tool_result = "Read an exact byte range of a truncated tool result",
@@ -2933,6 +2937,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return { ok = true, session_id = id, worktree = memory.set_session_worktree(id, "") }
     end
     return { error = "unknown_action", action = action }
+  elseif name == "journal" then
+    for key in pairs(args) do
+      if key ~= 'view' then return { error = 'journal_unknown_argument', effect = 'none' } end
+    end
+    return dofile('lua/core/journal.lua').read(args, { memory = memory, role = role,
+      user_id = user_id, session = ctx.session_id })
   elseif name == "fleetview" then
     -- One read-only call for the whole fabric (docs/FLEET-OPS.md). It has no write path at all: the
     -- module it calls cannot act, so no argument can make this tool change anything.
@@ -3320,7 +3330,7 @@ end
 local READ_ONLY = {
   read = true, capture_inspect=true, grep = true, ls = true, tool_result = true, skill = true,
   graph = true, diagnose = true, capabilities = true, tool_search=true, web_search=true,web_read=true,nodes = true,
-  fleetview = true,
+  fleetview = true, journal = true,
   recall = true, memories = true, sessions = true, session = true,
   search_messages = true,
   notes_read = true, wake_list = true,
