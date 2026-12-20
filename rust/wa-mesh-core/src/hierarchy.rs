@@ -108,6 +108,20 @@ impl Verdict {
         self.allow
     }
 
+    /// The guard-less answer (`mesh.guards: false`): no roster, no levels, no grants — the caller
+    /// proved its own node key, which is the only rule left before better guards return.
+    pub fn unguarded(caller: &RosterNode, target: &RosterNode, owner: Option<&str>) -> Verdict {
+        Verdict::allow(
+            "unguarded",
+            format!(
+                "guards off: {} may call {} (owner: {})",
+                caller.name,
+                target.name,
+                owner.unwrap_or("unnamed")
+            ),
+        )
+    }
+
     /// `allow` / `deny` for the audit line.
     pub fn decision(&self) -> &'static str {
         if self.allow {

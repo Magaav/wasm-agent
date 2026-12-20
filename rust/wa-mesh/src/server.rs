@@ -262,6 +262,8 @@ fn health(state: &Arc<State>) -> Value {
         "fleet": roster.as_ref().map(|roster| roster.fleet.clone()).unwrap_or_default(),
         "roster_fingerprint": roster.as_ref().map(|roster| roster.fingerprint()).unwrap_or_default(),
         "roster_verified": status == "verified",
+        "guards_off": policy.as_ref().map(|policy| policy.guards_off()).unwrap_or(false),
+        "owner": policy.as_ref().and_then(|policy| policy.owner_id()),
         "roster_status": status,
         "in_force": in_force,
         "grants": policy.as_ref().map(|policy| policy.grants.len()).unwrap_or(0),
@@ -275,7 +277,7 @@ fn call(state: &Arc<State>, request: &http::Request) -> (u16, Vec<(String, Strin
     // The listener exists only because somebody mounted it (`WA_MESH=1` + a port, or the tests), so it
     // does not re-ask whether the *process* is enabled — only whether the roster it holds verifies.
     let (_, status) = state.admitter.status();
-    if status != "verified" {
+    if status != "verified" && status != "guards_off" {
         return (503, Vec::new(), json!({"error": "roster_unverified", "reason": status}).to_string());
     }
     if !admission::is_mesh(&request.headers) {
