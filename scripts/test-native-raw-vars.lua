@@ -40,6 +40,18 @@ check(result and result.ok,'a script reading the raw block by its name runs: '..
 check(type(value)=='table' and value.len==#tricky,'the variable carries every byte ('..tostring(value and value.len)..' of '..#tricky..')')
 check(value.same==true and value.text==tricky,'it is the same string as __raw.body, exactly')
 
+-- JavaScript cooks \x27 into an apostrophe in a template literal, breaking Bash quoting.
+-- The exit must stay a failure; the fix must work with this exact regex, not re-run it.
+local broken=run({code=[=[return await tools.bash({command:`printf '%s' '"status"' | rg '["\x27]status["\x27]'`});]=]})
+check(broken and broken.ok==false and broken.code=='bash_exit' and tostring(broken.fix):find('raw.script',1,true),
+ 'a shell quoting failure points at literal transport: '..tostring(broken and broken.fix))
+local matched,lines=run({code='return (await tools.bash({command:raw.script,stdin:raw.sample})).stdout;',
+ raw={script=[=[rg -o '["\x27]status["\x27]']=],sample='"status"\n\'status\'\n'}})
+check(matched and matched.ok and lines=='"status"\n\'status\'\n','raw command and stdin preserve both quote styles')
+local normal=run({code="return await tools.bash({command:'exit 2'});"})
+check(normal and normal.code=='bash_exit' and not tostring(normal.fix):find('raw.script',1,true),
+ 'an unrelated exit 2 is not called a quoting problem')
+
 -- 2. Two blocks are two variables.
 result,value=run({code='return a + "|" + b;',raw={a='one',b='two'}})
 check(result and result.ok and value=='one|two','two raw blocks are two variables: '..tostring(value))

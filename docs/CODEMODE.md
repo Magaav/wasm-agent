@@ -208,6 +208,13 @@ find, git diff or git grep normally returns as a negative answer. If `&&` could 
 pipeline and stderr contains a diagnostic, the exit is ambiguous and throws instead. This does not
 change shell semantics: `false; echo ok` still exits 0. `wait(op)` uses the same rule as the direct call;
 `nothrow: true` returns the exit and streams. A timeout, kill or refusal keeps its own reason.
+
+For regexes, heredocs, backticks and nested quotes, keep the text out of JavaScript
+string literals. In the native `run` call put the shell source under `raw.script`,
+then use `return await tools.bash({command:raw.script})`. For a Python body, use
+`return await tools.bash({command:"python3 -",stdin:raw.script})` instead. This
+preserves the source bytes after the outer JSON decode; it does not quote shell
+arguments for you. A parser error can point to this route but never triggers a retry.
 Proof: `scripts/test-bash-fails-loudly.lua`, `scripts/test-bash-ended.lua`, `scripts/test-codemode-blocks.lua`.
 
 Two rules keep it honest. A shape that is not a command envelope - a transport refusal, a
