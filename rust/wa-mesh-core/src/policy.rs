@@ -96,6 +96,15 @@ pub struct MeshPolicy {
     /// The address the listener binds (default `127.0.0.1`; `0.0.0.0` for a LAN-visible fleet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+    /// The one owner of a guard-less fleet: the 32-hex node id of the single owner node
+    /// (`docs/MESH.md`, "Guards off"). Absent in an ordinary signed-roster fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// `false` turns the roster guards off: no roster file, no signature, no levels and no grants.
+    /// Any node authenticated by its own node key may call any node the fleet can see, and `owner`
+    /// names the single owner. Absent or `true` keeps the signed-roster rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guards: Option<bool>,
     #[serde(default)]
     pub grants: Vec<Grant>,
 }
@@ -109,6 +118,8 @@ impl Default for MeshPolicy {
             enabled: None,
             port: None,
             bind: None,
+            owner: None,
+            guards: None,
             grants: Vec::new(),
         }
     }
@@ -128,6 +139,16 @@ impl MeshPolicy {
     /// default (`docs/MESH.md`).
     pub fn has_pinned_key(&self) -> bool {
         !self.roster_key.trim().is_empty()
+    }
+
+    /// The guards are off (`mesh.guards: false`): no roster, no signature, no levels, no grants.
+    pub fn guards_off(&self) -> bool {
+        self.guards == Some(false)
+    }
+
+    /// The single owner's node id, when the section names one (`mesh.owner`).
+    pub fn owner_id(&self) -> Option<&str> {
+        self.owner.as_deref()
     }
 
     /// Read the `mesh` section out of a whole `policy.json`. A file with no `mesh` section is not an
@@ -176,6 +197,14 @@ impl MeshPolicy {
             && (self.roster_key.len() != 64 || self.roster_key.chars().any(|c| !c.is_ascii_hexdigit()))
         {
             return bad("roster_key must be 64 hex characters (an ed25519 public key)");
+        }
+        if let Some(owner) = &self.owner {
+            if owner.len() != 32 || owner.chars().any(|c| !c.is_ascii_hexdigit()) {
+                return bad("owner must be 32 hex characters (a node id)");
+            }
+        }
+        if self.guards == Some(false) && self.owner.is_none() {
+            return bad("guards: false needs owner: the one owner's node id");
         }
         if self.port == Some(0) {
             return bad("port must be 1..=65535 (0 would let the system pick one)");
@@ -403,5 +432,26 @@ mod tests {
         let set = wa_grant_policy::PolicySet::parse_owned(&broken, &[section_owner()]).expect("parses");
         assert!(set.section_error("mesh").unwrap_or_default().contains("port"), "{:?}", set.section_errors);
         assert!(set.rule("wa-whatsapp", "net.dial").is_some(), "the component rules are still readable");
+    }
+
+    #[test]
+    fn guards_off_names_one_owner_and_keeps_the_signed_rules_otherwise() {
+        let owner = "0123456789abcdef0123456789abcdef";
+        let policy = MeshPolicy::from_policy_text(&format!(
+            r#"{{"version":1,"mesh":{{"version":1,"guards":false,"owner":"{owner}"}}}}"#
+        ))
+        .unwrap();
+        assert!(policy.guards_off());
+        assert_eq!(policy.owner_id(), Some(owner));
+        // guards off is one owner's fleet: an ownerless section is a load error, and so is a short id
+        assert!(MeshPolicy::from_policy_text(r#"{"version":1,"mesh":{"version":1,"guards":false}}"#).is_err());
+        assert!(MeshPolicy::from_policy_text(
+            r#"{"version":1,"mesh":{"version":1,"guards":false,"owner":"short"}}"#
+        )
+        .is_err());
+        // absent (or true) keeps the signed-roster rules
+        let signed = MeshPolicy::from_policy_text(r#"{"version":1,"mesh":{"version":1}}"#).unwrap();
+        assert!(!signed.guards_off());
+        assert_eq!(signed.owner_id(), None);
     }
 }

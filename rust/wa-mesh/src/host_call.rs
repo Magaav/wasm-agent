@@ -576,14 +576,6 @@ pub fn dispatch(request: &Value) -> Value {
         Err(error) => return unavailable("policy_unreadable", error.0),
     };
     let paths = paths.with_policy(&policy);
-    let roster = match Roster::from_file(&paths.roster) {
-        Ok(roster) => roster,
-        Err(error) => return unavailable("roster_unreadable", error.0),
-    };
-    let now_s = wire::now_seconds();
-    if let Err(error) = crate::seam::verify_roster(&roster, &policy.roster_key, now_s) {
-        return unavailable("roster_unverified", error.0);
-    }
     let identity = match Identity::load(&paths.key) {
         Ok(identity) => identity,
         Err(error) => return unavailable("identity_unavailable", error),
@@ -597,10 +589,29 @@ pub fn dispatch(request: &Value) -> Value {
         }
     };
     let now_ms = wire::now_millis();
-    cache.merge_roster(&roster, now_ms);
-    if let Some(peers) = request.get("peers") {
-        cache.merge_rendezvous(peers, now_ms);
-    }
+    // Guards off (mesh.guards: false): no roster file, no signature, no levels and no grants. The
+    // fleet is every node this one can see (rendezvous answer and peer cache) plus itself, and
+    // mesh.owner names the one owner (docs/MESH.md, "Guards off").
+    let roster = if policy.guards_off() {
+        if let Some(peers) = request.get("peers") {
+            cache.merge_rendezvous(peers, now_ms);
+        }
+        admission::unguarded_roster(&identity, &policy, Some(&cache))
+    } else {
+        let roster = match Roster::from_file(&paths.roster) {
+            Ok(roster) => roster,
+            Err(error) => return unavailable("roster_unreadable", error.0),
+        };
+        let now_s = wire::now_seconds();
+        if let Err(error) = crate::seam::verify_roster(&roster, &policy.roster_key, now_s) {
+            return unavailable("roster_unverified", error.0);
+        }
+        cache.merge_roster(&roster, now_ms);
+        if let Some(peers) = request.get("peers") {
+            cache.merge_rendezvous(peers, now_ms);
+        }
+        roster
+    };
     let selector = request.get("node").and_then(Value::as_str).unwrap_or_default();
     let capability = request.get("capability").and_then(Value::as_str).unwrap_or_default();
     if selector.is_empty() || capability.is_empty() {
@@ -937,16 +948,22 @@ pub fn dry_run(request: &Value) -> Value {
         Err(error) => return unavailable("policy_unreadable", error.0),
     };
     let paths = paths.with_policy(&policy);
-    let roster = match Roster::from_file(&paths.roster) {
-        Ok(roster) => roster,
-        Err(error) => return unavailable("roster_unreadable", error.0),
-    };
-    if let Err(error) = crate::seam::verify_roster(&roster, &policy.roster_key, wire::now_seconds()) {
-        return unavailable("roster_unverified", error.0);
-    }
     let identity = match Identity::load(&paths.key) {
         Ok(identity) => identity,
         Err(error) => return unavailable("identity_unavailable", error),
+    };
+    let roster = if policy.guards_off() {
+        let cache = PeerCache::from_file(&paths.cache).unwrap_or_else(|_| PeerCache::empty());
+        admission::unguarded_roster(&identity, &policy, Some(&cache))
+    } else {
+        let roster = match Roster::from_file(&paths.roster) {
+            Ok(roster) => roster,
+            Err(error) => return unavailable("roster_unreadable", error.0),
+        };
+        if let Err(error) = crate::seam::verify_roster(&roster, &policy.roster_key, wire::now_seconds()) {
+            return unavailable("roster_unverified", error.0);
+        }
+        roster
     };
     let Some(caller) = roster.node(&identity.node_id).cloned() else {
         return unavailable("self_not_in_roster", "this node is not in the fleet roster");
@@ -1484,5 +1501,131 @@ mod tests {
             drop(supervisor);
             let _ = std::fs::remove_dir_all(&home);
         });
+    }
+
+    /// Guards off (mesh.guards: false) at the admitting side: no roster file and no roster key exist,
+    /// and a caller no signed roster ever named is admitted on its own node key. Authentication
+    /// stayed: a key that does not derive the claimed node id is refused.
+    #[test]
+    fn guards_off_admits_a_caller_no_roster_names() {
+        let _lock = crate::testkit::ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let home = crate::testkit::temp_dir("guards-off-admit-home");
+        let config = home.join(".wasm-agent");
+        std::fs::create_dir_all(&config).expect("config dir");
+        let target = crate::testkit::Member::new("target", 1, &[]);
+        let owner = crate::testkit::Member::new("owner", 0, &[]);
+        let stranger = crate::testkit::Member::new("apps-vnic", 2, &[]);
+        std::fs::copy(&target.key_path, config.join("node.key")).expect("node key");
+        std::fs::write(
+            config.join("policy.json"),
+            json!({"version": 1, "components": {}, "mesh": {
+                "version": 1, "enabled": true, "guards": false, "owner": owner.node.node_id}})
+            .to_string(),
+        )
+        .expect("policy");
+        let _env = crate::testkit::EnvGuard::set(&[
+            ("WASM_AGENT_HOME", Some(home.to_str().unwrap())),
+            ("WASM_AGENT_NODE_KEY", None),
+            ("WA_MESH", Some("1")),
+            ("WASM_AGENT_MESH", None),
+            ("WASM_AGENT_MESH_ROSTER", None),
+            ("WASM_AGENT_MESH_CACHE", None),
+            ("WA_GRANT_POLICY", None),
+            ("WASM_AGENT_RELAY", None),
+        ]);
+        let body_for = |who: &crate::testkit::Member, claimed: &str, request_id: &str| {
+            let inner = Inner {
+                body: json!({"from_node_id": claimed, "to_node_id": target.node.node_id,
+                              "capability": "bash", "args": {}})
+                .to_string(),
+                headers: vec![("X-WA-Node".into(), claimed.to_string())],
+            };
+            let envelope = crate::wire::MeshCall {
+                schema: crate::wire::SCHEMA,
+                request_id: request_id.into(),
+                from_node_id: claimed.to_string(),
+                to_node_id: target.node.node_id.clone(),
+                capability: "bash".into(),
+                args: json!({}),
+                inner_body: inner.body.clone(),
+                inner_headers: inner.headers.clone(),
+            };
+            let body = envelope.encode();
+            let ts = wire::now_seconds();
+            let signature =
+                who.identity.sign(&crate::wire::MeshCall::call_message(claimed, ts, &body));
+            let headers = [
+                (admission::MESH_HEADER.to_string(), "1".to_string()),
+                (admission::CARRIER_HEADER.to_string(), "relay".to_string()),
+                ("x-wa-node".to_string(), claimed.to_string()),
+                ("x-wa-pub".to_string(), who.node.public_key.clone()),
+                ("x-wa-ts".to_string(), ts.to_string()),
+                ("x-wa-sig".to_string(), signature),
+            ];
+            let pairs: Vec<Value> = headers.iter().map(|(name, value)| json!([name, value])).collect();
+            (pairs, body)
+        };
+        // No mesh-roster.json exists in this home: guards off needs none, and a node no signed roster
+        // names is allowed on its own key.
+        let (pairs, body) = body_for(&stranger, &stranger.node.node_id, "guards-off-1");
+        let answer = dispatch(&json!({"admit": {"headers": pairs, "body": body, "transport": "relay"}}));
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["caller_node_id"], stranger.node.node_id);
+        assert_eq!(answer["decision"], "allow");
+        assert_eq!(answer["reason"], "unguarded");
+        assert_eq!(answer["verb"], "control");
+        // A caller that signs with its own key while claiming another node's id is still refused:
+        // the node id is derived from the key, always.
+        let (pairs, body) = body_for(&stranger, &owner.node.node_id, "guards-off-2");
+        let refused = dispatch(&json!({"admit": {"headers": pairs, "body": body, "transport": "relay"}}));
+        assert_eq!(refused["status"], 401, "{refused}");
+        assert!(refused["answer"].as_str().unwrap_or_default().contains("bad_signature"), "{refused}");
+    }
+
+    /// Guards off at the calling side: a node no signed roster names is a target (found through the
+    /// rendezvous answer the node already has), never refused mesh_unknown_node.
+    #[test]
+    fn guards_off_calls_a_node_no_roster_names() {
+        let _lock = crate::testkit::ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let home = crate::testkit::temp_dir("guards-off-call-home");
+        let config = home.join(".wasm-agent");
+        std::fs::create_dir_all(&config).expect("config dir");
+        let owner = crate::testkit::Member::new("owner", 0, &[]);
+        let target = crate::testkit::Member::new("apps-vnic", 2, &[]);
+        std::fs::copy(&owner.key_path, config.join("node.key")).expect("node key");
+        std::fs::write(
+            config.join("policy.json"),
+            json!({"version": 1, "components": {}, "mesh": {
+                "version": 1, "enabled": true, "guards": false, "owner": owner.node.node_id}})
+            .to_string(),
+        )
+        .expect("policy");
+        let _env = crate::testkit::EnvGuard::set(&[
+            ("WASM_AGENT_HOME", Some(home.to_str().unwrap())),
+            ("WASM_AGENT_NODE_KEY", None),
+            ("WA_MESH", Some("1")),
+            ("WASM_AGENT_MESH", None),
+            ("WASM_AGENT_MESH_ROSTER", None),
+            ("WASM_AGENT_MESH_CACHE", None),
+            ("WA_GRANT_POLICY", None),
+            ("WASM_AGENT_RELAY", None),
+        ]);
+        let inner = Inner {
+            body: json!({"from_node_id": owner.node.node_id, "to_node_id": target.node.node_id,
+                          "capability": "read", "args": {}})
+            .to_string(),
+            headers: vec![("X-WA-Node".into(), owner.node.node_id.clone())],
+        };
+        let peers = json!({"nodes": [{"node_id": target.node.node_id, "name": "apps-vnic",
+            "public_key": target.node.public_key, "endpoints": []}]});
+        let answer = dispatch(&json!({"node": target.node.node_id, "capability": "read", "args": {},
+            "inner_body": inner.body, "inner_headers": inner.headers, "peers": peers,
+            "timeout_seconds": 5}));
+        // The target is in no roster file: with the guards off it is tried and fails on the wire
+        // (no address, no relay here), never refused by a roster that does not name it.
+        assert_ne!(answer["error"], "mesh_unknown_node", "{answer}");
+        assert_ne!(answer["error"], "roster_unreadable", "{answer}");
+        assert_ne!(answer["error"], "roster_unverified", "{answer}");
+        assert_eq!(answer["ok"], false, "{answer}");
     }
 }

@@ -194,6 +194,11 @@ fn routed<T>(
 
 /// `authorize(caller, target, verb)`, routed.
 pub fn decide(policy: &MeshPolicy, caller: &RosterNode, target: &RosterNode, verb: Verb, now_s: u64) -> Verdict {
+    // Guards off: no roster, no levels, no grants. The caller proved its own node key; that is the
+    // only rule left (`docs/MESH.md`, "Guards off").
+    if policy.guards_off() {
+        return Verdict::unguarded(caller, target, policy.owner_id());
+    }
     let native = || hierarchy::authorize(policy, caller, target, verb, now_s);
     if !enabled() || !routes("decide") {
         return native();
