@@ -15,6 +15,7 @@
 //! ix/x/<chat>/<id>/<reactor>/<emoji>    reaction, JSON              (folded onto its target)
 //! ix/all/<ts>/<chat>/<id>              `history` | empty            (age order: retention walks it)
 //! ix/pend/<chat>/<id>                   a mutation for a message not indexed yet
+//! ix/media-intake/<chat>/<id>           empty                       (pending media reference)
 //! ix/ocr/<chat>/<id>                    the OCR lane's mark, JSON      (a terminal reason or a retry)
 //! ```
 //!
@@ -102,6 +103,11 @@ pub type Page = Vec<(Vec<u8>, Vec<u8>)>;
 /// lets the same `put`/`search`/`prune` code run in the component and in `cargo test` (the tests drive
 /// it with [`Memory`], which is the same contract without a host).
 pub trait Store {
+    /// Opt-in intake using the node's `whatsapp_download` limit.
+    fn media_intake_limit(&self) -> Option<u64> {
+        None
+    }
+
     fn get<'a>(&'a self, key: &'a [u8]) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + 'a;
     fn set<'a>(&'a self, key: &'a [u8], value: &'a [u8]) -> impl std::future::Future<Output = Result<(), String>> + 'a;
     fn del<'a>(&'a self, key: &'a [u8]) -> impl std::future::Future<Output = Result<(), String>> + 'a;
@@ -117,6 +123,7 @@ pub trait Store {
 /// An in-memory store: the tests' host, ordered by key exactly as `wa:kernel/kv` is.
 #[derive(Default)]
 pub struct Memory {
+    media_intake_limit: Option<u64>,
     keys: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
@@ -140,6 +147,10 @@ impl Memory {
 }
 
 impl Store for Memory {
+    fn media_intake_limit(&self) -> Option<u64> {
+        self.media_intake_limit
+    }
+
     fn get<'a>(&'a self, key: &'a [u8]) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + 'a {
         let found = self.keys.borrow().get(key).cloned();
         async move { Ok(found) }
@@ -888,20 +899,60 @@ struct Candidate {
 /// Index one record: a message, or the event a reaction/edit/delete is.
 pub async fn put<S: Store>(store: &S, record: &Record) -> Result<(), String> {
     match record.kind.as_str() {
-        "reaction" => put_reaction(store, record).await,
+        "reaction" => put_reaction(store, record).await?,
         "edit" => {
             put_event(store, record).await?;
-            apply_edit(store, record).await
+            apply_edit(store, record).await?;
         }
         "delete" => {
             put_event(store, record).await?;
-            apply_delete(store, record).await
+            apply_delete(store, record).await?;
         }
-        _ => put_message(store, record).await,
-    }?;
-    // A group's name, when the message itself carried one: the source the node already has. Only after the
-    // record landed - a refused write is an error to the caller, and it must not be masked by this.
+        _ => {
+            let stored = put_message(store, record).await?;
+            learn_subject(store, &stored).await?;
+            if let Some(limit) = store.media_intake_limit() {
+                if downloadable_media(&stored, limit).is_ok() {
+                    match enqueue_media(store, &stored).await {
+                        Ok(true) => {}
+                        Ok(false) => log::warn!("index media intake: full; eligible reference not queued"),
+                        Err(_) => log::warn!("index media intake: KV operation failed; eligible reference not queued"),
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
     learn_subject(store, record).await
+}
+
+const MEDIA_INTAKE_PREFIX: &str = "ix/media-intake/";
+const MEDIA_INTAKE_CAP: usize = 64;
+
+fn media_intake_key(chat: &str, id: &str) -> String {
+    format!("{MEDIA_INTAKE_PREFIX}{chat}/{id}")
+}
+
+/// The guest serializes index producers on its service loop. Scan + set is not a transaction.
+/// Keep the existing work on overflow; store only the reference, not another copy of media metadata.
+async fn enqueue_media<S: Store>(store: &S, record: &Record) -> Result<bool, String> {
+    let key = media_intake_key(&record.chat, &record.id);
+    if store.get(key.as_bytes()).await?.is_some() {
+        return Ok(true);
+    }
+    if store.scan(MEDIA_INTAKE_PREFIX.as_bytes(), None, MEDIA_INTAKE_CAP).await?.len() >= MEDIA_INTAKE_CAP {
+        return Ok(false);
+    }
+    store.set(key.as_bytes(), b"").await?;
+    Ok(true)
+}
+
+async fn purge_media<S: Store>(store: &S, chat: &str, id: &str) -> Result<(), String> {
+    let key = media_intake_key(chat, id);
+    if store.get(key.as_bytes()).await?.is_some() {
+        store.del(key.as_bytes()).await?;
+    }
+    Ok(())
 }
 
 /// The group subject a message carried, written beside the index when the card has none yet: the one source
@@ -920,25 +971,33 @@ async fn learn_subject<S: Store>(store: &S, record: &Record) -> Result<(), Strin
 }
 
 /// Store a message, after applying a mutation that arrived before it did.
-async fn put_message<S: Store>(store: &S, record: &Record) -> Result<(), String> {
+async fn put_message<S: Store>(store: &S, record: &Record) -> Result<Record, String> {
     let pending = pending_of(store, &record.chat, &record.id).await?;
     let mut record = record.clone();
+    // A replay must not resurrect revoked media (including after intake was switched off).
+    if record.media.is_some() && !record.deleted {
+        for form in chat_forms(store, &record.chat).await {
+            if let Some(prior) = load(store, &form, &record.id).await?.filter(|prior| prior.deleted) {
+                mark_deleted(&mut record, prior.deleted_at, &prior.deleted_by);
+                break;
+            }
+        }
+    }
     // A notice that could not be matched when it arrived left a tombstone by message id: the message is
     // deleted on arrival, under this chat's spelling or any other (key_tombstone). It is applied once.
-    if let Some(tombstone) = tombstone_of(store, &record.id).await? {
+    let tombstone = tombstone_of(store, &record.id).await?;
+    if let Some(tombstone) = &tombstone {
         mark_deleted(&mut record, tombstone.at_ms, &tombstone.by);
-        store.del(key_tombstone(&record.id).as_bytes()).await?;
-        store.del(key_pending(&record.chat, &record.id).as_bytes()).await?;
-    } else if let Some(pending) = pending {
+    } else if let Some(pending) = &pending {
         // The order the network chose is not the order the phone shows: a revoke re-delivered ahead of
         // its message must still win. Never the other way round - text the sender took back is not
         // indexed, not even for the tick it takes the tombstone to arrive.
         match pending.op.as_str() {
             "edit" => {
                 if !record.deleted {
-                    record.text = pending.text;
-                    record.quoted = pending.quoted;
-                    record.mentions = pending.mentions;
+                    record.text = pending.text.clone();
+                    record.quoted = pending.quoted.clone();
+                    record.mentions = pending.mentions.clone();
                     record.edited = true;
                     record.edits = record.edits.max(1);
                     record.event_ts = pending.ts;
@@ -947,7 +1006,6 @@ async fn put_message<S: Store>(store: &S, record: &Record) -> Result<(), String>
             "delete" => mark_deleted(&mut record, pending.ts, ""),
             _ => {}
         }
-        store.del(key_pending(&record.chat, &record.id).as_bytes()).await?;
     }
     // The name side first, the record second, and the difference matters: the index's writes are
     // charged to the component's `kv.write` grant (a token bucket, `policies/default.json`), a
@@ -958,7 +1016,15 @@ async fn put_message<S: Store>(store: &S, record: &Record) -> Result<(), String>
     let named = card_touch(store, &record).await;
     let named = contact_cards(store, &record).await.and(named);
     write(store, &record).await?;
-    named
+    // Do not consume a deletion fence before the deleted row is durable.
+    if pending.is_some() || tombstone.is_some() {
+        store.del(key_pending(&record.chat, &record.id).as_bytes()).await?;
+    }
+    if tombstone.is_some() {
+        store.del(key_tombstone(&record.id).as_bytes()).await?;
+    }
+    named?;
+    Ok(record)
 }
 
 /// Name the chats a shared contact card points at: `record.contacts` carries vCard names and the
@@ -1013,6 +1079,11 @@ async fn contact_cards<S: Store>(store: &S, record: &Record) -> Result<(), Strin
 
 /// Write (or rewrite) a record and every key that points at it.
 async fn write<S: Store>(store: &S, record: &Record) -> Result<(), String> {
+    if record.deleted {
+        for form in chat_forms(store, &record.chat).await {
+            purge_media(store, &form, &record.id).await?;
+        }
+    }
     let json = serde_json::to_vec(record).map_err(|error| format!("record encode: {error}"))?;
     store.set(key_message(&record.chat, record.ts, &record.id).as_bytes(), &json).await?;
     store.set(key_id(&record.chat, &record.id).as_bytes(), inv(record.ts).as_bytes()).await?;
@@ -1028,6 +1099,7 @@ async fn write<S: Store>(store: &S, record: &Record) -> Result<(), String> {
 /// Remove a record and every key that points at it (the reaction rows are the target's, not this
 /// record's, and are removed by [`apply_delete`]).
 async fn remove<S: Store>(store: &S, record: &Record) -> Result<(), String> {
+    purge_media(store, &record.chat, &record.id).await?;
     store.del(key_message(&record.chat, record.ts, &record.id).as_bytes()).await?;
     store.del(key_ocr_seen(&record.chat, &record.id).as_bytes()).await?;
     store.del(key_id(&record.chat, &record.id).as_bytes()).await?;
@@ -3636,27 +3708,39 @@ pub async fn download_plan<S: Store>(store: &S, request: &seam::Verified, node_m
     let Some(record) = load(store, &chat, &id).await? else {
         return Ok(DownloadPlan::Refused(seam::refusal(seam::Op::Download, "not_indexed", "no message with that id in this chat")));
     };
-    if record.deleted {
-        return Ok(DownloadPlan::Refused(seam::refusal(seam::Op::Download, "deleted", "the message was revoked; its media is gone")));
+    let limit = request.max_bytes.min(node_max);
+    match downloadable_media(&record, limit) {
+        Ok(media) => Ok(DownloadPlan::Fetch(Box::new(DownloadTarget { chat, id, media: media.clone(), limit }))),
+        Err(answer) => Ok(DownloadPlan::Refused(answer)),
     }
-    let Some(media) = record.media.clone() else {
-        return Ok(DownloadPlan::Refused(seam::refusal(seam::Op::Download, "no_media", "this message carries no media")));
+}
+
+/// The same persisted-record gate for explicit download and intake. Neither proves the remote
+/// bytes still exist or match the metadata.
+fn downloadable_media(record: &Record, limit: u64) -> Result<&record::Media, serde_json::Value> {
+    if record.deleted {
+        return Err(seam::refusal(seam::Op::Download, "deleted", "the message was revoked; its media is gone"));
+    }
+    let Some(media) = &record.media else {
+        return Err(seam::refusal(seam::Op::Download, "no_media", "this message carries no media"));
     };
-    if !media.downloadable || !record.unsupported.is_empty() {
-        return Ok(DownloadPlan::Refused(seam::refusal(
+    if !media.downloadable || media.view_once || !record.unsupported.is_empty() || media.direct_path.is_empty() {
+        return Err(seam::refusal(
             seam::Op::Download,
             "not_downloadable",
             "this media cannot be fetched (view-once, or the keys were not kept)",
-        )));
+        ));
     }
-    let limit = request.max_bytes.min(node_max);
     if media.size > limit {
         let mut answer = seam::refusal(seam::Op::Download, "download_too_large", "the media is larger than this node will decrypt");
         answer["size"] = serde_json::Value::from(media.size);
         answer["max_bytes"] = serde_json::Value::from(limit);
-        return Ok(DownloadPlan::Refused(answer));
+        return Err(answer);
     }
-    Ok(DownloadPlan::Fetch(Box::new(DownloadTarget { chat, id, media, limit })))
+    if media.media_key.len() != 64 || !media.media_key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(seam::refusal(seam::Op::Download, "not_downloadable", "the media key is not readable"));
+    }
+    Ok(media)
 }
 
 /// The reactions folded onto one message, bounded and newest first.

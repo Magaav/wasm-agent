@@ -1533,9 +1533,16 @@ const DOWNLOAD_CHUNK: usize = 32 * 1024;
 
 /// The index's kv, as `wa:kernel/kv` sees it: the same four calls and the same page shape the tests
 /// drive through `index::Memory`.
-struct IndexKv;
+struct IndexKvStore(Option<u64>);
 
-impl IndexStore for IndexKv {
+#[allow(non_upper_case_globals)]
+const IndexKv: IndexKvStore = IndexKvStore(None);
+
+impl IndexStore for IndexKvStore {
+    fn media_intake_limit(&self) -> Option<u64> {
+        self.0
+    }
+
     fn get<'a>(&'a self, key: &'a [u8]) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + 'a {
         async move { kkv::get(key.to_vec()).await.map_err(|error| format!("{error:?}")) }
     }
@@ -1576,11 +1583,16 @@ struct IndexConfig {
     prune_budget: usize,
     /// Most plaintext bytes one `whatsapp_download` will decrypt and hand back.
     download_max: u64,
+    media_intake: bool,
     /// The past: how much of a history sync may be indexed, and whether any of it may be.
     history: history::Budget,
 }
 
 impl IndexConfig {
+    fn intake_store(&self) -> IndexKvStore {
+        IndexKvStore((self.enabled && self.media_intake).then_some(self.download_max))
+    }
+
     fn from_json(config: &serde_json::Value) -> IndexConfig {
         IndexConfig {
             // On unless the definition says otherwise: the owner's requirement is that every message is
@@ -1596,6 +1608,7 @@ impl IndexConfig {
             ),
             prune_every: Duration::from_secs(config["index_prune_every_seconds"].as_u64().unwrap_or(300).clamp(30, 86_400)),
             prune_budget: config["index_prune_budget"].as_u64().unwrap_or(200).clamp(1, 5_000) as usize,
+            media_intake: config["index_media_intake"].as_bool().unwrap_or(false),
             download_max: config["index_download_max_bytes"]
                 .as_u64()
                 .unwrap_or(seam::MAX_DOWNLOAD_BYTES)
@@ -1642,7 +1655,7 @@ fn queue_ocr(record: &Record) {
 /// token bucket, which refills - so a record it refused a second ago is writable a tick later, while a
 /// record dropped here is a message the agent will never find again (13/11: the account node's index
 /// answered `count: 0` while messages kept arriving, and nothing had retried them).
-async fn index_inbox(enabled: bool) -> usize {
+async fn index_inbox(cfg: &IndexConfig) -> usize {
     let batch: Vec<(Record, u8)> = INDEX_INBOX.with(|inbox| {
         let mut inbox = inbox.borrow_mut();
         let take = inbox.len().min(INDEX_PER_TICK);
@@ -1651,7 +1664,7 @@ async fn index_inbox(enabled: bool) -> usize {
     if batch.is_empty() {
         return 0;
     }
-    if !enabled {
+    if !cfg.enabled {
         // `index: false` is a decision, not a queue: what arrives is dropped here and said once, so a
         // node that turned the index off pays nothing and still sees that traffic came in.
         say!("index: off; {} record(s) dropped", batch.len());
@@ -1662,8 +1675,9 @@ async fn index_inbox(enabled: bool) -> usize {
     let mut retried = 0usize;
     let mut lost = 0usize;
     let mut again: Vec<(Record, u8)> = Vec::new();
+    let store = cfg.intake_store();
     for (record, attempts) in batch {
-        match index::put(&IndexKv, &record).await {
+        match index::put(&store, &record).await {
             Ok(()) => indexed += 1,
             Err(reason) => {
                 if index::refused(attempts) == index::Refused::Retry {
@@ -2421,6 +2435,7 @@ async fn history_tick(cfg: &IndexConfig) -> bool {
         return true;
     }
     let me = CLIENT.with(|c| c.borrow().clone()).map(|client| own_jids(&client)).unwrap_or_default();
+    let store = cfg.intake_store();
     let mut plan = history::Plan::new(cfg.history);
     let mut total = history::Progress::default();
     // One conversation at a time: `HistorySyncStream` inflates and decodes the blob incrementally, so
@@ -2429,7 +2444,7 @@ async fn history_tick(cfg: &IndexConfig) -> bool {
     loop {
         match stream.next_conversation() {
             Ok(Some(conversation)) => {
-                total.merge(history::drain_conversation(&IndexKv, &conversation, &me, &mut plan, now_ms()).await);
+                total.merge(history::drain_conversation(&store, &conversation, &me, &mut plan, now_ms()).await);
                 if total.stopped.is_some() {
                     break;
                 }
@@ -3108,7 +3123,7 @@ async fn main_loop(language: &str, post: &posting::PostConfig, index: &IndexConf
         }
         // The index first, so a message that just arrived is already findable when the query lane is
         // asked about it: the same tick's order, not a race between two independent loops.
-        index_inbox(index.enabled).await;
+        index_inbox(index).await;
         // Then the names the phone synced: an address-book name written after the record it belongs to
         // is the name a `contacts` query finds one tick later, and one written before it is picked up
         // by `card_touch`. Either order answers; this one costs the fewer cards written twice.

@@ -3498,3 +3498,59 @@ fn a_sender_named_by_a_name_is_searched_in_every_chat_and_inside_one() {
     assert_eq!(malformed.code, "bad_from", "a refusal names the argument it is about");
 }
 
+
+#[test]
+fn media_intake_is_opt_in_bounded_and_purged() {
+    block_on(async {
+        let mut store = Memory::new();
+        let first = image("media-first", 1, "caption");
+        let key = media_intake_key(CHAT, &first.id);
+        put(&store, &first).await.unwrap();
+        assert!(store.get(key.as_bytes()).await.unwrap().is_none());
+
+        store.media_intake_limit = Some(50_000);
+        let mut large = image("media-large", 2, "");
+        large.media.as_mut().unwrap().size = 50_001;
+        let mut invalid = image("media-invalid", 3, "");
+        invalid.media.as_mut().unwrap().media_key = "bad-key".into();
+        let mut private = image("media-private", 4, "");
+        private.media.as_mut().unwrap().view_once = true;
+        for record in [large, invalid, private, text("not-media", 5, "hello")] {
+            put(&store, &record).await.unwrap();
+            assert!(store.get(media_intake_key(CHAT, &record.id).as_bytes()).await.unwrap().is_none());
+        }
+
+        let early = image("media-early-revoke", 6, "");
+        notice(&store, &crate::notices::Notice::revoke(CHAT, &early.id)).await.unwrap();
+        put(&store, &early).await.unwrap();
+        assert!(load(&store, CHAT, &early.id).await.unwrap().unwrap().deleted);
+        assert!(store.get(media_intake_key(CHAT, &early.id).as_bytes()).await.unwrap().is_none());
+
+        put(&store, &first).await.unwrap();
+        put(&store, &first).await.unwrap();
+        assert_eq!(store.scan(MEDIA_INTAKE_PREFIX.as_bytes(), None, 100).await.unwrap(), vec![(key.as_bytes().to_vec(), vec![])]);
+        for i in 1..MEDIA_INTAKE_CAP {
+            put(&store, &image(&format!("media-{i}"), 7, "")).await.unwrap();
+        }
+        let overflow = image("media-overflow", 8, "");
+        put(&store, &overflow).await.unwrap();
+        assert!(load(&store, CHAT, &overflow.id).await.unwrap().is_some());
+        assert!(store.get(media_intake_key(CHAT, &overflow.id).as_bytes()).await.unwrap().is_none());
+        assert_eq!(store.scan(MEDIA_INTAKE_PREFIX.as_bytes(), None, 100).await.unwrap().len(), MEDIA_INTAKE_CAP);
+
+        // A previously enabled queue must still purge when new intake is disabled.
+        store.media_intake_limit = None;
+        assert_eq!(notice(&store, &crate::notices::Notice::revoke(CHAT, &first.id)).await.unwrap(), NoticeOutcome::Matched);
+        assert!(store.get(key.as_bytes()).await.unwrap().is_none());
+        store.media_intake_limit = Some(50_000);
+        put(&store, &first).await.unwrap();
+        assert!(store.get(key.as_bytes()).await.unwrap().is_none());
+        let stored = load(&store, CHAT, &first.id).await.unwrap().unwrap();
+        assert!(stored.deleted);
+        assert!(stored.media.is_some());
+        put(&store, &overflow).await.unwrap();
+        assert!(store.get(media_intake_key(CHAT, &overflow.id).as_bytes()).await.unwrap().is_some());
+        prune(&store, 90_000_000, Retention::new(1), 100).await.unwrap();
+        assert!(store.scan(MEDIA_INTAKE_PREFIX.as_bytes(), None, 100).await.unwrap().is_empty());
+    });
+}

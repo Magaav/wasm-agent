@@ -827,6 +827,26 @@ bigger one answers `download_too_large` with its `size` instead of pretending.
 | - | - | what leaves the window is archived by the node, not the component: `docs/WHATSAPP-ARCHIVE.md` |
 | `index_prune_budget` | `200` | records one pass may delete |
 | `index_download_max_bytes` | `524288` | most plaintext `whatsapp_download` will decrypt |
+| `index_media_intake` | `false` | enqueue eligible newly indexed live/history media references; no downloader runs |
+
+**Media intake (opt-in).** After a successful index write, the service uses the
+same stored-record checks and node size limit as explicit download. It keeps at
+most 64 pending references in the component's existing KV under
+`ix/media-intake/<chat>/<id>`, with empty values: no attachment bytes, credentials
+or copied metadata. Replays of a pending chat/message pair reuse its slot. At
+capacity, existing work wins; an otherwise eligible new reference is not queued.
+A matched revoke purges references for known chat forms, and retention purges
+references to records it removes. Turning intake off stops new entries, not purge.
+The index keeps revoked records and their existing content as before.
+
+Individual KV operations persist across restart, but indexing and enqueue are
+not one transaction. A crash after writing the record, a full queue, or an
+enqueue KV failure can leave an indexed record without a reference. There is no
+startup sweep or automatic backfill: the history deduper skips records already
+indexed. A revoke purges before updating the indexed deletion flag, so a KV
+failure or crash can interrupt revocation; this feature does not durably replay
+notices. No consumer, download, or delivery guarantee is part of intake.
+
 
 **Transcripts and OCR.** The transcription pipeline attaches the transcript to its message record
 (`index::attach_text(…, Source::Transcript)`), so a voice note is found by what was said in it; the
