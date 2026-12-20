@@ -112,7 +112,8 @@ local SCHEMA = {
     -- after another (29 turn notes). A wake with the same key as a PENDING row of its session updates that row
     -- instead of adding one. '' (a row written before the column, or by a writer that never sets it) reads as the
     -- row's reason: `KEY_SQL` below.
-    wake_key TEXT NOT NULL DEFAULT ''
+    wake_key TEXT NOT NULL DEFAULT '',
+    subscription TEXT NOT NULL DEFAULT ''
   )]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_due_idx ON self_wakes(status, due_at)]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_session_idx ON self_wakes(session_id, status, due_at)]],
@@ -192,6 +193,7 @@ local UPGRADE_COLUMNS = {
   { table = "self_wakes", column = "cancel_requested", definition = "REAL NOT NULL DEFAULT 0" },
   { table = "self_wakes", column = "fired", definition = "INTEGER NOT NULL DEFAULT 0" },
   { table = "self_wakes", column = "wake_key", definition = "TEXT NOT NULL DEFAULT ''" },
+  { table = "self_wakes", column = "subscription", definition = "TEXT NOT NULL DEFAULT ''" },
 }
 
 -- Create the five tables once per interpreter. `IF NOT EXISTS` makes a second interpreter safe; the
@@ -841,11 +843,85 @@ function M.schedule(args, ctx)
       note = "done:true closes this session's loop; leave done out (or false) to arm a wake." }
   end
   if args.done == true then return M.close_loop(args, ctx) end
+  local key = trim(args.key)
+  if key == '' then key = trim(args.reason) end
+  if #key == 40 and key:match('^sub%-[%x%-]+$') then
+    return {error='wake_reserved_key',effect='none',note='Subscription IDs are not timer keys. Use wake_cancel.'}
+  end
   local answer = schedule_wake(args, ctx)
   if type(answer) == "table" and answer.ok and type(answer.wake) == "table" then
     M.reopen_loop(tostring((ctx or {}).session_id or args.session_id or ""))
   end
   return answer
+end
+
+-- A subscription IS one due row. Until a terminal event wins, due_at is the silence
+-- deadline, capped by an immutable hard limit. No second timer to cancel or reconcile.
+-- Both the component and native planner already claim and settle this timed row.
+local function bounded_seconds(n)
+  return type(n) == 'number' and n >= 1 and n <= 31536000 and n == math.floor(n)
+end
+
+function M.subscribe(args, ctx)
+  M.setup()
+  args = args or {}
+  local owner, session, refusal = owner_of({}, ctx)
+  if not owner then return refusal end
+  if session.objective == 'subagent' or session.parent_session_id ~= nil then
+    return {error='wake_not_for_subagent', effect='none'}
+  end
+  local timeout = args.timeout_seconds
+  local limit = args.max_seconds or timeout
+  if not bounded_seconds(timeout) or not bounded_seconds(limit) or limit < timeout then
+    return {error='subscribe_invalid_deadline', effect='none', note='Require 1 <= timeout_seconds <= max_seconds <= 31536000.'}
+  end
+  local topics = {args.event}
+  if args.failure_event then topics[#topics+1] = args.failure_event end
+  if args.progress_event then topics[#topics+1] = args.progress_event end
+  local valid, why = topics_valid(topics)
+  if not valid or type(args.event) ~= 'string' then return {error=why or 'wake_on_requires_topics',effect='none'} end
+  if args.id ~= nil and (type(args.id) ~= 'string' or trim(args.id) == '' or #args.id > 256) then
+    return {error='subscribe_invalid_id',effect='none'}
+  end
+  local reason = args.reason and trim(args.reason) or ('Wait for ' .. valid[1])
+  if reason == '' or #reason > 500 then return {error='subscribe_invalid_reason',effect='none'} end
+  local prompt = tostring(args.prompt or '')
+  if #prompt > 8000 then return {error='wake_prompt_too_long',effect='none'} end
+  local now, id = schedule_clock(), 'sub-' .. host.uuid()
+  local spec = {event=valid[1], id=args.id, failure_event=args.failure_event and trim(args.failure_event),
+    progress_event=args.progress_event and trim(args.progress_event), timeout_seconds=timeout, expires_at=now+limit}
+  exec([[INSERT INTO self_wakes(id,owner,session_id,reason,prompt,due_at,on_topics,created_at,updated_at,wake_key,subscription)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)]], {id,owner,session.id,reason,prompt,now+timeout,json.encode(valid),now,now,id,json.encode(spec)})
+  M.reopen_loop(session.id)
+  local wake = view(query('SELECT * FROM self_wakes WHERE id=?',{id})[1],now)
+  return {ok=true,wake=wake,subscription=spec}
+end
+
+local function publish_subscriptions(topic, payload, now)
+  local matched = {}
+  local rows = query([[SELECT id,session_id,subscription FROM self_wakes WHERE status='pending'
+    AND subscription<>'' AND event_json='' AND attempts=0 AND due_at>?]], {now})
+  for _, row in ipairs(rows) do
+    local sub = json.decode(row.subscription)
+    local id = type(payload)=='table' and payload.id or nil
+    local function matches(event) return event and entry_matches(event,topic,payload,row) end
+    local scoped = topic ~= 'session.message' or (type(payload)=='table' and payload.session_id == row.session_id)
+    if scoped and (not sub.id or (id ~= nil and tostring(id) == sub.id)) then
+      local failed = matches(sub.failure_event)
+      if failed or matches(sub.event) then
+        local fact = json.encode({topic=topic,id=id,at=now,outcome=failed and 'failed' or 'matched'})
+        local change = exec([[UPDATE self_wakes SET due_at=?, fired_at=?, event_json=?, updated_at=?
+          WHERE id=? AND status='pending' AND event_json='' AND attempts=0 AND due_at>? AND subscription=?]],
+          {now,now,fact,now,row.id,now,row.subscription})
+        if change.changes == 1 then matched[#matched+1] = row.id end
+      elseif matches(sub.progress_event) then
+        exec([[UPDATE self_wakes SET due_at=MIN(?,MAX(due_at,?)),updated_at=?
+          WHERE id=? AND status='pending' AND event_json='' AND attempts=0 AND due_at>? AND subscription=?]],
+          {sub.expires_at,now+sub.timeout_seconds,now,row.id,now,row.subscription})
+      end
+    end
+  end
+  return matched
 end
 
 -- The pending wake facts for a session (the footer's and the window's one read).
@@ -969,20 +1045,52 @@ function M.count_text(summary, opts)
   return table.concat(parts, " \194\183 ")
 end
 
--- One short footer fact: `⏰ 2 wakes · 3 delivered · next 14:05`, or "" when nothing is pending: the footer is a row
--- about what is still to come, so the delivered count rides it only beside a pending wake (Fable 03/12); /wakes,
--- wake_list and `wa session status` keep it always. A held session says so instead of a next time: its schedule is
--- paused, and the count is what it is holding. Every branch is `count_text`.
+-- No extra polling. Use the pending schedule and this console's last handle sweep.
+-- Earliest first: /wakes also lists every timer and id when the footer is too narrow.
+local function remaining(due, now)
+  local s = math.max(0, math.ceil(due - now))
+  if s >= 3600 then return string.format('%d:%02d:%02d', math.floor(s/3600), math.floor(s/60)%60, s%60) end
+  return string.format('%d:%02d', math.floor(s/60), s%60)
+end
+
+function M.countdowns(session_id, now, summary)
+  summary = summary or M.summary(session_id, {now=now})
+  local timers = {}
+  local function add(id, label, due, hard)
+    local text = label .. ' ' .. remaining(due, now)
+    if hard and hard > due then text = text .. ' max ' .. remaining(hard, now) end
+    timers[#timers+1] = {id=id, due=due, text=text}
+  end
+  if summary.next_at and not summary.paused then
+    for _, row in ipairs(query([[SELECT id,due_at,subscription,attempts FROM self_wakes WHERE session_id=? AND status='pending'
+        AND due_at IS NOT NULL AND event_json='' ORDER BY due_at]], {session_id})) do
+      local spec = row.subscription ~= '' and json.decode(row.subscription) or nil
+      -- A busy session can defer delivery, not extend an expired observation.
+      if spec and tonumber(row.attempts) > 0 then
+        add(row.id, 'subscribe retry', tonumber(row.due_at))
+      else
+        add(row.id, spec and 'subscribe' or 'wake', tonumber(row.due_at), spec and spec.expires_at)
+      end
+    end
+  end
+  for _, op in ipairs(dep('handle_wake').bash_deadlines(session_id, now)) do
+    add(op.id, op.quiet and 'bash (quiet)' or 'bash', op.due_at)
+  end
+  table.sort(timers, function(a,b) return a.due < b.due or (a.due == b.due and a.id < b.id) end)
+  return timers
+end
+
 function M.footer_text(session_id, opts)
   local ok, summary = pcall(M.summary, session_id, opts)
-  if not ok or not summary or ((summary.total or 0) == 0 and (summary.inbox or 0) == 0 and (summary.notes or 0) == 0) then return "" end
-  -- A park is not an interruption: it is the operator stopping the session, and the footer names it so
-  -- a reader does not go looking for the interrupt that paused it.
-  if summary.parked then return "\226\143\176 " .. M.count_text(summary, { state = "held (session parked)" }) end
-  if summary.paused then return "\226\143\176 " .. M.count_text(summary, { state = "paused" }) end
-  local text = M.count_text(summary)
-  if summary.next_at then text = text .. " \194\183 next " .. os.date("%H:%M", math.floor(summary.next_at)) end
-  return "\226\143\176 " .. text
+  if not ok or not summary or summary.error then return '' end
+  local parts = {}
+  for _, timer in ipairs(M.countdowns(session_id, clock(opts), summary)) do parts[#parts+1] = timer.text end
+  if (summary.total or 0) > 0 or (summary.inbox or 0) > 0 or (summary.notes or 0) > 0 then
+    local state = summary.parked and 'held (session parked)' or summary.paused and 'paused' or nil
+    parts[#parts+1] = M.count_text(summary, {state=state})
+  end
+  if #parts == 0 then return '' end
+  return '⏰ ' .. table.concat(parts, ' · ')
 end
 
 -- The wake whose OWN turn is calling, from the trace the run carries (`agent.self_wake`, the same list the
@@ -1668,18 +1776,23 @@ function M.publish(topic, payload, opts)
     hooked = verdict ~= nil and verdict.ran > 0
   end)
   local now = clock(opts)
+  local matched = publish_subscriptions(topic, payload, now)
   local seam_answer = routed("publish", {
     topic = topic,
-    id = type(payload) == "table" and payload.id or nil,
+    -- Ledger ids are numbers; WIT event identities are optional strings.
+    id = type(payload) == "table" and payload.id ~= nil and tostring(payload.id) or nil,
     session = type(payload) == "table" and payload.session_id or nil,
     now = now,
   })
   if seam_answer then
     seam_answer.hooked = hooked
+    if #matched > 0 then
+      for _, id in ipairs(seam_answer.wake_ids or {}) do matched[#matched+1] = id end
+      seam_answer.matched, seam_answer.wake_ids = #matched, matched
+    end
     return seam_answer
   end
   local rows = query("SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NULL AND on_topics<>'[]'", {})
-  local matched = {}
   for _, row in ipairs(rows) do
     for _, entry in ipairs(decode_topics(row.on_topics)) do
       if entry_matches(entry, topic, payload, row) then
@@ -1698,7 +1811,7 @@ end
 -- The read-only tools a probe may call. A probe is a check, not a second effect path: the guest is
 -- given the read-only catalogue by name and the dispatch below refuses anything else even if the
 -- script guesses a call.
-local PROBE_REFUSED = { codemode = true, tool_call = true, tool_search = true, wake = true,
+local PROBE_REFUSED = { codemode = true, tool_call = true, tool_search = true, wake = true, subscribe = true,
   wake_cancel = true, notes_write = true, notes_append = true, notes_compact = true,
   subagent = true, integrate = true, session_worktree = true, resume_session = true }
 
@@ -1928,7 +2041,16 @@ function M.claim_due(session_id, owner, opts)
     boot = boot_id(opts),
     now = clock(opts),
   })
-  if seam_answer then return seam_answer.claimed end
+  if seam_answer then
+    local row = seam_answer.claimed
+    if row and (row.has_event or tostring(row.id):sub(1,4) == 'sub-') then
+      -- Component returns a compact wake view, not the event or its session.
+      -- Only the winner can read the full dispatch, scoped exactly as run_wake.
+      return query([[SELECT * FROM self_wakes WHERE id=? AND owner=? AND session_id=?
+        AND status='dispatching']], {row.id,owner,session_id})[1]
+    end
+    return row
+  end
   local now = clock(opts)
   -- A DUE WAKE IS PROBED BEFORE IT BECOMES A TURN ON THIS PATH TOO (mission 02/12, wake e53f9116): this is the
   -- claim the terminal's idle prompt makes, and it went straight to a model turn - so a probe that said "nothing
@@ -2904,20 +3026,34 @@ end
 -- pure, so a test can pin the shape without a provider.
 function M.turn_content(row, opts)
   local now = clock(opts)
+  local prompt = tostring(row.prompt or "")
+  if (row.subscription or '') ~= '' and (row.event_json or '') == '' then
+    local spec = json.decode(row.subscription)
+    local why = (tonumber(row.due_at) or now) >= spec.expires_at and 'max_seconds' or 'timeout_seconds'
+    prompt = '[subscription timeout: ' .. why .. '] No matching event received. Outcome unknown; check before retrying.'
+      .. (prompt ~= '' and ('\n' .. prompt) or '')
+  end
   if seam_component() and row and row.id then
     local seam_answer = routed("turn", {
       id = tostring(row.id),
       session_id = tostring(row.session_id or ""),
       reason = tostring(row.reason or ""),
-      prompt = tostring(row.prompt or ""),
+      prompt = prompt,
       event_rendering = tostring(row.event_json or ""),
       probe_rendering = tostring(row.probe_result or ""),
       now = now,
     })
-    if seam_answer then return seam_answer.content, { seam_answer.trace } end
+    if seam_answer then
+      local content = seam_answer.content
+      -- Older component builds echo the reason again for an absent prompt.
+      if prompt == "" then
+        local repeated = "\nscheduled wake: " .. tostring(row.reason or "")
+        local at = content:find(repeated, 1, true)
+        if at then content = content:sub(1, at - 1) .. content:sub(at + #repeated) end
+      end
+      return content, { seam_answer.trace }
+    end
   end
-  local prompt = tostring(row.prompt or "")
-  if prompt == "" then prompt = "scheduled wake: " .. tostring(row.reason or "") end
   local blocks = {}
   local notes = M.notes_text(row.session_id)
   if notes ~= "" then
@@ -2929,7 +3065,8 @@ function M.turn_content(row, opts)
   if tostring(row.probe_result or "") ~= "" then
     blocks[#blocks + 1] = "Your probe ran before this wake and reported:\n" .. tostring(row.probe_result)
   end
-  local content = "[self-wake \194\183 " .. tostring(row.reason or "") .. "]\n" .. prompt
+  local content = "[self-wake \194\183 " .. tostring(row.reason or "") .. "]"
+  if prompt ~= "" then content = content .. "\n" .. prompt end
   if #blocks > 0 then content = content .. "\n\n" .. table.concat(blocks, "\n\n") end
   local trace = { kind = "self_wake", version = 1, id = row.id, reason = tostring(row.reason or ""),
     at = now, probe = tostring(row.probe_result or "") ~= "", event = tostring(row.event_json or "") ~= "" }

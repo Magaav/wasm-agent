@@ -273,14 +273,22 @@ M.shared = {
     scope = { type = "string" },
     limit = { type = "integer", minimum = 1, maximum = 200 } }),
   -- ---- the self-loop (docs/SELF-LOOP.md): controls the model owns, never a required schema ----
-  schema("wake", "Schedule your own next turn in this session: a durable task loop you own, not an automation rule installed by the operator. Give `in_seconds` (or `at`, Unix epoch seconds) for a time wake, or `on` for an event wake: bus topics (dotted; a trailing `.*` matches children), job ids (matched as job.<id>), or \"message\" (a new user message in this session). `every_seconds` re-arms the wake after each turn; `prompt` is the text you are woken with (default \"scheduled wake: <reason>\"). Optional `probe` is a small code-mode script that runs before the wake with read-only tools only: return {changed:false} to skip the model turn and re-arm as asked (a time wake needs every_seconds for that), {changed:true, ...} to be woken with the result; a probe that fails wakes you with its error so you decide. A wake survives a node restart and re-enters this session as a normal turn marked [self-wake], with your notes offered. Write the goal and done-criteria into `notes_write`, re-read them on each wake, prefer event wakes to fast polling, and when the goal is done close the loop with `done:true` (wake_list / wake_cancel for one wake).", {
+  schema("subscribe", "Wake this session once on a published event, a failure or a deadline. Observes, never starts or stops work. No model turn while waiting. Use wake_list and wake_cancel with the returned wake.id.", {
+    event = { type = "string", minLength = 1, maxLength = 256, description = "Completion topic (trailing .* matches children), job id, or message for new user input in this session." },
+    id = { type = "string", minLength = 1, maxLength = 256, description = "Match this producer's event id only, including progress and failure." },
+    progress_event = { type = "string", maxLength = 256, description = "Only this topic renews the silence timeout; never beyond max_seconds." },
+    failure_event = { type = "string", maxLength = 256, description = "Wake early if the source reports failure on this topic." },
+    timeout_seconds = { type = "integer", minimum = 1, maximum = 31536000, description = "Seconds without progress before waking to investigate." },
+    max_seconds = { type = "integer", minimum = 1, maximum = 31536000, description = "Absolute lifetime, at least timeout_seconds; defaults to timeout_seconds." },
+    reason = { type = "string", maxLength = 500 }, prompt = { type = "string", maxLength = 8000 },
+  }, { "event", "timeout_seconds" }),
+  schema("wake", "Schedule this session's next turn by time. Use subscribe for events. Re-read your notes on each [self-wake]. Close your loop with done:true and a reason (wake_list / wake_cancel for one wait).", {
     in_seconds = { type = "number", minimum = 0, description = "Wake after this many seconds." },
     at = { type = "number", description = "Wake at this Unix epoch time in seconds. Exclusive with in_seconds." },
-    on = { type = "array", minItems = 1, maxItems = 16, items = { type = "string", maxLength = 256 }, description = "Event subscriptions: bus topics, job ids, or \"message\". Exclusive with in_seconds/at/every_seconds." },
     every_seconds = { type = "number", minimum = 1, description = "Time wakes: re-arm after each turn. Also the recheck cadence when a probe returns changed=false." },
     reason = { type = "string", maxLength = 500, description = "Why this wake exists; it labels the transcript turn." },
-    prompt = { type = "string", maxLength = 8000, description = "The user-side text of the wake turn. Defaults to scheduled wake: <reason>." },
-    probe = { type = "string", maxLength = 20000, description = "Code-mode script (read-only tools) returning {changed:boolean, ...}. Runs before the wake; only change wakes the model for nothing." },
+    prompt = { type = "string", maxLength = 8000, description = "Optional continuation instructions." },
+    probe = { type = "string", maxLength = 20000, description = "Read-only code-mode script before inference. Return {changed:false} to recheck silently at every_seconds; {changed:true,...} or an error wakes you." },
     key = { type = "string", maxLength = 200, description = "Replace-by key (default: the reason): a wake with the key of one still pending updates that wake instead of adding another, and the answer names it in `replaced`." },
     done = { type = "boolean", description = "With only `reason`: close this session's loop - every pending wake is cancelled and the node stops re-arming it, until you arm a wake or rewrite your notes without a leading `done:`." },
   }, { "reason" }),
@@ -720,7 +728,7 @@ M.tier_of = {
   remember = "memory", recall = "memory", memories = "memory", forget = "memory",
   notes_read = "memory", notes_write = "memory", notes_append = "memory", notes_compact = "memory",
   done_criteria = "memory",
-  wake = "sessions", wake_list = "sessions", wake_cancel = "sessions",
+  wake = "sessions", subscribe = "sessions", wake_list = "sessions", wake_cancel = "sessions",
   skill = "skills",
   capabilities = "capabilities", tool_search='capabilities', tool_call='capabilities',
   subagent = "subagents",
@@ -795,7 +803,8 @@ local CUES = {
   notes_append = "Append to your session notes",
   notes_compact = "Keep the last lines of your notes and archive the rest",
   done_criteria = "Record the acceptance checks a turn must pass, or close the gate on measured impossibility",
-  wake = "Schedule your own next turn (time, event or repeating)",
+  wake = "Schedule your own next turn by time",
+  subscribe = "Wake once on an event, failure or deadline",
   wake_list = "List your pending self-wakes",
   wake_cancel = "Cancel a pending self-wake by id",
   forget = "Delete a stored fact by id",
@@ -2231,6 +2240,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   end
   -- The self-loop controls (docs/SELF-LOOP.md). Notes and wakes are scoped to the calling session by
   -- selfloop itself (owner and session are re-checked there from ctx, never from the arguments).
+  if name == "subscribe" then return dofile("lua/core/selfloop.lua").subscribe(args, ctx) end
   if name == "wake" or name == "wake_list" or name == "wake_cancel" then
     local selfloop = dofile("lua/core/selfloop.lua")
     if name == "wake" then return selfloop.schedule(args, ctx) end

@@ -54,7 +54,8 @@ loadout like a `tool_search` hit. See [PROMPT-CACHE.md](PROMPT-CACHE.md).
 Built-in tools not declared at bootstrap, as the progressive prompt lists them (the role, profile and mode still decide visibility):
 
 - `memories`: List stored facts, with their ids
-- `wake`: Schedule your own next turn (time, event or repeating)
+- `subscribe`: Wake once on an event, failure or deadline
+- `wake`: Schedule your own next turn by time
 - `wake_list`: List your pending self-wakes
 - `wake_cancel`: Cancel a pending self-wake by id
 - `notes_read`: Read the plan/notes document you own for this session
@@ -132,7 +133,8 @@ runs on the client too, while `bash` runs on this node.
 | `remember` | `content` `id?` `scope?` `tags?` | Store a fact the user asked you to keep |
 | `recall` | `limit?` `query?` `scope?` | Look up stored facts before answering about the user |
 | `memories` | `limit?` `scope?` | List stored facts, with their ids |
-| `wake` | `reason` `at?` `done?` `every_seconds?` `in_seconds?` `key?` `on?` `probe?` `prompt?` | Schedule your own next turn (time, event or repeating) |
+| `subscribe` | `event` `timeout_seconds` `failure_event?` `id?` `max_seconds?` `progress_event?` `prompt?` `reason?` | Wake once on an event, failure or deadline |
+| `wake` | `reason` `at?` `done?` `every_seconds?` `in_seconds?` `key?` `probe?` `prompt?` | Schedule your own next turn by time |
 | `wake_list` | `all?` | List your pending self-wakes |
 | `wake_cancel` | `id` | Cancel a pending self-wake by id |
 | `notes_read` | `version?` `versions?` | Read the plan/notes document you own for this session |
@@ -205,7 +207,7 @@ runs on the client too, while `bash` runs on this node.
 | `session_handover` | `from` `force?` `node?` `reason?` `to?` | Take over another session's notes, wakes and ops |
 | `node_update` | `node` `action?` `commit?` `follow_up_seconds?` `id?` `reason?` `rendezvous?` | Ask another node to update itself, and read its outcome |
 
-A guest's catalogue is `time`, `remember`, `recall`, `memories`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `spawn`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.
+A guest's catalogue is `time`, `remember`, `recall`, `memories`, `subscribe`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `spawn`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.
 <!-- /generated -->
 
 ## What the model does **not** get

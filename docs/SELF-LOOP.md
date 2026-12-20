@@ -13,35 +13,54 @@ instructions, and no enforced schema.
 
 A turn ends and the interpreter goes idle. Anything the model wanted to do next is lost unless the
 operator installed an automation rule (a job) for it. That is backwards for work the model itself
-decided to start: the goal, the done-criteria and the next check are facts only the model has. Three
+decided to start: the goal, the done-criteria and the next check are facts only the model has. These
 optional tools give it the loop:
 
 | tool | what it promises |
 | --- | --- |
-| `wake` | schedule your own next turn in **this** session, once, on a cadence, or when an event happens |
+| `wake` | schedule your own next turn in **this** session, once or on a cadence |
+| `subscribe` | observe an event until it matches, fails, or reaches a deadline |
 | `notes_*` | a plan/notes document the model owns, offered at the start of each self-wake turn |
 | probe (a `wake` argument) | a small read-only script that runs first; if nothing changed, the model is not called |
 
 `wake_list` and `wake_cancel` make the schedule inspectable and revocable. Nothing else is required.
+
+## `subscribe`: a bounded one-shot wait
+
+```js
+await tools.subscribe({event: 'land.merged', timeout_seconds: 600, reason: 'Review the merge'})
+```
+
+Use a topic the source actually publishes. A trailing `.*` matches children, a bare job id
+matches `job.<id>` and its children, and `message` waits for user input in this session.
+Optional `id` matches a producer's event identity, not the returned `wake.id`. Only set it
+when the producer uses the same identity for the events of interest.
+
+`timeout_seconds` is the silence budget. `max_seconds` caps the entire wait and defaults
+to that budget. Both are positive whole seconds (up to one year). Only `progress_event`
+renews silence, never the cap. The first completion, `failure_event`, or deadline wins;
+at equality the deadline wins. Silence is **unknown**, not evidence of failure. The timer
+survives restarts and runs no model until delivery. It never cancels the observed work.
+Use `wake_cancel` with `wake.id` to stop observing. This uses the existing pending wake,
+not a separate watchdog. Session holds still apply.
 
 ## `wake`
 
 ```
 wake { in_seconds: 120, reason: "deploy finished?", prompt: "Check the deploy and close the task." }
 wake { at: 1762531200, reason: "report", prompt: "Send the operator the summary." }
-wake { on: ["deploy.done", "message"], reason: "event" }          -- event wake
 wake { in_seconds: 30, every_seconds: 300, reason: "poll the gate",
        probe: "const r = await tools.read({path:'STATUS.md'}); return {changed: r.content.includes('FAILED')}" }
 ```
 
 * **Time wake**: `in_seconds` (≥ 0) or `at` (Unix epoch seconds). `at` in the past is refused, not
   silently fired: a wake in the past is a mistake the model should see.
-* **Event wake**: `on` is a list of bus topics (dotted; a trailing `.*` matches children), job ids
+* **Legacy event wakes** (existing schedules): `on` is a list of bus topics (dotted; a trailing `.*` matches children), job ids
   (no dot: matched as `job.<id>` and its children), or `message` (a new user message in this session,
   never the model's own wake turn). Time arguments and `on` are exclusive.
 * **Repeating**: `every_seconds` re-arms the same wake after each delivered turn. `WA_SELF_WAKE_MIN_SECONDS`
   (default 5) is the floor for a cadence: a faster repeat is a busy loop with a model attached.
-* **Reason** is required and labels the transcript turn. **Prompt** defaults to `scheduled wake: <reason>`.
+* **Reason** is required and labels the transcript turn. **Prompt** is optional. If absent the header alone names the reason.
 * **Replace by key** (mission wake-core, 16/12): `key` (a string, at most 200 bytes after trimming; absent or empty
   means the trimmed `reason`) names the promise. A `wake` whose key matches a **pending** row of the same session
   UPDATES that row - prompt, probe, time or subscription, cadence - instead of adding one, and keeps its id; the
@@ -346,11 +365,16 @@ What the node does while either is live:
 
 ## Visibility
 
-* CLI: `⏰ 2 wakes · next 14:05` (count + next due) on a row of its OWN, directly above the session
+* CLI: `⏰ subscribe 0:12 max 1:00 · bash 0:35 · wake 2:00 · 2 wakes` on a row of its OWN, directly above the session
   status bar (`host.editor_wakes`, refreshed with the session numbers); an interrupted session reads
   `⏰ 2 wakes paused` there instead, and a parked one `⏰ 2 wakes held (session parked)`. It is not part of the bar's line: putting it there squeezed the
-  numbers and wrapped the bar on a narrow terminal. No wake scheduled = no row at all.
-* CLI: `/wakes` lists pending wakes (id, status, due or subscription, cadence, last error);
+  numbers and wrapped the bar on a narrow terminal. No timers, pending wakes or unread results/notes = no row at all.
+* The existing console refresh reads the earliest deadline first. A Bash timer is the supervisor’s
+  remaining execution budget, not an estimate. `bash (quiet)` only supplies a result on the next turn.
+  Timers leave the row when their event arrives or the sweep observes settlement.
+  A busy session may defer the timeout turn: `subscribe retry` counts down to the next
+  delivery attempt, not a fresh observation.
+* CLI: `/wakes` lists all countdowns with IDs, plus pending wakes (id, status, due or subscription, cadence, last error);
   `/wake cancel <id>` cancels one.
 * Window: the `/session` read carries a `wakes` block (pending, event_pending, next_at, rows); the
   composer footer shows the same count + next due.
@@ -369,7 +393,7 @@ The injected guidance (`AGENTS.md`, and the generic prompt's "Long missions" lin
 
 * write the goal and its done-criteria into the notes before you start waiting;
 * re-read the notes on each self-wake before acting;
-* prefer event wakes to fast polling; use a probe so an unchanged world does not spend a turn;
+* prefer bounded subscriptions to fast polling; use a timer probe when no event is available;
 * turn a repeated failure into a written rule in the notes, not a whispered resolve;
 * notify the user only on events (progress/blocked/done), never on every wake;
 * compact the notes in a long session, keeping what a resume needs;

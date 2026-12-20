@@ -509,8 +509,16 @@ local CODES={
  batch_item_exceeds_budget={message='one item of the batch is larger than the whole reply budget, so continuing would return nothing ({origin}).',fix='read that item directly with the single tool, using `full_result` as the reference.'},
 
  -- self-wakes, probes and the loop that reads them
+ subscribe_invalid_deadline={message='the subscription needs a bounded silence timeout ({origin}).',
+  fix='use whole seconds, 1 <= timeout_seconds <= max_seconds <= 31536000. Omit max_seconds for one fixed deadline.'},
+ subscribe_invalid_id={message='the subscription has an invalid event id ({origin}).',
+  fix='omit id or supply a non-empty producer id of at most 256 bytes.'},
+ subscribe_invalid_reason={message='the subscription has an invalid reason ({origin}).',
+  fix='omit reason or supply 1 to 500 bytes describing the wait.'},
+ wake_reserved_key={message='the key is reserved for subscriptions ({origin}).',
+  fix='choose a timer key without the sub- prefix, or use wake_cancel to stop the subscription.'},
  wake_needs_in_seconds_at_or_on={message='`wake` was called with no schedule at all ({origin}).',
-  fix='send exactly one schedule: `{in_seconds:600}`, `{at:<unix epoch>}`, or `{on:["message"]}` for an event wake.'},
+  fix='use `in_seconds` or `at` for a timer, or `subscribe` with `event` and `timeout_seconds`.'},
  wake_time_and_event_are_exclusive={message='`wake` was given a time and an event at once ({origin}).',
   fix='send one schedule: a time (`in_seconds` or `at`), or `on:[...]`, never both.'},
  wake_in_seconds_and_at_are_exclusive={message='`wake` was given both `in_seconds` and `at` ({origin}).',
