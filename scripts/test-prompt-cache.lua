@@ -325,4 +325,20 @@ ok(send(true)==initial and last_message(request_count()).content:find(interface,
 send(true)
 ok(#notes_in_transcript(tui_sid)==2,'one note per switch, not per turn')
 
+-- A chat created without the editor (including an older, frozen prompt) can later
+-- enter it. The interface must reach the model without rewriting that first prompt.
+local plain_sid=memory.start_session('','plain fixture',{user_id='master'})
+local plain=agent.new(plain_sid,function()end,'master','master','')
+local before=plain:build_context()[1].content
+plain.tui=true
+local entered=plain:build_context()
+ok(not before:find('<interface ',1,true) and entered[1].content==before
+  and entered[#entered].content:find(interface,1,true),'first TUI attachment updates a plain session')
+
+local child_sid=memory.start_session('','child fixture',{user_id='master',parent_session_id=tui_sid})
+local child=agent.new(child_sid,function()end,'master','master','')
+child.tui=true
+ok(not child:build_context()[1].content:find('<interface ',1,true),
+  'a child session never advertises top-level TUI controls')
+
 print(string.format('prompt cache ok (%d checks, 0 skipped, %d captured requests)',checks,#requests))
