@@ -265,6 +265,8 @@ return {
   ['invalid_usefulness_grade']='patch_audit.lua',
   ['invalid_view']='history_search.lua, session_view.lua',
   ['invalid_wait_s']='codemode_pending.lua',
+  ['journal_unknown_argument']='tools.lua',
+  ['journal_unknown_view']='journal.lua',
   ['landing_requires_may_land']='integrate.lua',
   ['landing_run_required']='integrate.lua',
   ['launch_refused']='mission.lua',

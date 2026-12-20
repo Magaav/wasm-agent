@@ -103,6 +103,7 @@ local UI = {
   "lua/core/evidence_view.lua",    -- how a failure is shown
   "lua/core/capture_view.lua",     -- how a capture is shown
   "lua/core/fleetview.lua",        -- the fleet pages
+  "lua/core/journal.lua",          -- the agent Journal read views
   "lua/core/mcp_command.lua",      -- `/mcp` pages
   "lua/core/mcp_cli.lua",          -- `/mcp` walk
   "lua/core/nodes_cli.lua",        -- `/nodes` pages

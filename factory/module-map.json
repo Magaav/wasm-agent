@@ -65352,6 +65352,15 @@
         "scripts/test-wake-mission-context.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "lua-core-journal",
+      "kind": "lua",
+      "paths": [
+        "lua/core/journal.lua",
+        "scripts/test-journal.lua"
+      ],
+      "note": "Read-only Journal views and focused proof"
     }
   ]
 }
