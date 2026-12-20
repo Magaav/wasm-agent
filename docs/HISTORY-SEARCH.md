@@ -5,10 +5,44 @@ vector store or transcript rewrite is introduced. `messages` remains canonical a
 its existing SQLite FTS5 index supplies lexical candidates. Distilled facts and the
 external inbox remain separate (`MEMORY.md`).
 
+## Reading a thread without a keyword
+
+| Question | Call |
+| --- | --- |
+| What did the reader ask, from the beginning? | `session({session_id, view:"operator", after_seq:0})` |
+| What was asked and answered most recently? | `session({session_id, view:"dialogue"})` |
+| What did a worker report? | `subagent({action:"session", id, view:"dialogue"})` |
+| What requests came in during a time window? | `search_messages({scope:"operator", after, before})` |
+| Which model answered? | `sessions({})` shows `last_reply_seq` and, when recorded, `last_reply_model`. The dialogue row carries its own `model`; neither inherits an earlier turn's model. |
+| What is still running? | `session({session_id, view:"state"})` for your own thread as master, not an inference from the last reply. |
+
+`dialogue` selects requests and final assistant text, not commentary, tool calls,
+results or summaries. `operator` selects just request candidates and excludes
+child assignments. Selection uses stored phases and reserved notification prefixes
+(including self-wakes, Sentinel, child completions and run failures). This is a
+**reading aid, not proof of authorship or authorization**: old unmarked automation
+can look like a request, and pasted notices can look automated. Inspect `full` for
+all context. A child dialogue marks its inputs `delegated`. Image counts are not
+image contents. No view reruns a call or changes the transcript.
+
+Pages are chronological, newest page first unless `after_seq` is supplied. Pass
+`next_after_seq` as `after_seq` or `next_before_seq` as `before_seq` with the same
+view. Selection and cursors use the **filtered** rows; gaps in sequence numbers are
+normal. `before` / `after` on `session` are **counts** around `around_seq`, not
+cursors or dates. The anchor and any requested IDs must belong to the view.
+
+Timeline views default to 50 rows before the encoded byte budget. `content` is an
+exact UTF-8 prefix (up to 1,000 bytes), `content_bytes` the original body size and
+`content_truncated` says whether more text exists. `at_local` is the reading node's
+local time with offset; `created_at` is unchanged. Follow `evidence` for the full
+row, including any image or tool artifact references. Byte paging an explicit
+projection identifies the selected encoding, not a full-row hash.
+
 ## Search contract
 
 `search_messages` defaults to `scope:dialogue`, `view:snippets`. Dialogue means
-user and assistant prose, excluding `[Sentinel notice]` automated user records.
+user and assistant prose, excluding known automated user records. Keyword search
+also retains assistant commentary. `scope:operator` searches request candidates.
 `scope:evidence` searches tool results except native retrieval echoes; `scope:all`
 preserves unrestricted historical investigation, including summaries and retrieval
 results. Roles, exact session/tool names and inclusive Unix-second dates filter
@@ -20,12 +54,18 @@ new English stemmer or guessed synonym list. `sort:newest` is explicit; relevanc
 uses BM25 with deterministic date/id ties. Scores are lexical evidence, not truth,
 authorization or calibrated semantic confidence.
 
-By default a session contributes at most two hits, so long runs cannot monopolize
+By default a session contributes at most two **keyword** hits, so long runs cannot monopolize
 results. `group_by:message` disables this presentation diversity. No rows are
 merged or deleted. Every hit retains its exact session/message/sequence identity.
 Native retrieval tool names are excluded only in the evidence scope; `all` can
 inspect them. This prevents feedback from copied search results without stripping
 user quotations or guessing that two independent occurrences are duplicates.
+
+With an exact `session_id` or inclusive `after` / `before` (Unix seconds), omit
+`query` or pass `"*"` to browse without FTS. This returns `match:"timeline"`,
+newest first and grouped by message unless explicitly grouped by session. Use the
+sequence cursors above for a stable walk of one thread. An unscoped wildcard or
+empty search names the missing filter instead of claiming there are no matches.
 
 Snippet views quote a contiguous original passage around a lexical match, with
 Unicode-character coordinates, original byte size, explicit omission, and an exact
@@ -52,6 +92,13 @@ outcomes. Existing exact-row and before-sequence pagination remain intact.
 Every referenced row is checked against the authorized session; a mixed batch
 with a missing/foreign row refuses atomically. Oversized bodies retain exact-row
 references. Inspect originals before treating excerpts as execution settlement.
+
+If a centered window cannot fit, it keeps the anchor and adjacent rows with
+continuations on each available side. A batch (up to 20 IDs) validates **every**
+ID first, then returns a chronological prefix; pass `remaining_message_ids` back
+as `message_ids`. `requested` and `returned` distinguish partial pages. On full
+and compact pages `omitted` can mean the diagnostics did not fit even when the
+text is complete. `content_truncated` describes the text alone.
 
 ## Tool-call projection
 

@@ -149,8 +149,8 @@ runs on the client too, while `bash` runs on this node.
 | `spawn` | `prompt` `context?` `idempotency_key?` `locks?` `model?` `profile?` `reasoning?` `title?` | Start a child session on a bounded task, with the locks you choose |
 | `subagent` | `action` `after_seq?` `base_commit?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `continue_from?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `locks?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` `worktree?` | Start and collect a child agent on a bounded task |
 | `sessions` | `all_owners?` `limit?` `node?` `path?` | List your past sessions |
-| `session` | `session_id` `after?` `around_seq?` `before?` `before_seq?` `byte_limit?` `byte_offset?` `limit?` `message_id?` `message_ids?` `message_version?` `node?` `view?` | Read a session, paging earlier evidence |
-| `search_messages` | `query` `after?` `before?` `byte_limit?` `group_by?` `limit?` `match?` `node?` `offset?` `roles?` `scope?` `session_id?` `sort?` `tool_name?` `view?` | Search your own past sessions for text |
+| `session` | `session_id` `after?` `after_seq?` `around_seq?` `before?` `before_seq?` `byte_limit?` `byte_offset?` `limit?` `message_id?` `message_ids?` `message_version?` `node?` `view?` | Read a session, paging earlier evidence |
+| `search_messages` | `after?` `before?` `byte_limit?` `group_by?` `limit?` `match?` `node?` `offset?` `query?` `roles?` `scope?` `session_id?` `sort?` `tool_name?` `view?` | Search your own past sessions for text |
 | `resume_session` | `session_id` `limit?` | Fold a past session into this one as context |
 | `tool_result` | `sha256` `limit?` `offset?` | Read an exact byte range of a truncated tool result |
 | `route_task` | `route` `task` `reason?` | Optional telemetry note: how this turn was handled (orchestration mode) |
