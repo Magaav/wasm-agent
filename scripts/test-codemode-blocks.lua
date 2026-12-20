@@ -230,6 +230,11 @@ do
   check(rows[1]:find('boom', 1, true) ~= nil, 'with its ERROR first: ' .. tostring(rows[1]))
   check(table.concat(rows, '\n'):find('partial output', 1, true) ~= nil,
     'and the rest of what it said, after the error')
+  local cleanup = { operation_id = 'op-clean', stdout = 'finished', stderr = 'descendant stopped',
+    code = -1, process_exit_code = 0, ok = false, error = 'background_descendants' }
+  check(block.failed({value = cleanup}), 'a zero shell exit does not hide a failed supervisor')
+  check(block.operation_note(cleanup, o):find('shell exit 0, supervisor -1', 1, true),
+    'the transcript names both outcomes')
   -- A thrown error is a failure too, and its message is on the screen.
   local thrown = block.new({ code = 'throw new Error("nope")' }, 0)
   block.finish(thrown, { ok = false, error = 'Error: nope' }, 0.1)

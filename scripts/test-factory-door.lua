@@ -58,6 +58,7 @@ local function world(rules, files)
   local ran = {}
   local F = {
     now = function() return 1000 end,
+    utc_epoch = dofile("lua/core/factory.lua").utc_epoch,
     repo = function() return "/repo" end,
     data_dir = function() return "/data" end,
     read = function(path) return files[path] end,
@@ -121,6 +122,62 @@ local function shaped(a, label)
 end
 
 -- ------------------------------------------------------------------------------------------------------- land
+-- A proof launcher covers preflight, queue AND run. Its age is not time spent testing.
+do
+  local dir = "/repo/.git/wa-factory/prove-slots"
+  local log = "/data/factory/prove-aaaaaaaaaaaa.log"
+  local files = { ["/data/factory/prove-branch-change-x.pid"] = "4242 900 aaaaaaaaaaaa " .. log,
+    ["ls:" .. dir] = { "slot-1.json", "slot-2.json" }, [dir .. "/slot-1.json"] = "{",
+    [dir .. "/slot-2.json"] = json.encode({branch="change/x",pid=41,since=910}) }
+  local function poll(last)
+    local F, ran = world({{"kill -0 4242",0,last}}, files)
+    local a = door.land(F, {branch="change/x"})
+    check(a.state == "proving" and #ran <= 3 and not did(ran,"setsid"), "live proof stays a cheap read")
+    return table.concat(a.facts,"\n")
+  end
+  local waiting = "landing-queue: prove change/x: waiting for a prove slot (3 at a time)"
+  local said = poll("log-mtime 915\n" .. waiting)
+  check(has(said,"queued 85 s") and has(said,"waiting for a prove slot") and has(said,"running 0 s") and has(said,log),
+    "waiting, not 100 s of testing: " .. said)
+  said = poll("landing-queue: prove change/x: structural preflight")
+  check(not has(said,"waiting for") and not has(said,"running 90 s"), "no proof inferred from a different pid")
+  files[dir .. "/slot-2.json"] = json.encode({branch="change/x",pid=4242,since=940})
+  said = poll(waiting)
+  check(has(said,"slot 2") and has(said,"running 60 s") and not has(said,"waiting for"), "a live slot supersedes the old wait line: " .. said)
+  files["/repo/.git/wa-landing-queue/prove-phases-change-x.json"] = '{"select":7}'
+  said = poll("phase-mtime 910\nfast: module-map ok (0ms)")
+  check(not has(said,"fast.sh"), "ignore phases left by a prior attempt")
+  said = poll("phase-mtime 960\nfast: module-map ok (0ms)")
+  check(has(said,"before slot 40 s") and has(said,"running 60 s") and has(said,"ship-check.sh") and has(said,log),
+    "show the running check, not just the last completed row: " .. said)
+end
+
+-- #421 spent 318 s 'merging', including 296 s in a new proof of the merge tree.
+do
+  local dir = "/repo/.git/wa-factory/door-slots"
+  local files = { ["ls:" .. dir] = {"slot-1.json"}, [dir .. "/slot-1.json"] = json.encode({branch="change/x",pid=42,since=950}),
+    ["/repo/.git/wa-landing-queue/door-proof-phases-aaaaaaaaaaaa.json"] = '{"select":8}' }
+  local events = {{state="queued",at="1970-01-01T00:15:00Z"}}
+  local function poll(mtime, code)
+    local F, ran = world({{"queue.mjs' status --json",0,json.encode({{id=7,sha=SHA,branch="change/x"}})},
+      {"queue.mjs' show 7",0,json.encode({transitions=events})}, {"kill -0 42",code or 0,mtime}}, files)
+    local a = door.land(F,{branch="change/x"})
+    check(a.state == "in the lane" and not did(ran,"setsid"), "progress is not another request")
+    return table.concat(a.facts,"\n")
+  end
+  local said = poll("960")
+  check(has(said,"queued 100 s") and not has(said,"ship-check"), "queue age, no active proof: " .. said)
+  events[2] = {state="merging",at="1970-01-01T00:15:26Z"}
+  said = poll("960")
+  check(has(said,"queued 26 s") and has(said,"running 74 s") and has(said,"fast.sh") and has(said,"door-proof-aaaaaaaaaaaa.log"),
+    "the merge recheck has its own check and a log destination: " .. said)
+  said = poll("905")
+  check(not has(said,"fast.sh") and not has(said,"door-proof-"), "an older run cannot speak for this one")
+  check(not has(poll("960",1),"fast.sh"), "a dead holder cannot be running checks")
+  events[3] = {state="queued",at="1970-01-01T00:16:20Z",cause="re-queued: transient"}
+  said = poll("960")
+  check(has(said,"queued 20 s") and has(said,"re-queued: transient") and not has(said,"fast.sh"), "re-queue resets the clock")
+end
 do
   for _, rule in ipairs({ {"fetch -q origin", 124}, {"rev-parse origin/main", 128}, {"merge-base", 128} }) do
     local F, ran = world({rule})

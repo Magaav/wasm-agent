@@ -566,7 +566,7 @@ end
 -- (M.health_record) is the one source, and lua/core/land.lua M.health_judgement the one reader - the same function
 -- `wa factory next` and `wa factory release` ask: "verdict <sha> <green|RED|not judged>, N landings behind, age".
 -- The phases ride along only when health.phases is about the same commit.
-local function utc_epoch(stamp)
+function M.utc_epoch(stamp)
   local y, mo, d, h, mi, se = tostring(stamp or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)Z")
   if not y then return nil end
   -- UTC to epoch without the local zone: os.time reads a table as local time, so the offset is taken back out.
@@ -583,7 +583,7 @@ function M.health_verdict(repo, now)
   local v = { sha = tostring(record.sha), state = land.health_judgement(record, record.sha) or "unknown" }
   local r = M.run("git -C " .. quote(repo) .. " rev-list --count --first-parent " .. v.sha .. "..origin/main")
   v.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
-  local at = utc_epoch(record.at)
+  local at = M.utc_epoch(record.at)
   v.age = at and ago(now, at) or ("at " .. tostring(record.at or "an unknown time"))
   local ph = M.read(repo .. "/.git/wa-factory/health.phases")
   local ph_sha, ph_line = tostring(ph or ""):match("^%d+\t(%x+)\t([^\n]+)")

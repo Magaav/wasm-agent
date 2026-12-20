@@ -171,6 +171,11 @@ call did not do what it was asked - `queue_state`/`queue_waited_ms` (it timed ou
 and `settled` (whether the work ended at all). The last three families were added on 23/11, when the
 mission's own narrowed run caught a settled queue timeout arriving without the queue's own name.
 
+`code` is the overall command result. Only when the shell's own exit differs does the answer also
+carry `process_exit_code`. For example, a shell that exits 0 leaving a descendant can still get
+`code: -1`, `ok: false`, `error: background_descendants`. The transcript and wake distinguish
+that supervisor failure from the shell exit. Neither is a reason to repeat the command.
+
 A command that settles through a HANDLE answers the same list (23/11). `await wait(op)` on a `bash`
 handle used to answer the whole operation record - measured on the base in one real run block: 46
 fields and 1,624 bytes for 5 bytes of stdout, against 12 fields and 261 bytes for the same command
@@ -199,9 +204,11 @@ same way: the text and the exit code, one pointer to the rest.
 A command that RAN and exited non-zero THROWS in a script (bash contract item D, `lua/core/bash_fails.lua`):
 the error carries `code`, `stdout`, `stderr` and `command`, and uncaught it is the run's answer (the exit, the
 stderr tail, the stdout tail). Exit 1 from a line whose last command is grep, rg, egrep, fgrep, diff, test, `[`,
-find, git diff or git grep is an answer and returns; `nothrow: true` (script-only) returns any exit. A timeout,
-a kill and a refusal keep their own codes; the plain tool call is unchanged; `wait(op)` on a handle returns the
-settled exit as before. Proof: `scripts/test-bash-fails-loudly.lua`.
+find, git diff or git grep normally returns as a negative answer. If `&&` could have skipped that final
+pipeline and stderr contains a diagnostic, the exit is ambiguous and throws instead. This does not
+change shell semantics: `false; echo ok` still exits 0. `wait(op)` uses the same rule as the direct call;
+`nothrow: true` returns the exit and streams. A timeout, kill or refusal keeps its own reason.
+Proof: `scripts/test-bash-fails-loudly.lua`, `scripts/test-bash-ended.lua`, `scripts/test-codemode-blocks.lua`.
 
 Two rules keep it honest. A shape that is not a command envelope - a transport refusal, a
 `{state:"pending", op}` handle, a page a `read` returned - is passed through UNTOUCHED: unknown is not

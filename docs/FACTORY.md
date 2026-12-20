@@ -62,6 +62,16 @@ shape whose last line is the one next command. None of them waits, and asking ag
 An answer is a state, the facts it read, and one `next:` line addressed to whoever ran the door - never an order about
 turns, and never an errand for a person. `next: none - <fact>` is how a door says its stage is done.
 
+**Following a landing.** Ask `wa factory land <branch>` again. The request age includes preflight. While the last
+log entry is the prover's slot wait, `queued` counts from that entry and `running` is zero. Once the launcher owns a
+slot, `before slot` includes preflight and any wait; `running` counts from slot acquisition. `check` names the active
+ship-check phase, not an individual parallel test. The last line and live log are separate from that phase.
+
+In the lane, `queued` and `running` measure the current attempt from its queue and merge transitions. Re-queueing
+starts a new clock. A merge can require another proof (#421: 296 s of a 318 s merge). With a live door slot and
+fresh phase record, the answer names the merge recheck and where its log **will** be written on completion.
+Without that evidence, `merging` alone does not mean tests are running.
+
 **One spelling per verb (12/12).** `wa release cut` is retired: `wa factory release` absorbed it, with every
 argument and every guard it had (the cut's own flags - `--dry-run`, `--no-deploy`, `--until <step>`, `--signer`,
 `--run <id>` - travel through the same verb). The old spelling is refused BY NAME, from the list in
