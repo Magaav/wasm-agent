@@ -768,7 +768,12 @@ if [ "$triple" = "$host_triple" ]; then
   named=$(wa_build_info "$wa_bin" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')
   # AND THE STAMP A PERSON READS (measured: the same file answered build-info with the right commit and --version with
   # the previous one). A version string that names another commit is the one an operator will quote in a report.
-  said=$("$wa_bin" --version 2>/dev/null | head -1)
+  # --version consults installed.txt in WA_INSTALL_DIR or the builder's ~/.local/bin. A previous
+  # installation is not evidence about a newly built executable. Ask for its bare stamp; never
+  # supply the expected commit to the probe or change the independent --build-info check.
+  stamp_dir=$(mktemp -d "${TMPDIR:-/tmp}/wa-publish-stamp.XXXXXXXX") || fail "stamp_dir_unavailable: $triple" 8
+  said=$(WA_INSTALL_DIR="$stamp_dir" "$wa_bin" --version 2>/dev/null | head -1)
+  rmdir "$stamp_dir" || fail "stamp_dir_cleanup_failed: $triple" 8
   case "$said" in *"$SHORT"*|"" ) : ;; *) fail "artifact_names_other_commit: the $triple wa binary answers --version with '$said', and this release is $SHORT. Nothing was published" 8 ;; esac
   case "$named" in "$TAG"|"$SHORT"|"$SHORT"*) : ;; '')
     say "artifact check UNCHECKED for $triple: the binary cannot name itself (build-info gave nothing)" ;;

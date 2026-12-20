@@ -61,6 +61,48 @@ run_build() { # <script> <out dir> <target dir> <log> [extra args...]
       --out "$outdir" --target-dir "$targetdir" "$@" 2>&1
 }
 
+# The native publisher's stamp check runs a candidate, not the publisher's installed node.
+# Exercise the real check with a conflicting local record, then a genuinely wrong stamp.
+cat > "$WORK/stamp-probe" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  --build-info) echo 'commit=0123456789ab' ;;
+  --version)
+    if [ -e "${WA_INSTALL_DIR:-$HOME/.local/bin}/installed.txt" ]; then
+      echo 'wasm-agent v0.1.30 · node-000000000000'
+    else
+      echo "wasm-agent v0.1.30 · v$PROBE_STAMP"
+    fi ;;
+  *) exit 2 ;;
+esac
+STUB
+chmod 0755 "$WORK/stamp-probe"
+mkdir -p "$WORK/old install"
+printf 'commit=000000000000\n' > "$WORK/old install/installed.txt"
+sed -n '/^  named=$(wa_build_info /,/^else$/ { /^else$/!p; }' "$PUBLISH" > "$WORK/probe-body"
+probe_stamp() (
+  set -uo pipefail
+  SHORT=0123456789ab TAG=node-0123456789ab triple=fixture wa_bin="$WORK/stamp-probe"
+  export WA_INSTALL_DIR="$WORK/old install" PROBE_STAMP="$1"
+  fail() { echo "$1"; exit "$2"; }
+  say() { echo "$1"; }
+  wa_build_info() { "$1" --build-info; }
+  . "$WORK/probe-body"
+  [ "$said" = "wasm-agent v0.1.30 · v$SHORT" ] && [ "$named" = "$SHORT" ]
+)
+if probe_stamp 0123456789ab > "$WORK/stamp-ok" 2>&1; then
+  pass 'native stamp ignores the publisher node installation'
+else
+  bad "native stamp borrowed the publisher identity: $(tail -1 "$WORK/stamp-ok")"
+fi
+if probe_stamp 999999999999 > "$WORK/stamp-bad" 2>&1; then
+  bad 'wrong native stamp was accepted'
+elif [ "$?" = 8 ] && grep -q 'artifact_names_other_commit:.*999999999999' "$WORK/stamp-bad"; then
+  pass 'genuinely wrong native stamp still refuses'
+else
+  bad "wrong native stamp did not refuse for the candidate: $(tail -1 "$WORK/stamp-bad")"
+fi
+
 # 1. THE PLAN FOR BOTH TRIPLES NAMES THE PROGRAM PER TARGET (a dry run: no build, no publish).
 out="$(ALLOW_UNPUSHED_COMMIT=1 ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: dry run" \
         bash "$PUBLISH" --local --check --allow-empty-codemode --target-dir "$WORK/target" \
@@ -159,5 +201,5 @@ else
 fi
 
 rm -rf "$WORK"
-if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (14 checks)"; exit 0; fi
+if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (16 checks)"; exit 0; fi
 echo "FAIL test-publish-builds-the-program ($fails check(s) failed)"; exit 1
