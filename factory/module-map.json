@@ -4900,6 +4900,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-codemode-parallel-bash",
+      "kind": "test",
+      "paths": [
+        "scripts/test-codemode-parallel-bash.lua"
+      ],
+      "checks": [
+        "scripts/test-codemode-parallel-bash.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-codemode-parity",
       "kind": "test",
       "paths": [
