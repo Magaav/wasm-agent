@@ -34,6 +34,8 @@ host.binding_transport=function(action)
   return json.encode({state='standby',owner='another process'})
 end
 
+local users=dofile('lua/core/users.lua')
+local s1=assert(users.login('master'))
 dofile('lua/core/server.lua')  -- defines the served entry points as globals
 check(type(wa_served_control)=='function','the served entry points load')
 check(type(wa_control_pending_count)=='function','the pending count is observable, so the bound is not assumed')
@@ -41,12 +43,12 @@ check(wa_control_pending_count()==0,'a fresh interpreter has no pending confirma
 
 -- One session asks, is told to say the word, and does: the sweep on insert must not take the entry
 -- of the session that is asking.
-local asked=json.decode(wa_reply('/bind permanent '..service,'s1'))
+local asked=json.decode(wa_reply('/bind permanent '..service,s1))
 check(asked.local_control==true and tostring(asked.reply):find('PERMANENT',1,true)~=nil,'/bind permanent asks for the word')
 check(wa_control_pending_count()==1,'the asking session has one pending confirmation')
-check(wa_served_control('a normal message','s1')==nil,'an ordinary message does not consume it')
+check(wa_served_control('a normal message',s1)==nil,'an ordinary message does not consume it')
 check(wa_control_pending_count()==1,'and does not touch it')
-local done=json.decode(wa_reply('PERMANENT','s1'))
+local done=json.decode(wa_reply('PERMANENT',s1))
 check(done.local_control==true,'the word still completes the request the sweep kept')
 check(wa_control_pending_count()==0,'confirming clears its own entry')
 
@@ -54,7 +56,7 @@ check(wa_control_pending_count()==0,'confirming clears its own entry')
 -- stays at its bound instead of growing with the number of sessions.
 local many=80
 for i=1,many do
-  wa_served_control('/bind permanent '..service,'burst-'..i)
+  wa_served_control('/bind permanent '..service,(users.login('master')))
 end
 local capped=wa_control_pending_count()
 check(capped>0 and capped<=64,'a burst of '..many..' sessions stays inside the documented bound (64), got '..capped)
@@ -62,10 +64,11 @@ check(capped>0 and capped<=64,'a burst of '..many..' sessions stays inside the d
 -- The TTL: past it, a single new ask sweeps every expired session, so the table holds only the ones
 -- still inside their ten minutes - here, exactly the one that just asked.
 clock=clock+601
-wa_served_control('/bind permanent '..service,'after-the-ttl')
+local again=assert(users.login('master'))
+wa_served_control('/bind permanent '..service,again)
 local swept=wa_control_pending_count()
 check(swept==1,'expired sessions are swept by the next insert, not when they happen to come back (got '..swept..')')
-check(wa_served_control('PERMANENT','after-the-ttl')~=nil,'the session that asked after the sweep still confirms')
+check(wa_served_control('PERMANENT',again)~=nil,'the session that asked after the sweep still confirms')
 check(wa_control_pending_count()==0,'and the table is empty again')
 
 print(json.encode({ok=true,checks=checks}))

@@ -146,6 +146,33 @@ local function verify(peer, capability)
            detail = answer.detail, transport = answer.transport }
 end
 
+-- The interactive control has NO replace-key mode. Preview and commit both
+-- resolve and verify the same exact signed roster and the same accepted key.
+function M.sync_preview(peer)
+  if (host.getenv('WA_GRANT_POLICY') or '')~='' then return nil,'custom_policy_read_only' end
+  local fleet, problem=local_fleet()
+  if not fleet then return nil,problem end
+  local check=decode(host.mesh_call(json.encode({verify_roster={text=fleet.text,key=fleet.key}})))
+  if not check or check.ok~=true or not check.fingerprint then return nil,'roster_unverified' end
+  local entry,why=target(fleet,peer.node_id)
+  if not entry then return nil,why end
+  if entry.revoked or entry.node_id~=peer.node_id or entry.public_key~=peer.public_key then
+    return nil,'roster_target_mismatch'
+  end
+  return {fingerprint=check.fingerprint, node_id=entry.node_id, key=entry.public_key,
+    level=entry.level, digest=host.sha256(fleet.text), anchor=fleet.key},nil,fleet
+end
+
+function M.sync_approved(peer,preview)
+  local current,why,fleet=M.sync_preview(peer)
+  if not current or json.encode(current)~=json.encode(preview) then return nil,why or 'roster_changed' end
+  local answer,problem=push(peer,{action='push',roster=fleet.text,roster_key=fleet.key})
+  if not answer or answer.ok~=true or answer.fingerprint~=preview.fingerprint then
+    return nil,problem or (answer and answer.error) or 'sync_unconfirmed'
+  end
+  return true
+end
+
 function M.usage()
   print('wa fleet keygen --out <path>          create the fleet key (ed25519, mode 0600), print its public key')
   print('wa fleet sign <roster.json> --key <path> [--expires-days N] [--out <path>]')

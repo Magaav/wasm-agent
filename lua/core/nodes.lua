@@ -2158,6 +2158,9 @@ function M.network_role(node_id, role, preview)
   local lookup=json.decode(host.http('GET',M.rendezvous_url()..'/lookup?node_id='..node_id,json.encode(M.signed_headers('lookup')),''))
   local value=lookup and lookup.status==200 and json.decode(lookup.body) or nil
   if not value or value.public_key~=request.public_key then return {error='network_role_identity_changed'} end
+  if preview and (not value.binding or not value.binding.request or value.binding.state~='accepted'
+    or value.binding.request.node_id~=node_id or value.binding.request.public_key~=request.public_key
+    or (tonumber(value.binding.request.expires_at) or 0)<=host.now()) then return {error='binding_generation_changed'} end
   if value.binding and value.binding.request then
     local b=value.binding
     if preview and (preview.node.public_key~=value.public_key or preview.node.role~=value.role or preview.binding.digest~=b.digest or preview.binding.revision~=b.revision) then return {error='binding_generation_changed'} end
