@@ -2,8 +2,8 @@
 
 `/bind` and `wa bind` are deterministic local CLI controls, not model prompts.
 They preserve the existing node key, ledger, current conversation, local role,
-provider credentials and settings. They never install a package, change Git,
-expose an inbound port, enable jobs or create a login service. The CLI owns an
+provider credentials and settings. The pairing request itself never installs a package, changes Git,
+exposes an inbound port, enables jobs or creates a login service. The CLI owns an
 outbound-only capability runtime for its lifetime. A separate process must not
 attach the same identity concurrently; a per-home native OS lease enforces this.
 A pre-existing server's ledger lease refuses a second outbound *owner*, not enrollment: a CLI beside a
@@ -15,6 +15,25 @@ Closing the CLI disconnects transport; consent/approval survive until expiry or
 revocation. A one-shot `wa bind <service>` stores/submits pairing and then exits;
 use `wa bind run` to keep its explicit foreground, model-free transport alive.
 `wa bind status` is read-only and never claims the connection lease.
+
+## Quick start in chat
+
+1. On the joining device type `/bind`. Check the fabric, operators and expiry. Type `BIND` only if they match. If no service is configured, use `/bind https://your-fabric`.
+2. On the authorized master type `/bind 1234-abcd-5678` with the displayed code. Compare the phrase and key, then type `ACCEPT`. The peer joins as a guest. A permanent request still requires both permanent confirmations.
+3. `/fleet` lists directory presence without probing every machine. `/fleet sensor` or `/bind sensor` checks one peer's signed status. Online does not mean signed in, and a signed status does not test SSH or every application.
+
+If the ID is absent from the signed roster, stop and ask the existing signer. For an already approved member needing its first installation, `/bind sensor sync` shows the roster, key and target. `SYNC` sends the verified roster via the pinned operator route, can enable a listener, then verifies a fresh mesh status. No re-anchoring. If installation succeeded but status failed, inspect; do not replay. Never use sync to work around an access refusal.
+
+| On an authorized master | Effect after confirmation |
+|---|---|
+| `/fleet sensor master` or `/fleet sensor guest` | Network role, with peer acknowledgement and registry readback. Promotion can sync connector definitions. It does **not** confer administrator rights, a signed level or SSH. |
+| `/fleet sensor permissions` | Show the local inbound restriction for sensor. |
+| `/fleet sensor read-only` or `/fleet sensor blocked` | Deny call and control, or all verbs, from sensor **to this node**. These restrictions do not add any rights. |
+| `/fleet sensor default` | Remove only console restrictions for this pair. Pre-existing grants and denials still decide. |
+| `/fleet sensor revoke` | Revoke this binding. Independent signed membership and SSH need separate revocation. |
+| `/fleet sensor ssh` | Show terminal instructions for existing pinned SSH recovery. No shell starts and no key is issued. |
+
+Use the full ID for duplicate names. `CANCEL` discards a pending action. The served confirmation is scoped to the authenticated local owner, conversation and preview, and expires in ten minutes. Registry operations still require the existing administrator authorization. Local permission changes write a private backup beside the default policy, audit intent and completion and read back the change. Do not run other policy editors at the same time. A custom policy path is read-only here. To change incoming access on a different machine, its operator must apply the restriction there.
 
 ## Human controls
 

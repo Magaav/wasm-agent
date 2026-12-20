@@ -318,11 +318,7 @@ local CONTROL_TTL = 600
 -- the size is readable (`wa_control_pending_count`).
 local CONTROL_MAX = 64
 local CONTROL_WORD = { BIND = true, PERMANENT = true, ACCEPT = true, ["ACCEPT-PERMANENT"] = true,
-  PROMOTE = true, DEMOTE = true, REVOKE = true }
-local CONTROL_FOR = { binding_consent_required = "BIND", binding_permanent_consent_required = "PERMANENT",
-  binding_accept_confirmation_required = "ACCEPT",
-  binding_accept_permanent_confirmation_required = "ACCEPT-PERMANENT",
-  binding_revoke_confirmation_required = "REVOKE" }
+  PROMOTE = true, DEMOTE = true, REVOKE = true, PERMISSIONS = true, SYNC = true }
 -- Drop the sessions whose pending confirmation outlived the TTL, then the oldest one if the table is
 -- still over its cap. `keep` is the session being inserted: its entry is never the one swept.
 local function control_sweep(keep, now)
@@ -350,16 +346,27 @@ function wa_control_pending_count()
   for _ in pairs(control_pending) do count = count + 1 end
   return count
 end
-local function run_control(command, arg, session, word)
+local function run_control(command, arg, session, thread, credential, pending)
+  control_pending[session] = nil
+  local user, why = users.resolve(credential)
+  if not user or not users.is_master(user.role) then return "Fleet · " .. (why or "master_required") end
+  if thread and thread ~= "" then
+    local row = memory.session(thread)
+    if not row or row.ended_at or row.user_id ~= user.id or row.parent_session_id or row.kind == "child"
+       or row.objective == "remote" or row.objective == "subagent" then return "Fleet · top_level_owner_required" end
+  end
+  if pending and (pending.thread ~= thread or pending.owner ~= user.id) then return "Fleet · confirmation cancelled" end
   local lines = {}
-  local asked = word and function() return word end or function() return "" end
-  local result = dofile("lua/core/binding_cli.lua").run(command, arg, asked,
-    function(line) lines[#lines + 1] = line end)
-  local code = type(result) == "table" and result.error or nil
-  local need = code and (CONTROL_FOR[code] or (code == "binding_role_confirmation_required"
-    and (command == "promote" and "PROMOTE" or "DEMOTE")))
-  if need then
-    local entry = { command = command, arg = arg, word = need, at = host.now() }
+  local ctx = {served=true, expected=pending and pending.digest}
+  local function asked() return pending and pending.word or "" end
+  local ok = pcall(function()
+    dofile("lua/core/binding_cli.lua").run(command, arg, asked,
+      function(line) lines[#lines+1] = line end, ctx)
+  end)
+  if not ok then return "Fleet · outcome unknown. Check the node before retrying." end
+  if not pending and ctx.digest and CONTROL_WORD[ctx.word] then
+    local entry = {command=command, arg=arg, owner=user.id, thread=thread,
+      word=ctx.word, digest=ctx.digest, at=host.now()}
     control_pending[session] = entry
     control_sweep(session, entry.at)
   end
@@ -389,28 +396,27 @@ end
 
 -- Returns the control's own text for a message that is one, and nil for ordinary conversation.
 function wa_served_control(text, session, thread)
-  session = session or "default"
+  local credential = session
+  session = host.sha256(tostring(session or ""))
   local line = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
   if line == "" then return nil end
   local pending = control_pending[session]
   if pending and host.now() - pending.at > CONTROL_TTL then pending = nil; control_pending[session] = nil end
   local word = line:upper()
-  if pending and CONTROL_WORD[word] then
+  if pending and (word == "CANCEL" or CONTROL_WORD[word]) then
     control_pending[session] = nil
-    return run_control(pending.command, pending.arg, session, word)
+    if word ~= pending.word then return "Fleet · confirmation cancelled" end
+    return run_control(pending.command, pending.arg, session, thread, credential, pending)
   end
   if line:sub(1, 1) ~= "/" then return nil end
-  local first, rest = line:match("^/([%a_]+)%s*(.*)$")
+  local first, rest = line:match("^/(%S+)%s*(.*)$")
   if not first then return nil end
   first = first:lower()
-  if first == "bind" then return run_control("bind", rest, session, nil) end
-  if first == "unbind" then return run_control("unbind", "", session, nil) end
-  if first == "accept" then return run_control("accept", rest, session, nil) end
-  if first == "promote" then return run_control("promote", rest, session, nil) end
-  if first == "demote" then return run_control("demote", rest, session, nil) end
-  if first == "revoke" then return run_control("revoke", rest, session, nil) end
-  if first == "nodes" and rest:match("^pending") then return run_control("nodes", "pending", session, nil) end
-  if first == "mastermind" then return wa_mastermind_control(rest, session, thread) end
+  if first == "bind" or first == "fleet" or first == "unbind" or first == "accept"
+     or first == "promote" or first == "demote" or first == "revoke" or (first == "nodes" and rest == "pending") then
+    return run_control(first, rest, session, thread, credential, nil)
+  end
+  if first == "mastermind" then return wa_mastermind_control(rest, credential, thread) end
   return nil
 end
 

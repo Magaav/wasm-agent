@@ -1526,6 +1526,8 @@ function M.run(argv)
       local rows, problem = keys.rows()
       if not rows then ui.say(redact.text(tostring(problem)))
       else ui.show(keys.view(rows)) end
+    elseif line == "/fleet" or line:sub(1, 7) == "/fleet " then
+      reload.require('lua/core/binding_cli.lua').run('fleet',line:sub(8),read_line,ui.print)
     elseif line == "/bind" or line:sub(1, 6) == "/bind " then
       reload.require('lua/core/binding_cli.lua').run('bind',line:sub(7),read_line,ui.print)
     elseif line == "/unbind" then
