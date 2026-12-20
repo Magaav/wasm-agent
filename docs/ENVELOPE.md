@@ -73,6 +73,7 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `resume_session`: Fold a past session into this one as context
 - `tool_result`: Read an exact byte range of a truncated tool result
 - `route_task`: Optional telemetry note: how this turn was handled (orchestration mode)
+- `journal`: Read incident summaries (default) or explicit aggregate run-journal counts
 - `forget`: Delete a stored fact by id
 - `ls`: List a directory
 - `grep`: Find lines matching literal text
@@ -153,6 +154,7 @@ runs on the client too, while `bash` runs on this node.
 | `resume_session` | `session_id` `limit?` | Fold a past session into this one as context |
 | `tool_result` | `sha256` `limit?` `offset?` | Read an exact byte range of a truncated tool result |
 | `route_task` | `route` `task` `reason?` | Optional telemetry note: how this turn was handled (orchestration mode) |
+| `journal` | `view?` | Read incident summaries (default) or explicit aggregate run-journal counts |
 | `forget` | `id` | Delete a stored fact by id |
 | `bash` | `command` `cwd?` `stdin?` `timeout_seconds?` | Run a shell command on this machine |
 | `read` | `path` `column?` `limit?` `node?` `offset?` `version?` | Read a file (text or image), paged |

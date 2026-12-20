@@ -102,6 +102,13 @@ Known limit, stated rather than papered over: a **peer's** health, components an
 read that does not exist yet. A peer observation carries the registry's facts (reachability, `last_seen`,
 the last resource sample) and names the rest in `missing` with the reason `peer_read_not_performed`.
 
+**Agent Journal** (admin/master): `journal({})` defaults to the newest local Fleetview telemetry
+incident summaries. Results contain only incident class, time and a fixed summary; they omit resource
+keys, operation IDs, lesson prose and raw logs. Fleetview telemetry is best-effort, and the separate
+WASI incident source is explicitly `unknown` while no reader is available. An empty list is not an
+all-clear. `journal({view="runs"})` explicitly selects local turnfeed gate counts for the past 24
+hours (or `unknown` if unreadable), not run notes or transcripts. Neither view changes `wa turns`.
+
 ## 5. The shipped default guard (`lua/core/hooks_defaults.lua`)
 
 A `PreToolUse` refusal, on by default, of exactly two actions:
