@@ -373,6 +373,29 @@ do
       and settle_event.owner == nil and settle_event.timing == nil,
       'and the envelope stays behind: ' .. json.encode(settle_event or {}))
 
+    -- The live icon follows the call's verdict, not the shell's exit alone. The same exit 2
+    -- throws by default and returns with nothrow; a grep miss is an ordinary answer too.
+    local replay = dofile('scripts/replay-events.lua')
+    for _, case in ipairs({
+      { args = { command = 'exit 2' }, ok = false, code = 2 },
+      { args = { command = 'printf hit | grep absent' }, ok = true, code = 1 },
+      { args = { command = 'exit 2', nothrow = true }, ok = true, code = 2 },
+      { args = { command = 'exit 0' }, ok = true, code = 0 },
+    }) do
+      local code = 'return await tools.bash(' .. json.encode(case.args) .. ');'
+      local events = { { type = 'tool', name = 'codemode', arguments = { code = code } } }
+      local result = run(code, { emit = function(event)
+        if event.type == 'codemode_call' then events[#events + 1] = event end
+      end })
+      local call = result.calls and result.calls[1]
+      check(call and call.ok == case.ok, 'call verdict: ' .. code)
+      local settled = events[#events]
+      check(settled.state == (case.ok and 'ok' or 'failed') and settled.code == case.code,
+        'live verdict and exit: ' .. code .. ' ' .. json.encode(settled))
+      events[#events + 1] = { type = 'tool_result', name = 'codemode', result = result }
+      local screen = table.concat(replay.flat(replay.rows(events)), '\n')
+      check(has(screen, case.ok and '✓ bash' or '✗ bash · 2'), 'live call row: ' .. screen)
+    end
   end
 end
 
