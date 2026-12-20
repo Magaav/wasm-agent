@@ -505,7 +505,7 @@ end
 -- A deep copy of `value` with every evidence envelope replaced by `…evidence`: the pointer is not
 -- the answer, and a row of `path`/`bytes` where a script's value belongs reads as a failed call.
 function M.hide_evidence(value, seen)
-  if type(value) ~= "table" then return value end
+  if type(value) ~= "table" or next(value) == nil then return value end
   seen = seen or {}
   if seen[value] then return value end
   seen[value] = true
@@ -535,8 +535,8 @@ function M.decoded(value)
   if type(value) ~= "string" then return value end
   local first = value:match("^%s*(.)") or ""
   if first ~= "{" and first ~= "[" then return value end
-  local ok, decoded = pcall(json.decode, value)
-  if not ok or type(decoded) ~= "table" then return value end
+  local decoded = run_answer.decode(value)
+  if type(decoded) ~= "table" then return value end
   return decoded
 end
 
@@ -559,7 +559,7 @@ end
 function M.readable(value, o, seen)
   o = M.opts(o)
   seen = seen or {}
-  if type(value) ~= "table" then return value end
+  if type(value) ~= "table" or next(value) == nil then return value end
   if seen[value] then return value end
   seen[value] = true
   local output = M.operation_output(value, o)
@@ -587,7 +587,7 @@ function M.pretty(value, o, indent, out)
     if type(key) ~= "number" or key ~= math.floor(key) or key < 1 then array = false end
   end
   if count == 0 then
-    out[#out + 1] = pad .. (array and "[]" or "{}")
+    out[#out + 1] = pad .. json.encode(value)
     return out
   end
   if array then table.sort(keys) else table.sort(keys, function(a, b) return tostring(a) < tostring(b) end) end
@@ -627,8 +627,8 @@ function M.raw_rows(value, o)
   o = M.opts(o)
   local decoded = value
   if type(value) == "string" then
-    local ok, one = pcall(json.decode, value)
-    if ok and type(one) == "table" then decoded = one end
+    local one = run_answer.decode(value)
+    if type(one) == "table" then decoded = one end
   end
   if type(decoded) ~= "table" then return { tostring(value) } end
   return M.pretty(decoded, o)

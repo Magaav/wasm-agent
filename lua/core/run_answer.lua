@@ -62,6 +62,20 @@ function M.printed(result)
   return table.concat(texts, '\n')
 end
 
+-- Ordinary Lua decoding loses null fields and creates holes in arrays. Use the contract's
+-- typed values for these shapes, not opaque JSON: pending handles still need filtering.
+local contract = dofile('lua/core/pure.lua')('lua/core/json_contract.lua')
+function M.decode(text)
+  if text:find('null', 1, true) or text:find('{%s*}') then
+    local node = contract.parse(text)
+    if node then return contract.materialize(node) end
+  else
+    local ok, value = pcall(json.decode, text)
+    if ok and value ~= nil then return value end
+  end
+  return text
+end
+
 --- One returned value as the text a reader gets: a JSON string is read back to its own text, an object
 --- or an array is compact JSON (the bytes the view has always carried), anything unparsable is itself.
 --- Pure JSON, no pretty printing: the screen pretty-prints a table on its own (codemode_block.pretty),
@@ -73,12 +87,10 @@ function M.value_text(raw)
     if encoded_ok and type(encoded) == 'string' then return encoded end
     return tostring(raw)
   end
-  local parsed_ok, parsed = pcall(json.decode, raw)
-  if parsed_ok and parsed ~= nil then
-    if type(parsed) == 'string' then return parsed end
-    local encoded_ok, encoded = pcall(json.encode, parsed)
-    if encoded_ok and type(encoded) == 'string' then return encoded end
-  end
+  local value = M.decode(raw)
+  if type(value) == 'string' then return value end
+  local ok, encoded = pcall(json.encode, value)
+  if ok then return encoded end
   return raw
 end
 

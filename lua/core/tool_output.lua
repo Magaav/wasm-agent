@@ -267,6 +267,48 @@ local function handle_views(value)
   return out
 end
 
+-- A long first read must not crowd every later result out of the model's view. Only
+-- project successful read bundles, never an effect, an outstanding op, or a tool_result
+-- page (a page must be able to recover the original without being paged again here).
+local function read_bundle(lean, text, room)
+  local budget = math.min(12 * 1024, room)
+  if not text or #text <= budget or budget < 1024 or #(lean.calls or {}) < 2 then return end
+  for _, call in ipairs(lean.calls) do
+    if call.pending or call.exit or call.error or (call.status and call.status ~= 200) then return end
+    if call.name ~= 'read' and call.name ~= 'ls' and call.name ~= 'grep'
+        and not (call.name == 'bash' and call.read_only) then return end
+  end
+  local function page(value, limit)
+    local raw = type(value) == 'string' and value or json.encode(value)
+    local ref = M.store(raw)
+    local part = {partial=true, format=type(value)=='string' and 'text' or 'json', bytes=#raw,
+      next={sha256=ref.sha256}}
+    -- Measure the actual quoted prefix: control characters and backslashes expand in JSON.
+    local want = limit - 180
+    repeat
+      part.preview, part.next.offset = M.slice(raw, 1, want)
+      if #json.encode(part) <= limit then return part end
+      want = math.floor(want * 0.75)
+    until want < 4
+  end
+  local view = {partial=true, note='For each partial section append (await tools.tool_result(section.next)).content; follow next_offset to eof.'}
+  local data, count = lean.returned, 0
+  if type(data) == 'table' then for _ in pairs(data) do count = count + 1 end end
+  local share = math.floor((budget - 256) / math.max(1, count))
+  if count >= 2 and share >= 384 then
+    view.sections = {}
+    for key, item in pairs(data) do
+      if #json.encode(item) <= share then view.sections[key] = item
+      else view.sections[key] = page(item, share) end
+    end
+    local shown = json.encode(view)
+    if #shown <= budget then return shown end
+  end
+  -- Joined text or a map whose keys alone consume the budget: retain one exact cursor.
+  view.sections = {page(data, budget - 256)}
+  return json.encode(view)
+end
+
 function M.project(name, output)
   -- Encode a non-table only through pcall: a decoded scalar can be `inf` (a numeric
   -- literal too large for a float), and json.encode throws on that *before* the
@@ -314,8 +356,7 @@ function M.project(name, output)
     -- lua/core/run_answer.lua reads as absence. Without this the answer's body was that word.
     lean.value = run_answer.returned(output)
     if type(lean.value) == 'string' then
-      local parsed_ok, parsed = pcall(json.decode, lean.value)
-      lean.returned = parsed_ok and parsed ~= nil and parsed or lean.value
+      lean.returned = run_answer.decode(lean.value)
       lean.value = nil
     elseif lean.value ~= nil then
       lean.returned = lean.value; lean.value = nil
@@ -402,6 +443,9 @@ function M.project(name, output)
       local room = M.MAX_BYTES - #header - 160
       local pointer = 'tool_result({sha256:"' .. ref.sha256 .. '"})'
       local answers = run_answer.answer(output, room, pointer)
+      if not answers.printed and #notes == 0 then
+        value_text = read_bundle(lean, value_text, room) or value_text
+      end
       local body
       if answers.printed == nil and value_text == nil then body = answers.text
       else body = run_answer.join(answers.printed, value_text, room, pointer) end
@@ -497,8 +541,8 @@ end
 -- plus `vars` ({ {name, size} }) and `vars_more` when the observation listed session variables.
 function M.parse_view(content)
   content = tostring(content or "")
-  local ok, decoded = pcall(json.decode, content)
-  if ok and type(decoded) == "table" then
+  local decoded = run_answer.decode(content)
+  if type(decoded) == "table" then
     if type(decoded.vars) == "string" then decoded.vars, decoded.vars_more = M.parse_vars(decoded.vars) end
     return decoded
   end
@@ -538,8 +582,7 @@ function M.parse_view(content)
     local name, code = (parts[index] or ""):match("^(%S+) (%d+)")
     calls[index] = { name = name, status = tonumber(code), sha256 = hash, bytes = tonumber(bytes) }
   end
-  local decoded_ok, decoded = pcall(json.decode, text)
-  local returned = (decoded_ok and decoded ~= nil) and decoded or text
+  local returned = run_answer.decode(text)
   return { ok = true, status = status, summary = summary, full_result = sha and { sha256 = sha } or nil, calls = calls, returned = returned, vars = vars, vars_more = vars_more,
     pending_settled = pending.pending_settled, pending_backgrounded = pending.pending_backgrounded, pending_open = pending.pending_open }
 end

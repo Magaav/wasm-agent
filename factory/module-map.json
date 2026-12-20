@@ -65372,6 +65372,17 @@
       ],
       "note": "Separately provisioned Journal pilot, with its runtime proof and Fleetview assertion.",
       "checks": []
+    },
+    {
+      "id": "row-codemode-parallel-bash",
+      "kind": "test",
+      "paths": [
+        "scripts/test-codemode-parallel-bash.lua"
+      ],
+      "checks": [
+        "scripts/test-codemode-parallel-bash.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

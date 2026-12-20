@@ -133,6 +133,16 @@ function M.thrown(tool, params, value, nothrow)
   if std ~= '' then lines[#lines + 1] = 'stdout: ' .. std end
   out.message = table.concat(lines, '\n')
   out.fix = 'catch it for code, stdout and stderr, or pass nothrow: true to get the result back.'
+  -- Diagnose the parser, not just exit 2: grep errors, usage errors and explicit exits
+  -- share that status. Never rewrite a command or suggest replaying earlier effects.
+  if err:find('unexpected EOF while looking for matching', 1, true)
+      or err:find('syntax error near unexpected token', 1, true)
+      or err:find('unterminated string literal', 1, true)
+      or err:find('regex parse error', 1, true) then
+    out.fix = 'Check quoting: JavaScript can consume backslashes before Bash sees them. '
+      .. 'Put literal text in run.raw (raw: {script: "..."}) and use tools.bash({command:raw.script}), '
+      .. 'or tools.bash({command:"python3 -",stdin:raw.script}) for Python. ' .. out.fix
+  end
   out.input = tool
   local redacted = dofile('lua/core/redact.lua').value(out, { tool = tool, args = params })
   return redacted

@@ -56,6 +56,11 @@ local function with(envelope, fn)
 end
 
 local TOOL_CALL = raw.guidance_for()
+has(TOOL_CALL, 'await tools.bash({command:', 'a first node command is ready to use')
+has(TOOL_CALL, 'timeout_seconds:', 'the example uses the Bash deadline in seconds')
+has(TOOL_CALL, 'no `tools.exec`', 'exec is not a tool')
+has(TOOL_CALL, '`tools.shell` targets the UI client', 'shell is not the node shell')
+has(TOOL_CALL, '`console.log`, not `print`', 'logs use JavaScript console syntax')
 local FORBIDDEN = {
   'one `codemode` call runs JavaScript',
   'Calling a tool directly also works',

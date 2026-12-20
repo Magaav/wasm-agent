@@ -16,7 +16,7 @@ VMs/handles stay interpreter-thread local and require a scope hash for every act
 
 ## Tool behavior
 
-`tools.<name>(args)`, `text`, return, console, store/load, searchTools, describeTool, `results` and `parallel` are available. No classifiers/image generation, implicit paid models, arbitrary native host objects, Node or ambient network/filesystem are injected. Guest-local searchTools/describeTool describe only that guest's approved targets; discovery never calls or loads the ordinary envelope facade. Control-plane operations remain ordinary outside the guest. Guest profile/catalogue excludes recursion/delegation/integration/worktree-control facades. Image output is not yet enabled. All admitted effects are serial; simultaneous independent read execution is not claimed. A call still in flight when the script body ends is admitted and awaited (see *Natural promises*); a call queued by a script that **fails** is still reported unexecuted and never admitted, and completed earlier native effects are never rolled back/replayed after script failure.
+`tools.<name>(args)`, `text`, return, console, store/load, searchTools, describeTool, `results` and `parallel` are available. No classifiers/image generation, implicit paid models, arbitrary native host objects, Node or ambient network/filesystem are injected. Guest-local searchTools/describeTool describe only that guest's approved targets; discovery never calls or loads the ordinary envelope facade. Control-plane operations remain ordinary outside the guest. Guest profile/catalogue excludes recursion/delegation/integration/worktree-control facades. Image output is not yet enabled. Effects remain serial. Native code mode can overlap a bounded set of local Bash reads (see *Natural promises*). A call still in flight when the script body ends is admitted and awaited (see *Natural promises*); an unadmitted call queued by a script that **fails** is still reported unexecuted, and completed earlier native effects are never rolled back/replayed after script failure.
 
 Admission rechecks deadline/cancellation before every queued native call, including after a slow prior tool. A native dispatcher exception has an explicitly unknown effect and forbids replay. All call attempts, including refusals, retain raw argument/result references and a separate journal; admitted native tool spans remain distinguishable from attempts. Nested full originals are hash-addressed and nested tool start/end events are durable. Only selected script output enters the model-facing result; ordinary50KiB output projection remains. Filtering is an opt-in awareness risk, not lossless compression; hidden acceptance and late-caveat fixtures must demonstrate task outcomes. Stores are snapshot/scoped derived state and commit only on successful script completion.
 
@@ -75,9 +75,13 @@ script's own line 1 is line 2 of the compiled source.
   names the call and what was used on it, instead of answering `undefined`. A call settles only while
   the script waits for it, so JavaScript's own rule still applies: to *use* a value in an expression,
   `await` it.
-* Deliberate concurrency is unchanged and measurable: `Promise.all([...])` and `parallel([...])` hand
-  every call to the loop in one round (asserted from the sandbox's own event stream in
-  `scripts/test-codemode-promises.lua`), where two `await`s hand one each.
+* `Promise.all([...])` and `parallel([...])` issue calls together, whereas two sequential `await`s
+  issue them one at a time. In native code mode up to four consecutive literal local Bash reads
+  (for example `cat one`, `head -n 20 two`, or `sed -n '1,20p' three`) can overlap. The normal
+  workspace, hook, deadline and cancellation checks still apply. Explicit `wait_s`, hooks, shell
+  syntax, remote calls and effects are serial barriers. Results keep issue order. On failure,
+  already-started reads are accounted for, not reported as unexecuted. The optional component
+  still executes one step at a time. See `scripts/test-codemode-parallel-bash.lua`.
 * `searchTools(...)` is ONE tool with one answer shape: every form returns a plain ARRAY of
   `{name, description, parameters, execution, callable, route}` - the catalogue listing
   (`"*"`, `""` or nothing) paged with `{limit, offset}` and without parameters,
@@ -208,6 +212,13 @@ find, git diff or git grep normally returns as a negative answer. If `&&` could 
 pipeline and stderr contains a diagnostic, the exit is ambiguous and throws instead. This does not
 change shell semantics: `false; echo ok` still exits 0. `wait(op)` uses the same rule as the direct call;
 `nothrow: true` returns the exit and streams. A timeout, kill or refusal keeps its own reason.
+
+For regexes, heredocs, backticks and nested quotes, keep the text out of JavaScript
+string literals. In the native `run` call put the shell source under `raw.script`,
+then use `return await tools.bash({command:raw.script})`. For a Python body, use
+`return await tools.bash({command:"python3 -",stdin:raw.script})` instead. This
+preserves the source bytes after the outer JSON decode; it does not quote shell
+arguments for you. A parser error can point to this route but never triggers a retry.
 Proof: `scripts/test-bash-fails-loudly.lua`, `scripts/test-bash-ended.lua`, `scripts/test-codemode-blocks.lua`.
 
 Two rules keep it honest. A shape that is not a command envelope - a transport refusal, a
@@ -216,6 +227,18 @@ empty, and a shape the layer does not recognise is not one it may rewrite. And t
 one place, `lua/core/bash_result.lua`, applied where the answer leaves the dispatcher and again to the
 answer a script receives - so a direct call and a script see one shape whoever ran the command, including
 a peer that predates this shape and answers fat.
+
+## Large read bundles
+
+The model view of a successful, read-only script with multiple reads has a 12 KiB
+body budget (or less if the configured limit is lower). Short results are unchanged.
+Return one array element or named field per file to share the space; joined text
+gets one cursor. Partial sections are previews, never complete files. For each,
+start with `section.preview`, call `await tools.tool_result(section.next)`, append
+`content` and follow the page's `next_offset` as `offset` until `eof`. Decode JSON
+sections only after reassembly. The full receipt remains available by `full_result`.
+This projection does not change the value in JavaScript or apply to tool_result
+pages, printed output, pending calls, failures or writes.
 
 ## Pending calls (12/11)
 

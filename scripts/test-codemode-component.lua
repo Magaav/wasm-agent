@@ -70,6 +70,7 @@ end
 local catalog = {
   schema('sessions', 'List sessions'),
   schema('read', 'Read a file'),
+  schema('bash', 'Run a command'),
   schema('node_update', 'Update a node'),
   -- The fenced example (item 29, 15/12): `node_update` in a script now files an operator request, so the
   -- generic "a fenced tool refuses" case asks `session_worktree`, which is still direct-call only.
@@ -183,6 +184,7 @@ local scripts = {
   { label = 'discovery lists what cannot be called', code = 'const all = await searchTools("*",{limit:200}); return JSON.stringify(all.filter(t=>t.callable===false).map(t=>t.name));' },
   { label = 'discovery gives an outside tool its route', code = 'const all = await searchTools("*",{limit:200}); const s=all.find(t=>t.name==="node_update"); return JSON.stringify({callable:s.callable,route:s.route,schema:typeof s.schema});' },
   { label = 'describeTool gives a schema', code = 'const d = await describeTool("operation"); return JSON.stringify({callable:d.callable,route:typeof d.route,parameters:typeof d.parameters});' },
+  { label = 'script-only Bash controls', code = 'return (await searchTools("select:bash"))[0].parameters;' },
   { label = 'a keyword search', code = 'const one = await searchTools("sessions"); return one.length;' },
   -- A keyword search that matches nothing is answered by the NODE on both paths (logic.rs hands it back
   -- through Guest::Host): its reason names the command-line program the word means, which is a PATH
