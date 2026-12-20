@@ -681,11 +681,15 @@ function M.release_lua_only(run, repo)
   return line
 end
 
--- <plan> <lua_only line|nil> -> the plan, with the step set a RELEASE takes: lua-scripts-only when the change set is
--- Lua-only AND the decision says a published release holds the host program; compiled otherwise. Pure, so the
--- choice is tested without a cut.
+-- Host cover saves the build only if the ring can take a Lua tree. A release-mode node
+-- runs embedded Lua, so keep build_plan's package and the name of the node that needs it.
 function M.release_steps(plan, lua_only)
   if lua_only and plan.category == "lua-scripts-only" then
+    local artifacts = plan.steps and plan.steps.artifacts
+    if artifacts and artifacts.kind == "node-release" then
+      plan.lua_only = nil
+      return plan
+    end
     plan.steps = M.plan_steps("lua-scripts-only")
     plan.lua_only = lua_only
     plan.why = tostring(plan.why or "") .. "; " .. lua_only
@@ -2224,6 +2228,7 @@ function M.build_plan(run, paths, notes, ring)
       steps.publish = forced("publishes the node release " .. release_node .. " fetches")
       steps.linux = forced("publishes the same commit's bundles on the public channel (a machine with no node " ..
         "installs from releases/index-linux.json), so the fresh-install channel cannot lag the release")
+      steps.fresh = forced("proves a fresh install from the Linux channel published for " .. release_node)
       steps.deploy = forced("the ring, in order: tree nodes take the Lua tree, " .. release_node ..
         " takes the published release (" .. release_node .. ":release)")
     end
@@ -2275,11 +2280,8 @@ impl.plan = function(run, options)
       plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
       plan.why = "a release cut from main: the whole gate (" .. tostring(derived_why) .. "), then the node release"
     end
-    -- A RELEASE TAKES THE COMPILED STEP SET UNLESS IT IS LUA-ONLY OVER A PUBLISHED HOST PROGRAM (factory-steps-1-3
-    -- item A, measured 08/12: three cuts paid 320-359 s of cross-build and a node release for commits whose host
-    -- program was already published). scripts/release-lua-only.sh decides it - it publishes nothing, the cut stays
-    -- the one release path - and a Lua-only release is the cut's own lua-scripts-only set: the signed Lua-tree
-    -- record, no node release. Anything it cannot answer keeps the compiled set.
+    -- Host cover does not override the ring's package requirement, even with --no-deploy.
+    -- Without proven cover the cut still takes the full compiled step set.
     M.release_steps(plan, M.release_lua_only(run, repo))
     for _, name in ipairs({ "review", "merge", "push", "main" }) do
       plan.steps[name] = { action = "skip", why = "nothing to land: a release is cut from main's tip" }
