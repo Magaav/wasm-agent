@@ -416,6 +416,7 @@ M.shared = {
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
+    base_commit = { type = "string", description = "start: require this full Git SHA as the writable checkout's HEAD before dispatch. Never resets a worktree." },
     continue_from = { type = "string", description = "start: a settled child of this session (subagent or child session ID) whose worktree the new child is bound to, so a replacement continues its predecessor's tree." },
     worktree = { type = "string", description = "start: bind a write-capable child to this existing worktree path instead of a fresh one - the way to tell a child to work in a given tree (a prompt cannot: its writes would be refused). Accepted: the tree of a settled child of this session, or of any settled session of yours that no live session holds; otherwise refused by name (continue_from_*)." },
     id = { type = "string", description = "Exact recorded subagent/dispatch or native task/attempt ID, not a child session ID. Reuse unchanged for status/result/await/cancel/session/message/steer/events/reconcile; never guess, strip child:, or auto-resolve a mutating target." },
@@ -2896,8 +2897,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if action == "status" then
       -- One line first: what is bound and what to do next. The struct alone answered neither, which is
       -- why a model called status three times in a row until the guard ended the turn (18/11).
-      return { status_line = workspaces.status_line(memory, id),
-        session_id = id, worktree = memory.session_worktree(id), workspace = workspace,
+      local line, scratch = workspaces.status_line(memory, id, workspace)
+      return { status_line = line, scratch = scratch,
+        session_id = id, worktree = workspace.worktree, workspace = workspace,
         recovery = workspaces.recovery_hint(memory, id) }
     elseif action=='release' then
       local released,why,detail=workspaces.release(memory,id,user_id)

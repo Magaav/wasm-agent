@@ -95,6 +95,13 @@ local found = api.predecessor_of({ continue_from = 'pred' }, ctx)
 check(type(found) == 'table' and found.id == pred, '33: continue_from finds the settled predecessor by child id')
 check((api.predecessor_of({ continue_from = pred }, ctx) or {}).id == pred, '33: and by its child session id')
 check((api.predecessor_of({ worktree = tree }, ctx) or {}).id == pred, '33: and by the worktree it was bound to')
+local _, conflict = api.predecessor_of({ continue_from = 'pred', worktree = tmp .. '/wrong' }, ctx)
+check(conflict and conflict.error == 'continue_from_worktree_mismatch' and conflict.not_started,
+  'a named predecessor cannot silently override a different requested tree')
+local _, missing = api.predecessor_of({ continue_from = 'nobody', worktree = tree }, ctx)
+check(missing and missing.error == 'continue_from_unknown', 'a matching tree cannot override an unknown child')
+check((api.predecessor_of({ continue_from = pred, worktree = tree .. '/' }, ctx) or {}).id == pred,
+  'matching selectors still work with a trailing slash')
 local _, unknown_pred = api.predecessor_of({ continue_from = 'nobody' }, ctx)
 check(unknown_pred and unknown_pred.error == 'continue_from_unknown' and unknown_pred.not_started, '33: an unknown predecessor is refused by name')
 local _, running = api.predecessor_of({ continue_from = 'busy' }, ctx)
@@ -133,6 +140,7 @@ for _, item in ipairs(tools_mod.shared or {}) do
   if fn.name == 'subagent' then subagent_schema = fn end
 end
 local props = subagent_schema and ((subagent_schema.parameters or {}).properties) or {}
+row((props.base_commit or {}).type == 'string', 'start declares the exact checkout pin')
 local wt_desc = tostring((props.worktree or {}).description or '')
 row(wt_desc:find('existing worktree', 1, true) and wt_desc:find('settled', 1, true) and wt_desc:find('live session', 1, true),
   '36: the worktree argument says what it binds and which trees it accepts (' .. wt_desc .. ')')

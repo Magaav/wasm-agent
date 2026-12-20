@@ -1129,7 +1129,8 @@ local function predecessor_of(args, ctx)
   local named = tostring(args.continue_from or '')
   local tree = tostring(args.worktree or ''):gsub('[/\\]+$', '')
   local cs = child_state()
-  local row = cs.own_child(ctx.session_id, ctx.user_id, named, tree)
+  -- A second selector is an assertion about the named child, never an alternative lookup.
+  local row = cs.own_child(ctx.session_id, ctx.user_id, named, named == '' and tree or '')
   if not row and named == '' and tree ~= '' then return adoptable_tree(cs, ctx, tree) end
   if not row then
     return nil, { error = 'continue_from_unknown', effect = 'none', not_started = true, detail = 'no child of this session matches continue_from/worktree' }
@@ -1141,6 +1142,10 @@ local function predecessor_of(args, ctx)
   end
   local bound = tostring(row.worktree or '')
   if bound == '' then return nil, { error = 'continue_from_no_worktree', effect = 'none', not_started = true, detail = 'the predecessor holds no worktree to continue in' } end
+  if tree ~= '' and bound:gsub('[/\\]+$', '') ~= tree then
+    return nil, { error = 'continue_from_worktree_mismatch', effect = 'none', not_started = true,
+      detail = 'the named predecessor holds ' .. bound .. ', not ' .. tree }
+  end
   for _, id in ipairs(cs.live_children(tostring(ctx.session_id or ''))) do
     local live = cs.row(id)
     if live and tostring(live.worktree or '') == bound then
@@ -1307,6 +1312,14 @@ function M.start(args, ctx)
   -- attempt ended after the shell existed - the shell outlived the attempt on the node that refused
   -- it. The preflight is the same decision `ensure` makes, taken where nothing has been written yet.
   local needs_workspace = workspaces.requires_write_tools(profile.allowed_tools)
+  local base = args.base_commit
+  if base ~= nil then
+    if not needs_workspace or type(base) ~= 'string' or not base:match('^%x+$') or (#base ~= 40 and #base ~= 64) then
+      return { error = 'workspace_base_invalid', not_started = true, effect = 'none',
+        detail = 'base_commit requires a write-capable child and a full Git commit SHA' }
+    end
+    base = base:lower()
+  end
   local predecessor
   if tostring(args.continue_from or '') ~= '' or tostring(args.worktree or '') ~= '' then
     if not needs_workspace then
@@ -1318,7 +1331,7 @@ function M.start(args, ctx)
     predecessor = found
   end
   if needs_workspace and not predecessor then
-    local source, source_refusal = workspaces.preflight_source(memory, ctx.session_id, ctx.user_id, ctx.node_id)
+    local source, source_refusal = workspaces.preflight_source(memory, ctx.session_id, ctx.user_id, ctx.node_id, base)
     if not source then
       return { error = workspaces.refusal_code(source_refusal), detail = source_refusal, not_started = true }
     end
@@ -1366,10 +1379,14 @@ function M.start(args, ctx)
   end)
   local workspace
   if predecessor then
-    workspace, detail = workspaces.inherit(memory, session_id, predecessor.id)
+    workspace, detail = workspaces.inherit(memory, session_id, predecessor.id, base, predecessor.worktree)
   elseif needs_workspace then
     workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,
       {orchestration_owner = may_land == true and dofile('lua/core/orchestration_mode.lua').read(ctx.session_id).enabled})
+    if workspace and base then
+      local head, why = workspaces.check_child_head(workspace, base)
+      if not head then workspace, detail = nil, why end
+    end
   end
   if needs_workspace then
     if not workspace then
