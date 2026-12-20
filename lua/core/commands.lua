@@ -48,8 +48,6 @@ M.commands = {
   { name = "/sessions", usage = "/sessions", local_view = true, -- drawn by the client mid-run (28/11)
     hint = "the sessions on this node: pick one, c copies its id, r renames it" },
   { name = "/status", usage = "/status", hint = "this session's id, the model, and each provider's usage and limits" },
-  { name = "/context", usage = "/context", local_view = true,
-    hint = "last model input by source: characters, shares and reported token total" },
   { name = "/turns", usage = "/turns [N]", hint = "the last N <turn> notes of this session (#33): what hurt, what it buys, what to focus on" },
   { name = "/wakes", usage = "/wakes", hint = "list this session's pending self-wakes (next due, cadence, last error)" },
   {

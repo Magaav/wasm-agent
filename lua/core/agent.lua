@@ -16,7 +16,6 @@ local image_meta = dofile("lua/core/image_meta.lua")
 local memory = dofile("lua/core/memory.lua")
 local steering = dofile("lua/core/steering.lua")
 local telemetry = dofile("lua/core/telemetry.lua")
-local context_topics = dofile("lua/core/context_topics.lua")
 local context_usage = dofile("lua/core/context_usage.lua")
 local tool_output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
 local json_contract = dofile("lua/core/json_contract.lua")
@@ -1397,17 +1396,17 @@ end
 -- A stored user message as a provider message. With no images it remains a plain
 -- string, preserving compatibility with every existing text-only conversation.
 local function user_message(message,model)
-  return context_topics.tag(image_message(message.images,message.content or "","image unavailable",model),message)
+  return image_message(message.images,message.content or "","image unavailable",model)
 end
 
-local function tool_image_message(images,model,seq)
+local function tool_image_message(images,model)
   local names = {}
   for _, reference in ipairs(images or {}) do
     names[#names + 1] = tostring(reference.name or reference.sha256 or "image")
   end
   local label = (#names == 1 and "Image" or "Images") ..
     " returned by the preceding tool result" .. (#names > 0 and (": " .. table.concat(names, ", ")) or ".")
-  return context_topics.tag(image_message(images,label,"tool image unavailable",model), {phase="tool_images",content=label,seq=seq})
+  return image_message(images,label,"tool image unavailable",model)
 end
 
 -- Chat Completions permits image parts on user messages, not tool messages. Keep
@@ -1427,7 +1426,7 @@ local function materialize_tool_images(messages,model)
         after = after + 1
       end
       if #images > 0 then
-        table.insert(messages,after,tool_image_message(images,model,context_topics.sequence(messages[after-1])))
+        table.insert(messages,after,tool_image_message(images,model))
         index = after + 1
       else
         index = after
@@ -1672,7 +1671,6 @@ function M:build_context()
         name = tool_name, content = tool_output.context_view(row.tool_name, row.content),
         _images = row.images,
       }
-      context_topics.tag(messages[#messages],row)
     end
   end
 
@@ -1785,10 +1783,10 @@ function M:build_context()
   -- at the end of the conversation. The row is written to the transcript by prompt_cache, so every
   -- later request carries it in its natural position and nothing is repeated.
   if self.prefix and self.prefix.frozen then
-    local notes, row = prompt_cache.notes(self.prefix.ctx,self.prefix.frozen,self.prefix.report,{
-        catalog=self.prefix.catalog})
-    for _,text in ipairs(notes) do
-      built[#built+1]=context_topics.tag({role='user',content=text}, row)
+    for _,text in ipairs(prompt_cache.notes(self.prefix.ctx,self.prefix.frozen,self.prefix.report,{
+        catalog=self.prefix.catalog,
+        emit=function(line) self.emit({type='status',text=line}) end})) do
+      built[#built+1]={role='user',content=text}
     end
   end
   return built
@@ -2042,10 +2040,7 @@ function M:compact_now(messages, opts)
   end
   self.last_prompt_tokens=0
   context_usage.reset(self)
-  local rebuilt = self:build_context()
-  local after = self:context_tokens(rebuilt)
-  local chars_before = context_topics.measure(messages, self.tool_list).total
-  local chars_after = context_topics.measure(rebuilt, self.tool_list).total
+  local after = self:context_tokens()
   -- Record it in the transcript so a compaction (and the cache invalidation it
   -- causes) is visible in the session view instead of being invisible work.
   local summary_seq = record_turn(self, {
@@ -2054,7 +2049,6 @@ function M:compact_now(messages, opts)
     trace = { {
       kind = "compact", summarized_until = cut.seq, messages = cut_index,
       tokens_before = before, tokens_after = after, invalidates_cache = true,
-      chars_before = chars_before, chars_after = chars_after,
       split_turn = split_turn, superseded = previous_summary ~= "",
       template = split_turn and "prefix" or "checkpoint",
       summary_model = self:summary_model(),
@@ -2076,9 +2070,6 @@ function M:compact_now(messages, opts)
   if type(summary_seq) == "number" then
     local ok_rows, rows = pcall(memory.session_messages, self.session_id, {after_seq = summary_seq - 1, limit = 1})
     if ok_rows and type(rows) == "table" and type(rows[1]) == "table" then recorded_at = rows[1].created_at end
-  end
-  if self.show_context then
-    pcall(self.show_context, {name='compaction', text=merged, seq=summary_seq, before=chars_before, after=chars_after})
   end
   self.emit({ type = "compact", through = cut.seq, tokens_before = before, tokens_after = after,
     messages = cut_index, summary_model = self:summary_model(), created_at = recorded_at })
@@ -2617,10 +2608,6 @@ function M:preflight_finish(extra)
   pcall(telemetry.event, self.session_id, self.run_id, "", "preflight", "phase", payload)
 end
 
-local function context_message(text, phase, seq)
-  return context_topics.tag({role='user',content=text}, {phase=phase,content=text,seq=seq})
-end
-
 function M:run_body(text, images)
   self.codemode_policy=nil -- configuration is pinned afresh per run, not per inference round
   -- Pin the node capability here, before the first model call, and say it out loud when it cannot be
@@ -2731,10 +2718,10 @@ function M:run_body(text, images)
       resume = #messages > 1 }, hook_ctx(self))
     hook_messages(self, started)
     if started.additional_context then
-      messages[#messages + 1] = context_message('[hook context \194\183 SessionStart] ' .. started.additional_context)
+      messages[#messages + 1] = { role = 'user', content = '[hook context \194\183 SessionStart] ' .. started.additional_context }
     end
     if submitted.additional_context then
-      messages[#messages + 1] = context_message('[hook context \194\183 UserPromptSubmit] ' .. submitted.additional_context)
+      messages[#messages + 1] = { role = 'user', content = '[hook context \194\183 UserPromptSubmit] ' .. submitted.additional_context }
     end
   end
   self:preflight_mark("sessionstart_hooks")
@@ -3082,7 +3069,7 @@ function M:run_body(text, images)
       return 0
     end
     for _,row in ipairs(rows) do
-      messages[#messages+1]=context_message(row.text, 'steering', row.message_seq)
+      messages[#messages+1]={role='user',content=row.text}
       self.emit({type='steering',version=1,id=row.id,run_id=row.run_id,state='read',text=row.text,seq=row.message_seq})
       self.emit({type='checkpoint',seq=row.message_seq})
     end
@@ -3150,7 +3137,7 @@ function M:run_body(text, images)
     if child_state and child_state.cancelled then error("subagent_cancelled") end
     while self:maybe_compact(messages) do
       messages=self:build_context()
-      if audit_prompt then messages[#messages+1]=context_message(audit_prompt, 'patch_audit') end
+      if audit_prompt then messages[#messages+1]={role="user",content=audit_prompt} end
       -- A long imported backlog may need several bounded summaries. Ordinary
       -- compaction stops here; every additional pass must cover a new prefix.
       if self:context_tokens(messages)<(provider.budget(self.model).context or 0) then break end
@@ -3251,13 +3238,7 @@ function M:run_body(text, images)
       self:preflight_mark("pre_call")
       self:preflight_finish({ round = round, messages = #messages })
     end
-    -- Only the local TUI may inspect the text. It must not travel through
-    -- self.emit (shared HTTP streams, journal, telemetry and subagent events).
-    local function request()
-      if self.show_context then pcall(context_topics.present, self.show_context, messages, tool_list) end
-      return pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
-    end
-    local ok, result = request()
+    local ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
     -- No response headers means no model output reached this process, hence no returned tool call
     -- could have run. Retry only that phase, with a strict operator-controlled bound. The upstream
     -- may nevertheless have billed the lost inference; telemetry names every replay for that audit.
@@ -3297,7 +3278,7 @@ function M:run_body(text, images)
         call_opts.context_tokens=context_tokens
       end
       call_opts.attempt = response_attempt + 1
-      ok, result = request()
+      ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
     end
     -- Bounded and COUNTED: a stall that survived its replays says so in the failure itself, instead of
     -- looking like the first stalled request of the run.
@@ -3520,7 +3501,7 @@ function M:run_body(text, images)
       local attempt_ms = 0
       do
         local now_ms = host.monotonic_ms()
-        ok, result = request()
+        ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
         local after_ms = host.monotonic_ms()
         if tonumber(now_ms) and tonumber(after_ms) then attempt_ms = math.max(0, after_ms - now_ms) end
       end
@@ -3618,7 +3599,7 @@ function M:run_body(text, images)
         call_opts.context_tokens = context_tokens
         call_opts.context = {estimate_source=context_source,
           summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}
-        ok, result = request()
+        ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
       end
     end
     if not ok and result == boundary and not foreground_cancelled() then
@@ -3651,11 +3632,9 @@ function M:run_body(text, images)
       error(problem)
     end
 
-    local input_usage
     if type(result.usage) == "table" then
       local usage = result.usage
       local normalized=result.observation and result.observation.normalized or telemetry.normalize(usage,provider.rates(self.model))
-      input_usage = normalized
       local prompt = normalized.prompt or 0
       local completion = normalized.output or 0
       local total = normalized.total or 0
@@ -3703,7 +3682,6 @@ function M:run_body(text, images)
       trace[#trace + 1] = { kind = "model_call", model = self.model, ok = true, round = round,
         ms = math.floor((host.now() - llm_started) * 1000), prefix = prefix_fingerprint }
     end
-    pcall(context_topics.remember, self, messages, tool_list, input_usage)
     if child_limits and budget_reserved then
       local normalized = result.observation and result.observation.normalized
       if type(result.usage) == "table" and not normalized then
@@ -3799,11 +3777,11 @@ function M:run_body(text, images)
       -- DURABLE, like every other continue this loop gives (the finish-contract path records its notice the
       -- same way): the notice is part of the transcript from now on, so a later request carries it in its
       -- natural position and the evidence of what the model was told survives the process.
-      local notice_seq = record_turn(self, { role = "user", content = notice, phase = "leak_net" })
+      record_turn(self, { role = "user", content = notice, phase = "leak_net" })
       if self.finish_continues > 1 then
         error('native_markup_continue: tool_call_markup_as_text (' .. marker .. ')')
       end
-      messages[#messages + 1] = context_message(notice, 'leak_net', notice_seq)
+      messages[#messages + 1] = { role = 'user', content = notice }
       self.emit({ type = 'status', text = 'tool_call_markup_as_text: ' .. marker })
       telemetry.event(self.session_id, self.run_id, '', 'step', 'leaked_markup', {
         marker = marker, attempt = self.finish_continues, bytes = #tostring(result.content or "") })
@@ -3904,11 +3882,11 @@ function M:run_body(text, images)
           if provider.reasoning(self.model).replay then cut.reasoning_content=result.reasoning or "" end
           messages[#messages+1]=cut
         end
-        messages[#messages+1]=context_message("[Harness notice] Your previous reply was cut off by the "
+        messages[#messages+1]={role="user",content="[Harness notice] Your previous reply was cut off by the "
           .."provider mid-stream"..(partial~="" and " (the text above is everything that arrived)" or "")
           ..(#calls>0 and "; the tool call(s) it was forming were NOT executed" or "")
           ..". This is not a new request. Continue the same task from where it stopped without repeating "
-          .."what was already said; re-issue any tool call you still need.", 'stream_recovery')
+          .."what was already said; re-issue any tool call you still need."}
         goto next_round
       end
       error(problem)
@@ -3945,8 +3923,8 @@ function M:run_body(text, images)
       end
       -- A durable row, so a reader who opens this session later sees why the step continued past its own
       -- ending, and a resume rebuilds the same context from the ledger.
-      local notice_seq = record_turn(self, { role = "user", content = notice, phase = "finish_contract" })
-      messages[#messages + 1] = context_message(notice, 'finish_contract', notice_seq)
+      record_turn(self, { role = "user", content = notice, phase = "finish_contract" })
+      messages[#messages + 1] = { role = "user", content = notice }
       self.emit({ type = "status", text = "the step ended without an answer (" .. shape
         .. "): asked once for it in the answer; nothing was run" })
       telemetry.event(self.session_id, self.run_id, "", "finish_contract", "continue",
@@ -4024,6 +4002,7 @@ function M:run_body(text, images)
         -- This step's row carries the run trace, because that is where the removed markup is kept
         -- verbatim (finding 3): a normal step does not store its trace, and this one must.
         fabricated_step = true
+        messages[#messages + 1] = { role = "user", content = notice }
         goto after_answer
       end
       -- NOT reset here: a round that is neither an answer nor a detected fake (a steering continuation,
@@ -4129,7 +4108,7 @@ function M:run_body(text, images)
           .."a concrete reason, and a critique (or 'none observed'). Grade 3 means the lead "
           .."prompted a patch/test revision, not a confirmed catch. This is your opinion; "
           .."only operator feedback can mark the graph worthy."
-        messages[#messages+1]=context_message(audit_prompt, 'patch_audit')
+        messages[#messages+1]={role="user",content=audit_prompt}
         self.emit({type="status",text="checking patch impact leads"})
         reply=""
       elseif self.audit_step and not self.audit_step.assessed and not audit_assessment_requested then
@@ -4137,7 +4116,7 @@ function M:run_body(text, images)
         audit_prompt="Before finishing the audit follow-up step, call graph audit_assess "
           .."with a 0-3 usefulness grade, a concrete reason tied to what you inspected, "
           .."and a critique of the graph result. This is self-report, not operator feedback."
-        messages[#messages+1]=context_message(audit_prompt, 'patch_audit')
+        messages[#messages+1]={role="user",content=audit_prompt}
         reply=""
       elseif steering.pending(self.user,self.session_id,self.steering_run_id) then
         reply=''
@@ -4199,8 +4178,8 @@ function M:run_body(text, images)
           -- The re-entry is a durable row, not only a transient message: a reader who opens this
           -- session later must see why the run continued past its own stop, and a quote from this row
           -- must never count as the operator's words (`phase = done_gate` is what marks it).
-          local notice_seq = record_turn(self, { role = "user", content = gate_message, phase = "done_gate" })
-          messages[#messages+1]=context_message(gate_message, 'done_gate', notice_seq)
+          record_turn(self, { role = "user", content = gate_message, phase = "done_gate" })
+          messages[#messages+1]={role="user",content=gate_message}
           reply=''
           self.emit({type='status',text=string.format(
             'done gate: %d recorded check(s) still failing - continuing',
@@ -4219,8 +4198,8 @@ function M:run_body(text, images)
             break
           elseif stop.blocked and (self.stop_hook_continues or 0) < hooks.MAX_STOP_CONTINUES then
             self.stop_hook_continues = (self.stop_hook_continues or 0) + 1
-            messages[#messages+1] = context_message('[Stop hook \194\183 '..tostring(stop.blocked_by)..'] '
-              ..tostring(stop.reason)..'\n\nThis is not a new user request: continue the same task, and finish it.')
+            messages[#messages+1] = { role='user', content='[Stop hook \194\183 '..tostring(stop.blocked_by)..'] '
+              ..tostring(stop.reason)..'\n\nThis is not a new user request: continue the same task, and finish it.' }
             self.emit({type='status', text='a hook asked the run to continue: '..tostring(stop.reason)})
             telemetry.event(self.session_id,self.run_id,'','hook','continue',{hook=tostring(stop.blocked_by),
               attempt=self.stop_hook_continues})
@@ -4251,8 +4230,7 @@ function M:run_body(text, images)
     -- The harness notice about that row, in the order it happened: the stripped message first, then
     -- the sentence the model was handed (18/11 round 2, finding 4).
     if fake_notice then
-      local notice_seq = record_turn(self, { role = "user", content = fake_notice, phase = fake_answer.CODE, debug = self.debug })
-      messages[#messages + 1] = context_message(fake_notice, fake_answer.CODE, notice_seq)
+      record_turn(self, { role = "user", content = fake_notice, phase = fake_answer.CODE, debug = self.debug })
       fake_notice = nil
     end
     -- The same classification, live. The window has already drawn this step's streamed text in the
@@ -4624,7 +4602,7 @@ function M:run_body(text, images)
       -- write twice, and emitting here ALONE is what left a write inside a `run` script with no card
       -- at all - the call is named run, not write.
 
-      local result_seq = record_turn(self, {
+      record_turn(self, {
         role = "tool", tool_call_id = call.id or "", tool_name = function_.name or "",
         content = content, images = tool_images,
         ok = ok_tool, debug = self.debug,
@@ -4633,7 +4611,6 @@ function M:run_body(text, images)
         role = "tool", tool_call_id = call.id or "", name = function_.name or "", content = content,
         _images = tool_images,
       }
-      context_topics.tag(messages[#messages], {role='tool',seq=result_seq})
     end
     materialize_tool_images(messages,self.model)
     -- An action ran, so the end-of-turn streak is over: it counts consecutive steps that ended WITHOUT

@@ -141,10 +141,6 @@ local builders = {
     if not rows then return nil end
     return { command = "/keybindings", captured_at = host.now(), views = keys.view(rows) }
   end,
-  ["/context"] = function(opts)
-    local ctx = opts.ctx or { session_id = opts.session_id, user_id = opts.user_id or "master", role = "master" }
-    return { command = "/context", captured_at = host.now(), views = dofile("lua/core/context_topics.lua").pages(ctx) }
-  end,
   ["/help"] = function(opts)
     local balloon = dofile("lua/core/balloon.lua")
     local help = dofile("lua/core/commands.lua").help()

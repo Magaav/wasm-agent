@@ -191,7 +191,6 @@ function M.marks(live)
 end
 
 -- The marks the transcript uses: a step (`⏺`), what it returned (`⎿`), and the welcome glyph.
-local context_topics = dofile("lua/core/context_topics.lua")
 local DOT, RESULT, STAR = "\226\143\186", "\226\142\191", "\226\156\187"
 -- The prompt glyph, Claude Code's `❯` (U+276F: three bytes, one cell), on the input row and on the
 -- reader's own turn in the transcript. `rust/wa-term/src/terminal_editor.rs` (`PROMPT`) is its twin.
@@ -3716,78 +3715,6 @@ function METHODS:topic_block(heading, heading_style, text, body_style)
   self:paint(true)
 end
 
--- Two ordinary transcript rows, with the second one owning the expansion.
--- One write keeps the click target on the right line even after a resize.
-function METHODS:context_event(event)
-  local seq = tonumber(event.seq)
-  -- A tool's hook and its image label can share a seq. Track each source
-  -- separately, and skip history before the replay window as well.
-  local seen = self.context_drawn and self.context_drawn[event.name] or 0
-  if seq and seq <= math.max(self.context_through or 0, seen) then return end
-  local name, text = event.name, tostring(event.text or '')
-  if name == 'session_start' and self.context_started then return end
-  if name == 'recovery' and self.context_recovery == text then return end
-  local redact = dofile('lua/core/redact.lua')
-  local function safe(value)
-    -- Never let data from a note or hook become a terminal command / marker.
-    local clean = redact.text(redact.secrets(value)):gsub('\r\n','\n')
-    return (clean:gsub('[^\n]+', shell_line))
-  end
-  local number = context_topics.number
-  local size = context_topics.chars(text) + context_topics.chars(event.definitions or '')
-  local heading = DOT .. ' [' .. name .. ']'
-  local detail = event.detail
-  if detail and detail ~= '' and detail ~= name then
-    heading = heading .. ' · ' .. clip(safe(detail), math.max(12, self.limit - columns(heading) - 4))
-  end
-  local caption = '  ' .. RESULT .. ' '
-  if name == 'compaction' then
-    caption = caption .. 'replaced context · '
-    if event.before and event.after then
-      caption = caption .. number(event.before) .. ' → ' .. number(event.after) .. ' chars'
-      if event.before > 0 then
-        local delta = 100 * (event.after - event.before) / event.before
-        caption = caption .. ' · ' .. string.format('%+.1f%%', delta):gsub('^-', '−')
-      end
-    else caption = caption .. number(size) .. ' summary chars' end
-  else
-    caption = caption .. 'appended to context · ' .. number(size) .. ' chars'
-  end
-  local function muted(value) return paint(value, 'muted', self.live) end
-  local expandable = self.screen and self:transcript() and host.transcript_expand
-  local body = ''
-  if expandable or name ~= 'session_start' then
-    body = safe(text)
-    if event.definitions and event.definitions ~= '' then
-      body = body .. '\n\nTool definitions\n' .. safe(event.definitions)
-    end
-    body = '    ' .. body:gsub('\n', '\n    ')
-  end
-  self:flow_end()
-  self:clear()
-  self:finish_line()
-  self:topic(true)
-  local opened = muted(caption .. ' ▾') .. '\n' .. body
-  local marked = false
-  if expandable then
-    local ok, accepted = pcall(host.transcript_expand, json.encode({{at=1, text=opened}}))
-    marked = ok and accepted
-  end
-  local description = marked and muted(caption .. ' ▸') or muted(caption) .. (body ~= '' and ('\n' .. body) or '')
-  self:write(muted(heading) .. '\n' .. description .. '\n')
-  self:topic(false)
-  if seq then
-    self.context_drawn = self.context_drawn or {}
-    self.context_drawn[name] = seq
-  end
-  if name == 'session_start' then self.context_started = true end
-  if name == 'recovery' then self.context_recovery = text end
-end
-
-function METHODS:context_reset()
-  self.context_through, self.context_drawn, self.context_started, self.context_recovery = nil, nil, nil, nil
-end
-
 -- ---- the console ------------------------------------------------------------------
 
 -- Every event as it arrived, and a tool's output as it came back. The formatted view answers
@@ -4250,10 +4177,7 @@ function METHODS:follow_checkpoint(session_id, seq, mine)
         local at = tonumber(row.seq)
         if at and at > newest then newest = at end
         if at and at < seq and not mine[at] then foreign[#foreign + 1] = row
-        elseif own_line and at == seq and (row.role == "user" or row.role == "summary") then
-          -- Neither a synthetic user row nor a compaction's text travels through the event stream.
-          foreign[#foreign + 1] = row
-        end
+        elseif own_line and at == seq and row.role == "user" then foreign[#foreign + 1] = row end
       end
       if #foreign > 0 and pcall(self.replay, self, foreign, { rule = false, answer = true }) then
         drawn = drawn + #foreign
@@ -4364,9 +4288,10 @@ function METHODS:replay(rows, opts)
   end
   for _, row in ipairs(rows or {}) do
     local role = row.role
-    local addition = context_topics.row(row)
-    if addition then
-      self:context_event(addition)
+    if role == "summary" then
+      -- A summary is a fact the live turn never emits (agent.lua writes it between turns), so it keeps its
+      -- own line; it is not a transcript drawing and has no live twin to drift from.
+      self:topic_block(STAR .. " Summary of earlier turns", { "italic", "muted" }, text_of(row.content), "dim")
     elseif role == "user" and row.phase == "bash" and dofile("lua/core/bash_mode.lua").parse(row.content) then
       local command, stdout, stderr = dofile("lua/core/bash_mode.lua").parse(text_of(row.content))
       if self.screen then self:accepted("!" .. command) else self:line("! " .. command) end
@@ -4426,7 +4351,6 @@ function METHODS:replay(rows, opts)
       self:event({ type = "tool_result", name = name, result = result })
     end
   end
-  if opts.rule ~= false and rows and #rows > 0 then self.context_through = tonumber(rows[#rows].seq) end
   -- A stored set can end between a call and its result; the live view flushes the open block at a turn
   -- boundary, and so does a replay, or the last call would sit in the status line forever.
   self:flush_call()

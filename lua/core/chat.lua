@@ -451,21 +451,7 @@ function M.run(argv)
       and host.getenv("WASM_AGENT_CLI_FRAME") ~= "off" })
   view.editor = input.editor
   -- Only the native editor has the transcript and clipboard controls described in the prompt.
-  local function attach_context()
-    local_views.forget('/context')
-    agent.tui = input.editor
-    agent.show_context = input.editor and function(event)
-      if not view.turn_hidden then view:context_event(event) end
-    end or nil
-  end
-  local function replay_context(target)
-    view:context_reset()
-    local_views.forget('/context')
-    if not input.editor then return end
-    local frozen = dofile('lua/core/prompt_cache.lua').read({session_id=target,user_id=USER,role='master'})
-    if frozen then view:context_event(dofile('lua/core/context_topics.lua').start(frozen.system, frozen.tools)) end
-  end
-  attach_context()
+  agent.tui = input.editor
   refresh_model()
   -- On Windows the native editor enables VT output. Without it, keep cooked
   -- line input and use the plain view rather than drawing ANSI controls.
@@ -740,12 +726,9 @@ function M.run(argv)
       -- Drawn once, at the end: a frame per row is what made a long thread take a minute to appear.
       local hold = host.transcript_hold
       if hold then pcall(hold, true) end
-      pcall(replay_context, agent.session_id)
       local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
       if hold then pcall(hold, false) end
       if not replayed then view:warn(redact.text("could not draw the earlier transcript: " .. tostring(problem))) end
-    else
-      view.context_through = tonumber((memory.session_message_bounds(agent.session_id) or {}).last_seq)
     end
   end
   -- Started by a restart (lua/core/cli_restart.lua): say why, under the transcript it drew again.
@@ -1171,9 +1154,7 @@ function M.run(argv)
     if not row then return false end
     -- An inbox wake whose results a turn already carried spends no turn (lua/core/session_inbox.lua).
     if selfloop.close_spent(row) then return false end
-    if not agent.show_context then
-      print(cli_view.paint("  \226\143\176 self-wake: " .. redact.text(tostring(row.reason or "")), "dim", view.live))
-    end
+    print(cli_view.paint("  \226\143\176 self-wake: " .. redact.text(tostring(row.reason or "")), "dim", view.live))
     wake_turn(row)
     return true
   end
@@ -1359,18 +1340,12 @@ function M.run(argv)
   -- One thread's newest messages, drawn once (the resume path's replay, with its own window).
   local function replay_thread(target)
     local REPLAY = tonumber(host.getenv("WASM_AGENT_CLI_REPLAY")) or 400
-    if REPLAY <= 0 then
-      view:context_reset()
-      view.context_through = tonumber((memory.session_message_bounds(target) or {}).last_seq)
-      local_views.forget('/context')
-      return
-    end
+    if REPLAY <= 0 then return end
     local total = memory.message_count(target)
     local rows = memory.session_messages(target, { limit = REPLAY }) or {}
     local skipped = math.max(0, total - #rows)
     local hold = host.transcript_hold
     if hold then pcall(hold, true) end
-    pcall(replay_context, target)
     local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
     if hold then pcall(hold, false) end
     if not replayed then view:warn(redact.text("could not draw the thread: " .. tostring(problem))) end
@@ -1740,8 +1715,7 @@ function M.run(argv)
       agent = agentlib.new(id, printer(view), "master", USER, NODE)
       -- The REPL is the operator: `/new` cannot be reached by a script (`--once` never reads a line).
       agent.operator_present = true
-      view:context_reset()
-      attach_context()
+      agent.tui = input.editor
       agent.steering_pending = steering_pending
       agent.steer = function()
         if refresh_status then refresh_status() end
@@ -1933,8 +1907,6 @@ function M.run(argv)
       turn(merger.brief)
     elseif line == "/merge all" then
       turn(merger.all_brief)
-    elseif line == "/context" then
-      ui.show(dofile('lua/core/context_topics.lua').pages({session_id=agent.session_id,user_id=USER,role='master'}))
     elseif line == "/efficiency_report" then
       -- Deterministic: it reads the ledger and the transcript, writes the prefix artifact, and
       -- prints. It is not sent to the model, so it cannot spend a token or change the thread.
