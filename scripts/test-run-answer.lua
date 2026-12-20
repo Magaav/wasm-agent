@@ -38,6 +38,8 @@ for _, value in ipairs({'[null,2]', '[1,null,3]', '[1,null]', '[null,null]',
     '{"a":null,"b":[{},[],false,null]}', 'null', 'false', '{}', '[]'}) do
   local shown=model_view(result({value=value}))
   check(shown:match('\n\n(.*)$')==value,'exact return shape: '..value..' in '..shown)
+  check(json.encode(output.parse_view(shown).returned)==value,'transcript return shape: '..value)
+  check(run_answer.value_text(value)==value,'shared answer shape: '..value)
 end
 local mixed=model_view(result({value='[null,{"state":"pending","op":"op-x","next":"resume","log_path":"omit"},null]'}))
 check(mixed:find('[null,{',1,true) and mixed:find('},null]',1,true) and not mixed:find('log_path',1,true),
@@ -55,6 +57,9 @@ local function screen_rows(r)
   return texts, model
 end
 local function has(text,needle) return type(text)=='string' and text:find(needle,1,true)~=nil end
+
+local typed_rows=screen_rows(result{value='[null,{},1,null]'})
+check(table.concat(typed_rows,''):gsub('%s','')=='[null,{},1,null]','CLI preserves nulls and empty objects')
 
 -- 1. A SCRIPT THAT ONLY PRINTS ANSWERS WHAT IT PRINTED - on the model's view and on the screen.
 local printed=result{items={{type='text',console=true,text='REMOTE-STDOUT\n[tail]'}},value='undefined'}
