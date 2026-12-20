@@ -1,0 +1,9 @@
+{
+  "name": "journal-pilot",
+  "kind": "journal",
+  "version": "0.1.0",
+  "target": "wasm32-wasip2",
+  "description": "Incident policy and read-only status for verified WhatsApp media storage; activated only by explicit opt-in.",
+  "capabilities": {},
+  "limits": {"memory_mb": 2}
+}

@@ -90,7 +90,14 @@ impl GuestKv {
         }
         if let Some(journal) = self.1.as_ref().filter(|_| crate::media_journal::Adapter::is_slot(&key)) {
             let store = &mut self.0;
-            return journal.publish(&key, &value, || store.set_durable(&key, &value));
+            return journal.publish(&key, &value, || {
+                store.set_durable(&key, &value)?;
+                // Recovery needs a read through the worker's own connection, not just a write receipt.
+                if store.get(key.clone())?.as_deref() != Some(value.as_slice()) {
+                    return Err("media_cache_readback_failed".into());
+                }
+                Ok(())
+            });
         }
         self.0.set(key, value)
     }
@@ -199,17 +206,28 @@ mod tests {
         let mut first = open();
         assert_eq!(first.set(key.clone(), exact.clone()).unwrap_err(), "media_cache_storage_stalled");
         fleet("warning");
+        // Repeat one refusal, then fail another generation. Both must survive restart.
+        assert!(first.set(key.clone(), exact.clone()).is_err());
+        let second = value(3, b"second");
+        assert!(first.set(key.clone(), second.clone()).is_err());
+        let inspect = rusqlite::Connection::open(&journal).unwrap();
+        assert_eq!(inspect.query_row("SELECT count(*),sum(occurrences) FROM journal", [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (2, 3));
+        drop(inspect);
         drop(first);
         fleet("missing");
         std::fs::remove_dir(&cache).unwrap();
         let mut restarted = open();
         fleet("warning");
         for wrong in [value(2, b"same"), value(1, b"diff")] {
-            assert_eq!(restarted.set(key.clone(), wrong).unwrap_err(), "media_journal_generation_bound");
-            assert!(!cache.exists());
+            restarted.set(key.clone(), wrong.clone()).expect("unrelated verified publication proceeds");
+            assert_eq!(restarted.get(key.clone()).unwrap(), Some(wrong));
+            fleet("warning");
         }
+        restarted.set(key.clone(), second).unwrap();
         fleet("warning");
         let db = rusqlite::Connection::open(&journal).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM journal", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         db.execute_batch("CREATE TRIGGER refuse_outcome BEFORE UPDATE OF revision ON journal
             BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
         assert_eq!(restarted.set(key.clone(), exact.clone()).unwrap_err(), "media_journal_unavailable");
@@ -220,6 +238,17 @@ mod tests {
         drop(db);
         let mut restarted = open();
         fleet("missing");
+        restarted.set(key.clone(), exact.clone()).unwrap();
+        assert_eq!(restarted.get(key.clone()).unwrap(), Some(exact.clone()));
+        fleet("no_open_incident");
+        // A successful SQL statement is insufficient when the bytes cannot be read back.
+        let corrupt = rusqlite::Connection::open(&cache).unwrap();
+        corrupt.execute_batch("CREATE TRIGGER lose_write AFTER UPDATE ON kv
+            BEGIN DELETE FROM kv WHERE k=NEW.k; END;").unwrap();
+        assert_eq!(restarted.set(key.clone(), exact.clone()).unwrap_err(), "media_cache_storage_stalled");
+        fleet("warning");
+        corrupt.execute_batch("DROP TRIGGER lose_write").unwrap();
+        drop(corrupt);
         restarted.set(key.clone(), exact.clone()).unwrap();
         assert_eq!(restarted.get(key).unwrap(), Some(exact));
         fleet("no_open_incident");

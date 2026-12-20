@@ -1593,6 +1593,8 @@ local MANAGED_CAPABILITIES = { status=true, set_role=true, read=true, write=true
   -- audit), `send` is queued on this node's durable queue where this node's worker settles it, and the
   -- answer - or this node's refusal - travels back unchanged. Unclassified in MESH_VERBS on purpose:
   -- they are graded `call`, the strongest grant, which is the right price for sending a message.
+  -- Signed master, read only: peer dispatch confines this to the local incident projection.
+  journal=true,
   mcp_whatsapp_contacts=true, mcp_whatsapp_search=true, mcp_whatsapp_read=true,
   mcp_whatsapp_reactions=true, mcp_whatsapp_media=true, mcp_whatsapp_download=true,
   mcp_whatsapp_backfill=true, mcp_whatsapp_send=true, mcp_whatsapp_send_status=true,

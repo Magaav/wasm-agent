@@ -255,6 +255,7 @@ agent-core b24672b26ae4585f53bb6d4f5d9ab3cde61a663148385099eba4951ce8b57d53 3925
 codemode 17edc682e39f309b89f5ea89c53254164a4323ba75b6b4d5104f1a720b6d3006 242424
 graph 28e1a1998491596555c3e62bcc1e7f0c90a76f783b9560514761e695bf5970b3 8187125
 hooks f5fef7083eedac3269aecb50590297935be53e522d282f70bfa97e4bfa7e3e30 215897
+journal-pilot 9ad087cdda21ca0d38fc3e42991d6a12b1f0db176b8def4d3443f4c20cc942fb 19454
 memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
 # 18/11 repin of mesh alone (change/components-toolchain: wa-mesh-core's peer-address rule - the
 # direct-address check in `cache.rs` and the observation it adds in `roster.rs` - and the guard's
@@ -388,6 +389,7 @@ browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES email-outbox b7e709660f8d11194ae240a586fed09316abd2276c959541aa3430e3bbf22dab
 # SOURCES graph 8670cfbd47a66a1a811520f84e2ba28ba5659d52026a1509465fb9d89b84bc97
 # SOURCES hooks c2e4583da7364bc8963e3e0d79bc2749c6d93412eaabd3229e7b5422eed3a143
+# SOURCES journal-pilot d5a5ca031ce56049b381a42f2e5d04f09df15135dd94feab22fdddee0963501b
 # SOURCES memory 0f970ab90801c636a5ed6d7beeacabe43df5d725c068a08ad7f35517d26d9eeb
 # SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3
 # SOURCES model-gateway 3f958b4c710cbd34113e9c38496c606098ea4a9df39c248a5adffd829644279e

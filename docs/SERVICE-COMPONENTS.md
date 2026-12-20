@@ -860,9 +860,8 @@ committed is not durably replayed by intake.
 **Journal (separately opt-in).** The WASI 0.3 runner observes only verified intake
 slot writes from `wa-whatsapp`, after the existing KV authorization check. It
 loads the separate `journal-pilot.wasm` using the installed-component hash check.
-The opt-in needs a matching WhatsApp build with intake support and a separately
-provisioned `journal-pilot.wasm` and `journal-pilot.wasm.sha256` in the component
-directory. This slice does not add either artifact to a release bundle; see the
+Both artifacts are pinned by `components.lock`. A matching node and component
+set must be installed before opting in. Installation is not activation. See the
 [Journal build and proof](../rust/components/journal-pilot/README.md).
 Missing, mismatched or incompatible Journal bytes do not fall back to native
 incident policy or unobserved cache writes when Journal is enabled.
@@ -876,12 +875,13 @@ revalidates the cached value against the index and republishes it before removin
 the intent. A ledger from the pre-WASI native prototype is refused rather than
 silently resetting its incident; there is no automatic migration.
 
-While one generation is bound, other generations are refused before publication.
-The intake retry limits still apply; an expired, revoked or changed bound intent
-can leave a warning open. Storage refusal in the Journal ledger, or an
-interrupted/unrecordable outcome, leaves the source unknown. Fleetview samples
-the local runner through the component's read export and exposes only `warning`
-or `no_open_incident`, never attachment details. The latter means only that
+The ledger tracks at most 4,096 unresolved generations. An unrelated publication
+can proceed without clearing another warning. Recovery needs a committed write
+and exact byte readback through the worker connection. Resolved rows are removed.
+An expired or revoked generation can leave an open incident. An interrupted
+acknowledgement prevents an all-clear; other confirmed warnings remain visible.
+Fleetview and Journal show only `warning` or `no_open_incident` from a successful
+sample of the local or remote account node. The latter means only that
 Journal has no open warning, not that intake is healthy.
 
 With a matching node and component build, `whatsapp_download({chat, id,

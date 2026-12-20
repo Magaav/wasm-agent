@@ -1,6 +1,6 @@
 //! Composition boundary: the WhatsApp worker verifies eligible plaintext, the
 //! cache supplies durable-write evidence, and Journal WASI owns incident policy.
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -11,7 +11,6 @@ use exports::wa::journal::report::Severity;
 use wa::journal::state::{Failure, Host, IncidentState};
 
 const UNAVAILABLE: &str = "media_journal_unavailable";
-const BOUND: &str = "media_journal_generation_bound";
 static SOURCE: Mutex<Weak<Source>> = Mutex::new(Weak::new());
 
 pub(crate) struct Adapter(Arc<Source>);
@@ -25,6 +24,8 @@ struct Source {
 
 struct State {
     db: Connection,
+    // A reporter sees its generation only. The read export sees a single aggregate warning.
+    row: Option<i64>,
     evidence: Option<Evidence>,
     limits: StoreLimits,
 }
@@ -38,8 +39,9 @@ impl Host for State {
     fn load(&mut self) -> Result<IncidentState, Failure> {
         self.db
             .query_row(
-                "SELECT revision,occurrences FROM journal WHERE id=1",
-                [],
+                "SELECT coalesce(max(revision),0),coalesce(max(occurrences),0)
+                 FROM journal WHERE (?1 IS NULL AND pending=0) OR id=?1",
+                [self.row],
                 |r| {
                     Ok(IncidentState {
                         revision: r.get(0)?,
@@ -72,8 +74,8 @@ impl Host for State {
             return Err(Failure::Unavailable);
         }
         let changed = self.db.execute(
-            "UPDATE journal SET revision=?1,occurrences=?2 WHERE id=1 AND pending=1 AND revision=?3",
-            params![next.revision, next.occurrences, previous],
+            "UPDATE journal SET revision=?1,occurrences=?2 WHERE id=?4 AND pending=1 AND revision=?3",
+            params![next.revision, next.occurrences, previous, self.row],
         ).map_err(|_| Failure::Unavailable)?;
         if changed != 1 {
             return Err(Failure::Unavailable);
@@ -85,12 +87,22 @@ impl Host for State {
 
 impl State {
     fn finish(&mut self) -> Result<(), String> {
-        self.db
-            .execute_batch(
-                "UPDATE journal SET pending=0,
-            generation=CASE WHEN occurrences=0 THEN NULL ELSE generation END WHERE id=1;
-            COMMIT",
+        let row = self.row.ok_or(UNAVAILABLE)?;
+        let changed = self
+            .db
+            .execute(
+                "UPDATE journal SET pending=0 WHERE id=?1 AND pending=1",
+                [row],
             )
+            .map_err(|_| UNAVAILABLE)?;
+        if changed != 1 {
+            return Err(UNAVAILABLE.into());
+        }
+        self.db
+            .execute("DELETE FROM journal WHERE id=?1 AND occurrences=0", [row])
+            .map_err(|_| UNAVAILABLE)?;
+        self.db
+            .execute_batch("COMMIT")
             .map_err(|_| UNAVAILABLE.into())
     }
 }
@@ -103,7 +115,7 @@ fn engine() -> Option<&'static Engine> {
 }
 
 impl Source {
-    fn instantiate(&self, db: Connection) -> Option<(Store<State>, Journal)> {
+    fn instantiate(&self, db: Connection, row: Option<i64>) -> Option<(Store<State>, Journal)> {
         let engine = engine()?;
         let component = self.component.as_ref()?;
         let mut linker = Linker::new(engine);
@@ -112,6 +124,7 @@ impl Source {
             engine,
             State {
                 db,
+                row,
                 evidence: None,
                 limits: StoreLimitsBuilder::new()
                     .memory_size(2 << 20)
@@ -133,15 +146,14 @@ impl Source {
         let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         wa_sqlite::tune_read_only(&db).ok()?;
         db.execute_batch("BEGIN").ok()?;
-        if db
-            .query_row("SELECT pending FROM journal WHERE id=1", [], |r| {
-                r.get::<_, bool>(0)
-            })
-            .ok()?
-        {
-            return None;
-        }
-        let (mut store, journal) = self.instantiate(db)?;
+        let pending: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal WHERE pending=1)",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let (mut store, journal) = self.instantiate(db, None)?;
         match journal
             .wa_journal_read()
             .call_open_media_storage_stalled(&mut store)
@@ -149,6 +161,7 @@ impl Source {
             .ok()?
         {
             Some(_) => Some("warning"),
+            None if pending => None,
             None => Some("no_open_incident"),
         }
     }
@@ -206,7 +219,7 @@ impl Adapter {
         {
             return Err("media_journal_invalid_slot".into());
         }
-        let before = std::mem::replace(&mut *readable, false);
+        *readable = false;
         let generation = ring::digest::digest(&ring::digest::SHA256, value);
         let generation = generation.as_ref();
         let unavailable = |_| UNAVAILABLE.to_string();
@@ -228,48 +241,42 @@ impl Adapter {
         {
             return Err(UNAVAILABLE.into());
         }
-        db.execute_batch("BEGIN IMMEDIATE;
+        // At most 4096 unresolved private fingerprints. No healthy history. The
+        // monotonic id also fences a late acknowledgement after delete/recreate.
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS journal (
-              id INTEGER PRIMARY KEY CHECK(id=1),
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
               revision INTEGER NOT NULL CHECK(revision>=0),
               occurrences INTEGER NOT NULL CHECK(occurrences BETWEEN 0 AND revision),
-              attempt INTEGER NOT NULL CHECK(attempt>=0),
+              attempt INTEGER NOT NULL CHECK(typeof(attempt)='integer' AND attempt>0),
               pending INTEGER NOT NULL CHECK(pending IN (0,1)),
-              generation BLOB CHECK(((pending=1 OR occurrences>0) AND generation IS NOT NULL AND length(generation)=32)
-                OR (pending=0 AND occurrences=0 AND generation IS NULL))
-            );
-            INSERT OR IGNORE INTO journal VALUES(1,0,0,0,0,NULL)").map_err(unavailable)?;
-        let (attempt, bound): (i64, Option<Vec<u8>>) = db
-            .query_row(
-                "SELECT attempt,generation FROM journal WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(unavailable)?;
-        if bound.as_deref().is_some_and(|old| old != generation) {
-            *readable = before;
-            return Err(BOUND.into());
-        }
-        let next = attempt.checked_add(1).ok_or(UNAVAILABLE)?;
-        db.execute(
-            "UPDATE journal SET pending=1,generation=?1,attempt=?2 WHERE id=1",
-            params![generation, next],
+              generation BLOB NOT NULL UNIQUE CHECK(length(generation)=32)
+            )",
         )
         .map_err(unavailable)?;
-        db.execute_batch("COMMIT; BEGIN IMMEDIATE")
-            .map_err(unavailable)?;
-        // Another process may have superseded the intention before this transaction acquired its lock.
-        let (attempt, revision): (i64, u64) = db
+        let (row, attempt, revision): (i64, i64, u64) = db
             .query_row(
-                "SELECT attempt,revision FROM journal WHERE id=1 AND pending=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "INSERT INTO journal(revision,occurrences,attempt,pending,generation)
+             SELECT 0,0,1,1,?1 WHERE EXISTS(SELECT 1 FROM journal WHERE generation=?1)
+                OR (SELECT count(*) FROM journal)<4096
+             ON CONFLICT(generation) DO UPDATE SET pending=1,attempt=attempt+1
+             RETURNING id,attempt,revision",
+                [generation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(unavailable)?;
-        if attempt != next {
+        db.execute_batch("COMMIT; BEGIN IMMEDIATE")
+            .map_err(unavailable)?;
+        // Another process may have superseded this intent between transactions.
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal WHERE id=?1 AND pending=1 AND attempt=?2 AND revision=?3)",
+            params![row, attempt, revision], |r| r.get(0)
+        ).map_err(unavailable)?;
+        if !current {
             return Err(UNAVAILABLE.into());
         }
-        let (mut store, journal) = self.0.instantiate(db).ok_or(UNAVAILABLE)?;
+        let (mut store, journal) = self.0.instantiate(db, Some(row)).ok_or(UNAVAILABLE)?;
         let report = journal.wa_journal_report();
         let result = write();
         if result.is_ok() {

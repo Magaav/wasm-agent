@@ -2,7 +2,7 @@
 
 An independently built component based on the Journal WIT pilot at b60515677.
 The standalone Wasmtime 50.0.1 proof host is separate from the production
-composition described below. The component is not in the release bundle.
+composition described below. The component is pinned for normal bundle installation, not enabled by installation.
 
 - Report accepts only WhatsApp media-storage-stalled, at warning only.
   The pilot ABI retains error, but even a granted reporter cannot use it.
@@ -72,13 +72,8 @@ indexed ticket and a verified ready blob to resolve; corrupt bytes fail closed.
 This host models one bound incident, not aggregation across stalled receipts.
 No internal link or attachment data crosses the Journal WIT interface.
 
-Remaining before production: permissioned KV/fetch adapters and hard download
-limits, index-to-queue reconciliation across crashes, bounded retention and
-revocation cleanup, retry/cooldown and durable incident delivery across the
-queue/Journal transaction gap, real host grant/verifier binding and Fleetview
-read integration. The proof reads Journal directly, not through Fleetview;
-an unwired source remains unknown. No production capture, grants, component
-pins, or wiring changed.
+This standalone test is deliberately separate from the production adapter test
+below; it is not proof of a WhatsApp connection or of live capture.
 
 ### Production composition (default off)
 
@@ -89,11 +84,10 @@ host stores state and private generation binding; the component decides warning
 open/coalesce/resolve and answers a read-only snapshot for Fleetview. See the
 [opt-in configuration and limits](../../../docs/SERVICE-COMPONENTS.md).
 
-For offline provisioning, build with the first command above. Provision the
-result as `journal-pilot.wasm` and its SHA-256 as `journal-pilot.wasm.sha256`
-through the node's trusted component provisioning path, before enabling the
-configuration. Use the artifact from this source, not an arbitrary component
-with the same interface. The node does not fetch it or enable it automatically.
+The component manifest and pin travel in the normal component bundle. The
+runtime checks the installed bytes against their pin. The host records separate
+in-flight generations, and requires durable write and readback of the exact
+value before resolving its warning. The read interface coalesces the active set.
 
 To prove the actual production adapter from the repository root, after building
 that artifact (requires `lua` on PATH):
@@ -105,5 +99,5 @@ that artifact (requires `lua` on PATH):
 
 The test provisions only scratch files and uses real SQLite cache writes and
 WASI calls. The production runtime-info projection feeds the real Lua Fleetview
-collector/assembler; other node data sources are absent. The test does not run a
+collector/assembler and the same default Journal reader used by the agent. The test does not run a
 WhatsApp network session or install assets on a node.

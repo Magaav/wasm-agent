@@ -334,7 +334,7 @@ function M.node(observation, opts)
   row.incidents = incidents
   -- Independent of telemetry/lessons: lack of a Journal sample is not an empty Journal.
   local journal = observation.whatsapp_media_journal
-  if row.local_node and (journal == 'warning' or journal == 'no_open_incident') then
+  if (row.local_node or observation.journal_sampled == true) and (journal == 'warning' or journal == 'no_open_incident') then
     row.whatsapp_media_journal = journal
   else
     missing[#missing + 1] = 'whatsapp_media_journal'
@@ -544,6 +544,20 @@ function M.view(opts)
   if ok and type(list) == 'table' then
     for _, node in ipairs(list) do
       if node.local_node ~= true then observations[#observations + 1] = M.peer_observation(node) end
+    end
+  end
+  if not opts.peer_call and not local_observation.whatsapp_media_journal then
+    local journal = dofile('lua/core/journal.lua')
+    local resolved, owner = pcall(journal.owner)
+    if resolved and owner then
+      for _, observation in ipairs(observations) do
+        if not observation.local_node and observation.online
+            and (observation.name == owner or observation.node_id == owner) then
+          observation.whatsapp_media_journal = journal.peer_sample(owner, opts.remote_call)
+          observation.journal_sampled = true
+          break
+        end
+      end
     end
   end
   local incidents = M.telemetry_incidents(opts)
