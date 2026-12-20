@@ -1681,6 +1681,65 @@ end
 -- `limit` bounds the window and `after_seq` moves its start. To know whether rows
 -- were dropped, compare with M.message_count(session_id) - the tool that shows a session
 -- to the model says so in words, because a silent truncation is a memory bug.
+-- The reader and search must agree *before* LIMIT, not filter a page of wake/tool rows
+-- down to an apparently empty session. These are presentation rules, never authorization.
+-- Prefer writer phases. Older notifications and wake turns have only a reserved prefix.
+local request = [[(t.role='user' AND t.phase NOT IN
+  ('session_update','done_gate','finish_contract','leak_net','fake_tool_result','bash')
+  AND NOT (substr(t.content,1,1)='[' AND (
+    substr(t.content,1,17)='[Sentinel notice]' OR substr(t.content,1,25)='[Child completion notice]'
+    OR substr(t.content,1,13)='[self-wake · ' OR substr(t.content,1,11)='[self-wake]'
+    OR substr(t.content,1,13)='[run failure]' OR substr(t.content,1,21)='[done gate · harness]')))]]
+local reply = [[(t.role='assistant' AND t.phase NOT IN ('commentary','fake_tool_result')
+  AND t.tool_calls IN ('[]','{}','') AND t.content<>'')]]
+local delegated = [[EXISTS (SELECT 1 FROM sessions child WHERE child.id=t.session_id
+  AND (child.parent_session_id IS NOT NULL OR child.kind='child' OR child.objective='subagent'))]]
+local filters = {
+  operator = request..' AND NOT '..delegated,
+  dialogue = '('..request..' OR '..reply..')',
+  -- Keyword searches still find assistant commentary. Full rows remain available via scope=all.
+  search = '('..request.." OR t.role='assistant')",
+}
+function M.history_filter(view) return filters[view] end
+
+-- Only the selected reply can attest to its model. Do not guess from today's settings,
+-- or transfer the last model from an older turn to an untraced answer.
+local reply_model = [[CASE WHEN t.role='assistant' AND json_valid(t.trace) THEN
+  coalesce((SELECT span.value ->> '$.model' FROM json_each(t.trace) span
+    WHERE span.type='object' AND span.value ->> '$.kind'='model_call'
+      AND coalesce(span.value ->> '$.ok',1)<>0 ORDER BY span.key DESC LIMIT 1),
+    json_extract(t.trace,'$.model'),json_extract(t.trace,'$.context.model')) END]]
+-- The field is an identifier, not an arbitrary trace payload. A malformed or
+-- unreasonably long value must never displace the actual reply on a small page.
+local function checked_models(rows)
+  for _,row in ipairs(rows) do
+    local model=row.model
+    if type(model)~='string' or #model>160 or not model:match('^[%w_./:+%-]+$') then row.model=nil end
+  end
+  return rows
+end
+local dialogue_columns = [[t.id,t.seq,t.session_id,t.role,t.phase,t.ok,t.created_at,
+  substr(t.content,1,1000) AS content,length(CAST(t.content AS BLOB)) AS content_bytes,
+  CASE WHEN json_valid(t.images) THEN json_array_length(t.images) END AS image_count,
+  ]]..reply_model..[[ AS model,CASE WHEN t.role='user' AND ]]..delegated..[[ THEN 1 END AS delegated]]
+
+-- Enrich only the tool's authorized list, in one query. No change to replay, the
+-- memory component's list contract, or the stored titles of existing threads.
+function M.history_details(rows)
+  if #rows==0 then return rows end
+  local ids,marks,by_id={},{},{}
+  for i,row in ipairs(rows) do ids[i]=row.id; marks[i]='?'; by_id[row.id]=row end
+  local sql=[[SELECT s.id,t.seq,]]..reply_model..[[ AS model FROM sessions s
+    LEFT JOIN messages t ON t.id=(SELECT t.id FROM messages t WHERE t.session_id=s.id AND ]]
+    ..reply..[[ ORDER BY t.seq DESC LIMIT 1) WHERE s.id IN (]]..table.concat(marks,',')..')'
+  for _,detail in ipairs(checked_models(query(sql,ids))) do
+    local row=by_id[detail.id]
+    row.last_reply_seq=detail.seq
+    row.last_reply_model=detail.model
+  end
+  return rows
+end
+
 local TOOL_CALL_COLUMNS="id,seq,session_id,role,tool_call_id,tool_name,tool_calls,ok,ms,created_at,phase,CASE WHEN role='tool' THEN content ELSE NULL END AS content"
 -- WHAT A REPLAY NEEDS, AND NOTHING ELSE (21/11). `trace` and `changes` are per-row DIAGNOSTIC JSON:
 -- the tool spans a turn ran, the files it touched. The transcript a model is sent never reads them -
@@ -1722,6 +1781,13 @@ function M.session_messages(session_id, opts)
       "ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC"
     params = {session_id, limit}
   end
+  if filters[opts.view] then
+    -- Project only the inner selects, never re-apply expressions to a projected row.
+    sql=sql:gsub('SELECT %* FROM messages WHERE session_id=%?',function()
+      return 'SELECT '..dialogue_columns..' FROM messages t WHERE session_id=? AND '..filters[opts.view]
+    end)
+    return checked_models(query(sql,params))
+  end
   if opts.view=='tool_calls' then sql=sql:gsub('SELECT %*','SELECT '..TOOL_CALL_COLUMNS) end
   -- A transcript replay: the columns build_context and the CLI draw actually read. `changes` is
   -- derived from a column this view does not fetch, so it stays nil (the row-level contract already
@@ -1745,7 +1811,12 @@ function M.session_messages(session_id, opts)
   return rows
 end
 
-function M.session_message_bounds(session_id)
+function M.session_message_bounds(session_id,view)
+  if filters[view] then
+    local from=' FROM messages t WHERE t.session_id=? AND '..filters[view]
+    return query('SELECT (SELECT MIN(seq)'..from..') AS first_seq,(SELECT MAX(seq)'..from..') AS last_seq',
+      {session_id,session_id})[1] or {}
+  end
   return query("SELECT MIN(seq) AS first_seq,MAX(seq) AS last_seq FROM messages WHERE session_id=?",{session_id})[1] or {}
 end
 
@@ -1765,6 +1836,9 @@ end
 -- journal already replicates, so a peer's turn resolves here too.
 function M.message(message_id, opts)
   if not message_id or message_id == "" then return nil end
+  if opts and filters[opts.view] then
+    return checked_models(query('SELECT '..dialogue_columns..' FROM messages t WHERE t.id=? AND '..filters[opts.view],{message_id}))[1]
+  end
   local columns=opts and opts.view=='tool_calls' and TOOL_CALL_COLUMNS or '*'
   local rows = query("SELECT "..columns.." FROM messages WHERE id=?", {message_id})
   local row = rows[1]
