@@ -401,7 +401,7 @@ M.shared = {
     offset = { type = "integer", minimum = 0, description = "list: next_offset from previous page." },
     limit = { type = "integer", minimum = 1, maximum = 1000 },
     byte_limit = { type = "integer", minimum = 4, maximum = 20000 },
-    view = { type = "string", enum = { "full", "compact", "tool_calls" } },
+    view = { type = "string", enum = { "full", "compact", "tool_calls", "dialogue" }, description = "session: dialogue shows the assignment and final replies with original references." },
     message_id = { type = "string" },
     byte_offset = { type = "integer", minimum = 1 },
     message_version = { type = "string" },
@@ -429,28 +429,29 @@ M.shared = {
   }, { "action" }),
   -- `node` (29/10): history lives on the node that did the work, so the same read runs on a peer
   -- through `remote` under that peer's own authorization; read-only, never forwarded a second hop.
-  schema("sessions", "List your own past sessions (resumable threads), most recent first. node=<peer> lists that peer's sessions instead. all_owners (master) lists every owner's sessions, e.g. the peer's own agent work; path keeps the sessions bound to that repository/worktree or whose recorded file changes are under it - newest first, so the first row answers \"what was the last agent session on that repo\".", {
+  schema("sessions", "List your own past sessions, newest first, with last_reply_seq and last_reply_model when recorded. node=<peer> lists that peer's sessions instead. all_owners (master) lists every owner's sessions, e.g. the peer's own agent work; path keeps the sessions bound to that repository/worktree or whose recorded file changes are under it - newest first, so the first row answers \"what was the last agent session on that repo\".", {
     limit = { type = "integer", minimum = 1, maximum = 100 },
     node = { type = "string", description = "Peer name or node_id (from nodes): run this read on that node." },
     all_owners = { type = "boolean", description = "Master only: every owner's sessions, not only yours." },
     path = { type = "string", description = "Absolute repository or directory path on that node." } }),
-  schema("session", "Read a session. Defaults to newest messages; pass next_before_seq back as before_seq to retrieve earlier evidence. For failure diagnosis use view=full and a small limit or exact message_id; oversized rows keep a last-failure excerpt and exact-original pointer. node=<peer> reads a session held by that peer.", {
+  schema("session", "Read a session. Newest page first; view=dialogue for requests and replies, operator for requests only. Pass next_before_seq as before_seq or next_after_seq as after_seq. For failure diagnosis use view=full and a small limit or exact message_id; oversized rows keep a last-failure excerpt and exact-original pointer. node=<peer> reads a session held by that peer.", {
     session_id = { type = "string" },
     node = { type = "string", description = "Peer name or node_id (from nodes): read the session on that node." },
     before_seq = { type = "integer", minimum = 1 },
+    after_seq = { type = "integer", minimum = 0, description = "Exclusive forward cursor; 0 starts at the beginning. Not the around_seq neighbour count after." },
     around_seq = { type = "integer", minimum = 1, description = "Centre on a search hit; includes nonmatching neighbours in chronological order." },
     before = { type = "integer", minimum = 0, maximum = 20, description = "With around_seq: how many messages before it (a count, not a seq)." },
     after = { type = "integer", minimum = 0, maximum = 20, description = "With around_seq: how many messages after it (a count, not a seq)." },
-    message_ids = { type = "array", minItems = 1, maxItems = 20, items = {type="string"}, description = "Batch selected originals in this session; missing or foreign rows refuse the entire batch." },
+    message_ids = { type = "array", minItems = 1, maxItems = 20, items = {type="string"}, description = "Up to 20 IDs; missing or foreign rows refuse the entire batch. Pass remaining_message_ids back as message_ids." },
     message_id = { type = "string", description = "Exact row, with ownership checked against this session." },
     byte_offset = { type = "integer", minimum = 1, description = "With message_id, page selected view JSON; full preserves the original, tool_calls avoids encrypted reasoning." },
-    byte_limit = { type = "integer", minimum = 4, maximum = 20000 }, message_version = {type="string"},
-    view = { type = "string", enum = {"full", "compact", "tool_calls", "state"}, description = "Full is default; tool_calls returns exact calls/arguments and tool outcomes without loading encrypted reasoning. Projections retain full-original references; compact omits diagnostics. state: notes, pending wakes and ops, children, last run, hold, unread inbox and a next: line, no messages." },
+    byte_limit = { type = "integer", minimum = 4, maximum = 20000, description = "Minimum 2048 for windows/batches, 1024 for pages, 4 for byte_offset." }, message_version = {type="string"},
+    view = { type = "string", enum = {"full", "compact", "tool_calls", "state", "dialogue", "operator"}, description = "Full is default; dialogue and operator skip known automation, not proof of authorship; tool_calls returns exact calls/arguments and tool outcomes without loading encrypted reasoning. Projections retain full-original references; compact omits diagnostics. state: notes, pending wakes and ops, children, last run, hold, unread inbox and a next: line, no messages." },
     limit = { type = "integer", minimum = 1, maximum = 1000 } }, { "session_id" }),
   schema("search_messages", "Search history: dialogue-first exact excerpts with original evidence references. Local by default; node=<peer> searches that peer's history (work done on another node lives there). Use scope=evidence for execution/tool results, all for unrestricted history including retrieval echoes. Filters apply before ranking. To read around a hit, call the session tool with its session_id and around_seq.", {
-    query = { type = "string", maxLength = 4096 },
+    query = { type = "string", maxLength = 4096, description = "Omit or use * with exact session_id or a time bound to browse newest messages without keywords." },
     node = { type = "string", description = "Peer name or node_id (from nodes): search that node's history instead of this one." },
-    scope = { type = "string", enum = {"dialogue", "evidence", "all"} },
+    scope = { type = "string", enum = {"dialogue", "operator", "evidence", "all"}, description = "operator: user requests without known notices or child assignments." },
     view = { type = "string", enum = {"snippets", "full", "compact"}, description = "Snippets default: exact matching excerpts, not generated summaries. Full/compact explicit; originals always accessible." },
     roles = { type = "array", minItems = 1, maxItems = 6, items = {type="string",enum={"user","assistant","tool","summary","retry","system"}} },
     session_id = {type="string"}, tool_name = {type="string"},
@@ -459,7 +460,7 @@ M.shared = {
     group_by = {type="string",enum={"session","message"},description="Session default: at most two hits per session; message disables diversity."},
     offset = {type="integer",minimum=0,maximum=1000000,description="Follow next_offset; pagination uses live ranks, not a frozen snapshot."},
     byte_limit = {type="integer",minimum=2048,maximum=20000},
-    limit = { type = "integer", minimum = 1, maximum = 50 } }, { "query" }),
+    limit = { type = "integer", minimum = 1, maximum = 50 } }, {}),
   schema("resume_session", "Fold a past session into this one: its summary and recent messages become context.", {
     session_id = { type = "string" },
     limit = { type = "integer", minimum = 1, maximum = 100 } }, { "session_id" }),
@@ -2838,7 +2839,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       owner = nil
     end
     local path = type(args.path) == "string" and args.path ~= "" and args.path or nil
-    return { sessions = memory.list_sessions(owner, args.limit or 30, { path = path }),
+    return { sessions = memory.history_details(memory.list_sessions(owner, args.limit or 30, { path = path })),
       filter = { all_owners = owner == nil, path = path } }
   elseif name == "session" then
     local session = memory.session(args.session_id)
