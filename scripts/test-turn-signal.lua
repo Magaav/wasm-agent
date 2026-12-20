@@ -524,6 +524,14 @@ local quiet_day, quiet_code, quiet_err = captured(function()
 eq(quiet_code, 0, "item 4: a day with no themes answers, it does not crash: " .. tostring(quiet_err))
 ok(quiet_day:find("themes: none", 1, true) ~= nil,
   "item 4: and says so rather than printing an empty theme list")
+-- An abstention contributes to coverage but cannot become a theme.
+seed_on("2020-01-03", 60, "No new harness friction to report.", "")
+local daily = captured(function() return cli.run({ "turns", "--day", "2020-01-03", "--json" }) end)
+local counts = json.decode(daily)
+eq(counts.quiet, 1, "journal shares the feed's quiet rule")
+eq(counts.models[1].model, "unknown", "journal model coverage includes unattributed rows")
+eq(counts.models[1].quiet, 1, "the model has one abstention")
+eq(#counts.themes, 0, "abstentions do not make daily themes")
 -- (b) a bounded page says it stopped, and how much it did not read.
 for index = 1, 3 do seed_on("2020-01-02", index * 60, "trailing " .. index, "") end
 local capped, capped_code = captured(function()

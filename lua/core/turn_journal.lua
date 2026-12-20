@@ -61,6 +61,7 @@ local HEADINGS = {
   { key = "hurt", label = "what hurt" },
   { key = "hurt", label = "hurt" },
   { key = "buys", label = "what it buys" },
+  { key = "buys", label = "what buys" },
   { key = "focus", label = "focus" },
 }
 local function heading(line)
