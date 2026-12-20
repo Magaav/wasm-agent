@@ -97,7 +97,7 @@ local function run(name,tool,args,verify,saved_sid)
  end
  check(sse_tool~=nil,name..' SSE tool event present')
  -- Assert the EXACT serialized SSE JSON, not lossy ordinary json.decode/re-encode.
- if tool=='codemode' then verify(sse_tool,parse(sse_text),ctx) end
+ if tool=='codemode' then verify(sse_tool,parse(sse_text),ctx,true) end
  save(name..'-sse.json','['..table.concat(events,',')..']')
  local row
  for _,message in ipairs(memory.session_messages(sid,{limit=100}))do if message.role=='tool' and message.tool_call_id=='boundary-'..name then row=message end end
@@ -228,6 +228,47 @@ code('partial-effect','await tools.write({path:"once.txt",content:"one"}); await
  check(r.shown[2].result.error:find('<redacted>',1,true)~=nil,'selected unknown failure is sanitized')
 end)
 check(write_count==before+1 and host.read_file(root..'/once.txt')=='one','actual write once; no automatic replay')
+-- Only the outer result file fails: nested evidence, the actual effect and the ledger stay writable.
+-- The provider and the session see a warning; the SSE payload is the unwrapped tool result.
+local function fail_storage(name,source,success)
+ local write,misses=host.write_file,0
+ host.write_file=function(path,text)
+  if path:find('/tool-results/',1,true) and text:find('"attempts":',1,true) then
+   misses=misses+1;return false
+  end
+  return write(path,text)
+ end
+ local _,ctx=code(name,source,function(r,_,_,sse)
+  if not sse then
+   check(misses==1,name..' refused exactly one outer artifact')
+   check(r.ok==success and r.storage_error=='tool_output_storage_failed' and r.replay_allowed==false,
+    name..' separates the execution verdict from output storage, without replay')
+   check(r.error==r.original_result.error,name..' original error only')
+   r=r.original_result
+  end
+  check(r.ok==success and #r.calls==1,name..' retains actual execution')
+  if not success then
+   local result=r.shown[1].result
+   check(result.effect=='unknown' and result.replay_allowed==false,name..' unknown stays unresolved')
+  end
+ end)
+ host.write_file=write
+ local telemetry=original('lua/core/telemetry.lua')
+ local receipt,nested
+ for _,event in ipairs(telemetry.events(ctx.session_id,0,100).events)do
+  if event.kind=='tool' and event.phase=='end' then
+   if event.payload.nested then nested=event.payload else receipt=event.payload end
+  end
+ end
+ check(receipt and receipt.ok==success and receipt.storage_ok==false and receipt.storage_error=='tool_output_storage_failed',name..' independent telemetry')
+ check(nested and nested.ok==success,name..' independent nested outcome')
+ local report=telemetry.snapshot(ctx.session_id)
+ check(report.tool_calls==2 and report.tool_failures==(success and 0 or 2),name..' counts the nested call and script, not storage')
+end
+before=write_count
+fail_storage('stored-write','await tools.write({path:"once-stored.txt",content:"one"}); return "written";',true)
+check(write_count==before+1 and host.read_file(root..'/once-stored.txt')=='one','storage failure: one actual write')
+fail_storage('stored-unknown','try {await tools.read({path:"unknown-fixture"})} catch (_) {} await showCall({version:1,call:1}); throw new Error("fixture failure");',false)
 -- Local compatibility/privacy checks for the minimal shared serialization seam.
 local ordinary={plain={a='x'},empty={},value=secret};local cleaned=redact.value(ordinary)
 check(json.encode(cleaned)==json.encode({plain={a='x'},empty={},value='<redacted>'}) and ordinary.value==secret,'ordinary copy/redaction unchanged and input untouched')

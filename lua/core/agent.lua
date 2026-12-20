@@ -4480,14 +4480,17 @@ function M:run_body(text, images)
         self.reviewed_paths[args.path]=true
       end
       local projected,content=pcall(tool_output.project,function_.name,output)
+      local tool_error = type(output)=="table" and output.error or nil
+      local storage_error
       if not projected then
-        -- A failed artifact write must not discard the original output. Keep it
-        -- verbatim and record the storage failure explicitly.
-        -- Preserve the original result inside an explicit storage-failure envelope,
-        -- so replay cannot mistake a failed fence-recording step for cancellation.
-        content=json.encode({error='tool_output_storage_failed',original_result=output})
-        ok_tool=false
-        self.emit({type="status",text="tool output storage failed; full result kept in transcript"})
+        -- Projection runs AFTER dispatch and redaction. A missing artifact neither undoes the call
+        -- nor resolves an uncertain effect. Keep the original receipt, never the raw projector error.
+        storage_error='tool_output_storage_failed'
+        local result = type(output)=='table' and output or {}
+        content=json.encode({ok=ok_tool, error=tool_error, code=result.code, operation_id=result.operation_id,
+          op=result.op, state=result.state, effect=result.effect, replay_allowed=false,
+          storage_error=storage_error, original_result=output})
+        self.emit({type="status",text="tool output storage failed; original result kept in transcript; do not replay"})
       end
       -- A hook's `systemMessage` is a reader notice (emitted above as status); its
       -- `additionalContext` is for the model, so it rides with the tool result it is about - the
@@ -4537,7 +4540,7 @@ function M:run_body(text, images)
         outcome=cancelled and 'cancelled_before_execution' or nil,code=type(output)=="table" and output.code or nil,
         tool_group_id=assistant_id,tool_group_size=#calls,tool_group_index=tool_index,
         batching_guidance=batching_mode,
-        error=not projected and "tool_output_storage_failed" or type(output)=="table" and output.error or nil,
+        error=tool_error,storage_error=storage_error,
         full_bytes=#json.encode(output),view_bytes=#content,storage_ok=projected,execution_timing=execution_timing,nav=nav})
       trace[#trace + 1] = { kind = "tool", name = function_.name, ok = ok_tool, cancelled=cancelled or nil, round = round,
         ms = math.floor((host.now() - tool_started) * 1000) }
