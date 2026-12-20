@@ -301,20 +301,34 @@ local function inspect_source(memory, user_id, node_id, source_session_id)
     (why_not ~= "" and why_not or "workspace_source_empty")
 end
 
+-- Both the prompt (sessions row) and status (session_workspace) already hold this row.
+-- Only an allocated managed workspace has these two writable roots.
+function M.checkout(row, session_id)
+  if not row or row.workspace_required ~= 1 or row.workspace_state ~= 'allocated'
+      or not row.worktree or row.worktree == '' then return nil end
+  -- An inherited tree may have moved since its fork. Keep the original base for release safety.
+  local start = row.start_state
+  if not start then
+    local ok, decoded = pcall(json.decode, row.workspace_start_state or '{}')
+    if ok then start = decoded end
+  end
+  local base = (type(start) == 'table' and start.continued_head) or row.workspace_base_commit or ''
+  return {worktree = row.worktree, base_commit = base ~= '' and base or 'unknown', scratch = M.scratch_root(session_id or row.id)}
+end
+
 -- One line: what this session's tools are bound to, and what to do next. Written for both readers at
 -- once - the operator and the model - because `status` used to return a structure whose every field was
 -- empty for a session that needs no worktree, and a model called it three times in a row (18/11).
-function M.status_line(memory, session_id)
-  local workspace = memory.session_workspace(session_id)
-  local bound = tostring(memory.session_worktree(session_id) or '')
+function M.status_line(memory, session_id, workspace)
+  workspace = workspace or memory.session_workspace(session_id)
+  local bound = tostring(workspace and workspace.worktree or '')
   local state = tostring(workspace and workspace.state or '')
   local reason = tostring(workspace and workspace.error or '')
-  local function commit(value) local text = tostring(value or '') return text == '' and 'unknown' or text:sub(1, 12) end
   if workspace and workspace.required == true then
-    if state == 'allocated' then
-      return string.format('workspace allocated: %s on branch %s (base %s); nothing to bind - work there',
-        tostring(workspace.worktree or ''), tostring(workspace.branch or workspace.workspace_branch or ''),
-        commit(workspace.base_commit or workspace.workspace_base_commit))
+    local checkout = M.checkout(workspace, session_id)
+    if checkout then
+      return string.format('workspace allocated: %s on branch %s (base %s); scratch %s; nothing to bind - work there',
+        checkout.worktree, workspace.branch, checkout.base_commit, checkout.scratch), checkout.scratch
     elseif state == 'pending' or state == 'allocating' or state == 'unknown' then
       return string.format('workspace %s%s; next: session_worktree action=recover finishes the allocation',
         state, reason ~= '' and (': ' .. reason) or '')
@@ -333,8 +347,26 @@ function M.status_line(memory, session_id)
 end
 
 -- The same decision `ensure` makes, taken before this node creates the child's session.
-function M.preflight_source(memory, source_session_id, user_id, node_id)
-  return inspect_source(memory, user_id, node_id, source_session_id)
+function M.preflight_source(memory, source_session_id, user_id, node_id, base)
+  local source, err = inspect_source(memory, user_id, node_id, source_session_id)
+  if source and base and source.head ~= base then
+    return nil, 'workspace_base_mismatch: requested ' .. base .. ', source HEAD is ' .. source.head
+  end
+  return source, err
+end
+
+-- A reused shell can have the right fork base but a different HEAD. Check the actual checkout,
+-- not its allocation record. A continuation without a pin may have progressed since the fork.
+function M.check_child_head(workspace, base)
+  local tree, err = quote(workspace.worktree)
+  if not tree then return nil, err end
+  local result, why = run('git -C ' .. tree .. ' rev-parse --verify HEAD', '')
+  if not result then return nil, 'workspace_binding_unavailable: ' .. tostring(why) end
+  local head = trimmed(result.stdout)
+  if base and head ~= base then
+    return nil, 'workspace_base_mismatch: requested ' .. base .. ', checkout HEAD is ' .. head
+  end
+  return head
 end
 
 -- A refusal sentence and its code are one string: everything before the first colon names what
@@ -519,15 +551,20 @@ end
 -- 14/12 could not edit the tree their predecessor left - workspace_path_outside_binding). The caller (subagents.start)
 -- has already proved the predecessor is a settled child of the same parent and that no live sibling holds the tree;
 -- this only copies a binding that still verifies, and records where it came from. Nothing is allocated or moved.
-function M.inherit(memory, session_id, predecessor_session_id)
+function M.inherit(memory, session_id, predecessor_session_id, base, expected_tree)
   local from = memory.session_workspace(predecessor_session_id)
   if not from or from.state ~= 'allocated' or tostring(from.worktree or '') == '' then
     return nil, 'continue_from_no_worktree: the predecessor holds no allocated worktree to continue in'
   end
+  if expected_tree and from.worktree ~= expected_tree then
+    return nil, 'continue_from_worktree_mismatch: the predecessor binding changed during admission'
+  end
   local verified, err = verify_binding(memory, predecessor_session_id, from)
   if not verified then return nil, 'continue_from_worktree_invalid: ' .. tostring(err) end
   local start_state = type(from.start_state) == 'table' and from.start_state or {}
-  start_state.continued_from = predecessor_session_id
+  local head, why = M.check_child_head(from, base)
+  if not head then return nil, why end
+  start_state.continued_from, start_state.continued_head = predecessor_session_id, head
   return memory.set_session_workspace(session_id, { worktree = from.worktree, branch = verified.branch, required = true,
     state = 'allocated', base_commit = from.base_commit, source_path = from.source_path, start_state = start_state, error = '' })
 end

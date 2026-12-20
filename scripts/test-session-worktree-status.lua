@@ -64,6 +64,21 @@ check(tostring(allocated.status_line):find('mission/harness-fixes',1,true)~=nil,
   'ITEM 3: and its branch: '..tostring(allocated.status_line))
 check(tostring(allocated.status_line):find('nothing to bind',1,true)~=nil,
   'ITEM 3: and says there is nothing left to do: '..tostring(allocated.status_line))
+local scratch=workspaces.scratch_root(bound)
+local agent=dofile('lua/core/agent.lua')
+local function first_request(id,opts)
+  local bot=agent.new(id,function() end,'master','master','',opts)
+  local text=bot:build_context()[1].content
+  check(text:find(root,1,true) and text:find(workspaces.scratch_root(id),1,true) and text:find('0123456789abcdef',1,true),
+    'the first request identifies its own checkout, full base and allowed scratch, not the serving process cwd')
+end
+first_request(bound,{})
+local worker=memory.start_session('','subagent',{user_id='master',parent_session_id=free})
+memory.set_session_workspace(worker,memory.session_workspace(bound))
+first_request(worker,{subagent={id='worker',allowed={write=true},allowed_tools={'write'}}})
+check(allocated.scratch==scratch and allocated.status_line:find(scratch,1,true)
+  and allocated.status_line:find('0123456789abcdef',1,true), 'status and the write guard name the same scratch root and full base')
+check(status.scratch==nil,'an unbound session gets no managed scratch grant')
 check(offered(bound_ctx).session_worktree==true,'ITEM 3: a managed workspace keeps the tool offered')
 
 -- 3. a failed workspace: the line carries the reason and the one next step ---------------------------

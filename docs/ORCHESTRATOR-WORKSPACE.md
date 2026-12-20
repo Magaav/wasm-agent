@@ -143,6 +143,19 @@ holds that one reusable session (it becomes the child's own thread if that node 
 admits). Nothing reaps it if the task is finished elsewhere, because the destination cannot see the
 coordinator's queue. A refusal that ends the request retires its shell instead.
 
+### Checking the assigned checkout
+
+`subagent` start accepts `base_commit` (full Git SHA) for a writable child. It asserts the
+starting HEAD, never checks out or resets a revision. The destination checks a fresh source
+before creating a session and checks the bound tree before admission, including on a retry.
+`workspace_base_mismatch` means no child started. A continuation can advance beyond its fork:
+leave the pin out to continue at its current HEAD, or pin that commit. `continue_from` and
+`worktree` together must identify the same checkout; prompt text cannot select a tree.
+
+The managed session's first request and `session_worktree` status name its worktree, starting
+commit and session scratch path. For a continuation `start_state.continued_head` records that
+starting commit; the original `workspace.base_commit` still protects unmerged work at release.
+
 ### A placed child's source
 
 A destination never forks a child from a path another machine recorded: `C:/Users/.../wasm_the_first`

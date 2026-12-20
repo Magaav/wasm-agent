@@ -910,6 +910,12 @@ local function workflow_for_mode(text, enabled)
 end
 M.workflow_for_mode = workflow_for_mode
 
+local function workdir_tag(path, checkout)
+  local escape = dofile('lua/core/prompt_sections.lua').escape
+  local attrs = checkout and (' base_commit="' .. escape(checkout.base_commit) .. '" scratch="' .. escape(checkout.scratch) .. '"') or ''
+  return '<workdir path="' .. escape(path) .. '"' .. attrs .. '/>'
+end
+
 local function system_sections(role, agents, agents_path, tool_list, envelope_mode, session_options)
   local sections=dofile('lua/core/prompt_sections.lua')
   session_options=session_options or {}
@@ -993,7 +999,7 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
   local environment=sections.section('environment',environment_line)
   local workdir=session_options.workdir
   if type(workdir)~='string' or workdir=='' then workdir=dofile('lua/core/platform.lua').cwd() end
-  local session=environment..'\n\n<role name="'..sections.escape(role or 'master')..'"/>\n<workdir path="'..sections.escape(workdir)..'"/>'
+  local session=environment..'\n\n<role name="'..sections.escape(role or 'master')..'"/>\n'..workdir_tag(workdir, session_options.checkout)
   -- `/vault` keys, by name only, for the master: the one line that lets the model use a key by
   -- reference instead of asking the reader to paste it into the chat.
   local keys_line
@@ -1091,7 +1097,7 @@ end
 -- operator-approved profile instructions, the environment, the exact tool list
 -- and the declared budgets. No AGENTS.md, no skills block unless the profile
 -- allows `skill`, and no memory of the parent's conversation.
-function M.subagent_system_prompt(self, tool_list)
+function M.subagent_system_prompt(self, tool_list, session)
   local profile = self.subagent or {}
   local own = name_set(tool_list)
   local parts = { render_generic(self.role, own, own), SUBAGENT_BOUNDARY }
@@ -1121,7 +1127,9 @@ function M.subagent_system_prompt(self, tool_list)
     parts[#parts + 1] = "Budgets (per child, enforced): " .. table.concat(budget_lines, ", ") .. "."
   end
   parts[#parts + 1] = "Your role is a subagent of profile `" .. tostring(profile.id or "explore") .. "`."
-  parts[#parts + 1] = "Current working directory: " .. dofile("lua/core/platform.lua").cwd()
+  local cwd = M.workdir(self.session_id, session or {})
+  local checkout = session and dofile('lua/core/workspaces.lua').checkout(session)
+  parts[#parts + 1] = checkout and workdir_tag(cwd, checkout) or ("Current working directory: " .. cwd)
   return table.concat(parts, "\n\n")
 end
 
@@ -1532,13 +1540,13 @@ function M:build_context()
   local orchestration_enabled=self.role~='guest'
     and dofile('lua/core/orchestration_mode.lua').read(self.session_id).enabled or false
   if self.subagent then
-    first = M.subagent_system_prompt(self, tool_list)
+    first = M.subagent_system_prompt(self, tool_list, session)
   else
     first, parts, facts = system_prompt(self.role, agents, agents_path, tool_list,self.envelope_mode,{
       orchestration_enabled=orchestration_enabled,
       codemode=self.codemode_policy.enabled,
       catalog=catalog,
-      workdir=workdir,
+      workdir=workdir, checkout=dofile('lua/core/workspaces.lua').checkout(session),
     })
   end
   if self.codemode_policy.enabled then

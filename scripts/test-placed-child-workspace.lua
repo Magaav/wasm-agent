@@ -179,6 +179,38 @@ if scenario == "prepared" then
         "SELECT id FROM sessions WHERE objective='subagent'", json.encode({})) or {})) do count = count + 1 end
     return count
   end
+  -- A pin is an assertion, not a request to reset a checkout or to trust the coordinator's path.
+  local function pinned(key, base)
+    return subagents.control({ action = "start", prompt = "pinned", profile = "task-worker",
+      idempotency_key = key, base_commit = base },
+      { user_id = "master", role = "master", node_id = NODE, session_id = absent, remote = true,
+        placement = { max_tasks = 0 } })
+  end
+  local before_pin = children()
+  local short = pinned("short-base", destination_head:sub(1, 12))
+  ok(short.error == "workspace_base_invalid" and short.not_started and children() == before_pin,
+    "a pin must be an exact SHA, not a prefix or a revision expression")
+  local wrong = pinned("wrong-base", foreign_head)
+  ok(wrong.error == "workspace_base_mismatch" and wrong.not_started and children() == before_pin,
+    "wrong destination base refuses before a shell or admission: " .. json.encode(wrong))
+  local exact = pinned("exact-base", destination_head)
+  local pinned_tree = memory.session_workspace("child:exact-base").worktree
+  ok(exact.error == "node_full" and git(pinned_tree, "rev-parse", "HEAD") == destination_head,
+    "a matching pin reaches admission on the requested commit")
+  assert(git(pinned_tree, "commit", "-q", "--allow-empty", "-m", "moved"))
+  local advanced = git(pinned_tree, "rev-parse", "HEAD")
+  local drift = pinned("exact-base", destination_head)
+  ok(advanced ~= destination_head and drift.error == "workspace_base_mismatch" and drift.not_started
+      and git(pinned_tree, "rev-parse", "HEAD") == advanced,
+    "a retry checks real HEAD, not the saved base, and leaves the checkout alone: " .. json.encode(drift))
+  local next_id = child_session("continued", absent)
+  local refused, why = workspaces.inherit(memory, next_id, "child:exact-base", destination_head, pinned_tree)
+  ok(not refused and workspaces.refusal_code(why) == "workspace_base_mismatch" and memory.session_worktree(next_id) == "",
+    "a stale pin cannot bind a successor")
+  local inherited = assert(workspaces.inherit(memory, next_id, "child:exact-base", advanced, pinned_tree))
+  ok(inherited.base_commit == destination_head and workspaces.checkout(memory.session(next_id)).base_commit == advanced
+      and workspaces.status_line(memory, next_id):find(advanced, 1, true),
+    "the successor starts at the new HEAD without erasing the fork base used by release")
   local before_attempts = children()
   local full_first = attempts_with("placed-retry", 0)
   ok(full_first.error == "node_full", "a zero-slot placement limit is refused by the runtime: " .. json.encode(full_first))
