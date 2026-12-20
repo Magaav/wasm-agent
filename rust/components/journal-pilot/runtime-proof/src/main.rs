@@ -199,6 +199,10 @@ fn main() -> wasmtime::Result<()> {
         report.call_resolve_media_storage_stalled(&mut store)?,
         Ok(false)
     ));
+    assert!(matches!(
+        report.call_media_storage_stalled(&mut store, Severity::Error)?,
+        Err(Failure::Denied)
+    ));
     assert_eq!(fs::read_dir(&dir)?.count(), 0);
     assert!(matches!(
         report.call_media_storage_stalled(&mut store, Severity::Warning)?,
@@ -207,12 +211,12 @@ fn main() -> wasmtime::Result<()> {
     // Fail a real file operation before rename. No ack and no count change.
     fs::create_dir(dir.join("incident-stage"))?;
     assert!(matches!(
-        report.call_media_storage_stalled(&mut store, Severity::Error)?,
+        report.call_media_storage_stalled(&mut store, Severity::Warning)?,
         Err(Failure::Unavailable)
     ));
     fs::remove_dir(dir.join("incident-stage"))?;
     assert!(matches!(
-        report.call_media_storage_stalled(&mut store, Severity::Error)?,
+        report.call_media_storage_stalled(&mut store, Severity::Warning)?,
         Ok(Outcome::Coalesced)
     ));
     drop(store);
@@ -266,7 +270,7 @@ fn main() -> wasmtime::Result<()> {
         Err(Failure::Unavailable)
     ));
     println!(
-        "Journal WASI contract passed: grants, silence, coalescing, write failure, restart, revision-bound recovery, corrupt-state refusal"
+        "Journal WASI contract passed: grants, warning-only, silence, coalescing, write failure, restart, revision-bound recovery, corrupt-state refusal"
     );
     attachment_proof(&engine, &component, &linker, &dir)?;
     Ok(())

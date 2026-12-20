@@ -4,7 +4,8 @@ An unshipped component and a pinned Wasmtime 50.0.1 proof host, based on the
 Journal WIT pilot at b60515677. No component pins, service grants, production
 callers, event sources or Fleetview changes are included.
 
-- Report accepts only WhatsApp media-storage-stalled, at warning or error.
+- Report accepts only WhatsApp media-storage-stalled, at warning only.
+  The pilot ABI retains error, but even a granted reporter cannot use it.
   No text, identifiers, media, or generic event ingestion. The host controls
   the report grant; the proof starts denied. Healthy producers don't call
   report, and resolving an empty state performs no write.

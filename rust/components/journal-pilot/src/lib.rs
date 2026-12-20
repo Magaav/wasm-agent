@@ -19,8 +19,8 @@ mod component {
     }
 
     impl report::Guest for Journal {
-        fn media_storage_stalled(_: report::Severity) -> Result<report::Outcome, Failure> {
-            if !state::reporter_authorized() {
+        fn media_storage_stalled(level: report::Severity) -> Result<report::Outcome, Failure> {
+            if !matches!(level, report::Severity::Warning) || !state::reporter_authorized() {
                 return Err(Failure::Denied);
             }
             let old = state::load()?;
