@@ -22,8 +22,8 @@
 # the exact `gh release create` / `gh release upload` command, so publishing stays a reviewed action.
 #
 # HOW IT BUILDS, and why that is not `cargo build`. A Linux binary from a Windows or macOS box is a cross
-# build: `cargo zigbuild --target <triple>.2.31` (cargo-zigbuild + zig, which is both the C compiler the
-# C inside (`ring`, bundled SQLite, zstd, vendored Lua) needs and the linker). The `.2.31` suffix is
+# build: `cargo zigbuild` uses Zig to compile C dependencies (ring, SQLite, zstd, Lua). Static musl
+# targets link with rust-lld (wa_musl_linkers); GNU targets use Zig as linker. Their `.2.31` suffix is
 # zig's glibc-version floor: it links against symbols no newer than glibc 2.31, so the binary runs on
 # Ubuntu 20.04 and everything newer (openclaw is 22.04/glibc 2.35), instead of inheriting the build
 # host's. Measured on wasm_the_first (Windows x86_64, 16 threads) - the numbers are in the header of
@@ -728,6 +728,7 @@ else
   [ -n "$ASSETS" ] || export WA_CODEMODE_ALLOW_EMPTY=1
   WA_BUILD_SOURCE_COMMIT="$COMMIT" WA_BUILD_SOURCE_TREE="$(git -C "$ROOT" rev-parse "$COMMIT^{tree}")"
   export WA_BUILD_SOURCE_COMMIT WA_BUILD_SOURCE_TREE
+  wa_musl_linkers || fail 'musl_linker_setup_failed'
   # One Cargo scheduler per workspace: repeated --target lets the two architectures
   # overlap under the same job limit. Separate concurrent commands would contend
   # for the warm target directory's lock. Copy no binaries until both builds succeed.

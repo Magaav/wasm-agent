@@ -69,6 +69,38 @@ function withoutPerProcess(value, extraVolatile) {
   return value;
 }
 
+// Each /call is a new thread. Zig 0.17's allocator stranded freed buffers on other
+// CPU lists: identical requests grew a scratch supervisor by ~25 MiB/1000 on 16 CPUs.
+// Count anonymous memory even when paged out; neither file cache nor swap masks growth.
+async function checkRequestMemory({pid, port, token}) {
+  const http = require('node:http');
+  const body = JSON.stringify({verb: 'health', args: {task_owner: 'x'.repeat(8192)}});
+  const options = {host: '127.0.0.1', port, path: '/call', method: 'POST', agent: false,
+    headers: {'x-wa-operations-token': token, 'content-length': Buffer.byteLength(body)}};
+  async function batch(count) {
+    for (let i = 0; i < count; i++) {
+      const reply = await new Promise((resolve, reject) => {
+        const req = http.request(options, res => {
+          let text = '';
+          res.setEncoding('utf8').on('data', chunk => { text += chunk; });
+          res.on('error', reject).on('end', () => resolve(text));
+        });
+        req.on('error', reject).setTimeout(5000, () => req.destroy(new Error('health request timed out')));
+        req.end(body);
+      });
+      assert.equal(JSON.parse(reply).ok, true, 'memory probe must exercise successful health calls');
+    }
+    await sleep(50); // allow the last connection thread to exit
+    const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const kb = key => Number(status.match(new RegExp(`^${key}:\\s+(\\d+) kB`, 'm'))[1]);
+    return kb('RssAnon') + kb('VmSwap');
+  }
+  const warm = await batch(128);
+  const growth = await batch(1600) - warm;
+  check(growth < 12 * 1024, `supervisor retained ${growth} KiB over 1600 health calls (limit 12 MiB)`);
+  console.log(`supervisor anonymous + swap growth: ${growth} KiB over 1600 health calls`);
+}
+
 function runRow(name, home, extraEnv) {
   fs.mkdirSync(home, { recursive: true });
   const rowDir = path.join(root, name);
@@ -117,6 +149,7 @@ function runRow(name, home, extraEnv) {
       env: {
         ...process.env,
         HOME: supervisorHome,
+        WASM_AGENT_BIND: '127.0.0.1',
         WASM_AGENT_HOME: supervisorHome,
         WASM_AGENT_MANAGED: '0',
         WASM_AGENT_RELAY: '',
@@ -134,6 +167,8 @@ function runRow(name, home, extraEnv) {
     check(announced && announced.port > 0, 'the supervisor wrote its rendezvous');
     check(announced.pid === supervisor.pid, 'the rendezvous names the process this harness started');
     check((fs.statSync(rendezvous).mode & 0o777) === 0o600, 'the rendezvous file is 0600');
+
+    if (process.platform === 'linux') await checkRequestMemory(announced);
 
     // ---- the same row, twice: in-process (the default) and wired ---------------------------
     const inprocess = runRow('in-process', path.join(root, 'home-in-process'), {});

@@ -150,6 +150,9 @@ export function build(root,dir=assetPath(root),waveGeneration=null,target=null){
   // command runs under. This built wa-host alone, so a deploy that had to build from source refused itself every time
   // (term_program_missing) - measured on the laptop's deploy of a328d0439 - and a by-hand copy of wa+wa-term left the
   // node without a supervisor, its commands and its periodic backup refusing for 42 h (operations_supervisor_missing).
+  // Standalone cross builds need the same final linker as wa_musl_linkers in
+  // lib/node-binaries.sh. Leave Zig in charge of C compilation and GNU targets.
+  if(target?.endsWith('-linux-musl'))env[`CARGO_TARGET_${target.toUpperCase().replaceAll('-','_')}_LINKER`]='rust-lld';
   const programs=['-p','wa-host','-p','wa-term','-p','wa-operations-supervisor'];
   const args=target?['zigbuild','--release','--offline','--locked',...programs,'--target',target]:['build','--release','--offline','--locked',...programs];
   receipt.target=target;receipt.cargo_args=args;receipt.cargo_env={WA_CODEMODE_BUILD_ASSETS:env.WA_CODEMODE_BUILD_ASSETS,CARGO_TARGET_DIR:env.CARGO_TARGET_DIR};
