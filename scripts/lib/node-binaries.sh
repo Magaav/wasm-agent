@@ -74,6 +74,16 @@ wa_node_sha256_stdin() {
   fi
 }
 
+# Keep zig cc for cross-compiling the C dependencies, but use Rust's self-contained
+# musl for the final link. Zig 0.17's libc uses SmpAllocator: short-lived threads
+# strand freed buffers on other CPUs' free lists. cargo-zigbuild sets its own
+# linker unless the target-specific environment variable is already set. This
+# covers both workspaces and both targets in a single multi-target invocation.
+wa_musl_linkers() {
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+}
+
 # ---- compiled inputs: which paths a binary is built from (job relmatch) ---------------------------
 #
 # WHY THIS IS ONE FUNCTION. `deploy.sh`'s Lua fast path already answers "does this change need a new

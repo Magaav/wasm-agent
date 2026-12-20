@@ -27,6 +27,13 @@ prev=""
 for arg in "$@"; do
   if [ "$prev" = "--target" ]; then
     triple="${arg%%.2.*}"
+    # A bare zigbuild silently links Zig's retaining allocator. Check the
+    # environment seen by Cargo for each target, including the Sentinel build.
+    case "$triple" in
+      *-linux-musl)
+        key="CARGO_TARGET_$(printf '%s' "$triple" | tr '[:lower:]-' '[:upper:]_')_LINKER"
+        [ "${!key:-}" = rust-lld ] || { echo "wrong musl linker for $triple" >&2; exit 1; } ;;
+    esac
     dir="$CARGO_TARGET_DIR/$triple/release"
     mkdir -p "$dir" || exit 1
     machine=3e; case "$triple" in aarch64-*) machine=b7 ;; esac
@@ -53,6 +60,7 @@ chmod 0755 "$WORK/bin/cargo" "$WORK/bin/cargo-zigbuild" "$WORK/bin/zig"
 run_build() { # <script> <out dir> <target dir> <log> [extra args...]
   local script="$1" outdir="$2" targetdir="$3" log="$4"; shift 4
   # Only exercise local preparation: the fake ELF headers need a stub runner, not a signer or network.
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=ambient CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=ambient \
   CARGO_LOG="$log" PATH="$WORK/bin:$PATH" \
     ALLOW_UNPUSHED_COMMIT=1 \
     ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: stub tools and fixture bytes, installed nowhere" \

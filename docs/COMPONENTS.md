@@ -170,8 +170,14 @@ create` line, paths relative to that commit's root), pushes it, and reads the re
 `git fetch <drop-box> refs/heads/artifacts/node-<sha12>:…`, a worktree or `git archive` of that ref, and
 `bash PUBLISH.sh` on the host with the credential - the bytes published are the bytes verified here.
 
-The build is `cargo zigbuild --release --offline --locked -p wa-host --target
-<triple>.2.31` (and the same for `wa-sentinel`). `.2.31` is zig's glibc floor: it links against no
+The default Linux releases are static musl (x86_64 and aarch64). `cargo zigbuild` uses Zig for
+C dependencies, but the final linker is `rust-lld` so all four programs use the Rust target's bundled
+musl libc. Zig 0.17's allocator can retain freed buffers across short-lived threads on larger machines.
+For a manual cross build, source `scripts/lib/node-binaries.sh` and run `wa_musl_linkers` in the build
+shell first. Check a native Linux build with `node scripts/test-operation-supervisor.cjs /path/to/wa`:
+the row measures anonymous memory plus swap after repeated requests to a scratch supervisor.
+
+For optional GNU builds the target is `<triple>.2.31`. `.2.31` is zig's glibc floor: it links against no
 symbol newer than glibc 2.31, so the binary runs on Ubuntu 20.04 and everything newer - and the script
 reads the floor back out of the bytes (`GLIBC_2.x` symbol versions, `wa_glibc_max_symbol` in
 `scripts/lib/glibc-floor.sh`) and refuses a binary that needs more than the manifest claims. The same

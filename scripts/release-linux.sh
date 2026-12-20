@@ -176,6 +176,7 @@ for manifest in rust/Cargo.toml rust/wa-sentinel/Cargo.toml; do
     || say "cargo fetch for $manifest did not complete; the offline build uses the cache"
 done
 mkdir -p "$out"
+wa_musl_linkers || fail 'musl_linker_setup_failed'
 say "building wa ($triple) - ${cross:+cross }code-mode shipping build"
 receipt="$out/wa-host.receipt.json"
 node "$ROOT/scripts/codemode-build.mjs" build "$ROOT" ${cross:+--target "$cross"} > "$receipt" 2> "$out/wa-host.log" \
