@@ -224,6 +224,18 @@ one place, `lua/core/bash_result.lua`, applied where the answer leaves the dispa
 answer a script receives - so a direct call and a script see one shape whoever ran the command, including
 a peer that predates this shape and answers fat.
 
+## Large read bundles
+
+The model view of a successful, read-only script with multiple reads has a 12 KiB
+body budget (or less if the configured limit is lower). Short results are unchanged.
+Return one array element or named field per file to share the space; joined text
+gets one cursor. Partial sections are previews, never complete files. For each,
+start with `section.preview`, call `await tools.tool_result(section.next)`, append
+`content` and follow the page's `next_offset` as `offset` until `eof`. Decode JSON
+sections only after reassembly. The full receipt remains available by `full_result`.
+This projection does not change the value in JavaScript or apply to tool_result
+pages, printed output, pending calls, failures or writes.
+
 ## Pending calls (12/11)
 
 A call that can outlive its wait is the general case, not an exception: a build, `scripts/fast.sh`, a

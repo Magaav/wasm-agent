@@ -81,6 +81,45 @@ rows=screen_rows(silent)
 check(#rows==1 and rows[1]==run_answer.NOTHING,'the block reads the sentence: '..table.concat(rows,'|'))
 check(not has(view,'undefined') and not has(table.concat(rows,'\n'),'undefined'),'no reader is told the word')
 
+-- A large read must not bury the other file. The preview is explicitly partial and
+-- points into the returned section, NOT into the original escaped script envelope.
+do
+  local a,b=string.rep('é\n"',7200),string.rep('中\\',6400)
+  local reads={{name='read'},{name='bash',read_only=true},{name='read'}}
+  local function view(data,calls)
+    return model_view(result{value=json.encode(data),calls=calls or reads})
+  end
+  local function recover(page)
+    check(page.partial and page.next.offset==#page.preview+1 and utf8.len(page.preview),'valid preview cursor')
+    local text,at=page.preview,page.next.offset
+    while at<=page.bytes do
+      local reply=output.read(page.next.sha256,at,4000)
+      check(reply.next_offset>at and utf8.len(reply.content),'page makes progress')
+      text,at=text..reply.content,reply.next_offset
+    end
+    return text
+  end
+  local shown=view({a,b,'late answer'})
+  check(#shown<=13*1024 and has(shown,'late answer') and has(shown,'tools.tool_result'),
+    'all three sections share the read budget: '..#shown)
+  local parts=json.decode(shown:match('\n\n(.*)$')).sections
+  check(recover(parts[1])==a and recover(parts[2])==b and parts[3]=='late answer','exact independent pages')
+  local obj=json.decode(view({first={path='one',content=a},last='warning'}):match('\n\n(.*)$')).sections
+  check(obj.last=='warning' and obj.first.format=='json' and json.decode(recover(obj.first)).content==a,
+    'named sections and structured reads recover')
+  local joined=json.decode(view(a..b):match('\n\n(.*)$'))
+  check(recover(joined.sections[1])==a..b,'joined text has a usable cursor too')
+  local short_budget=output.MAX_BYTES
+  output.MAX_BYTES=4096
+  local bounded=view({a,b,'last'})
+  output.MAX_BYTES=short_budget
+  check(#bounded<=4096 and has(bounded,'last') and has(bounded,'partial'),'configured smaller budget wins')
+  check(not has(view({'a','b'}),'partial'),'short bundles are untouched')
+  for _,call in ipairs({{name='write'},{name='bash'},{name='tool_result'},{name='read',pending={op='p'}}}) do
+    check(not has(view({a,b},{{name='read'},call}),'"sections"'),'no new cut for '..call.name)
+  end
+end
+
 -- 4. A RETURNED VALUE ALONE IS STILL ITSELF (the shape the lean view has always carried), and an
 --    OBJECT answers compact JSON, exactly as before this mission.
 local returned=result{value='"x"'}

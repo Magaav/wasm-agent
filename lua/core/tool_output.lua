@@ -281,6 +281,48 @@ local function script_value(text)
   return text
 end
 
+-- A long first read must not crowd every later result out of the model's view. Only
+-- project successful read bundles, never an effect, an outstanding op, or a tool_result
+-- page (a page must be able to recover the original without being paged again here).
+local function read_bundle(lean, text, room)
+  local budget = math.min(12 * 1024, room)
+  if not text or #text <= budget or budget < 1024 or #(lean.calls or {}) < 2 then return end
+  for _, call in ipairs(lean.calls) do
+    if call.pending or call.exit or call.error or (call.status and call.status ~= 200) then return end
+    if call.name ~= 'read' and call.name ~= 'ls' and call.name ~= 'grep'
+        and not (call.name == 'bash' and call.read_only) then return end
+  end
+  local function page(value, limit)
+    local raw = type(value) == 'string' and value or json.encode(value)
+    local ref = M.store(raw)
+    local part = {partial=true, format=type(value)=='string' and 'text' or 'json', bytes=#raw,
+      next={sha256=ref.sha256}}
+    -- Measure the actual quoted prefix: control characters and backslashes expand in JSON.
+    local want = limit - 180
+    repeat
+      part.preview, part.next.offset = M.slice(raw, 1, want)
+      if #json.encode(part) <= limit then return part end
+      want = math.floor(want * 0.75)
+    until want < 4
+  end
+  local view = {partial=true, note='For each partial section append (await tools.tool_result(section.next)).content; follow next_offset to eof.'}
+  local data, count = lean.returned, 0
+  if type(data) == 'table' then for _ in pairs(data) do count = count + 1 end end
+  local share = math.floor((budget - 256) / math.max(1, count))
+  if count >= 2 and share >= 384 then
+    view.sections = {}
+    for key, item in pairs(data) do
+      if #json.encode(item) <= share then view.sections[key] = item
+      else view.sections[key] = page(item, share) end
+    end
+    local shown = json.encode(view)
+    if #shown <= budget then return shown end
+  end
+  -- Joined text or a map whose keys alone consume the budget: retain one exact cursor.
+  view.sections = {page(data, budget - 256)}
+  return json.encode(view)
+end
+
 function M.project(name, output)
   -- Encode a non-table only through pcall: a decoded scalar can be `inf` (a numeric
   -- literal too large for a float), and json.encode throws on that *before* the
@@ -415,6 +457,9 @@ function M.project(name, output)
       local room = M.MAX_BYTES - #header - 160
       local pointer = 'tool_result({sha256:"' .. ref.sha256 .. '"})'
       local answers = run_answer.answer(output, room, pointer)
+      if not answers.printed and #notes == 0 then
+        value_text = read_bundle(lean, value_text, room) or value_text
+      end
       local body
       if answers.printed == nil and value_text == nil then body = answers.text
       else body = run_answer.join(answers.printed, value_text, room, pointer) end
