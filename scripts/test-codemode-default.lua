@@ -22,12 +22,24 @@ local root=dofile('lua/core/paths.lua').data()..'/coding';assert(host.write_file
 local sid=memory.start_session('','native default coding',{user_id='master'})
 memory.set_session_workspace(sid,{required=true,state='allocated',worktree=root})
 local rounds=0;local nested
+local examples={}
+local function example(prompt,name)
+ local code=prompt:match('`(return await tools%.'..name..'%b())`')
+ check(code,'first request has a runnable '..name..' example without schema discovery')
+ local args=json.decode(code:match('%((.*)%)'))
+ return code,args
+end
 provider.complete_with=function(_,messages,schemas)
  rounds=rounds+1;local names={};for _,s in ipairs(schemas)do names[s['function'].name]=true end
  check(names.run,'DEFAULT_POSITIVE: eligible coding exposes the run tool without opt-in')
  check(names.run and names.session_worktree and not names.read and not names.bash and not names.tool_call,'one way to act: the run tool and the control plane, no ordinary tools beside it')
  check(messages[1].content:find('Work in code: call the run tool',1,true),'runtime guidance names the one door')
  if rounds==1 then
+  local bash,command=example(messages[1].content,'bash')
+  local edit,patch=example(messages[1].content,'edit')
+  check(command.command and command.cwd and type(command.timeout_seconds)=='number','shell example includes cwd and timeout in seconds')
+  check(patch.path and patch.edits[1].old_text and patch.edits[1].new_text,'edit example shows nested keys')
+  examples={bash=bash,edit=edit,patch=patch}
   setting='off' -- active admissions must not follow a later setting change
   return {content='',finish_reason='tool_calls',tool_calls={{id='native-default-call',type='function',['function']={name='codemode',arguments=json.encode({code='const r=await tools.read({path:"sum.txt"}); await tools.edit({path:"sum.txt",edits:[{old_text:r.content,new_text:"a+b"}]}); return (await tools.read({path:"sum.txt"})).content;'})}}}}
  end
@@ -57,6 +69,20 @@ check(visible('master',off).session_worktree and visible('master',off).bash,'off
 -- the codemode schema: native selects the engine behind `run`, and `codemode` still dispatches.
 setting='native';local opt=context();check(visible('master',opt).run and not visible('master',opt).codemode,'native opt-in: the run door, never the codemode schema')
 check(tools.dispatch(memory,'codemode',{code='return 1'},'master',opt).ok,'explicit native executes')
+-- Execute the advertised scripts verbatim against the native guest. Reading before editing
+-- supplies the real anchor, not a schema lookup or an argument repair.
+local function advertised(script,tool)
+ local r=tools.dispatch(memory,'codemode',{code=script},'master',opt)
+ check(r.ok and #r.calls==1 and r.calls[1].name==tool and r.calls[1].status==200,
+  'advertised '..tool..' is exactly one successful call: '..json.encode(r):sub(1,250))
+end
+advertised(examples.bash,'bash')
+local sample=examples.patch
+check(sample.path=='sum.txt' and sample.edits[1].old_text=='a-b','example edit targets the scratch fixture')
+assert(host.write_file(root..'/sum.txt','a-b'))
+check(tools.dispatch(memory,'read',{path=sample.path},'master',opt).content=='a-b','read the edit anchor')
+advertised(examples.edit,'edit')
+check(host.read_file(root..'/sum.txt')=='a+b','advertised edit changed the selected bytes')
 local prior_dispatch=tools.dispatch;local prior_cancel=host.run_cancelled;local cancelled=false
 host.run_cancelled=function()return json.encode({cancelled=cancelled})end
 tools.dispatch=function(m,n,a,r,c)local result=prior_dispatch(m,n,a,r,c);if n=='read' then cancelled=true end;return result end

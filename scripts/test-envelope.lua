@@ -53,6 +53,27 @@ check(first:find('is ONE codemode script',1,true)~=nil and first:find('capabilit
   and first:find('describeTool',1,true)==nil,
   'model instructed about code mode and the one discovery tool, with no second name')
 check(first:find('\n- memories: ',1,true)==nil,'the on-demand catalogue is not restated under code mode')
+-- The examples must fit the active catalogue, not a global master schema. Use a private copy
+-- to simulate both a role without a tool and field drift, including inside an array.
+do
+ local catalog=json.decode(json.encode(all))
+ local function examples()
+  local prompt=agent.system_prompt('master',nil,nil,{},'progressive',{codemode=true,catalog=catalog})
+  return assert(prompt:match('<tools.-</tools>'))
+ end
+ local initial=examples()
+ check(initial:find('tools.bash(',1,true) and initial:find('tools.edit(',1,true),'first-call examples visible')
+ for _,item in ipairs(catalog)do
+  local f=item['function']
+  if f.name=='bash' then f.parameters.properties.timeout_seconds=nil end
+  if f.name=='edit' then f.parameters.properties.edits.items.properties.old_text=nil end
+ end
+ local changed=examples()
+ check(not changed:find('tools.bash(',1,true) and not changed:find('tools.edit(',1,true),'no stale outer or nested argument examples')
+ catalog={}
+ local empty=examples()
+ check(not empty:find('tools.bash(',1,true) and not empty:find('tools.edit(',1,true) and not empty:find('tools.read(',1,true),'no examples for missing tools')
+end
 -- Without code mode there is no in-guest discovery to point at, so the on-demand index returns intact.
 local without=agent.system_prompt('master',nil,nil,tools.envelope('master',ctx),'progressive',
   {codemode=false,catalog=tools.all('master',ctx,memory),workdir='/work'})
