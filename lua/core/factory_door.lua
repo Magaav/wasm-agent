@@ -330,6 +330,96 @@ local function branch_pidfile(F, branch)
   return F.data_dir() .. "/factory/prove-branch-" .. name .. ".pid"
 end
 
+-- A launcher is alive during preflight and while queued. Only the slot holder's
+-- since is a run clock. These are landing-queue.mjs and door-slots.mjs records;
+-- none of the following observations can admit, restart or approve a proof.
+local function held_slot(F, repo, kind, branch, start, pid)
+  local dir = repo .. "/.git/wa-factory/" .. kind .. "-slots"
+  for _, name in ipairs(F.list(dir)) do
+    local slot = name:match("^slot%-(%d+)%.json$")
+    local row = slot and decode(F.read(dir .. "/" .. name))
+    if type(row) == "table" and row.branch == branch and type(row.pid) == "number" and row.pid > 0
+        and (not pid or row.pid == tonumber(pid)) and type(row.since) == "number"
+        and row.since >= start and row.since <= F.now() then
+      return slot, row.since, row.pid
+    end
+  end
+end
+
+-- ship-check.sh writes DURATIONS of completed phases, not the running row.
+-- Do not call a previous attempt's file or the last green row a live check.
+local function check_phase(F, path, modified, since)
+  if not modified or modified < since or modified > F.now() then return end
+  local p = decode(F.read(path))
+  if type(p) ~= "table" or type(p.select) ~= "number" then return end
+  if not p.run then return "ship-check.sh / fast.sh" end
+  if not p.charged and not p.confirm then return "ship-check.sh / " .. (p.main and "confirmation" or "result and baseline") end
+end
+
+local function prove_phases(repo, branch)
+  local slug = branch:gsub("[^a-zA-Z0-9]+", "-"):gsub("^%-", ""):gsub("%-$", ""):sub(1, 60)
+  return repo .. "/.git/wa-landing-queue/prove-phases-" .. (slug ~= "" and slug or "branch") .. ".json"
+end
+
+local function proof_tail(repo, branch, log)
+  return "stat -c 'phase-mtime %Y' -- " .. q(prove_phases(repo, branch)) .. " 2>/dev/null; "
+    .. "stat -c 'log-mtime %Y' -- " .. q(log) .. " 2>/dev/null; "
+    .. "tail -n 1 " .. q(log) .. " 2>/dev/null | cut -c1-200"
+end
+
+local function proof_progress(F, facts, repo, branch, sha, pid, started, log, last)
+  local start = tonumber(started)
+  local age = math.max(0, F.now() - start)
+  facts[#facts+1] = "proof request " .. branch .. "@" .. short(sha) .. " open for " .. age .. " s (pid " .. pid .. ")"
+  local modified = last:match("^phase%-mtime (%d+)")
+  if modified then last = last:gsub("^phase%-mtime %d+%s*", "") end
+  local logged = tonumber(last:match("^log%-mtime (%d+)"))
+  if logged then last = last:gsub("^log%-mtime %d+%s*", "") end
+  local waiting = last:find("landing-queue: prove " .. branch .. ": waiting for a prove slot", 1, true) == 1
+  local slot, since = held_slot(F, repo, "prove", branch, start, pid)
+  if slot then
+    local check = check_phase(F, prove_phases(repo, branch), tonumber(modified), since)
+    facts[#facts+1] = "before slot " .. (since-start) .. " s; slot " .. slot .. " running " .. (F.now()-since) .. " s"
+      .. (check and "; check: " .. check or "; check not yet reported")
+    if waiting then last = "" end
+  elseif waiting then
+    -- takeProveSlot says this once, then writes nothing while it waits.
+    local queued = logged and logged >= start and logged <= F.now() and ("queued " .. (F.now()-logged) .. " s; ") or ""
+    facts[#facts+1] = queued .. "waiting for a prove slot; running 0 s"
+  end
+  if last ~= "" then facts[#facts+1] = "last line: " .. last end
+  facts[#facts+1] = "log: " .. log
+end
+
+local function lane_progress(F, facts, repo, branch, sha, events)
+  local last, queued, running = events[#events]
+  if not last then return end
+  for _, event in ipairs(events) do
+    if event.state == "queued" then queued, running = F.utc_epoch(event.at), nil
+    elseif event.state == "merging" then running = F.utc_epoch(event.at) end
+  end
+  local now = F.now()
+  if not queued or queued > now then return end
+  if last.state == "queued" then
+    facts[#facts+1] = "queued " .. (now-queued) .. " s; waiting for the lane; running 0 s"
+    return
+  end
+  if last.state ~= "merging" and last.state ~= "rows" and last.state ~= "pushing" then return end
+  if not running or running < queued or running > now then return end
+  facts[#facts+1] = "lane: queued " .. (running-queued) .. " s; running " .. (now-running) .. " s"
+  if last.state ~= "merging" then return end
+  local slot, since, pid = held_slot(F, repo, "door", branch, running)
+  if not slot then return end
+  local dir = repo .. "/.git/wa-landing-queue/door-proof-"
+  local path = dir .. "phases-" .. short(sha) .. ".json"
+  local code, stamp = sh(F, "kill -0 " .. pid .. " 2>/dev/null && stat -c %Y -- " .. q(path) .. " 2>/dev/null")
+  local check = code == 0 and check_phase(F, path, tonumber(stamp), since)
+  if check then
+    facts[#facts+1] = "merge recheck: " .. check .. " (slot " .. slot .. " for " .. (now-since) .. " s)"
+    facts[#facts+1] = "log: " .. dir .. short(sha) .. ".log (written on completion)"
+  end
+end
+
 -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"). Measured 16/12: session
 -- 19fbb350 approved and landed (#638) a proof 7b270076 had started, and 7b270076 learned it from a transcript. The
 -- queue's log table owns the answer (scripts/landing-queue.mjs who): ONE line per branch, or nil when nothing is
@@ -427,13 +517,11 @@ function M.land(F, opts)
       local live, last = sh(F, "kill -0 " .. bpid .. " 2>/dev/null || exit 1; "
         .. "test -f " .. q(branch_file .. ".lock") .. " || exit 1; "
         .. "flock -n -E 73 -s " .. q(branch_file .. ".lock") .. " true; test $? = 73 || exit 1; "
-        .. "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
+        .. proof_tail(repo, branch, blog))
       if live == 0 then
-        local facts = {"proving " .. branch .. "@" .. bsha .. " for " .. tostring(F.now()-tonumber(bstarted))
-          .. " s (pid " .. bpid .. ")"}
+        local facts = {}
+        proof_progress(F, facts, repo, branch, bsha, bpid, bstarted, blog, last)
         if bsha ~= short(sha) then facts[#facts+1] = "current branch tip " .. short(sha) .. "; proof started at " .. bsha end
-        if last ~= "" then facts[#facts+1] = "last line: " .. last end
-        facts[#facts+1] = "log: " .. blog
         return answer(door, "proving", facts, again, "this only reads")
       end
     end
@@ -485,6 +573,7 @@ function M.land(F, opts)
       local last = (detail.transitions or {})[#(detail.transitions or {})] or {}
       local state = tostring(last.state or "queued")
       facts[#facts + 1] = "#" .. tostring(request.id) .. " " .. at .. " is " .. state .. " since " .. tostring(last.at or request.submitted_at or "?")
+      lane_progress(F, facts, repo, branch, sha, detail.transitions or {})
       -- AN ENVIRONMENT REJECTION RE-QUEUES THE SAME SHA (land-free): the door says so, with the attempt, instead of a
       -- bare "queued" that reads like nothing happened.
       if tostring(last.cause or ""):match("^re%-queued:") then facts[#facts + 1] = tostring(last.cause) end
@@ -563,11 +652,9 @@ function M.land(F, opts)
   -- 3a. For the BRANCH first: a live prover is this branch's proof whatever its tip has become since.
   do
     if bpid and bsha ~= short(sha) and sh(F, "kill -0 " .. bpid .. " 2>/dev/null") == 0 then
-      local _, last = sh(F, "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
-      facts[#facts + 1] = "proving " .. branch .. " for " .. tostring(F.now() - tonumber(bstarted)) .. " s (pid " .. bpid .. ")"
+      local _, last = sh(F, proof_tail(repo, branch, blog))
+      proof_progress(F, facts, repo, branch, bsha, bpid, bstarted, blog, last)
       facts[#facts + 1] = "it began at " .. bsha .. " and the prover merged origin/main into the branch: the tip is " .. short(sha) .. " now, and it is the same proof"
-      if last ~= "" then facts[#facts + 1] = "last line: " .. last end
-      facts[#facts + 1] = "log: " .. blog
       return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
     end
   end
@@ -575,10 +662,8 @@ function M.land(F, opts)
   local pid, started = tostring(stamp or ""):match("^(%d+) (%d+)")
   if pid then
     if sh(F, "kill -0 " .. pid .. " 2>/dev/null") == 0 then
-      local _, last = sh(F, "tail -n 1 " .. q(log) .. " 2>/dev/null | cut -c1-200")
-      facts[#facts + 1] = "proving " .. at .. " for " .. tostring(F.now() - tonumber(started)) .. " s (pid " .. pid .. ")"
-      if last ~= "" then facts[#facts + 1] = "last line: " .. last end
-      facts[#facts + 1] = "log: " .. log
+      local _, last = sh(F, proof_tail(repo, branch, log))
+      proof_progress(F, facts, repo, branch, sha, pid, started, log, last)
       return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
     end
   end
