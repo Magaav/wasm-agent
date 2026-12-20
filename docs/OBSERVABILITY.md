@@ -133,6 +133,14 @@ legacy statistics retain their recorded verdict rather than rewriting history.
 Replay can classify exact old fenced payloads without treating arbitrary error
 prose as a cancellation. Storage failures cannot earn the neutral state.
 
+## Execution and output storage
+
+If projecting a result fails after dispatch, `ok` and `error` still describe execution.
+`storage_error: tool_output_storage_failed` marks the separate failure (`storage_ok: false`
+in telemetry). The transcript keeps the redacted `original_result` and `replay_allowed: false`.
+Check the original receipt: a successful script can contain a failed or pending call. Missing
+storage is not permission to repeat the call or evidence that a pending effect completed.
+
 ## Accounting invariants
 
 For reported OpenAI-compatible usage:
