@@ -35,7 +35,7 @@ local function short(sha) return tostring(sha or ""):sub(1, 12) end
 -- replaces one function and no door touches a real queue, lane or sentinel.
 local function sh(F, command, cwd)
   local r = F.run(command, cwd) or {}
-  return tonumber(r.code) or 125, trim(r.stdout), trim(r.stderr)
+  return tonumber(r.code) or 1, trim(r.stdout), trim(r.stderr)
 end
 
 local function decode(text)
@@ -268,21 +268,16 @@ end
 -- A release cut that is building right now, by its unit. The cut owns its build directory: a proof started beside
 -- it ran the build-cap sweep and deleted that directory under the compiler (07/12 13:19Z, cut-1796649528).
 local function cut_running(F)
-  -- No pipeline: awk turned a dead user bus into an idle lane. Include a unit draining its last step.
-  local code, out, err = sh(F, "systemctl --user list-units 'wa-release-cut-*' --state=active,activating,reloading,deactivating --plain --no-legend --no-pager --full")
-  if code ~= 0 then return nil, "release unit check failed (exit " .. code .. "): " .. err:sub(1, 180) end
-  if out == "" then return nil end
-  local unit = out:match("^(wa%-release%-cut%-%d+%.service)%f[%s%z]")
-  if not unit or out:find("\n") then return nil, "ambiguous release units: " .. out:gsub("\n", "; "):sub(1, 200) end
-  return unit
+  local _, out = sh(F, "systemctl --user list-units 'wa-release-cut-*' --state=active,activating --plain --no-legend 2>/dev/null | awk '{print $1}'")
+  return lines_of(out, 1)[1]
 end
 
 -- IS THIS COMMIT INSTALLABLE BY DOWNLOAD? scripts/lib/deploy-target.sh owns the question (the installer refuses
--- target_not_proven by it). Only exit 1 proves absence; a timeout or failed check proves neither answer.
+-- target_not_proven by it). true | false | nil when it did not answer in time - unknown is never yes.
 local function proven(F, repo, root, sha)
-  local code = sh(F, "timeout 45 bash -c " .. q('. "$0/scripts/lib/deploy-target.sh" || exit 2; wa_deploy_proven "$1" "$2"')
+  local code = sh(F, "timeout 45 bash -c " .. q('. "$0/scripts/lib/deploy-target.sh" && wa_deploy_proven "$1" "$2"')
     .. " " .. q(root) .. " " .. q(repo) .. " " .. q(sha), repo)
-  if code ~= 0 and code ~= 1 then return nil, code end
+  if code == 124 then return nil, code end
   return code == 0, code
 end
 
@@ -679,8 +674,7 @@ function M.land(F, opts)
   end
 
   -- 4. Start it - unless a release cut is building.
-  local cut, problem = cut_running(F)
-  if problem then return answer(door, "release ownership unknown", { problem }, "wa factory status", nil, 1) end
+  local cut = cut_running(F)
   if cut then
     facts[#facts + 1] = cut .. " is building a release: a proof started beside a cut deleted its build directory (07/12)"
     return answer(door, "waiting for the release cut", facts, again, "when the cut has published (wa factory release says)")
@@ -722,70 +716,30 @@ end
 
 -- ------------------------------------------------------------------------------------------- wa factory release
 
-local recovery = dofile("lua/core/release_recovery.lua")
-local cut_target, published = recovery.target, recovery.published
-local machine
-local function release_machine()
-  if not machine then machine = dofile("lua/core/land.lua") end
-  return machine
-end
-local function completed(j) return recovery.completed(j, release_machine()) end
-
-local function cut_snapshot(F, sha)
+local function newest_cut_of(F, sha)
   local dir = F.data_dir() .. "/land"
   local names = {}
-  local entries = F.list(dir)
-  if type(entries) ~= "table" or entries.error then return nil, "cannot list " .. dir end
-  for _, name in ipairs(entries) do
-    if name:match("^release%-") and name ~= "release-lane" and not name:match("^release%-cut%-v%d+%.db") then
-      if not name:match("^release%-[%w_%-]+$") then return nil, "invalid release directory in " .. dir end
-      names[#names + 1] = name
-    end
+  for _, name in ipairs(F.list(dir)) do
+    if tostring(name):match("^release%-") then names[#names + 1] = name end
   end
-  -- factory.list maps host errors to {}. Confirm an empty inventory independently; a missing
-  -- land directory is normal on first use, but an unreadable one is not.
-  if #names == 0 then
-    local rc, out = sh(F, "cd " .. q(F.data_dir()) .. " && { if test -d land; then "
-      .. "find land -mindepth 1 -maxdepth 1 -name 'release-*' -type d ! -name release-lane -print -quit; "
-      .. "else test ! -e land && test ! -L land; fi; }")
-    if rc ~= 0 or out ~= "" then return nil, "cannot confirm empty release inventory at " .. dir end
+  table.sort(names, function(a, b) return a > b end)
+  for index, name in ipairs(names) do
+    if index > 8 then break end
+    local journal = decode(F.read(dir .. "/" .. name .. "/journal.json"))
+    if type(journal) == "table" and (journal.base == sha or journal.main_sha == sha) then return journal end
   end
-  table.sort(names, function(a, b)
-    local x, y = a:match("^release%-(%d+)"), b:match("^release%-(%d+)")
-    if x and y and #x ~= #y then return #x > #y end
-    return a > b
-  end)
-  local snapshot = { names = table.concat(names, "\n") }
-  for i, name in ipairs(names) do
-    local text = F.read(dir .. "/" .. name .. "/journal.json")
-    local j = decode(text)
-    if type(j) ~= "table" or j.run ~= name then return nil, "cannot verify journal for " .. name end
-    local target = cut_target(j)
-    if not target then return nil, "uncertain release commit in " .. name end
-    -- Never look through a newer unfinished cut to an older success. No eight-run cap
-    -- on the search for an explicitly named commit.
-    if i == 1 then snapshot.head = text end
-    if snapshot.journal then
-      -- Before resuming, check for a competing unfinished run of that same tree.
-      -- A completed run separates attempts; it is not itself a resume candidate.
-      if target == sha then
-        if not completed(j) then return nil, "competing cuts " .. snapshot.journal.run .. " and " .. name end
-        break
-      end
-    elseif target == sha or (i == 1 and not completed(j)) then
-      snapshot.journal, snapshot.text, snapshot.target = j, text, target
-      if i ~= 1 or target ~= sha or j.result ~= "stopped" then break end
-    end
-  end
-  return snapshot
+  return nil
 end
 
-local function read_cut(F, sha)
-  local ok, snapshot, problem = pcall(cut_snapshot, F, sha)
-  if not ok then return nil, "release inventory unreadable: " .. tostring(snapshot):sub(1, 160) end
-  return snapshot, problem
-end
-
+-- IS <sha> RELEASED, AND HOW? (factory-boring item 7, measured 14/12: after a Lua-only release `wa factory next` still
+-- said `wa factory release`, because it asked only "does a release install it by download" - and a Lua-only cut
+-- publishes no node release.) One answer for `wa factory release` and `wa factory next`:
+--   "download"  a release installs it by download (scripts/lib/deploy-target.sh);
+--   "lua_only"  a finished cut chose its lua-scripts-only set and signed the Lua-tree record (land.lua);
+--   "index_only" its code IS the last release's: only the Linux index and next-cut version may differ (item 11, below);
+--   "current"    that exact indexed release is installed (next only);
+--   nil         none of these - with the download answer (true/false/nil) and the newest cut of it, for the caller.
+--
 -- AN INDEX-ONLY TIP IS NOT A NEW RELEASE (factory-boring item 11, measured 14/12: `wa factory release`, asked before
 -- a landing finished, started a cut of the tip a release cut had just written - releases/index-linux.json and
 -- nothing else). The last release is the newest entry of the index AT <sha>; <sha> carries its code when nothing
@@ -794,31 +748,23 @@ end
 -- this checkout lacks) is never "the same".
 local function last_release_of(F, repo, sha)
   -- The index is ~30 KB and a host command's stdout is clipped near 24 KB (item 25): the shell keeps the one entry.
-  local code, text = sh(F, "set -o pipefail && git -C " .. q(repo) .. " show " .. q(sha .. ":releases/index-linux.json")
+  local code, text = sh(F, "git -C " .. q(repo) .. " show " .. q(sha .. ":releases/index-linux.json")
     .. " 2>/dev/null | jq -c '.releases[0] | {tag, commit}'")
-  if code ~= 0 then return nil, "release index lookup failed (exit " .. code .. ")" end
-  if text == "" then return nil end
-  local newest = decode(text)
+  local newest = code == 0 and decode(text) or nil
   local commit = type(newest) == "table" and tostring(newest.commit or "") or ""
-  if commit == sha then return nil end
-  if #commit ~= #sha or not commit:match("^%x+$") then return nil, "invalid release index entry" end
+  if #commit ~= #sha or not commit:match("^%x+$") or commit == sha then return nil end
   local git = "git -C " .. q(repo) .. " "
   local pair = q(commit) .. " " .. q(sha)
-  local ancestor = sh(F, git .. "merge-base --is-ancestor " .. pair)
-  if ancestor == 1 then return nil end
-  if ancestor ~= 0 then return nil, "cannot verify release ancestry" end
+  if sh(F, git .. "merge-base --is-ancestor " .. pair) ~= 0 then return nil end
   local identity = "lua/core/build_identity.lua"
   local diff = git .. "diff --no-ext-diff --no-textconv --no-renames --ignore-submodules=none "
-  local changed = sh(F, diff .. "--quiet " .. pair .. " -- . ':(exclude)releases/index-linux.json' ':(exclude)" .. identity .. "'")
-  if changed == 1 then return nil end
-  if changed ~= 0 then return nil, "cannot compare release inputs" end
+  if sh(F, diff .. "--quiet " .. pair .. " -- . ':(exclude)releases/index-linux.json' ':(exclude)" .. identity .. "'") ~= 0 then return nil end
   local rc, patch = sh(F, diff .. "--no-color -U0 " .. pair .. " -- " .. identity)
   -- Accept one version assignment replacement, not extra edits, file type or mode changes.
   local version = 'M%.PRODUCT_VERSION = "%d+%.%d+%.%d+"'
-  if rc ~= 0 then return nil, "cannot compare release versions" end
-  if patch ~= "" and not patch:match(
+  if rc ~= 0 or (patch ~= "" and not patch:match(
     '^diff %-%-git [^\n]+\nindex %x+%.%.%x+ 100644\n%-%-%- [^\n]+\n%+%+%+ [^\n]+\n'
-    .. '@@ %-%d+ %+%d+ @@[^\n]*\n%-' .. version .. '\n%+' .. version .. '$') then return nil end
+    .. '@@ %-%d+ %+%d+ @@[^\n]*\n%-' .. version .. '\n%+' .. version .. '$')) then return nil end
   return { tag = tostring(newest.tag or "?"), commit = commit }
 end
 
@@ -830,168 +776,96 @@ local function installed_is(F, repo, installed, commit)
   return code == 0 and resolved == commit
 end
 
-local function admitted(code, out)
-  if code == 124 or code == 125 then return nil end
-  if code ~= 0 then return false end
-  if out:find("release: queued", 1, true) or out:find("release: done (run ", 1, true)
-    or out:find("release: resuming run ", 1, true) then return true end
-  return nil
+local function released(F, repo, root, sha, installed)
+  local last
+  if installed then
+    last = last_release_of(F, repo, sha)
+    if last and installed_is(F, repo, installed, last.commit) then return "current", nil, nil, last end
+  end
+  local is = proven(F, repo, root, sha)
+  local journal = newest_cut_of(F, sha)
+  if is == true then return "download", is, journal end
+  if journal and journal.result == "done" and type(journal.plan) == "table" and journal.plan.lua_only then return "lua_only", is, journal end
+  if not installed then last = last_release_of(F, repo, sha) end
+  if last then return "index_only", is, journal, last end
+  return nil, is, journal
 end
 
--- One release decision, before either door can call a download, an index, or a current
--- install a success. Only the release door may dispatch, through the existing lane.
-local function released(F, repo, root, door, facts, tip, sha, installed)
-  local function hold(problem, j, state)
-    facts[#facts + 1] = problem
-    return answer(door, state or "release unknown", facts, j and ("wa land status --run " .. j.run) or "wa factory status",
-      "reconcile read-only before continuing", 1)
-  end
-  local unit, problem = cut_running(F)
-  if problem then return hold(problem) end
-  local snapshot, why = read_cut(F, sha)
-  if not snapshot and not unit then return hold(why) end
-  if why then facts[#facts + 1] = why end
-  local j = snapshot and snapshot.journal
-  if j then
-    facts[#facts + 1] = "cut " .. j.run .. " of " .. snapshot.target .. ": " .. tostring(j.result or "legacy receipt")
-      .. (published(j.publish) and ("; node " .. j.publish.state) or "")
-    if type(j.steps) == "table" then
-      for _, name in ipairs(release_machine().STEPS) do
-        local step = j.steps[name]
-        if type(step) == "table" and step.state == "running" then facts[#facts + 1] = "journal: " .. name .. " running" end
-      end
-    end
-  end
-  if unit then
-    local stamp = unit:match("cut%-(%d+)")
-    local _, last = sh(F, "grep '^land:' " .. q(F.data_dir() .. "/release-lane/cut-" .. stamp .. ".log") .. " 2>/dev/null | tail -n 1 | cut -c1-200")
-    facts[#facts + 1] = unit .. " is cutting a release; the unit alone does not identify its commit"
-    if last ~= "" then facts[#facts + 1] = "last step: " .. last end
-    return answer(door, "cutting", facts, "journalctl --user -u " .. unit .. " -n 30 --no-pager", "read this unit, not a new cut")
-  end
-
-  -- The download and Latest probes can take seconds. A new owner, a rewritten stop, or
-  -- moving main invalidates the decision. This is a read fence, not an atomic lane lock.
-  local function recheck()
-    local now, failure = read_cut(F, sha)
-    if not now then return hold(failure) end
-    if now.names ~= snapshot.names or now.head ~= snapshot.head or now.text ~= snapshot.text or main_tip(F, repo) ~= tip then
-      return hold("release journal or origin/main changed during the check")
-    end
-    local owner, err = cut_running(F)
-    if owner or err then return hold(err or (owner .. " took the release lane during the check")) end
-  end
-
-  if j and not completed(j) then
-    if j.stopped_at then
-      facts[#facts + 1] = "stopped at " .. tostring(j.stopped_at) .. ": " .. tostring(j.stop_detail or ""):gsub("[\r\n]", " "):sub(1, 300)
-    end
-    if snapshot.target ~= sha or snapshot.head ~= snapshot.text then
-      return hold("the stopped or incomplete cut is not the latest cut of the requested tree", j, "cut incomplete")
-    end
-    if not recovery.resumable(j, release_machine()) then return hold("no unambiguous resume of this journal", j, "cut incomplete") end
-    -- Collect admitted the original tree. Never override a subsequent red verdict on it.
-    if health_of(F, sha) == "red" then return hold("factory health now judges this tree red", j, "main is red") end
-    local blocked = recheck()
-    if blocked then return blocked end
-    if door == "next" then
-      return answer(door, "cut stopped", facts, "wa factory release --commit " .. sha, "continue only this cut")
-    end
-    -- --run inherits the original signer, ring and no_deploy; never start a fresh cut as a fallback.
-    local code, out, err = sh(F, "wa factory release --run " .. q(j.run) .. " --commit " .. sha, repo)
-    for _, line in ipairs(lines_of(out ~= "" and out or err, 6)) do facts[#facts + 1] = line end
-    if admitted(code, out) == nil then
-      return hold("resume outcome unknown: " .. err:sub(1, 200), j, "resume unknown")
-    end
-    if code ~= 0 then
-      M.inner_refusal(facts, out, err)
-      return hold("resume did not confirm admission", j, "resume refused")
-    end
-    return answer(door, "cut resumed", facts, "wa land status --run " .. j.run, "check the same journal")
-  end
-
-  local gap, gap_code
-  if sha == tip then
-    local code, reason = sh(F, "bash -c " .. q('. "$1" && wa_release_latest_client_gap') .. " _ "
-      .. q(root .. "/scripts/lib/release-latest.sh"))
-    gap_code = code
-    if code == 0 and reason ~= "" then gap = reason; facts[#facts + 1] = gap end
-  end
-  local how, last, proof, rc, index_problem
-  if installed and not gap and (not j or j.result) then
-    if installed_is(F, repo, installed, sha) or M.loads_same(F, repo, root, installed, sha) then how = "installed"
-    else
-      last, index_problem = last_release_of(F, repo, sha)
-      if last and installed_is(F, repo, installed, last.commit) then how = "current" end
-    end
-  end
-  if not how then
-    proof, rc = proven(F, repo, root, sha)
-    if proof then how = "download"
-    elseif j and j.result == "done" and type(j.plan) == "table" and j.plan.lua_only then how = "lua_only"
-    else
-      if not installed then last, index_problem = last_release_of(F, repo, sha) end
-      if last then how = "index_only" end
-    end
-  end
-  local blocked = recheck()
-  if blocked then return blocked end
-  if index_problem and (not how or gap) then return hold(index_problem, j) end
-  if gap_code and gap_code ~= 0 then
-    facts[#facts + 1] = "GitHub Latest client coverage unknown (exit " .. gap_code .. ")"
-    if not how then return hold("cannot establish release coverage", j) end
-  end
-  if (not how or gap) and proof == nil then return hold("download proof unknown (exit " .. tostring(rc) .. ")", j) end
-  if j and not j.result and how ~= "download" then
-    return hold("legacy node receipt without download proof", j, "published, not yet installable")
-  end
-  if j and (not how or gap) then
-    return hold("the existing cut does not prove a complete download; do not cut it again", j, "published, not yet installable")
-  end
-  return nil, how, j, last, gap, recheck
+-- Node downloads and the Linux index do not prove GitHub Latest serves the
+-- Windows client. Only a measured gap is a reason to cut again.
+local function latest_client_gap(F, root)
+  local code, reason = sh(F, "bash -c " .. q('. "$1" && wa_release_latest_client_gap') .. " _ "
+    .. q(root .. "/scripts/lib/release-latest.sh"))
+  return code == 0 and reason ~= "" and reason or nil
 end
 
 function M.release(F, opts)
   local door = "release" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
-  local again = "wa factory status"
+  local again = "wa factory release" .. (opts.commit and (" --commit " .. opts.commit) or "")
   local repo = F.repo()
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
-  local fetched = fetch(F, repo)
-  local tip = main_tip(F, repo)
-  if fetched ~= 0 or not tip or #tip ~= 40 then return answer(door, "main unknown", { "cannot refresh origin/main" }, again, nil, 1) end
-  local sha = tip
+  fetch(F, repo)
+  local sha = main_tip(F, repo)
+  local tip = sha
   if opts.commit then
-    local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q --end-of-options " .. q(opts.commit .. "^{commit}"))
-    if code ~= 0 or #named ~= 40 or not named:match("^%x+$") or sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. named .. " origin/main") ~= 0 then
-      return answer(door, "not on main", { tostring(opts.commit) .. " is not a verified commit on origin/main" }, again, nil, 1)
+    local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
+    if code ~= 0 or sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. named .. " origin/main") ~= 0 then
+      return answer(door, "not on main", { tostring(opts.commit) .. " is not a commit on origin/main: a release is cut of landed work" },
+        "wa factory release", "it releases main's tip", 1)
     end
     sha = named
   end
-  local facts = { "commit " .. sha .. (opts.commit and "" or " (origin/main)") }
-  local response, how, journal, last, gap, recheck = released(F, repo, root, door, facts, tip, sha)
-  if response then return response end
+  if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
+  local facts = { "commit " .. short(sha) .. (opts.commit and "" or " (origin/main)") }
+
+  local how, is, journal, last = released(F, repo, root, sha)
+  local gap = sha == tip and latest_client_gap(F, root)
+  if gap then facts[#facts + 1] = gap end
   local tag = journal and type(journal.publish) == "table" and journal.publish.tag or nil
   if not gap and how == "download" then
     facts[#facts + 1] = "a release that installs " .. short(sha) .. " by download exists" .. (tag and (" (" .. tostring(tag) .. ")") or "")
-    return answer(door, "released", facts, "wa factory deploy" .. (opts.commit and (" --commit " .. sha) or ""), "it installs it on this node")
+    return answer(door, "released", facts, "wa factory deploy", "it installs it on this node")
   end
   -- A LUA-ONLY RELEASE PUBLISHES NO NODE RELEASE (land.lua: the cut's lua-scripts-only set, chosen when a published
   -- release holds this host program): its signed Lua-tree record is the release, and a tree node installs it.
   if not gap and how == "lua_only" then
     facts[#facts + 1] = tostring(journal.plan.lua_only)
     facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
-    if opts.commit then return answer(door, "released (Lua only)", facts, "wa factory status", "no exact tree deploy; do not substitute main") end
     return answer(door, "released (Lua only)", facts, "wa factory deploy",
       "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
   end
   if not gap and how == "index_only" then
     facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit)
       .. "): only release metadata differs, so a cut of it would publish the same program again"
-    if opts.commit then return answer(door, "nothing to release", facts, "wa factory status", "the index names another commit", 1) end
     return answer(door, "nothing to release", facts, "wa factory deploy --commit " .. short(last.commit),
       "it installs " .. last.tag .. "; the next release is cut after the next landing", 1)
   end
+  local unit = cut_running(F)
+  if unit then
+    local _, last = sh(F, "f=$(ls -t " .. q(F.data_dir() .. "/release-lane") .. "/cut-*.log 2>/dev/null | head -1); grep '^land:' \"$f\" 2>/dev/null | tail -n 1 | cut -c1-200")
+    facts[#facts + 1] = unit .. " is cutting a release"
+    if last ~= "" then facts[#facts + 1] = "last step: " .. last end
+    return answer(door, "cutting", facts, again, cut_hint(F) .. "; this only reads")
+  end
+  if journal and is ~= true and type(journal.publish) == "table" and journal.publish.state == "published" then
+    facts[#facts + 1] = tostring(tag) .. " is published (cut " .. tostring(journal.run) .. ")"
+    facts[#facts + 1] = is == nil and "the download check did not answer in 45 s" or "its assets do not all answer by download yet"
+    return answer(door, "published, not yet installable", facts, again, "the channel answers within a minute of a publish")
+  end
+  if journal and (journal.result == "stopped" or journal.stopped_at) then
+    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " stopped at " .. tostring(journal.stopped_at) .. ": " .. tostring(journal.stop_detail or ""):sub(1, 300)
+    -- ASKING AGAIN CONTINUES IT (EVOLUTION-PLAN.md section 5: --resume is retired, and this door's own contract is
+    -- that asking again is how its work is followed - "asking again starts nothing twice"). The machine continues
+    -- the SAME journal, named by --run: nothing is started beside it and no step is repeated.
+    local rcode, rout, rerr = sh(F, "wa factory release --run " .. q(journal.run), repo)
+    for _, line in ipairs(lines_of(rout ~= "" and rout or rerr, 6)) do facts[#facts + 1] = line end
+    if rcode ~= 0 then M.inner_refusal(facts, rout, rerr) end
+    return answer(door, rcode == 0 and "cut resumed" or "resume refused", facts, again,
+      rcode == 0 and "it continues that cut from the step that stopped; this only reads from now on" or "its refusal names the step that stopped",
+      rcode == 0 and 0 or 1)
+  end
+
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
   -- GREEN IS ONE RULE (mission health-confirm-runs-rows, 14/12, with factory-boring item 4): health_of asks
   -- land.health_judgement, which judges green by land.health_record_green - the same rule the cut's admission
@@ -1010,22 +884,16 @@ function M.release(F, opts)
     -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
     -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
     -- that peer's, never this release's. With the deploy skipped, canaries asks this node only ("fleet: not asked").
-    local blocked = recheck()
-    if blocked then return blocked end
     local ccode, cout, cerr = sh(F, "wa factory release --commit " .. sha .. " --no-deploy", repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
     end
-    if admitted(ccode, cout) == nil then
-      facts[#facts + 1] = "cut admission not confirmed: " .. cerr:sub(1, 200)
-      return answer(door, "cut unknown", facts, "wa factory status", "check ownership before retrying", 1)
-    end
     if ccode ~= 0 then
       M.inner_refusal(facts, cout, cerr)
-      return answer(door, "cut refused", facts, "wa factory status", "check ownership before retrying", 1)
+      return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1)
     end
     facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
-    return answer(door, "cut started", facts, opts.commit and "wa factory status" or "wa factory next", cut_hint(F) .. "; this only reads")
+    return answer(door, "cut started", facts, again, cut_hint(F) .. "; this only reads")
   end
   if judged == "red" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
@@ -1039,17 +907,10 @@ function M.release(F, opts)
   facts[#facts + 1] = judged == "not judged" and ("factory health measured " .. short(sha) .. " and judged nothing: " .. tostring(record.reason or "no reason recorded"):sub(1, 200))
     or ("factory health has not judged " .. short(sha) .. " yet" .. (record.sha and (" (its newest verdict is for " .. short(record.sha) .. ")") or ""))
   local group = tostring(F.read(repo .. "/.git/wa-factory/health.pid") or ""):match("%d+")
-  local alive = group and sh(F, "kill -0 -- -" .. group .. " 2>/dev/null")
-  if alive and alive ~= 0 and alive ~= 1 then return answer(door, "health unknown", facts, again, "health owner check failed", 1) end
-  if alive == 0 then
+  if group and sh(F, "kill -0 -- -" .. group .. " 2>/dev/null") == 0 then
     facts[#facts + 1] = "a health run is alive (process group " .. group .. ")"
     return answer(door, "health is judging", facts, again, health_hint(F, repo) .. "; this only reads")
   end
-  if opts.commit and sha ~= tip then
-    return answer(door, "not judged", facts, again, "a health run on main would judge a different commit", 1)
-  end
-  local blocked = recheck()
-  if blocked then return blocked end
   local hcode = sh(F, "setsid -f nice -n 19 bash " .. q(repo .. "/scripts/factory-health.sh") .. " --repo " .. q(repo) .. " >/dev/null 2>&1 < /dev/null")
   facts[#facts + 1] = hcode == 0 and "started factory health beside the train" or "factory health could not be started"
   return answer(door, hcode == 0 and "health started" or "health not started", facts, again,
@@ -1305,17 +1166,19 @@ function M.next(F)
   local repo = F.repo()
   if not repo then return answer("next", "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, "wa factory status", nil, 2) end
   local root = M.scripts_root(F, repo)
-  local fetched = fetch(F, repo)
+  fetch(F, repo)
   local sha = main_tip(F, repo)
-  if fetched ~= 0 or not sha or #sha ~= 40 then return answer("next", "main unknown", { "cannot refresh origin/main" }, "wa factory status", nil, 1) end
-  local installed = M.installed()
+  if not sha then return answer("next", "main unknown", { "origin/main could not be read in " .. repo }, "wa factory status", nil, 1) end
+  local installed, _, update = M.installed()
   local facts = { "origin/main " .. short(sha) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
-  local response, how, journal, last, gap = released(F, repo, root, "next", facts, sha, sha, installed)
-  if response then return response end
-  if not gap then
-    if how == "installed" then
+  local gap = latest_client_gap(F, root)
+  if gap then
+    facts[#facts + 1] = gap
+  else
+    if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
       return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
     end
+    local how, _, journal, last = released(F, repo, root, sha, installed)
     if how == "current" then
       facts[#facts + 1] = "installed release " .. last.tag .. " (" .. short(last.commit) .. "); origin/main differs only in release metadata"
       return answer("next", "up to date", facts, "none - this node runs the current release; a new change starts with: wa factory land <branch>")
