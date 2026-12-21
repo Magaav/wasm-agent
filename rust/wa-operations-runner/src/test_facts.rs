@@ -33,13 +33,6 @@ fn now_ms() -> u64 {
 }
 
 impl NodeFacts for TestFacts {
-    fn shell_config(&self) -> &'static (String, String) {
-        static SHELL: OnceLock<(String, String)> = OnceLock::new();
-        SHELL.get_or_init(|| match std::env::var("WASM_AGENT_SHELL") {
-            Ok(explicit) if !explicit.is_empty() => (explicit, "-c".to_string()),
-            _ => ("/bin/bash".to_string(), "-c".to_string()),
-        })
-    }
     fn node_thread_id(&self) -> usize { 0 }
     fn in_turn(&self) -> bool { std::env::var("WASM_AGENT_IN_TURN").ok().as_deref() == Some("1") }
     fn run_cancel_requested(&self) -> bool {

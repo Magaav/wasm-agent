@@ -163,6 +163,11 @@ async function stop(child) {
   await until(async()=> (await request(service+'/health')).status===200,'registry restart');
   check((await request(service+'/role','POST',grantBody,signedGrant)).status===409,'role grant replay stays refused after registry restart');
   if (process.argv[3]) {
+    // Keep the installer's private MinGit (when needed) in this fixture, not the real profile.
+    const packagedEnv={...clean,LOCALAPPDATA:path.join(work,'guest local app data')};
+    const installerTest=spawnSync('powershell',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'scripts/test-windows-bash.ps1')],
+      {env:packagedEnv,encoding:'utf8',timeout:60000,windowsHide:true});
+    if (installerTest.status!==0) throw new Error('Bash setup: '+installerTest.stdout+installerTest.stderr);
     const archive=path.resolve(process.argv[3]);
     const descriptorPath=path.join(work,'release.json');
     const localRelease={schema:1,available:true,package_url:require('node:url').pathToFileURL(archive).href,
@@ -177,7 +182,7 @@ async function stop(child) {
     const bootLog=path.join(work,'bootstrap.log'), bootFd=fs.openSync(bootLog,'w');
     const inputFile=path.join(work,'bootstrap-input.txt'); fs.writeFileSync(inputFile,'pasted-node\r\nCONNECT\r\n');
     const inputFd=fs.openSync(inputFile,'r');
-    try { boot=spawnSync('powershell',psArgs,{env:clean,stdio:[inputFd,bootFd,bootFd],timeout:180000,windowsHide:true}); }
+    try { boot=spawnSync('powershell',psArgs,{env:packagedEnv,stdio:[inputFd,bootFd,bootFd],timeout:180000,windowsHide:true}); }
     finally {
       fs.closeSync(bootFd); fs.closeSync(inputFd);
       const launchers=path.join(nodeHome,'.wasm-agent','launchers');
@@ -188,10 +193,12 @@ async function stop(child) {
     const bootOutput=fs.readFileSync(bootLog,'utf8');
     if(boot.error || boot.status!==0) throw new Error('bootstrap: '+(boot.error || '')+'\n'+bootOutput);
     check(bootOutput.includes('CONNECTED as guest'),'paste-once bootstrap installs extracted package and verifies guest registration');
-    const node={home:nodeHome,env:{...clean,WASM_AGENT_HOME:nodeHome}};
+    const node={home:nodeHome,env:{...packagedEnv,WASM_AGENT_HOME:nodeHome}};
     Object.assign(node,cli(node,['node']).value);
     const profile=JSON.parse(fs.readFileSync(path.join(nodeHome,'.wasm-agent/enrollment.json'),'utf8'));
     node.url=`http://127.0.0.1:${profile.port}`;
+    const shell=await direct(node,admin,'bash',{command:'test -n "$BASH_VERSION" && printf wa-bash-ready',timeout_seconds:15});
+    check(!shell.value.error && shell.value.stdout==='wa-bash-ready','installed guest runs a real Bash command through the supervisor');
     const file=path.join(nodeHome,'bootstrap-effect.txt');
     check(!(await direct(node,admin,'write',{path:file,content:'packaged bootstrap effect'})).value.error && fs.readFileSync(file,'utf8')==='packaged bootstrap effect','bootstrapped package accepts authorized tool effect with no model');
     check(fs.readFileSync(path.join(nodeHome,'.wasm-agent/node.name'),'utf8').trim()==='pasted-node','name prompt becomes the actual node name');
@@ -199,7 +206,7 @@ async function stop(child) {
     const shim=path.join(work,'shim','wa.cmd'), forbiddenKey=path.join(work,'must-not-create.key');
     const shimTest=spawnSync('powershell',['-NoProfile','-ExecutionPolicy','Bypass','-Command',
       '. (Join-Path $env:WA_TEST_INSTALL scripts/lib/first-run.ps1); . (Join-Path $env:WA_TEST_INSTALL scripts/lib/managed-guest.ps1); Write-WaGuestShim -Path $env:WA_TEST_SHIM -Install $env:WA_TEST_INSTALL -NodeHome $env:WA_TEST_HOME; & $env:WA_TEST_SHIM node'],
-      {env:{...clean,WA_TEST_INSTALL:installed,WA_TEST_HOME:nodeHome,WA_TEST_SHIM:shim,
+      {env:{...packagedEnv,WA_TEST_INSTALL:installed,WA_TEST_HOME:nodeHome,WA_TEST_SHIM:shim,
         WASM_AGENT_HOME:registry.home,WASM_AGENT_NODE_KEY:forbiddenKey,WA_SCRIPT:'must-not-run.lua',WASM_AGENT_LLM_API_KEY:'synthetic-do-not-inherit'},encoding:'utf8',timeout:30000,windowsHide:true});
     if(shimTest.status!==0) throw new Error('shim: '+shimTest.stdout+shimTest.stderr);
     check(JSON.parse(shimTest.stdout.trim()).node_id===node.node_id && !fs.existsSync(forbiddenKey),'service command shim discards ambient operator identity, key and script overrides');
@@ -211,12 +218,12 @@ async function stop(child) {
     check(!(await direct(node,admin,'read',{path:file})).value.error,'packaged connect renews explicit consent and reuses its own server');
     const cancelledHome=path.join(work,'cancelled home'), cancelledInstall=path.join(work,'cancelled install');
     const cancelled=spawnSync('powershell',[...psArgs.slice(0,psArgs.indexOf('-InstallDir')),'-Name','cancelled-node','-InstallDir',cancelledInstall,'-NodeHome',cancelledHome,'-NoRegisterCommand'],
-      {env:clean,input:'NO\r\n',encoding:'utf8',timeout:60000,windowsHide:true});
+      {env:packagedEnv,input:'NO\r\n',encoding:'utf8',timeout:60000,windowsHide:true});
     check(cancelled.status!==0 && !fs.existsSync(cancelledHome),'declining consent never creates an enrolled customer home or starts a node');
     check(!fs.existsSync(cancelledInstall) || cancelled.stdout.includes('Installation remains'),'cancellation reports a completed background installation if one remains');
     fs.writeFileSync(descriptorPath,JSON.stringify({...localRelease,sha256:'0'.repeat(64)}));
     const badInstall=path.join(work,'bad checksum install');
-    const bad=spawnSync('powershell',[...psArgs.slice(0,psArgs.indexOf('-InstallDir')),'-Name','bad-checksum','-InstallDir',badInstall,'-NodeHome',path.join(work,'bad checksum home'),'-AcceptAccess','-NoRegisterCommand'],{env:clean,encoding:'utf8',timeout:60000,windowsHide:true});
+    const bad=spawnSync('powershell',[...psArgs.slice(0,psArgs.indexOf('-InstallDir')),'-Name','bad-checksum','-InstallDir',badInstall,'-NodeHome',path.join(work,'bad checksum home'),'-AcceptAccess','-NoRegisterCommand'],{env:packagedEnv,encoding:'utf8',timeout:60000,windowsHide:true});
     check(bad.status!==0 && !fs.existsSync(badInstall),'bootstrap refuses checksum mismatch before running packaged code');
   }
   guest.profile=JSON.parse(fs.readFileSync(path.join(guest.home,'.wasm-agent/enrollment.json'),'utf8'));

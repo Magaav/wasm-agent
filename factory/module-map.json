@@ -29329,7 +29329,8 @@
       "id": "pipeline-lib-release-package",
       "kind": "shell",
       "paths": [
-        "scripts/lib/release-package.ps1"
+        "scripts/lib/release-package.ps1",
+        "scripts/lib/windows-bash.ps1"
       ],
       "checks": [
         "cli-help",
@@ -51184,7 +51185,8 @@
       "id": "shell-test-managed-network",
       "kind": "shell",
       "paths": [
-        "scripts/test-managed-network.cjs"
+        "scripts/test-managed-network.cjs",
+        "scripts/test-windows-bash.ps1"
       ],
       "checks": [
         "cli-help",

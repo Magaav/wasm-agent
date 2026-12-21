@@ -10,7 +10,7 @@ import zipfile
 
 ASSET = 'wa-windows-x64.zip'
 REQUIRED = {'wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe',
-            'wa-window.exe', 'WebView2Loader.dll', 'ui/index.html', 'LICENSE'}
+            'wa-window.exe', 'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE'}
 
 
 def stage(candidate, commit, output):

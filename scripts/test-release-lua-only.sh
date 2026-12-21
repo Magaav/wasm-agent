@@ -80,9 +80,9 @@ done
 
 # Put each script edit below the Lua tip: published host coverage can
 # predate wiring already on main, even when the latest commit is pure Lua.
-for path in scripts/install-windows.ps1 scripts/stage-windows-client.py scripts/publish-linux-channel.sh scripts/install.sh scripts/test-linux-channel.sh; do
+for path in scripts/install-windows.ps1 scripts/lib/windows-bash.ps1 scripts/release/install.ps1 scripts/stage-windows-client.py scripts/publish-linux-channel.sh scripts/install.sh scripts/test-linux-channel.sh; do
   probe='# probe'
-  [ "$path" != scripts/install-windows.ps1 ] || probe=$'# probe\r'
+  [[ "$path" != *.ps1 ]] || probe=$'# probe\r'
   WIRINGC="$(commit_with "$path" "$probe")"
   git -C "$REPO" checkout -q --detach "$WIRINGC"
   TIP="$(commit_with lua/core/factory_door.lua '-- probe')"

@@ -99,7 +99,7 @@ digest=$(python3 - "$HOME/candidate.zip" "${WINDOWS_COMMIT_OVERRIDE:-$4}" <<'PYZ
 import hashlib, json, pathlib, sys, zipfile
 path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
 names = ['wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
-         'WebView2Loader.dll', 'ui/index.html', 'LICENSE']
+         'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE']
 with zipfile.ZipFile(path, 'w') as package:
     records = []
     for name in names:

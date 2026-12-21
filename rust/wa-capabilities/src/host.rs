@@ -226,23 +226,8 @@ pub(crate) fn shell_config() -> &'static (String, String) {
             }
         }
         if cfg!(target_os = "windows") {
-            let mut candidates = vec![
-                // Use the real MSYS interpreter, not Git's bin launcher. The
-                // launcher recursively respawns wrappers and console hosts.
-                r"C:\Program Files\Git\usr\bin\bash.exe".to_string(),
-                r"C:\Program Files (x86)\Git\usr\bin\bash.exe".to_string(),
-                r"C:\Program Files\Git\bin\bash.exe".to_string(),
-                r"C:\Program Files (x86)\Git\bin\bash.exe".to_string(),
-            ];
-            for name in ["bash.exe", "sh.exe"] {
-                if let Some(found) = which_on_path(name) {
-                    candidates.push(found);
-                }
-            }
-            for candidate in candidates {
-                if std::path::Path::new(&candidate).is_file() {
-                    return (candidate, "-c".to_string());
-                }
+            if let Some(bash) = wa_operation::shell_env::windows_bash().or_else(|| which_on_path("sh.exe")) {
+                return (bash, "-c".to_string());
             }
             return ("cmd".to_string(), "/C".to_string());
         }

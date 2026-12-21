@@ -11,7 +11,8 @@ function Get-WaReleaseFiles {
     'ui/fonts/LICENSE-SymbolsNerdFont-MIT.txt',
     'scripts/upgrade.sh', 'LICENSE', 'README.md', 'AGENTS.runtime.md',
     'bin/wa.cmd', 'scripts/first-run.ps1', 'scripts/lib/first-run.ps1',
-    'scripts/lib/release-package.ps1', 'scripts/lib/managed-guest.ps1', 'install.ps1'
+    'scripts/lib/release-package.ps1', 'scripts/lib/managed-guest.ps1',
+    'scripts/lib/windows-bash.ps1', 'install.ps1'
   )
 }
 
