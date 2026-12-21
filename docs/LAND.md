@@ -256,7 +256,7 @@ A bare `wa land --resume` never continues a release run, and a bare `wa factory 
 landing: the cut is named by `--run <id>`, and `--resume` is not a flag of `wa factory release` (`docs/FACTORY.md`).
 
 **The cut starts itself inside the release lane's own unit.** `wa factory release` on a node with systemd starts a
-transient user unit (`wa-release-cut-<epoch>`) whose `EnvironmentFile=` is the lane's one file,
+transient user unit (`wa-release-cut-active`) whose `EnvironmentFile=` is the lane's one file,
 `~/.wasm-agent/lane/release.env` - the only place the vault's admin URL and the token's path live - and whose
 `PATH` is discovered rather than guessed: the caller's own tool directories, `~/.cargo/bin` (cargo,
 cargo-zigbuild), `~/.local/bin` (zig), mise's `gh`, then the system dirs. It also gets `XDG_RUNTIME_DIR` and
@@ -265,6 +265,19 @@ read, printed or copied by this program: systemd reads the file, and the paths a
 the command and in the dry run. A node with no `systemd-run`, or with no lane environment file, says so by name
 and runs the cut in the shell it was given; `--in-lane` asks for that deliberately. The child carries
 `--in-lane`, so a cut can never start a second unit in a loop.
+
+The transient writer name is shared across requests on one user manager. A second systemd launch cannot
+occupy it until the first unit is collected. Each attempt has its own `release-lane/cut-<uuid>.log`;
+`--dry-run` uses a separate `wa-release-check-<uuid>` foreground unit. Check `wa factory status` after an
+unconfirmed start. Do not force a second cut with `--in-lane`. An attempt is not a release receipt:
+the name can be reused after exit, and shell runs do not hold it.
+
+A production cut reserves its commit in `release-lane/claims/<commit>.json` before its first journal write.
+If the reservation has no matching journal, both doors report unknown ownership and stop. Inspect the
+record, attempt log and journal before recovery. A missing journal does not justify clearing a claim or
+starting another cut. A continuation reserves the exact bytes of the stopped journal (`.stop-<sha256>`).
+If that reservation exists and the journal has not changed, inspect the attempt instead of resuming again.
+Only the release command may continue a release; `wa land status --run <id>` stays read-only.
 
 The gate accepts **factory health's verdict for the same tree**: `scripts/factory-health.sh` writes one
 `factory-health: <sha12> judged: ... 0 blocking green` line per judgement, and a release whose tree object is
