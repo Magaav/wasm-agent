@@ -23,7 +23,17 @@ ship_second_opinion() {
   [ -d rust ] || return 0
   log=$(mktemp) || return 0
   # THE SECOND RUN, ALONE: the same crate, on the same tree, with nothing else running in this process.
-  if ( cd rust && cargo test -p "$crate" --offline > "$log" 2>&1 ); then
+  if (
+    # fast.sh builds wa-term beside this tree's tests. The terminal tests (including
+    # pasted images) look in the same target's release/ even for a debug test. Bare
+    # cargo under rust/ loses that companion and can charge a different failure (#441).
+    if [ "$crate" = wa-capabilities ]; then
+      . scripts/lib/build-target.sh || exit 1
+      CARGO_TARGET_DIR=$(wa_build_target "$PWD") || exit 1
+      export CARGO_TARGET_DIR
+    fi
+    cd rust && cargo test -p "$crate" --offline
+  ) > "$log" 2>&1; then
     rm -f "$log"
     return 1
   fi

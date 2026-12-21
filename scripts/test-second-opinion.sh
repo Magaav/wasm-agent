@@ -24,6 +24,11 @@ cat > "$stub/cargo" <<'STUB'
 #!/usr/bin/env bash
 n=$(( $(cat "${CARGO_COUNT:-/dev/null}" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "${CARGO_COUNT:-/dev/null}"
+if [ -n "${EXPECT_TERM_TARGET:-}" ]; then
+  [ "${CARGO_TARGET_DIR:-}" = "$EXPECT_TERM_TARGET" ] && [ -x "$CARGO_TARGET_DIR/release/wa-term" ] || {
+    echo 'error: no wa-term beside the test binary' >&2; exit 101;
+  }
+fi
 if [ "$n" -ge "${CARGO_PASS_AT:-2}" ]; then exit 0; fi
 echo "thread 'a_test' panicked at wa-engine/tests/x.rs:1" >&2
 exit 101
@@ -46,6 +51,20 @@ export WA_SECOND_OPINION_WHY="$stub/why2"
 ship_second_opinion "rust wa-engine"; rc=$?
 ok 'a crate red alone is charged' "$([ "$rc" -eq 0 ] && echo 1 || echo 0)" "exit $rc"
 ok 'and the reason it was charged is captured for the report' "$(grep -q 'panicked' "$stub/why2" 2>/dev/null && echo 1 || echo 0)"
+
+# #441: fast.sh built wa-term in this tree's target. The isolated cargo test used
+# rust/target instead, so a graph failure turned into an unrelated pasted-image panic.
+. scripts/lib/build-target.sh
+term_target=$(WASM_AGENT_HOME="$stub" wa_build_target "$ROOT") || exit 1
+mkdir -p "$term_target/release"
+touch "$term_target/release/wa-term"; chmod +x "$term_target/release/wa-term"
+export CARGO_COUNT="$stub/count-term" CARGO_PASS_AT=1 WA_SECOND_OPINION_WHY="$stub/why-term"
+WASM_AGENT_HOME="$stub" EXPECT_TERM_TARGET="$term_target" CARGO_TARGET_DIR="$stub/other" \
+  ship_second_opinion "rust wa-capabilities"; rc=$?
+ok 'the capabilities re-run sees the terminal built by fast.sh' "$([ "$rc" -eq 1 ] && [ "$(cat "$CARGO_COUNT")" = 1 ] && echo 1 || echo 0)" "exit $rc"
+CARGO_PASS_AT=99 WASM_AGENT_HOME="$stub" EXPECT_TERM_TARGET="$term_target" \
+  ship_second_opinion "rust wa-capabilities"; rc=$?
+ok 'a real capabilities failure still counts' "$([ "$rc" -eq 0 ] && grep -q 'panicked' "$WA_SECOND_OPINION_WHY" && echo 1 || echo 0)"
 
 # 3. ANYTHING THAT IS NOT A CRATE HAS NO SECOND OPINION: charged as before, and nothing runs.
 export CARGO_COUNT="$stub/count3" CARGO_PASS_AT=1
