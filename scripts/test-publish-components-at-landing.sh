@@ -182,6 +182,33 @@ ok "$([ "$rc" != 0 ] && echo 1)" "an asset whose status cannot be read refuses t
 ok "$(printf '%s' "$out" | grep -q 'components_publish_unanswerable' && echo 1)" "by name: components_publish_unanswerable" "$(printf '%s' "$out" | tail -2)"
 ok "$(! grep -q '^release upload \|^release create ' "$GH_LOG" && echo 1)" "and nothing was uploaded" "$(cat "$GH_LOG")"
 unset WA_RELEASE_DOWNLOAD_BASE
+# Factory cut: the downloader and uploader share a fake GitHub. A zero from
+# upload is NOT a receipt; the public bundle has to pass the real pin check.
+(
+  export WA_RELEASE_DOWNLOAD_BASE="$WA_RELEASE_DOWNLOAD_BASE_LOCAL"
+  export FAKE_GH_STATE="$W/srv/Magaav/wasm-agent/releases/download"
+  . "$SRC/scripts/lib/fake-gh.sh"
+  wa_fake_gh_install "$W/cut-bin" || exit 1
+  export PATH="$W/cut-bin:$PATH"
+  cp "$SRC/scripts/publish-linux-channel.sh" "$REPO/scripts/" || exit 1
+  cp "$SRC/scripts/lib/"{release-completeness,landing-components-publish}.sh "$REPO/scripts/lib/" || exit 1
+  mkdir -p "$W/cut/components" || exit 1
+  cp "$BUNDLE"/svc-alpha.* "$REPO/components.lock" "$W/cut/components/" || exit 1
+  unset WA_COMPONENTS_BUNDLE WA_PUBLISH_COMPONENTS
+  rm -rf -- "$DIST"; rm -f -- "$API_TAG"
+  cut() { bash "$REPO/scripts/publish-linux-channel.sh" --tree "$REPO" --commit "$COMMIT" --ensure-components-only --out "$W/cut"; }
+  if WA_PUBLISH_COMPONENTS=0 cut || [ -e "$DIST" ]; then exit 11; fi
+  cut || exit 12
+  cmp "$DIST/components.lock" "$REPO/components.lock" || exit 13
+  cmp "$DIST/svc-alpha.wasm" "$BUNDLE/svc-alpha.wasm" || exit 14
+  touch "$API_TAG"
+  FAKE_GH_FAIL=publish cut || exit 15
+  printf 'corrupt\n' > "$DIST/svc-alpha.wasm"
+  if cut || [ "$(cat "$DIST/svc-alpha.wasm")" != corrupt ]; then exit 16; fi
+  exit 0
+) > "$W/cut.log" 2>&1; rc=$?
+ok "$([ "$rc" = 0 ] && echo 1)" "cut: disabled means no write, missing tag repaired, retry read-only, bad bytes never blessed or replaced" "rc=$rc $(tail -10 "$W/cut.log")"
+
 # ---- 5. a bundle that is not the pins is refused, and nothing is uploaded ------------------------------
 printf 'tampered\n' > "$BUNDLE/svc-alpha.wasm"
 : > "$GH_LOG"

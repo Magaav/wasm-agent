@@ -72,3 +72,16 @@ The 18/11-03/12 entries above are history; this is the live queue.
 
 Landed 13/12: change/turns-keeps-newest (harness-polish phase 1); change/mission-presence-other-uid (a reused pid no
 longer blocks `mission.sh start`).
+
+## Factory Hard + Omni Windows (21/12, coordinator a6c613a5)
+
+[Acceptance and scope](factory-hard.md). Parallel branches have disjoint owners; landing and publication are coordinator-only.
+
+| Work | State | Scope |
+|---|---|---|
+| Windows Bash prerequisite | landed bafe658e9 | #448, release and native proof outstanding |
+| [fh-exact-target](fh-exact-target.md) | running | P0: never drop an exact deploy target |
+| [fh-windows-guest](fh-windows-guest.md) | running | Windows guest bootstrap, focused contracts |
+| Factory dependency closure | focused tests | require verified components before node publication |
+| Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
+| Native test loop | pending | clean Windows guests, legacy migration, benchmarks, iteration |

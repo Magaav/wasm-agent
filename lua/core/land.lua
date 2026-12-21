@@ -4301,6 +4301,24 @@ impl.publish = function(run, options)
   local start = run.journal.start or {}
   local account = trim(options.account or start.account)
   local routed = account ~= "" and account ~= "local" and account ~= "this"
+  -- The shipped PUBLISH.sh uploads the node files only. Prove the lock's entire public
+  -- dependency set FIRST, even if this is a retry and the node tag is already there.
+  -- A routed publisher never implicitly authorizes writes from this account.
+  if run.journal.release or options.release then
+    local mode = routed and "--verify-components-only" or "--ensure-components-only"
+    local check = "bash scripts/publish-linux-channel.sh " .. mode .. " --tree " .. quote(slashes(tree)) ..
+      " --commit " .. quote(sha)
+    if not routed and artifacts.dir then check = check .. " --out " .. quote(slashes(artifacts.dir)) end
+    evidence(command_line("verify release dependencies", check))
+    local checked = M.exec(check, slashes(tree), 1800) or {}
+    evidence((checked.stdout or "") .. (checked.stderr or ""))
+    if checked.code ~= 0 then
+      return false, { error = "publish_components_unverified",
+        detail = "cannot confirm the pinned component bundle; no node publication attempted",
+        observed = first_line(trim(checked.stderr) ~= "" and checked.stderr or checked.stdout),
+        next = "resolve the component refusal in " .. M.evidence_path(run.id, "publish") .. " and resume this cut" }
+    end
+  end
   -- WHETHER THE RELEASE EXISTS IS A FACT, AND IT IS ASKED FIRST (21/11, hand fix 5). This used to run AFTER
   -- the credentials gate, so `wa land --resume` on a round whose release HAD been published stopped at
   -- publish_needs_credentials for ever; a systemd user unit met the same gate first, because gh auth lives in
