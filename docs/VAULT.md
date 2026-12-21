@@ -174,6 +174,28 @@ Node management is master-only and local-target-only. Open a remote node's own U
 there is no secret relay to whatever node the picker happens to select. Node/account changes
 invalidate the panel's action scope. Guest/child inference has no admin enrollment authority.
 
+## Masking and direct file import
+
+`wa vault import-string NAME --from PATH` creates the same `string/NAME` as `/vault`.
+Use the command directly on an authorized local file instead of asking a model to read
+or paste it. It preserves final newlines, refuses duplicates and non-regular files,
+and accepts nonempty UTF-8 without NUL up to 1 MiB. It does not delete the source.
+The receipt `vault:NAME [...masked]` is not a generic permission to inject credentials.
+
+In a top-level TUI use `/mask add NAME` and enter the Rust regex privately. `/mask list`
+shows names, `/mask remove NAME` requires confirmation. At most 32 custom rules,
+512 bytes per expression. Empty, invalid, and marker-matching patterns are refused.
+Use patterns, not literal secrets. Built-ins cover recognizable token shapes and PEM/OpenSSH
+private-key blocks. The native host applies the sealed string and rule set to text before
+model dispatch, as well as to submitted chat and tool results. `[...masked]` indicates
+hidden content, not a handle; an authorized reference must be supplied separately.
+
+This is text filtering, not containment. Do not assume coverage of transformed, split or
+encoded copies, images, interactive terminal passthrough or earlier disclosures. Old hosts
+without the native matcher cannot enforce sealed masks. Existing provider, signing and MCP
+broker credentials have not been migrated by this change. Never reset a locked vault to
+activate masking. Verify a recovery path before migrating any real credential.
+
 ## Private strings: `/vault`
 
 In a top-level operator chat, `/vault --add github` and `/vault --update github` prompt

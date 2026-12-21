@@ -25,7 +25,7 @@ check(kinds.ok == true, 'the script ran: ' .. shown(kinds))
 check(tostring(value(kinds)) == 'function,function,function,function', 'tools.wait/cancel/pending/sleep are functions: ' .. shown(kinds))
 
 local ref = run('const k=tools.vault.key("service_x");return [k.name,k.ref,k.value,Object.isFrozen(k)].join("|")')
-check(ref.ok and value(ref) == 'service_x|vault:service_x|xxxx[...value_masked]|true', 'masked reference: ' .. shown(ref))
+check(ref.ok and value(ref) == 'service_x|vault:service_x|[...masked]|true', 'masked reference: ' .. shown(ref))
 local bad = run('return tools.vault.key("../escape")')
 check(not bad.ok and shown(bad):find('invalid vault key name',1,true), 'invalid name rejected: ' .. shown(bad))
 

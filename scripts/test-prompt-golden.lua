@@ -129,6 +129,7 @@ do
     local child = build({ WASM_AGENT_RAW_CODE = '', WASM_AGENT_ENVELOPE_MODE = envelope },
       { id = 'orchestration-worker', allowed = { 'read', 'write', 'bash', 'ls', 'run', 'codemode', 'edit' } })
     eq(names_of(child.tools), 'run', 'arm B ' .. envelope .. ': a child declares the run tool alone')
+    has(child.system, '[...masked] means a value is present but hidden from you.', 'masked values in child envelope')
     has(child.system, TOOL_CALL, 'arm B ' .. envelope .. ': the child gets the run-tool guidance')
     has_not(child.system, CODEMODE_LINE, 'arm B ' .. envelope .. ': the child gets no codemode guidance')
   end

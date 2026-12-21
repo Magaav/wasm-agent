@@ -358,7 +358,7 @@ return {
   }
   helpers.vault=Object.freeze({add:vaultRequest('add'),update:vaultRequest('update'),remove:vaultRequest('remove'),key:function(name){
     if(typeof name!=='string'||!/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new TypeError('invalid vault key name');
-    return Object.freeze({name:name,ref:'vault:'+name,value:'xxxx[...value_masked]'});
+    return Object.freeze({name:name,ref:'vault:'+name,value:'[...masked]'});
   }});
   helpers.at=makeAt(G.tools);
   var boundTools=wrapTools(G.tools,helpers), boundConsole=makeConsole(G.console);

@@ -25,6 +25,29 @@ fn string_operator() {
         assert!(!reply.to_string().contains(planted));
     }
     assert_eq!(control_string(&update).unwrap_err(), "key_changed");
+    let src = dir.join("scratch.txt");
+    let exact = "synthetic key\r\nline 2  \n";
+    std::fs::write(&src, exact).unwrap();
+    let import = || Command::new(env!("CARGO_BIN_EXE_wa-vault"))
+        .args(["import-string", "mail", "--from"]).arg(&src).output().unwrap();
+    let answer = import();
+    assert!(answer.status.success());
+    assert_eq!(answer.stdout, b"vault:mail [...masked]\n");
+    assert!(!import().status.success());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), exact);
+    assert!(open_vault(&Flags::parse(&[]).unwrap()).unwrap().value_matches("string/mail", exact.as_bytes()));
+    let rule = json!({"action":"mask_add","name":"test","value":"FOO-[0-9]+"});
+    assert!(control_string(&rule).unwrap()["ok"] == true);
+    assert!(control_string(&rule).is_err());
+    let listed = control_string(&json!({"action":"mask_list"})).unwrap();
+    assert_eq!(listed["names"], json!(["test"]));
+    assert!(!listed.to_string().contains("FOO"));
+    let mut fields = [planted.into(), exact.trim_end_matches('\n').into(), "test FOO-123".into()];
+    wa_vault::masking::mask_batch(&dir, &mut fields);
+    assert_eq!(fields, ["[...masked]", "[...masked]", "test [...masked]"]);
+    control_string(&json!({"action":"mask_remove","name":"test","confirm":"test"})).unwrap();
+    assert_eq!(wa_vault::masking::masked(&dir, "FOO-123"), "FOO-123");
+    control_string(&json!({"action":"delete","name":"mail","confirm":"mail"})).unwrap();
     control_string(&json!({"action":"delete","name":"sample","confirm":"sample"})).unwrap();
     assert_eq!(control_string(&json!({"action":"list"})).unwrap()["names"], json!([]));
     for file in ["audit.log", "vault.json"] {

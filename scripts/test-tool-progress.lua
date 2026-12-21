@@ -141,7 +141,7 @@ tp.begin("bash", 0)
 tp.observe("curl -H 'authorization: Bearer sk-live-9f2a4c1d8b7e6f50' https://api\n", 1)
 local secret_row = (tp.status({ now = 5 }) or {}).text or ""
 ok(not secret_row:find("sk-live-9f2a4c1d8b7e6f50", 1, true), "a key-shaped value is masked: " .. secret_row)
-ok(secret_row:find("<redacted>", 1, true) ~= nil or secret_row:find("sk-...", 1, true) ~= nil,
+ok(secret_row:find("[...masked]", 1, true) ~= nil,
   "the row says it was redacted")
 -- A value the caller already knows about (the vault's, a value just read) is masked by exact value:
 -- the same policy `redact.secrets` applies to the node's own configured secrets.
@@ -149,7 +149,7 @@ tp.begin("bash", 0)
 tp.observe("export API_KEY=abcdefgh12345678\n", 1)
 local named = (tp.status({ now = 5, secrets = { "abcdefgh12345678" } }) or {}).text or ""
 ok(not named:find("abcdefgh12345678", 1, true), "a known value is masked too: " .. named)
-ok(named:find("<redacted>", 1, true) ~= nil, "and the row says so: " .. named)
+ok(named:find("[...masked]", 1, true) ~= nil, "and the row says so: " .. named)
 tp.finish()
 ok(tp.status({ now = 5 }) == nil, "a finished call has no row")
 

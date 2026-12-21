@@ -1701,6 +1701,9 @@ function M.run(argv)
           end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
+    elseif line == "/mask" or line:match("^/mask%s") then
+      if not keys.top_level(memory.session(agent.session_id)) then ui.say('  mask: top-level session required')
+      else ui.say('  mask: ' .. keys.manage_mask(line, function(page) return ui.ask(balloon.page(page)) end)) end
     elseif (line == '/vault' or line:match('^/vault%s')) and not keys.top_level(memory.session(agent.session_id)) then
       ui.say('  vault: top-level session required')
     elseif line:match('^/vault%s+%-%-') then

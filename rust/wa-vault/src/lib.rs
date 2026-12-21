@@ -32,6 +32,7 @@ pub mod fleet;
 pub mod fleet_proof;
 pub mod fleet_sync;
 pub mod hex;
+pub mod masking;
 pub mod migrate;
 pub mod policy;
 pub mod seed;
