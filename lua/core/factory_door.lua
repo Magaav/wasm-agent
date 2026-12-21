@@ -1148,18 +1148,48 @@ end
 -- DOES <sha> CHANGE ANYTHING THIS NODE LOADS SINCE <installed>? (factory-steps-1-3 item A, measured 08/12.) A release cut
 -- writes its own commit onto main (releases/index-linux.json), and a Lua-only install records the commit its tree came
 -- from, so the tip and the install differed by name forever: every `wa factory deploy` - "this only reads" - asked
--- the sentinel again, and the node restarted for a byte-identical tree (20.9 s, 03:23Z). The same bytes are: the same
--- compiled inputs (the binary), the same Lua-tree digest (lua-core) and no change under scripts/ (the shipped
--- pipeline). Unknown is never "same".
+-- the sentinel again for a byte-identical tree (20.9 s, 03:23Z). Comparing two complete digests cost >2s even for
+-- docs and missed shipped UI, jobs and skills. Worse, a disk walk can't see a Lua file removed from the checkout.
+-- Compare the two commits directly. Disable rename folding so moving a shipped file out still counts as a removal.
 function M.loads_same(F, repo, root, installed, sha)
-  if tostring(installed or "") == "" or tostring(sha or "") == "" then return false end
-  local script = ". " .. q(root .. "/scripts/lib/node-binaries.sh") .. " && . " .. q(root .. "/scripts/lib/lua-tree.sh")
-    .. " && a=$(wa_compiled_inputs_digest \"$0\" \"$1\") && b=$(wa_compiled_inputs_digest \"$0\" \"$2\")"
-    .. " && c=$(wa_lua_tree_digest \"$0\" \"$1\") && d=$(wa_lua_tree_digest \"$0\" \"$2\")"
-    .. " && [ -n \"$a\" ] && [ \"$a\" = \"$b\" ] && [ -n \"$c\" ] && [ \"$c\" = \"$d\" ]"
-    .. " && git -C \"$0\" diff --quiet \"$1\" \"$2\" -- scripts"
-  local code = sh(F, "timeout 60 bash -c " .. q(script) .. " " .. q(repo) .. " " .. q(installed) .. " " .. q(sha))
-  return code == 0
+  if type(installed) ~= "string" or #installed < 7 or #installed > 40 or not installed:match("^%x+$")
+    or type(sha) ~= "string" or #sha ~= 40 or not sha:match("^%x+$") then return false end
+  local verdict = dofile("lua/core/deploy_verdict.lua")
+  -- The pipeline and the root AGENTS documents staged by lua-tree.sh remain conservative guards in addition
+  -- to the installer declaration. That declaration is itself under scripts/, so it must match at both ends.
+  local script = [=[
+    . "$1/scripts/lib/node-binaries.sh" || exit 2
+    declare -F wa_compiled_input >/dev/null || exit 2
+    cd -- "$2" || exit 2
+    # rev-parse <prefix> alone would let a same-named branch override an installed object.
+    a=$(git rev-parse --disambiguate="$3") || exit 2
+    b=$4
+    [[ "$a" =~ ^[0-9a-f]{40}$ ]] || exit 2
+    [ "$(git cat-file -t "$a")" = commit ] && [ "$(git cat-file -t "$b")" = commit ] || exit 2
+    git cat-file blob "$b:$5" && printf '\0' || exit 2
+    git diff --no-ext-diff --no-textconv --no-renames --ignore-submodules=none --name-only -z "$a" "$b" -- |
+      while IFS= read -r -d '' path; do
+        case "$path" in scripts/*|AGENTS.*.md) exit 1 ;; esac
+        if wa_compiled_input "$path"; then exit 1; else [ "$?" = 1 ] || exit 2; fi
+        printf '%s\0' "$path" || exit 2
+      done
+  ]=]
+  local result = F.run("timeout 60 bash -o pipefail -c " .. q(script) .. " _ " .. q(root) .. " " .. q(repo)
+    .. " " .. q(installed) .. " " .. q(sha) .. " " .. q(verdict.MANIFEST))
+  if not result or result.code ~= 0 or dofile("lua/core/command_output.lua").truncated(result) then return false end
+  local declaration, changes = (result.stdout or ""):match("^([^%z]+)%z(.*)$")
+  if not changes or (changes ~= "" and changes:sub(-1) ~= "\0") then return false end
+  local paths = {}
+  for path in changes:gmatch("[^%z]+") do paths[#paths + 1] = path end
+  local manifest = decode(declaration)
+  -- A missing list must not turn a whole class of files into a no-op.
+  if type(manifest) ~= "table" then return false end
+  for _, key in ipairs({ "directories", "files", "globs", "wave_closure_files" }) do
+    local rules = manifest[key]
+    if type(rules) ~= "table" or #rules == 0 then return false end
+    for _, rule in ipairs(rules) do if type(rule) ~= "string" or rule == "" then return false end end
+  end
+  return verdict.decide(paths, manifest).verdict == verdict.NONE and verdict.ships(verdict.MANIFEST, manifest)
 end
 
 function M.deploy(F, opts)
@@ -1208,7 +1238,7 @@ function M.deploy(F, opts)
   local verified_commit = sha
   if not opts.commit and not same and M.loads_same(F, repo, root, installed, sha) then
     same, verified_commit = true, installed
-    facts[#facts + 1] = short(sha) .. " changes nothing this node loads since " .. short(installed) .. " (same binary inputs, Lua tree and scripts)"
+    facts[#facts + 1] = short(sha) .. " changes nothing this node loads since " .. short(installed) .. " (same compiled inputs and shipped files)"
   end
   if same then
     -- For a byte-equivalent tip the record still names the installed commit.
