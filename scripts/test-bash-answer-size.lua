@@ -44,14 +44,17 @@ local function measured(value)
 end
 
 -- WHAT IS HELD. Change these only with the reason, here, for the field or the bytes you add.
-local DIRECT = { bytes = 303, fields = 'code,cwd_source,effective_cwd,node,ok,operation_id,output_complete,output_truncated,'
-  .. 'settled,stderr,stderr_elided_bytes,stderr_truncated,stdout,stdout_elided_bytes,stdout_truncated,timeout_ms' }
-local SCRIPT = { bytes = 337, fields = 'code,cwd_source,effective_cwd,node,ok,operation_id,output_complete,output_truncated,'
+-- +15 bytes on both paths for ,"success":true. A script can distinguish a successful command
+-- from an accepted nonzero exit without a second call to investigate a misleading ok:true.
+local DIRECT = { bytes = 318, fields = 'code,cwd_source,effective_cwd,node,ok,operation_id,output_complete,output_truncated,'
+  .. 'settled,stderr,stderr_elided_bytes,stderr_truncated,stdout,stdout_elided_bytes,stdout_truncated,success,timeout_ms' }
+local SCRIPT = { bytes = 352, fields = 'code,cwd_source,effective_cwd,node,ok,operation_id,output_complete,output_truncated,'
   .. 'settled,stderr,stderr_bytes,stderr_elided_bytes,stderr_truncated,stdout,stdout_bytes,stdout_elided_bytes,'
-  .. 'stdout_truncated,timeout_ms' }
+  .. 'stdout_truncated,success,timeout_ms' }
 
 local direct = tools.dispatch(memory, 'bash', { command = 'echo hi' }, 'master', ctx)
-check(type(direct) == 'table' and direct.stdout == 'hi\n' and direct.code == 0, 'the direct call ran: ' .. json.encode(direct):sub(1, 300))
+check(type(direct) == 'table' and direct.stdout == 'hi\n' and direct.code == 0 and direct.success == true,
+  'the direct call ran: ' .. json.encode(direct):sub(1, 300))
 check(keys(direct) == DIRECT.fields, 'the direct answer carries exactly the held fields.\n  held: ' .. DIRECT.fields
   .. '\n  now:  ' .. keys(direct))
 check(measured(direct) <= DIRECT.bytes, 'the direct answer to `echo hi` is at most ' .. DIRECT.bytes
@@ -60,7 +63,8 @@ check(measured(direct) <= DIRECT.bytes, 'the direct answer to `echo hi` is at mo
 local result = tools.dispatch(memory, 'codemode', { code = 'text(JSON.stringify(await tools.bash({command:"echo hi"})));' }, 'master', ctx)
 check(type(result) == 'table' and result.ok == true and result.items and result.items[1], 'the run block ran: ' .. json.encode(result):sub(1, 400))
 local script = json.decode(result.items[1].text)
-check(script.stdout == 'hi\n' and script.code == 0, 'the script call ran: ' .. result.items[1].text:sub(1, 300))
+check(script.stdout == 'hi\n' and script.code == 0 and script.success == true,
+  'the script call ran: ' .. result.items[1].text:sub(1, 300))
 check(keys(script) == SCRIPT.fields, 'a script\'s answer carries exactly the held fields.\n  held: ' .. SCRIPT.fields
   .. '\n  now:  ' .. keys(script))
 check(measured(script) <= SCRIPT.bytes, 'a script\'s answer to `echo hi` is at most ' .. SCRIPT.bytes

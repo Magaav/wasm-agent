@@ -29,14 +29,20 @@ local M = {}
 -- EVERY run of the task A/B, so the model was doing one small call at a time. The sentence is the
 -- same text in every place the model can read it, and a test pins it in each.
 M.BATCHING = "One run(code) can do a whole step: read, search, edit and check in the same script, "
-  .. "with Promise.all for the parts that do not depend on each other, and return only what you "
-  .. "need to decide the next step. Prefer one script per step over many small calls."
+  .. "and return only what you need to decide the next step. Prefer one script per step over many small calls."
 
 -- Keep first-call syntax in the one code-mode prompt, not repeated in the run tool schema.
 M.GUIDANCE = "Work in code: call the run tool with `code` (JavaScript). Use `await tools.<name>(args)`. "
   .. "Node commands: `return await tools.bash({command:\"pwd\",timeout_seconds:30})` (seconds); "
   .. "no `tools.exec`; `tools.shell` targets the UI client. Use `console.log`, not `print`. "
   .. "Use `raw` to carry a file body or a patch exactly. A message with no tool call is your answer. " .. M.BATCHING
+  .. [[
+
+<codemode>
+vars.name persists data and reusable functions across steps. Each Bash call starts a fresh shell.
+tools.bash({command}) normally throws on nonzero exits. Use nothrow:true to inspect any exit code. Use cwd for working directories, stdin for scripts, wait_s:0 for background execution, and timeout_seconds to limit execution time.
+Use Promise.allSettled() for independent exploration, Promise.all() when every result is required. Serialize dependent operations.
+</codemode>]]
 
 function M.guidance_for() return M.GUIDANCE end
 
