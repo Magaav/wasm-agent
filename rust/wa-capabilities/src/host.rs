@@ -1674,13 +1674,27 @@ pub extern "C-unwind" fn rename_file(l: *mut LuaState) -> c_int {
     1
 }
 
+// The same native index protects queued and accepted input and provider text.
+fn mask_node_fields(fields: &mut [String]) {
+    let keys = std::env::var_os("WASM_AGENT_KEYS_DIR")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(wa_kernel_runtime::vault_host::default_keys_dir);
+    wa_vault::masking::mask_node_batch(&crate::vault_cli::vault_dir(), &keys, fields);
+}
+
 /// `host.vault_mask` takes a JSON string array and returns one JSON string encoding
 /// the masked array in input order. Decode it before iterating. Invalid input returns `[]`.
-/// One vault snapshot per structured result. Never send decrypted entries to Lua.
+/// An empty batch with second argument `features` returns a JSON string describing
+/// native coverage, so older hosts keep their Lua fallback. Never return key bytes.
 pub extern "C-unwind" fn vault_mask(l: *mut LuaState) -> c_int {
     let mut fields: Vec<String> = arg_string(l, 1)
         .and_then(|body| serde_json::from_str(&body).ok()).unwrap_or_default();
-    wa_vault::masking::mask_batch(&crate::vault_cli::vault_dir(), &mut fields);
+    if fields.is_empty() && arg_string(l, 2).as_deref() == Some("features") {
+        push_json(l, &json!({"legacy_keys":true}));
+        return 1;
+    }
+    mask_node_fields(&mut fields);
     push_json(l, &json!(fields));
     1
 }
@@ -4435,8 +4449,12 @@ const PAST_ANY_ROW: usize = u32::MAX as usize;
 /// Whether Enter draws the line itself (phase 2): at an idle prompt, for any line but a `/vault` one
 /// (chat.lua masks its value before the transcript sees it; the input side must not show it first).
 fn echo_at_enter(text: &str, running: bool) -> bool {
-    !running && !text.trim().is_empty() && !text.trim_start().starts_with("/vault")
-        && wa_vault::masking::masked(&crate::vault_cli::vault_dir(), text) == text
+    if running || text.trim().is_empty() || text.trim_start().starts_with("/vault") {
+        return false;
+    }
+    let mut input = [text.to_owned()];
+    mask_node_fields(&mut input);
+    input[0] == text
 }
 
 fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
@@ -7086,7 +7104,7 @@ fn sync_queued(state: &mut ConsoleInput) -> bool {
             if line.text.trim_start().starts_with("/vault") { "/vault [...masked]".into() }
             else { line.text.clone() }
         })).collect();
-    if !queued.is_empty() { wa_vault::masking::mask_batch(&crate::vault_cli::vault_dir(), &mut queued); }
+    if !queued.is_empty() { mask_node_fields(&mut queued); }
     match state.editor.as_ref() {
         Some(editor) if editor.queued != queued => {
             set_editor(state, crate::screen::EditorSetup { queued: Some(queued), ..Default::default() });

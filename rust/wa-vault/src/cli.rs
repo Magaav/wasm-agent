@@ -617,6 +617,13 @@ pub fn control_string(request: &serde_json::Value) -> Result<serde_json::Value, 
 
 // No value in argv, diagnostics or stdout. Preserve final newlines (not read_value).
 fn read_string_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let bytes = read_regular_file(path)?;
+    fleet_sync::check_string(&bytes)?;
+    Ok(bytes)
+}
+
+// Shared bounded reader for private imports and the transitional legacy mask index.
+pub(crate) fn read_regular_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     const LIMIT: u64 = 1024 * 1024;
     let refused = "string_source_invalid";
     let meta = path.symlink_metadata().map_err(|_| refused)?;
@@ -631,7 +638,6 @@ fn read_string_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> 
     let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(opened.len().min(LIMIT) as usize));
     file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| refused)?;
     if bytes.len() as u64 > LIMIT { return Err(refused.into()); }
-    fleet_sync::check_string(&bytes)?;
     Ok(bytes)
 }
 

@@ -73,18 +73,26 @@ struct Rules {
     literals: Vec<Zeroizing<Vec<u8>>>,
     patterns: Vec<Regex>,
 }
+// Provider imports use plain names. Never scan structured namespaces such as
+// broker/, ssh/ or the signing seed as if they were string credentials.
+fn text_entry(name: &str, kind: Kind) -> bool {
+    kind == Kind::Secret && (name.starts_with("string/") || !name.contains('/'))
+}
+
 impl Rules {
     fn from(vault: &Vault) -> Result<Self, String> {
         let mut rules = Self::default();
         for (name, entry) in &vault.doc.entries {
-            if name.starts_with("string/") && entry.meta.kind == Kind::Secret {
+            if text_entry(name, entry.meta.kind) {
                 let mut bytes = vault.unseal(name, entry)?;
                 // Command substitution strips trailing line endings; protect both forms.
                 while bytes.len() > 1 && matches!(bytes.last(), Some(b'\r' | b'\n')) {
                     bytes.pop();
                 }
                 std::str::from_utf8(&bytes).map_err(|_| "string_invalid")?;
-                rules.literals.push(bytes);
+                if !bytes.is_empty() {
+                    rules.literals.push(bytes);
+                }
             } else if name.starts_with("mask/") {
                 if rules.patterns.len() >= LIMIT {
                     return Err("mask_limit".into());
@@ -97,6 +105,34 @@ impl Rules {
         }
         Ok(rules)
     }
+    // Match old files without handing their values to the interpreter. This is
+    // not a migration, and never makes a file usable for authentication.
+    fn include_legacy(&mut self, dir: &Path) -> Result<(), String> {
+        let bad = "legacy_mask_unavailable";
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err(bad.into()),
+        }
+        let mut total = 0;
+        for entry in std::fs::read_dir(dir).map_err(|_| bad)? {
+            let path = entry.map_err(|_| bad)?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("key") {
+                continue;
+            }
+            let bytes = crate::cli::read_regular_file(&path)?;
+            total += bytes.len();
+            if total > 8 * 1024 * 1024 {
+                return Err(bad.into());
+            }
+            let value = std::str::from_utf8(&bytes).map_err(|_| bad)?.trim_ascii();
+            if !value.is_empty() {
+                self.literals.push(Zeroizing::new(value.as_bytes().to_vec()));
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&self, text: &str) -> String {
         let mut spans = Vec::new();
         let mut marker = MARKER;
@@ -152,8 +188,8 @@ fn load(dir: &Path) -> Result<Rules, String> {
     }
     if !parsed
         .entries
-        .keys()
-        .any(|n| n.starts_with("string/") || n.starts_with("mask/"))
+        .iter()
+        .any(|(name, entry)| text_entry(name, entry.meta.kind) || name.starts_with("mask/"))
     {
         return Ok(Rules::default());
     }
@@ -170,8 +206,22 @@ fn load(dir: &Path) -> Result<Rules, String> {
     Rules::from(&vault)
 }
 
+/// The caller resolves the node's legacy directory; no user-supplied path is
+/// accepted across the Lua boundary. One combined span pass prevents prefixes
+/// from disclosing the rest of a longer sealed or file-backed credential.
+pub fn mask_node_batch(dir: &Path, legacy: &Path, values: &mut [String]) {
+    let rules = load(dir).and_then(|mut rules| {
+        rules.include_legacy(legacy)?;
+        Ok(rules)
+    });
+    apply_batch(rules, values);
+}
+
 pub fn mask_batch(dir: &Path, values: &mut [String]) {
-    let rules = load(dir);
+    apply_batch(load(dir), values);
+}
+
+fn apply_batch(rules: Result<Rules, String>, values: &mut [String]) {
     for value in values {
         *value = match &rules {
             Ok(r) => r.apply(value),

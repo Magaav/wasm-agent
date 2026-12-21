@@ -50,7 +50,20 @@ local result = redact.value({ stdout = "token is " .. secret .. " ok" }, { tool 
 ok(not json.encode(result):find(secret, 1, true), "a tool result never carries a stored value", json.encode(result))
 ok(not redact.text(redact.secrets("x " .. secret)):find(secret, 1, true), "the CLI redactor removes it too")
 
--- 5. The prompt line lists names and the path, never a value.
+if keys.native_legacy() then
+  local saved, reads = host, 0
+  host = setmetatable({read_file=function(path)
+    if path == keys.path('service_x') then reads = reads + 1; return nil end
+    return saved.read_file(path)
+  end}, {__index=saved})
+  ok(#keys.values() == 0, 'no plaintext in the Lua legacy redactor')
+  ok(redact.scan(secret).VAULT_MASK == 1, 'native legacy match detectable without key bytes')
+  ok(redact.messages({{content=secret}})[1].content == keys.MASK, 'legacy value masked again before dispatch')
+  ok(redact.user(secret) == keys.MASK and reads == 0, 'legacy masking does not read key into Lua')
+  host = saved
+end
+
+-- 5. The prompt line lists names, not paths or values.
 local line = keys.prompt_line()
 ok(line and not line:find('$(cat', 1, true) and not line:find(keys.dir(),1,true), 'no shell materialization advice')
 ok(line and line:find("service_x", 1, true) and not line:find(secret, 1, true), "the prompt names the key only", line)
@@ -65,6 +78,10 @@ ok(host.write_file(keys.path('small'), 'o'), 'legacy key fixture')
 local shape = redact.value({stdout = 'o', ok = true, nested = {o = 'o'}})
 ok(shape.ok and shape.stdout == mask and shape.nested[mask] == mask, 'legacy secret preserves schema')
 
+if keys.native_legacy() then
+  local msg = redact.messages({{role='user', content='o'}})[1]
+  ok(msg.role == 'user' and msg.content == mask, 'short credential preserves message protocol')
+end
 ok(host.read_file(keys.path('small')) == 'o', 'rejected update preserves previous key')
 ok(host.write_file(keys.path('small'), 'q7!'), 'legacy short key fixture')
 ok(redact.secrets('got q7!') == 'got ' .. mask, 'short keys are not ignored')
@@ -156,6 +173,10 @@ end}, {__index=original_host})
 local history = {{role='user',content=sealed_value}}
 local wire = redact.messages(history)
 ok(wire[1].content == mask and history[1].content == sealed_value, 'history protected without mutation')
+local raw = json.raw(json.encode({[sealed_value]=sealed_value,plain=sealed_value}))
+local encoded = json.encode(redact.messages({{content=raw}}))
+ok(not encoded:find(sealed_value,1,true) and encoded:find(mask,1,true), 'provider re-encoding cannot restore raw secrets')
+ok(json.encode(raw):find(sealed_value,1,true), 'source raw object not mutated')
 ok(redact.user(sealed_value) == mask, 'sealed pasted value')
 ok(redact.value({stdout=sealed_value}).stdout == mask, 'sealed script value')
 host.vault_mask=function() error('unavailable') end

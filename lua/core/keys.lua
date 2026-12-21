@@ -114,8 +114,16 @@ function M.names()
   return names
 end
 
--- Every stored value, for the exact-value redactor. Never printed by anyone.
+-- Older binaries do not index legacy files. Only use the compatibility reader
+-- when the current native matcher does not advertise that coverage.
+function M.native_legacy()
+  if not host or not host.vault_mask then return false end
+  local ok, info = pcall(function() return json.decode(host.vault_mask('[]', 'features')) end)
+  return ok and type(info) == 'table' and info.legacy_keys == true
+end
+
 function M.values()
+  if M.native_legacy() then return {} end
   local values = {}
   for _, name in ipairs(M.names()) do
     local value = host.read_file(M.path(name))

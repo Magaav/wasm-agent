@@ -169,8 +169,7 @@ local function file_secret_values()
       local key=host.read_file(override)
       if type(key)=='string' then key=key:gsub('%s+','');if #key>=32 then out[#out+1]={name='NODE_KEY',escape=escape_pattern(key),value=key} end end
     end
-    -- `/vault` keys (lua/core/keys.lua): stored precisely so the agent can use them without the
-    -- value ever reaching a transcript, so each is an exact-value secret here.
+    -- Compatibility only: the native matcher handles legacy files on newer hosts.
     for _, key in ipairs(dofile("lua/core/keys.lua").values()) do
       out[#out + 1] = { name = key.name, escape = escape_pattern(key.value), value = key.value, mask = key.mask }
     end
@@ -220,19 +219,6 @@ function M.secret_values()
   return values
 end
 
--- Where the node's own secret values appear in a string: `{NAME = count, ...}`. Never the
--- value. This is the detection half - a caller can report that it saw a secret even when it
--- is about to redact it, and an operator can be told before a turn is stored or sent.
-function M.scan(text)
-  local found = {}
-  text = tostring(text or "")
-  for _, secret in ipairs(M.secret_values()) do
-    local _, count = text:gsub(secret.escape, "")
-    if count > 0 then found[secret.name] = (found[secret.name] or 0) + count end
-  end
-  return found
-end
-
 -- Batch strings before replacing any substring: a short legacy value must not
 -- break a longer sealed one. Never ask for a vault value. Older Lua-only hosts
 -- still receive their legacy exact-value and shape checks below.
@@ -258,6 +244,21 @@ local function sealed(input)
     if value ~= original then result[original] = type(value) == 'string' and value or '[...masked]' end
   end
   return result
+end
+
+-- Where the node's own secret values appear in a string: `{NAME = count, ...}`. Never the
+-- value. This is the detection half - a caller can report that it saw a secret even when it
+-- is about to redact it, and an operator can be told before a turn is stored or sent.
+function M.scan(text)
+  local found = {}
+  text = tostring(text or "")
+  for _, secret in ipairs(M.secret_values()) do
+    local _, count = text:gsub(secret.escape, "")
+    if count > 0 then found[secret.name] = (found[secret.name] or 0) + count end
+  end
+  local masks = sealed(text)
+  if masks and masks[text] then found.VAULT_MASK = 1 end
+  return found
 end
 
 -- Redact the node's own secret values from a string, exactly. Returns the text and
@@ -385,18 +386,31 @@ function M.value(v, ctx)
   return walk(v), hits
 end
 
--- Work on a copy only where a value changed; do not strip typed JSON tags,
--- change object keys, or touch outbound authentication headers. This last pass
--- also covers stored history from before a new /mask rule was enrolled.
+-- Never reattach a raw serializer: it writes the original bytes instead of the
+-- scrubbed table. Preserve payload-free shape tags and protocol field names.
+local protocol_fields = {role=true, content=true, type=true, text=true, tool_calls=true,
+  tool_call_id=true, id=true, name=true, ['function']=true, arguments=true, input=true}
 function M.messages(messages)
   local masks = sealed(messages)
-  if not masks or not next(masks) then return messages end
+  if not masks then return messages end
   local function copy(value)
     if type(value) == 'string' then return masks[value] or value end
     if type(value) ~= 'table' then return value end
-    local result = {}
-    for k, v in pairs(value) do result[k] = copy(v) end
-    return setmetatable(result, getmetatable(value))
+    local result, tag = {}, getmetatable(value)
+    for k, v in pairs(value) do
+      local key = protocol_fields[k] and k or masks[k] or k
+      if result[key] ~= nil then
+        local i = 2
+        while result[key .. '#' .. i] ~= nil do i = i + 1 end
+        key = key .. '#' .. i
+      end
+      result[key] = copy(v)
+    end
+    if type(tag) == 'table' and tag.__json_raw then
+      if next(result) == nil then setmetatable(result, {__json_empty='object'}) end
+      return result
+    end
+    return setmetatable(result, tag)
   end
   return copy(messages)
 end
