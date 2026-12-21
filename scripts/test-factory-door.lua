@@ -3,16 +3,16 @@
 -- WHAT THIS CAN FAIL ON:
 --   * a door that does a step that is not due: a proof started while one runs, while a release cut builds, or for
 --     a commit that is already proved; a second request for a commit the lane already holds; a cut of a commit
---     health has not judged green; a deploy request for a commit no release installs, for one the sentinel already
---     holds, or for one the last installer refused;
+--     health has not judged green; an unpinned request for an explicit commit; a request for a commit the sentinel
+--     already holds or the last installer refused;
 --   * a door that skips an owner: a lane request that names no session, a deploy request with no owner the node
 --     proved, an approval nobody asked for;
 --   * an answer that does not end in ONE "next:" line, or that tells its reader to end a turn or fetch an operator
 --     (Victor 07/12: "all doors should not hurt but be nice to your reasoning");
 --   * an argument a door does not declare being read as something else.
 --
--- Hermetic: the runner, the file reader and the lister are the factory's own seams, so no queue, lane, sentinel or
--- checkout is touched.
+-- Hermetic: the factory runner, reader and lister are seams. Only the moving-main fixture uses a scratch Git repo
+-- and the real download-proof helper; no live queue, lane, network, sentinel or installer is invoked.
 local json = dofile("lua/vendor/json.lua")
 local door = dofile("lua/core/factory_door.lua")
 
@@ -47,6 +47,7 @@ local BASE = {
   -- Installed and the tip differ in something a node loads, unless a case says otherwise.
   { "wa_compiled_inputs_digest", 1 },
   { "wa-sentinel' status", 0, "  node:      up    port 8799  pid 1 (wa serve)" },
+  { "protocol retirement-status", 0, json.encode({ released = true, id = "previous", phase = "verified" }) },
   { "/session/owner", 0, json.encode({ session = { id = "sess-1", user_id = "master" } }) },
   { "wa-sentinel' request deploy", 0, "  requested deploy: /data/sentinel/requests/1-2-3.json" },
   { "verify-deployed.sh", 0, "verify-deployed: PASS (17 checks)" },
@@ -674,21 +675,127 @@ do
   INSTALLED = saved
 end
 
--- THE TREE PATH INSTALLS THE TIP (08/12: `--commit fdc35eee6977` was answered "requested" and a8d9618ad - the tip - was
--- installed). A commit that is not the tip, with no release that installs it, is refused by name and nothing is asked.
+-- --commit is not permission to install whatever is main later, even when the target IS main now.
 do
+  local resolve = { "'bbbbbbb^{commit}'", 0, MAIN }
+  local proven = { "wa_deploy_proven", 0 }
+  local prior = "1796653290903573511-1124956-00000000000000000000"
+  local blocked = { "protocol retirement-status", 0, json.encode({ released = false, id = prior, phase = "admitted" }) }
+  local function exact(rules, opts)
+    rules[#rules + 1] = resolve
+    local F, ran = world(rules)
+    local a = door.deploy(F, opts or { commit = "bbbbbbb" })
+    return a, ran, table.concat(a.facts, "\n")
+  end
+  for _, case in ipairs({
+    { "tip, missing release", {}, "target_not_proven", "wa factory release --commit " .. MAIN },
+    { "non-tip", { { "rev-parse origin/main", 0, SHA } }, "target_not_proven", "wa factory release --commit " .. MAIN },
+    { "main unknown", { { "rev-parse origin/main", 1 } }, "target_not_proven", "wa factory release --commit " .. MAIN },
+    { "proof timeout", { { "wa_deploy_proven", 124 } }, "timed out", "check-release-complete.sh" },
+    { "proof unknown", { { "wa_deploy_proven", 2 } }, "proof unknown", "check-release-complete.sh" },
+    { "byte-equivalent but different commit", { { "wa_compiled_inputs_digest", 0 } }, "target_not_proven", "wa factory release" },
+    { "unsettled", { proven, blocked }, prior, "protocol retirement-status" },
+    { "guard failed", { proven, { "protocol retirement-status", 1 } }, "reservation unknown", "protocol retirement-status" },
+    { "missing receipt", { proven, { "protocol retirement-status", 1, "", "Error: No such file or directory (os error 2)" },
+      { "echo absent", 1 } }, "reservation unknown", "protocol retirement-status" },
+    { "guard malformed", { proven, { "protocol retirement-status", 0, "corrupt" } }, "reservation unknown", "protocol retirement-status" },
+    { "guard incomplete", { proven, { "protocol retirement-status", 0, '{}' } }, "reservation unknown", "protocol retirement-status" },
+  }) do
+    local a, ran, facts = exact(case[2], { commit = "bbbbbbb", again = true })
+    check(a.state == "request refused" and a.code == 1 and has(facts, case[3]) and has(a.next, case[4]),
+      case[1] .. ": names the blocker and its remedy: " .. facts .. " -> " .. a.next)
+    check(not did(ran, "request deploy") and has(facts, "no tree request") and not did(ran, "verify-deployed.sh"),
+      case[1] .. ": no request or verification of another commit, even with --again")
+  end
+  -- A refusal after admission was attempted must not issue a second request (of either kind).
+  for _, why in ipairs({ 'prior_protocol_effect_unsettled:"' .. prior .. '"; reconcile, never replay', "owner_mismatch" }) do
+    local a, ran, facts = exact({ proven, { "request deploy", 1, "", why } })
+    local count = 0
+    for _, cmd in ipairs(ran) do if has(cmd, "request deploy") then count = count + 1 end end
+    check(a.code == 1 and has(facts, why:match("^[%w_]+")) and count == 1 and did(ran, "--expected-sha " .. MAIN),
+      "one pinned attempt and no replay on " .. why)
+    if has(why, prior) then
+      check(has(facts, prior) and not has(facts, "no release") and has(a.next, "retirement-status"), "late refusal keeps the prior id")
+    end
+  end
+  local a, ran = exact({ proven, { "protocol retirement-status", 1, "", "Error: No such file or directory (os error 2)" },
+    { "echo absent", 0, "absent" } })
+  check(a.state == "requested" and did(ran, "--expected-sha " .. MAIN), "no prior effect on a fresh node permits a pinned request")
+  for _, rule in ipairs({ { "wa-sentinel' status", 0, "waiting  deploy  target commit " .. MAIN },
+      { "list-units 'wa-deploy-", 0, "wa-deploy-1.service" }, { "/session/owner", 0, '"invalid"' },
+      { "'bbbbbbb^{commit}'", 0, "" } }) do
+    a, ran = exact({ proven, rule })
+    check(a.code ~= 0 and not did(ran, "request deploy") and a.next ~= "wa factory deploy", "no assumed pin on " .. rule[1])
+  end
   local saved = INSTALLED
-  INSTALLED = ("c"):rep(40)
-  local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
-  local a = door.deploy(F, { commit = "deadbeef" })
-  shaped(a, "deploy/not the tip")
-  check(a.state == "request refused" and a.code == 1, "a commit that is not the tip is not asked of the tree path")
-  check(has(table.concat(a.facts, "\n"), "tree_path_installs_main_tip"), "and the refusal is named")
-  check(not did(ran, "request deploy"), "the sentinel is asked nothing")
-  F, ran = world({ { "rev-parse --verify -q 'bbbbbbb^{commit}'", 0, MAIN } })
-  a = door.deploy(F, { commit = "bbbbbbb" })
-  check(a.state == "requested" and did(ran, "request deploy") ~= nil, "naming the tip itself is still asked")
+  INSTALLED = MAIN
+  a, ran = exact({ { "rev-parse origin/main", 0, SHA } })
+  check(a.state == "installed" and did(ran, "verify-deployed.sh' --commit " .. MAIN) and not did(ran, "request deploy"),
+    "the exact commit is already installed: verify it, not the tip, and ask nothing")
   INSTALLED = saved
+end
+
+-- Resolve an abbreviation in Git, prove A with the factory's artifacts.tsv, then advance the checkout AND
+-- origin/main before consuming the recorded request. Only --expected-sha survives this race.
+do
+  local run = dofile("lua/core/factory.lua").run
+  local function q(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+  local function must(cmd, cwd)
+    local r = run(cmd, cwd)
+    assert(r.code == 0, cmd .. ": " .. tostring(r.stderr))
+    return (r.stdout:gsub("%s+$", ""))
+  end
+  local repo = must("mktemp -d")
+  local commit = "git -c user.name=test -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm "
+  local main = "git update-ref refs/remotes/origin/main HEAD && git rev-parse origin/main"
+  local root = host.getenv("WASM_AGENT_LUA_ROOT") or "."
+  must("mkdir -p " .. q(repo .. "/scripts/lib") .. " && cp " .. q(root .. "/scripts/lib/deploy-target.sh") .. " " .. q(repo .. "/scripts/lib/"))
+  local first = must("git init -q -b fixture && mkdir -p .git/wa-factory && echo A > version && git add version && " .. commit .. "A && " .. main, repo)
+  must("printf '1\\tbuilt\\t%s\\tinstallable by download: yes\\n' " .. first .. " > .git/wa-factory/artifacts.tsv", repo)
+  local guard = { "protocol retirement-status", 0, '{"id":"old","phase":"admitted","released":false}' }
+  local F, ran = world({ guard })
+  local stub = F.run
+  F.repo = function() return repo end
+  F.run = function(cmd)
+    if cmd:match("^git %-C .+ rev%-parse ") then return run(cmd, repo) end
+    if has(cmd, "wa_deploy_proven") then return run("WA_DEPLOY_PROVEN_CHECK=false " .. cmd, repo) end
+    if has(cmd, "request deploy") then
+      -- Record the shell-expanded argv as data. Never run a sentinel, even if the door regresses.
+      must("printf '%s\\n' " .. cmd .. " >> request.argv", repo)
+    end
+    return stub(cmd)
+  end
+  local opts = door.parse("deploy", { "factory", "deploy", "--commit", first:sub(1, 12) })
+  local a = door.deploy(F, opts)
+  shaped(a, "deploy/exact blocked")
+  local facts = table.concat(a.facts, "\n")
+  check(a.code == 1 and has(facts, "prior_protocol_effect_unsettled") and not has(facts, "no release"),
+    "a proven release with an open reservation is not a missing artifact")
+  check(not did(ran, "request deploy") and not did(ran, "reconcile") and not did(ran, "retire-preinstall")
+    and must("test ! -e request.argv && echo empty", repo) == "empty", "no pending effect, replay or retirement on the unsafe path")
+  -- Control: the public no-commit door can still ask the tree under that very same guard.
+  local default = door.deploy(F, door.parse("deploy", { "factory", "deploy" }))
+  local tree = must("cat request.argv && mv request.argv tree.argv", repo)
+  check(default.state == "requested" and not has(tree, "--expected-sha") and not has(table.concat(default.facts, "\n"), "no release"),
+    "only the default may fall back, without mislabelling the downloadable artifact as absent")
+  guard[3] = '{"id":"old","phase":"verified","released":true}'
+  a = door.deploy(F, opts)
+  local follow = "wa factory deploy --commit " .. first .. " --status"
+  check(a.state == "requested" and a.next == follow and has(must("cat request.argv", repo), "Run: " .. follow),
+    "both the follow-up and return prompt name the resolved commit")
+  local second = must("echo B > version && git add version && " .. commit .. "B && " .. main, repo)
+  local function execute(argv)
+    local target = argv:match("%-%-expected%-sha\n(%x+)\n") or must("git rev-parse origin/main", repo)
+    return must("git show " .. target .. ":version", repo)
+  end
+  local argv = must("cat request.argv", repo)
+  check(first ~= second and execute(tree) == "B" and execute(argv) == "A" and has(argv, "--expected-sha\n" .. first .. "\n"),
+    "execution after main moved selects A by its pin, B only for the intentional tree request")
+  check(has(argv, "--owner\nmaster\n--session\nsess-1") and has(argv, "--if-no-pending"), "the pinned request keeps owner and session")
+  a = door.deploy(F, { commit = first, status = true })
+  check(a.state == "not installed" and a.next == "wa factory deploy --commit " .. first and must("cat request.argv", repo) == argv,
+    "following A after main moved neither requests B nor replays A")
+  must("rm -rf -- " .. q(repo))
 end
 
 -- A SESSION OLDER THAN ITS NODE (factory-steps-1-3 item A, 08/12): the install verifies, but the process asking runs
