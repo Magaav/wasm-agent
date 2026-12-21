@@ -6660,9 +6660,6 @@ local function remember_start(run, options)
   end
   if options.branches and #options.branches > 0 then start.branches = options.branches end
   run.journal.start = start
-  -- Keep the requested release boundary even if a step fails before reaching it.
-  -- Ordinary landing gate rows have their own retry contract.
-  if options.release then run.journal.until_step = options.until_step end
   save(run)
   return start
 end
@@ -6686,18 +6683,6 @@ local function apply_start(run, options)
   return options
 end
 
--- A named release is a continuation, not a factory for new journals. Validate the
--- exact object opened by the lane, even if the door read a valid stop earlier.
-local function named_release_error(run, options)
-  local j = run.journal
-  if run.fresh then return "missing or unreadable journal" end
-  if j.run ~= run.id then return "journal run does not match its directory" end
-  local recovery = dofile("lua/core/release_recovery.lua")
-  if not recovery.resumable(j, M, options.until_step) then return "no unambiguous stop to resume" end
-  local pin = options.release_commit
-  if pin and (#pin < 7 or #pin > 40 or j.tree_commit:sub(1, #pin) ~= pin) then return "conflicting release pin" end
-end
-
 function M.run(options)
   options = type(options) == "table" and options or {}
   if options.release and not options.run then options.run_prefix = options.run_prefix or "release" end
@@ -6713,19 +6698,7 @@ function M.run(options)
       return 1
     end
   end
-  if options.named_release and not options.run:match("^[%w_%-]+$") then
-    print("release: refused(invalid_run): expected a run name")
-    return 2
-  end
   local run = open_run(options)
-  if options.named_release then
-    local problem = named_release_error(run, options)
-    if problem then
-      print("release: refused(release_resume_invalid): " .. run.id .. ": " .. problem)
-      print("release: next: wa land status --run " .. run.id)
-      return 2
-    end
-  end
   if run.fresh and not options.run then
     run.journal.branches = {}
   else
@@ -6792,8 +6765,7 @@ function M.run(options)
   -- boundary was the whole point of that run (a preflight asks the gate and nothing else), and a resume
   -- that silently dropped it would turn the answer into a landing and a release (review r1, BLOCKER 1).
   -- The branches are printed so the deliberate command is in front of the operator.
-  if not run.fresh and (run.journal.result == "stopped_at_until" or (options.release and run.journal.until_step))
-      and not options.until_step then
+  if not run.fresh and tostring(run.journal.result or "") == "stopped_at_until" and options.until_step == nil then
     local names = {}
     for _, branch in ipairs(run.journal.branches or {}) do
       names[#names + 1] = tostring(branch.name or branch.sha or "")
@@ -8562,14 +8534,6 @@ function M.cli(argv)
     print("wa land --help")
     return 2
   end
-  -- The parser also knows landing steps (e.g. install). A release would never
-  -- reach them, silently running past the requested boundary.
-  if options.release and options.until_step and not M.step_index(options.until_step) then
-    print("release: refused(invalid_boundary): " .. options.until_step .. " is not a release step")
-    return 2
-  end
-  -- Internal callers may name fresh fixture runs. A release CLI --run only resumes.
-  options.named_release = options.release and options.run ~= nil
   return M.run(options)
 end
 
