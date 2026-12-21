@@ -11,6 +11,15 @@ try {
   if (Test-Path -LiteralPath $destination) {
     throw 'installation_exists: fresh installer never overwrites an install; use the external upgrade procedure'
   }
+  if ($RegisterCommand) {
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
+    foreach ($part in 'wasm-agent-service','wasm-agent-service-data','wasm-agent-service-cli','WA-Client/bin') {
+      if (Test-Path -LiteralPath (Join-Path $local $part)) {
+        throw 'wa_command_conflict: keep the existing launcher; for managed recovery see docs/ONBOARDING.md (Recovery)'
+      }
+    }
+    if (Get-Command wa -ErrorAction SilentlyContinue) { throw 'wa_command_conflict: refusing to shadow the existing wa' }
+  }
   $parent = Split-Path $destination -Parent
   New-Item -ItemType Directory -Force -Path $parent | Out-Null
   $stage = Join-Path $parent ('.wa-install-' + [guid]::NewGuid().ToString('N'))

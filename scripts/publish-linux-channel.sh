@@ -182,6 +182,14 @@ for triple in $targets; do
   assets="$assets $name.tar.gz"
 done
 assets=${assets# }
+windows_assets='install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256'
+if [ "$latest_client" = 1 ]; then
+  . "$ROOT/scripts/lib/release-latest.sh" || fail 'release_latest_lib_missing'
+  wa_release_full_tag "$tag" && [[ "$tag" != *$'\n'* ]] || fail "tag_invalid: Latest client requires a full version ($tag)"
+  [ -n "$assets" ] && [ "$(printf '%s\n' $assets | sort | uniq -d)" = '' ] || fail 'targets_invalid: missing or repeated target'
+  version="${tag#v}-$short"
+  assets="$assets $windows_assets"
+fi
 
 # THE CREDENTIAL IS ASKED FOR BEFORE THE BUILD, not after it: a cut that spent the bundle build and then found
 # gh signed out is the 19/11 defect (gh installed, its token unreadable in a unit) paid for twice.
@@ -207,7 +215,37 @@ out=$(CDPATH= cd -- "$out" && pwd) || fail "out_unwritable: $out (cannot resolve
 paths=()
 for asset in $assets; do paths+=("$out/$asset"); done
 sums="$out/SHA256SUMS"
-rows=; installer_sha=
+rows=; installer_sha=; verified_cut=
+
+# The routed signer receives only SHA256SUMS. Keep the finished client beside
+# the Linux bundles for --upload-only; never consult the build cache again.
+stage_client() (
+  local stage asset
+  stage=$(mktemp -d "$out/.latest-client.XXXXXXXX") || fail 'windows_client_stage_failed: cannot create scratch directory'
+  trap 'rm -rf -- "$stage"' EXIT
+  bash "$tree/scripts/publish-windows.sh" --tree "$tree" --commit "$commit" --version "$version" --build-only > "$stage/receipt" \
+    || fail 'windows_client_build_failed: could not obtain the Windows package'
+  python3 "$tree/scripts/stage-windows-client.py" --version "$version" "$stage/receipt" "$commit" "$stage/assets" \
+    || fail 'windows_client_stage_failed: candidate did not verify'
+  for asset in $windows_assets; do
+    mv -fT -- "$stage/assets/$asset" "$out/$asset" || fail "windows_client_stage_failed: $asset"
+  done
+)
+
+verify_cut() {
+  local asset
+  for asset in $assets SHA256SUMS; do
+    [ -s "$out/$asset" ] && [ -f "$out/$asset" ] && [ ! -L "$out/$asset" ] || fail "signed_asset_invalid: $asset"
+  done
+  # Exact canonical rows, not a first-match lookup or a check of whatever
+  # subset the file happens to list. Includes both the ZIP and its sidecar.
+  ( cd "$out" && sha256sum -- $assets ) | LC_ALL=C sort -k2 | cmp -s - "$sums" \
+    || fail 'signed_assets_mismatch: expected exactly the requested Linux and Windows files'
+  git -C "$tree" cat-file --filters "$commit:scripts/install-windows.ps1" | cmp -s - "$out/install-windows.ps1" \
+    || fail 'installer_mismatch: expected the release commit installer'
+  python3 "$tree/scripts/stage-windows-client.py" --check --version "$version" "$commit" "$out" \
+    || fail 'windows_client_invalid: wrong client version, archive or checksum'
+}
 
 # <none> -> one row per target, read from the bundle in --out. A row is the index entry minus the fields the tag
 # supplies, and it is read from the BUNDLE (never from the build's output): --upload-only trusts only bytes it can
@@ -219,7 +257,12 @@ collect_rows() {
     name="wa-linux-$arch-musl-$short"; asset="$name.tar.gz"; stage="$out/$name"
     [ -f "$stage/bundle.manifest" ] || fail "bundle_incomplete: $stage/bundle.manifest is missing (build it first: --build-only)"
     [ -f "$out/$asset" ] || fail "bundle_incomplete: $out/$asset is missing (build it first: --build-only)"
-    mval() { sed -n "s/^$1=//p" "$stage/bundle.manifest" | head -1; }
+    if [ "$latest_client" = 1 ]; then
+      # Index the manifest actually shipped, not a swapped staging directory.
+      tar -xOzf "$out/$asset" "$name/bundle.manifest" | cmp -s - "$stage/bundle.manifest" \
+        || fail "bundle_mismatch: manifest differs from $asset"
+    fi
+    mval() { sed -n "s/^$1=//p" "$stage/bundle.manifest"; }
     [ "$(mval source_commit)" = "$commit" ] || fail "commit_mismatch: the bundle records $(mval source_commit), not $commit"
     [ "$(mval target_triple)" = "$triple" ] || fail "target_mismatch: the bundle records $(mval target_triple), not $triple"
     [ "$(mval local_only)" = 0 ] || fail "local_bundle: the bundle was built with --local (a test artefact) and is not publishable"
@@ -248,32 +291,62 @@ build_channel() {
   collect_rows
 }
 
+# Linux-only accumulation must not become a way to sign unmeasured client
+# rows, or to finish a combined deferred cut without its verification gate.
+refuse_client_rows() {
+  if grep -Fiq -e install-windows.ps1 -e wa-windows-x64.zip "$1"; then
+    fail 'client_mode_required: Windows rows require --latest-client'
+  else
+    [ "$?" = 1 ] || fail 'checksums_failed: cannot inspect previous rows'
+  fi
+}
+
 # <none> -> one SHA256SUMS over the archives, unsigned. A release can be revisited (a second target later, a
 # rerun after a stop): the rows already published stay, and only the rows for the archives about to be uploaded
 # are replaced - the rule scripts/release-linux.sh uses.
-write_sums() {
-  local sums_new="$out/.SHA256SUMS.$$"
-  : > "$sums_new" || fail "sums_unwritable: $sums_new"
-  if [ "$publish" = 1 ] && command -v gh >/dev/null 2>&1 && gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-    mkdir -p "$out/sums-prev"
-    gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS --dir "$out/sums-prev" >/dev/null 2>&1 || true
-    if [ -s "$out/sums-prev/SHA256SUMS" ]; then
-      grep -v -F -f <(for asset in $assets; do printf ' %s\n' "$asset"; done) "$out/sums-prev/SHA256SUMS" >> "$sums_new" 2>/dev/null || true
+write_sums() (
+  local sums_new previous=
+  sums_new=$(mktemp "$out/.SHA256SUMS.XXXXXXXX") || fail 'sums_unwritable: cannot create sums'
+  trap 'rm -f -- "$sums_new"; if [ -n "$previous" ]; then rm -rf -- "$previous"; fi' EXIT
+  # Latest is a closed set. Never sign rows imported from the network.
+  if [ "$latest_client" = 0 ] && [ "$publish" = 1 ] && command -v gh >/dev/null 2>&1 && gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+    previous=$(mktemp -d "$out/.sums-prev.XXXXXXXX") || fail 'sums_unwritable: cannot stage previous rows'
+    gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS --dir "$previous" >/dev/null 2>&1 || true
+    if [ -s "$previous/SHA256SUMS" ]; then
+      refuse_client_rows "$previous/SHA256SUMS"
+      grep -v -F -f <(for asset in $assets; do printf ' %s\n' "$asset"; done) "$previous/SHA256SUMS" >> "$sums_new" 2>/dev/null || true
     fi
-    rm -rf "$out/sums-prev"
   fi
   for asset in $assets; do
     ( cd "$out" && sha256sum "$asset" ) >> "$sums_new" || { rm -f "$sums_new"; fail "checksums_failed: sha256sum $asset"; }
   done
-  LC_ALL=C sort -k2 "$sums_new" > "$sums" && rm -f "$sums_new" || fail 'checksums_failed: could not write SHA256SUMS'
+  LC_ALL=C sort -k2 -o "$sums_new" "$sums_new" && mv -fT "$sums_new" "$sums" || fail 'checksums_failed: could not write SHA256SUMS'
   say "checksums $sums ($(wc -l < "$sums" | tr -d ' ') asset(s))"
-}
+)
+
+cut_identity() ( cd "$out" && sha256sum SHA256SUMS SHA256SUMS.sig; )
 
 verify_sums() {
   [ -f "$sums" ] || fail "sums_missing: $sums (build it first: --build-only)"
   [ -f "$sums.sig" ] || fail "release_not_signed: $sums.sig is missing: sign the sums where the vault answers (scripts/sign-release.sh), then --upload-only - a release without a signature is not installable and is never published"
+  if [ "$latest_client" = 1 ]; then
+    # Reject ambiguous envelopes even if a verifier would take the last key.
+    # Trust, algorithm and signature verification still belong to the library.
+    [ ! -L "$sums.sig" ] && LC_ALL=C awk '
+      $1 == "key" || $1 == "alg" || $1 == "sha256" || $1 == "sig" { if (++seen[$1] > 1) exit 1 }
+    ' "$sums.sig" || fail 'signature_invalid: indirect or ambiguous signature'
+  fi
   ( cd "$tree" && . scripts/lib/release-signing.sh && wa_release_verify_sums "$out" ) \
     || fail "release_key_not_trusted: the signature beside $sums does not verify against the keys $tree (and this node) trust; a machine installing from this entry would refuse it"
+  if [ "$latest_client" = 1 ]; then
+    verify_cut
+    local identity
+    identity=$(cut_identity) || fail 'checksums_failed: cannot pin signed cut'
+    [ -z "$verified_cut" ] || [ "$verified_cut" = "$identity" ] || fail 'signed_assets_mismatch: signed cut changed during verification'
+    verified_cut=$identity
+  else
+    refuse_client_rows "$sums"
+  fi
   say "signature $sums.sig ($(sed -n 's/^key //p' "$sums.sig"))"
 }
 
@@ -283,62 +356,102 @@ sign_sums() {
   verify_sums
 }
 
+# Only a measured 404 is absence. The CLI may also fail on auth, network or parsing.
+not_found() { grep -Eq 'HTTP 404([^0-9]|$)|\(404\)' "$stage/api.err"; }
+
+read_latest() {
+  local current
+  if current=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name' 2>"$stage/api.err"); then
+    [[ "$current" != *$'\n'* ]] && wa_release_full_tag "$current" || return 1
+    printf '%s\n' "$current"
+  elif not_found; then
+    echo none
+  else
+    return 1
+  fi
+}
+
+check_target() {
+  local resolved
+  resolved=$(gh api "repos/$REPO/commits/refs/tags/$tag" --jq '.sha') && [ "$resolved" = "$commit" ] \
+    || fail "release_commit_mismatch: $tag does not resolve to $commit"
+}
+
+check_readback() {
+  check_target
+  gh api "repos/$REPO/releases/tags/$tag" | node -e '
+const {tag_name, assets} = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const rows = process.argv[2].split("\n");
+if (tag_name !== process.argv[1] || !Array.isArray(assets) || assets.length !== rows.length) process.exit(1);
+for (const row of rows) {
+  const [name, size, digest] = row.split("\t");
+  const matches = assets.filter(a => a.name === name);
+  if (matches.length !== 1 || matches[0].size !== Number(size) || matches[0].state !== "uploaded" ||
+      matches[0].digest !== `sha256:${digest}`) process.exit(1);
+}
+' "$tag" "$expected" || fail "publish_not_readback: wrong tag, asset set, size or digest for $tag"
+}
+
 upload_and_index() (
   command -v gh >/dev/null 2>&1 || fail 'gh_missing: install the GitHub CLI (asked before the build; gh disappeared since)'
   command -v node >/dev/null 2>&1 || fail 'node_missing: asset validation and index writing require node'
   # The builder never receives --publish. Gate here, including clobber/resume
   # and the upload half of a deferred signature, before any remote mutation.
   verify_components
-  local stage notes listing expected file current_latest= resolved= latest_err= decision= receipt= kind= version= hash= candidate=
-  local -a client=()
+  local stage notes listing expected file current_latest= decision= exists=0 hash size
   if [ "$latest_client" = 1 ]; then
-    . "$ROOT/scripts/lib/release-latest.sh" || fail 'release_latest_lib_missing'
-    wa_release_full_tag "$tag" || fail "tag_invalid: Latest client requires a full version ($tag)"
-    # Same commit/version cache key as the managed Windows step; this invocation never touches rendezvous.
-    version="${tag#v}-$short"
-    receipt=$(bash "$tree/scripts/publish-windows.sh" --tree "$tree" --commit "$commit" --version "$version" --build-only) \
-      || fail 'windows_client_build_failed: could not obtain the Windows package'
-    IFS=$'\t' read -r kind resolved version hash candidate <<< "$receipt"
-    [ "$kind" = windows-channel ] && [ "$resolved" = built ] && [ "$version" = "${tag#v}-$short" ] && [ -f "$candidate" ] \
-      || fail 'windows_client_build_failed: missing build receipt or archive'
-    stage=$(mktemp -d "$out/.latest-client.XXXXXXXX") || fail 'windows_client_stage_failed: cannot create scratch directory'
+    stage=$(mktemp -d "$out/.upload.XXXXXXXX") || fail 'upload_stage_failed'
     trap 'rm -rf -- "$stage"' EXIT
-    python3 "$tree/scripts/stage-windows-client.py" "$candidate" "$commit" "$stage/assets" \
-      || fail 'windows_client_stage_failed: candidate did not verify'
-    client=("$stage/assets/install-windows.ps1" "$stage/assets/wa-windows-x64.zip" "$stage/assets/wa-windows-x64.zip.sha256")
-    latest_err="$stage/latest.err"
-    if current_latest=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name' 2>"$latest_err"); then
-      [ -n "$current_latest" ] || fail 'latest_unknown: GitHub returned no Latest tag'
-    elif grep -Eq 'HTTP 404|\(404\)' "$latest_err"; then
-      current_latest=none
+    current_latest=$(read_latest) || fail 'latest_unknown: cannot determine Latest'
+    if gh api "repos/$REPO/releases/tags/$tag" > /dev/null 2>"$stage/api.err"; then
+      exists=1
+      check_target
     else
-      fail "latest_unknown: $(cat "$latest_err")"
+      not_found && [ "$current_latest" != "$tag" ] || fail "release_unknown: $tag"
+      # --target is ignored if a tag already exists without a release.
+      if gh api "repos/$REPO/git/ref/tags/$tag" >/dev/null 2>"$stage/api.err"; then
+        check_target
+      else
+        not_found || fail "release_unknown: cannot resolve tag $tag"
+      fi
     fi
+    # Private byte-for-byte snapshot, not a second build. Reverify after all
+    # remote probes and pin the readback to these bytes BEFORE gh sees them.
+    for file in "${paths[@]}" "$sums" "$sums.sig"; do
+      [ -f "$file" ] && [ ! -L "$file" ] && cp --reflink=auto -- "$file" "$stage/" || fail "signed_asset_invalid: $file"
+    done
+    out=$stage; sums="$out/SHA256SUMS"; paths=()
+    for file in $assets; do paths+=("$out/$file"); done
+    verify_sums
+  elif gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+    exists=1
+    # A Linux-only retry may accumulate Linux targets, but must never
+    # overwrite a combined release with Linux-only sums (including deferral).
+    gh release view "$tag" --repo "$REPO" --json assets | node -e '
+const {assets} = JSON.parse(require("fs").readFileSync(0, "utf8"));
+if (!Array.isArray(assets) || assets.some(a => typeof a.name !== "string" || process.argv.slice(1).includes(a.name))) process.exit(1);
+' $windows_assets || fail 'release_not_linux_only: cannot rule out existing Windows assets'
   fi
+  expected=$(for file in "${paths[@]}" "$sums" "$sums.sig"; do
+    size=$(wc -c < "$file") || exit 1
+    hash=$(sha256sum < "$file") || exit 1
+    printf '%s\t%s\t%s\n' "${file##*/}" "$size" "${hash%% *}"
+  done) || fail 'checksums_failed: cannot pin upload'
   notes="Linux prebuilt node bundle(s) for the public installer channel, source commit $commit.
 Install a node on a fresh Linux machine - one command, no checkout and no toolchain:
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | sh
 The same command updates it. Verification: the signed SHA256SUMS beside these assets, and inside the bundle
 bundle.manifest -> files.sha256 -> every member, which the installer checks before it installs anything.
 reason: ${reason:-none stated}"
-  if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-    if [ "$latest_client" = 1 ]; then
-      resolved=$(gh api "repos/$REPO/commits/$tag" --jq '.sha') && [ "$resolved" = "$commit" ] \
-        || fail "release_commit_mismatch: $tag does not resolve to $commit"
-    fi
-    # Never clobber the assets clients already see on Latest; verify them on a retry instead.
-    if [ "$current_latest" != "$tag" ]; then
-      gh release upload "$tag" "${paths[@]}" "$sums" "$sums.sig" "${client[@]}" --repo "$REPO" --clobber || fail "publish_failed: gh release upload $tag"
-    fi
-  else
-    gh release create "$tag" "${paths[@]}" "$sums" "$sums.sig" "${client[@]}" --repo "$REPO" --target "$commit" --title "$tag" --notes "$notes" --prerelease \
+  if [ "$exists" = 0 ]; then
+    gh release create "$tag" "${paths[@]}" "$sums" "$sums.sig" --repo "$REPO" --target "$commit" --title "$tag" --notes "$notes" --prerelease \
       || fail "publish_failed: gh release create $tag"
+  elif [ "$latest_client" = 0 ]; then
+    gh release upload "$tag" "${paths[@]}" "$sums" "$sums.sig" --repo "$REPO" --clobber || fail "publish_failed: gh release upload $tag"
   fi
+  # A Latest retry must prove the existing release, never clobber it.
   # THE EFFECT, NOT THE COMMAND: ask the release what it carries and hold it to the bytes measured here.
   listing=$(gh release view "$tag" --repo "$REPO" --json assets 2>/dev/null) || fail "publish_not_readback: gh release view $tag answered nothing after the upload"
-  expected=$(printf '%s' "$rows" | cut -f4,5; for file in "$sums" "$sums.sig" "${client[@]}"; do
-    printf '%s\t%s\n' "${file##*/}" "$(wc -c < "$file")"
-  done)
   printf '%s' "$listing" | node -e '
 const fs = require("fs");
 const {assets} = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -353,20 +466,7 @@ for (const row of process.argv[1].split("\n")) {
 }
 ' "$expected" || fail "publish_not_readback: $tag assets do not match the local files; index unchanged"
   if [ "$latest_client" = 1 ]; then
-    # The release asset API exposes the digest (unlike gh release view's asset fields).
-    resolved=$(gh api "repos/$REPO/commits/$tag" --jq '.sha') && [ "$resolved" = "$commit" ] \
-      || fail "release_commit_mismatch: $tag does not resolve to $commit"
-    listing=$(gh api "repos/$REPO/releases/tags/$tag") || fail "publish_not_readback: cannot read asset digests for $tag"
-    for file in "${paths[@]}" "$sums" "$sums.sig" "${client[@]}"; do
-      hash=$(sha256sum "$file") || fail "checksums_failed: $file"
-      printf '%s' "$listing" | node -e '
-const {assets} = JSON.parse(require("fs").readFileSync(0, "utf8"));
-const [name, digest] = process.argv.slice(1);
-const matches = assets.filter(asset => asset.name === name);
-if (matches.length !== 1 || matches[0].digest !== `sha256:${digest}`) process.exit(1);
-' "${file##*/}" "${hash%% *}" || fail "publish_not_readback: digest mismatch or missing asset ${file##*/}"
-    done
-
+    check_readback
   fi
   say "published https://github.com/$REPO/releases/download/$tag"
 
@@ -409,7 +509,9 @@ JS
     *) fail "index_freshness_unknown: the channel could not be judged: $(printf '%s' "$fresh_out" | head -1)" ;;
   esac
   if [ "$latest_client" = 1 ]; then
-    # Exact names and digests for all requested assets are proven above. Keep the shared version policy.
+    # Refresh both the badge and target after the index freshness check.
+    current_latest=$(read_latest) || fail 'latest_unknown: cannot recheck Latest'
+    check_readback
     decision=$(wa_release_latest_decision "$tag" "$current_latest" "$targets" "$(printf '%s\n' "$expected" | cut -f1)")
     case "$decision" in
       take*) gh release edit "$tag" --repo "$REPO" --prerelease=false --latest || fail "latest_failed: $tag" ;;
@@ -423,15 +525,20 @@ JS
 )
 
 if [ "$upload_only" = 1 ]; then
-  collect_rows
   verify_sums
+  collect_rows
   upload_and_index || exit 1
   say 'done'
   exit 0
 fi
 
+if [ "$latest_client" = 1 ]; then
+  rm -f -- "$sums" "$sums.sig" || fail 'sums_unwritable: cannot clear previous signature'
+fi
 build_channel
-write_sums
+if [ "$latest_client" = 1 ]; then stage_client || exit 1; fi
+write_sums || exit 1
+if [ "$latest_client" = 1 ]; then verify_cut; fi
 if [ "$build_only" = 1 ]; then
   say "built, sums written, NOT signed (--build-only): $sums"
   say 'next: sign it where the vault answers, then --upload-only'

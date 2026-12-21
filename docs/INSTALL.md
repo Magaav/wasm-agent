@@ -120,7 +120,7 @@ all implemented:
 | --- | --- | --- | --- |
 | Linux, glibc or musl, x86_64/aarch64 | `curl … install.sh \| sh` | `releases/index-linux.json` → bundle (`wa-linux-<arch>[-musl]-<sha12>.tar.gz`) | **works, measured (6.95 s)**; static musl bundle runs on any libc |
 | Android / Termux, aarch64 | same line, detected from `PREFIX`/`uname -o` | the phone updater track (`scripts/termux/bootstrap.sh`), bundles from `releases/index.json` | works (the phone installer is the mature one; `docs/WHATSAPP-ARM64.md`) |
-| Windows x86_64 | **no node bundle is published** | - | `scripts/install.ps1` is the legacy SSH-client installer, not a node install. `releases/windows-service.json` names a pilot zip (`package_url`, `sha256`) and `scripts/bootstrap-windows.ps1` is the source build. The front door refuses by name and says both. |
+| Windows x86_64 | [Native PowerShell or CMD](#windows-x64-github-latest-client) | GitHub Latest client; managed service separate | Windows uses `install-windows.ps1`, not the Unix front door or the legacy SSH `scripts/install.ps1`. |
 | macOS (arm64/x86_64) | **no node bundle is published** | - | refuses by name; a Mac builds with `scripts/deploy.sh`, and the front door then installs published bundles from that checkout (`--repo`) |
 
 The refusal is a feature: the failure mode it replaces is a download that 404s halfway, or - worse - an
@@ -225,34 +225,63 @@ That client behaviour is **gone from this file**, on purpose, and nothing else i
 
 ## Windows x64: GitHub Latest client
 
-Once the first Windows-enabled release is promoted to GitHub Latest, paste this into CMD or PowerShell:
+**New Windows x64 guest, without remote access.** Once Latest ships this reviewed installer,
+paste the whole line into an interactive CMD or PowerShell window (Windows PowerShell 5.1, .NET Framework 4.6.1 or later, no admin).
+It checks the installer **before** running it. An older or changed installer fails closed; get the
+matching instructions from a trusted release, not a replacement hash from the download.
 
 ```text
-powershell -nop -c "[Net.ServicePointManager]::SecurityProtocol=3072;iex ((New-Object Net.WebClient).DownloadString('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1'))"
+powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'ff226395474ca572344f9cd6f11310faa33eed47948fc4909f84ede3b6d61411') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
 ```
 
-This installs native x64 `wa.exe`, `wa-term.exe` and companion runtime files to
-`%LOCALAPPDATA%\WA-Client\bin`, adds that folder to your user PATH and needs no admin.
-The installer also puts ripgrep (`rg.exe`) there for search. It reuses a verified WA copy or
-fetches the pinned Windows x64 archive from the upstream GitHub release, verifying both the
-archive and executable before replacing the prior installation.
+Enter a name (blank cancels). This selects **local guest**, not personal/master or managed enrollment.
+The installer checks the client ZIP, provisions native Bash and search, creates an isolated guest
+under `%LOCALAPPDATA%\WA-Client\guest`, checks `wa node` and opens `wa` in this terminal.
+No model, login task, service, operator grant, terminal setting change or registry signup is required.
+Local tools have your Windows account's authority. A guest role is not a sandbox or a model subscription.
 
-Both this installer and the managed guest package check for native Bash (Git for Windows
-or `bash.exe` on PATH). If missing, they install a private copy using the SHA-256-pinned
-Git for Windows MinGit x64 archive from GitHub (about 50 MiB). WA checks the shell before
-publishing the installation and reuses it under `%LOCALAPPDATA%\wa-tools` on later runs.
-No admin, WSL, or system PATH change is required. The shell is private to WA, so
-`where.exe bash.exe` can still be empty. Test with a WA shell command instead.
+- In a new terminal, `wa` reopens the CLI; `wa setup` shows the identity and pairing instructions,
+  not a role selector. `wa --version`, `wa node` and `wa setup fonts --dry-run` use the native CLI.
+  If PATH hasn't refreshed, run `"%LOCALAPPDATA%\WA-Client\bin\cli\wa.cmd"` in CMD or
+  `& "$env:LOCALAPPDATA\WA-Client\bin\cli\wa.cmd"` in PowerShell. Use this shim, not `wa.exe`
+  directly: it selects the guest and clears inherited WA settings and common provider keys.
+- **Optional and separate:** in `wa`, use `/bind https://your-fabric` only if you want assistance.
+  Check operator keys, authority and expiry before typing `BIND`. The administrator must separately
+  accept the pairing. `wa bind status` inspects it; `wa unbind` revokes it. See [Binding](BINDING.md).
+- Close this client's WA programs before rerunning the same line to update. A rerun backs up the old
+  client files, preserves the guest home and does not open a second terminal, renew or re-pair.
+- **Standalone client:** omit the final `-Guest` inside the quotes. This installs/updates the normal
+  `%LOCALAPPDATA%\WA-Client\bin\wa.exe` on user PATH without provisioning an identity or launching WA.
+  Keep using the original mode. The installer refuses conflicting `wa` commands, managed install
+  remnants and mode switches. A fresh guest also refuses a pre-existing profile `.wasm-agent`,
+  `WASM_AGENT_HOME` or `WASM_AGENT_NODE_KEY`. Never delete data to bypass a refusal.
+  For managed installations use [Recovery](ONBOARDING.md#recovery), not this line.
 
-Open a new terminal and run `wa --version`. ARM64 and 32-bit Windows are not supported.
-Close running WA programs before reinstalling. The installer verifies the archive before swapping
-files, keeps the prior files as a backup (the installer prints the location), and never touches
-`%USERPROFILE%\.wasm-agent`, an overridden state home, or an existing managed installation.
-It does not enroll, start a node, create tasks or services, or configure credentials. If another WA
-is earlier on PATH, use the full executable path printed by the installer. The checksum detects
-corruption or mismatched downloads; trust comes from GitHub release access and HTTPS, not the checksum.
+The same ZIP supplies `wa.exe`, `wa-term.exe`, the supervisor, window, UI and Bash helper. The
+installer checks `wa-windows-x64.zip.sha256` before extraction and checks expected paths and required
+files before loading the helper. It verifies both the pinned ripgrep archive and `rg.exe` (or reuses a
+verified copy). With no usable native Bash, it installs a pinned Git for Windows MinGit x64 archive
+under `%LOCALAPPDATA%\wa-tools` and checks the shell before use. No WSL or system PATH change;
+`where.exe bash.exe` can still be empty. ARM64 and 32-bit Windows are unsupported.
 
-`install.sh`, the legacy `scripts/install.ps1` SSH installer, and the managed guest bootstrap are separate.
+**Trust boundary:** get the command from trusted instructions. It pins the exact CRLF bytes of
+`install-windows.ps1` before execution. For both modes the script downloads the pinned
+[BouncyCastle.Cryptography 2.7.0](https://www.nuget.org/packages/BouncyCastle.Cryptography/2.7.0)
+package (8,730,569 bytes, MIT) from NuGet, checks its SHA-256 before opening it, and checks the
+.NET Framework assembly before loading it in memory. No NuGet installation or `wa` is needed.
+It verifies the Ed25519 signature in `SHA256SUMS.sig` over the SHA-256 digest of `SHA256SUMS`
+with the reviewed public key from `config/release-keys.txt` embedded in the installer. The running
+installer, ZIP and checksum must each match exactly one signed entry before client extraction.
+Missing signatures, unavailable verifier, mixed cuts and older unsigned Windows assets stop installation.
+After the initial script pin, the installer resolves one published tag and commit through the GitHub
+API. It checks the signed manifest against the whole asset list and the signed ZIP comment against
+that tag and commit. If the release changed, retry with current trusted instructions. A signed install
+records its version and manifest digest in `bin\.wa-client` with the files being swapped. Older versions
+or different manifests for that same version are refused. Fresh or legacy installs have no prior
+version floor and still rely on GitHub to select Latest. For key rotation,
+review the embedded key and refresh the command pin, as for any change to the script. Never take
+a replacement key or pin from the failed download. `-Guest` uses local role/name files and the
+existing binding flow, not a second download of the separately published managed package.
 
 ### How the factory publishes GitHub Latest
 
@@ -293,7 +322,7 @@ the bytes proves only that the release agrees with itself.
 
 ## Signed releases
 
-Every release asset a node installs is covered by `SHA256SUMS`, and `SHA256SUMS` is signed by an ed25519
+On the signed node bundle channels (not the Windows client above), `SHA256SUMS` is signed by an ed25519
 key that **never leaves wa-vault** (`release-signing`). A node verifies that signature against a public
 key it already holds, so swapping a binary and its checksum together stops working: the attacker would
 need the key, and the key is behind an admin listener the agents cannot reach.
@@ -408,8 +437,7 @@ scripts/fast.sh                              # the row: `check install-front-doo
   `release_check_failed` with its output.
 
 Known limit of this suite: it runs on Linux only (it installs ELF files) and it cannot prove the Windows
-installer, because this node has no PowerShell. That is why Windows is a named refusal in the front door
-rather than an untested code path.
+installer. Windows has its own entry point above; `install.sh` still refuses it.
 
 ## Building and publishing a release
 

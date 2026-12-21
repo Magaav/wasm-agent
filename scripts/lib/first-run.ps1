@@ -76,10 +76,37 @@ function Write-WaPrivateText([string]$Path, [string]$Text) {
   }
 }
 
+# Setup configures a local profile; it is not a role change or a recovery tool.
+function Assert-WaSetupAllowed([string]$Config, [string]$Mode) {
+  $values = Read-WaConfiguration $Config
+  if ($values['WASM_AGENT_MANAGED'] -or (Test-Path -LiteralPath (Join-Path $Config 'enrollment.json'))) {
+    throw 'managed_setup_refused: use the existing wa doctor, wa access, wa disconnect or wa connect; preserve the enrollment and operator pins'
+  }
+  if (Test-Path -LiteralPath (Join-Path $Config 'binding.json')) {
+    throw 'bound_setup_refused: inspect wa bind status; setup does not modify a paired identity'
+  }
+  foreach ($key in 'WASM_AGENT_RENDEZVOUS','WASM_AGENT_RELAY','WASM_AGENT_ENDPOINT','WASM_AGENT_SYNC_TO','WASM_AGENT_TRUSTED_MASTERS') {
+    if ($values[$key]) { throw 'network_configuration_exists: preserve existing connectivity and operator pins; use the original launcher' }
+  }
+  $prior = $values['WASM_AGENT_ONBOARDING_MODE']
+  if (!$prior -and (Test-Path -LiteralPath $Config) -and @(Get-ChildItem -LiteralPath $Config -Force).Count) {
+    throw 'unmanaged_configuration: use the existing wa or choose a fresh WASM_AGENT_HOME'
+  }
+  if (!$Mode) { return }
+  $role = if ($Mode -eq 'guest') { 'guest' } else { 'master' }
+  $roleFile = Join-Path $Config 'node.role'
+  if (($prior -and $prior -ne $Mode) -or
+      ($values['WASM_AGENT_NODE_ROLE'] -and $values['WASM_AGENT_NODE_ROLE'] -ne $role) -or
+      ((Test-Path -LiteralPath $roleFile) -and [IO.File]::ReadAllText($roleFile).Trim() -ne $role)) {
+    throw 'role_change_refused: setup cannot switch an existing identity between guest and personal'
+  }
+}
+
 function Save-WaSetup {
   param([string]$Config, [string]$Mode, [string]$Name, [string]$Workspace,
         [string]$BaseUrl, [string]$Model, [Security.SecureString]$ApiKey)
   if ($Mode -notin @('personal', 'guest')) { throw 'invalid_mode' }
+  Assert-WaSetupAllowed $Config $Mode
   Assert-WaValue $Name 'name'
   if ($Name.Length -gt 80) { throw 'name_too_long' }
   Assert-WaValue $Workspace 'workspace'
@@ -87,9 +114,6 @@ function Save-WaSetup {
       -not (Test-Path -LiteralPath $Workspace -PathType Container)) { throw 'existing_native_workspace_required' }
   $workspacePath = (Get-Item -LiteralPath $Workspace).FullName
   $existing = Read-WaConfiguration $Config
-  if ((Test-Path -LiteralPath (Join-Path $Config 'env')) -and -not $existing['WASM_AGENT_ONBOARDING_MODE']) {
-    throw 'unmanaged_configuration: use a clean WASM_AGENT_HOME; setup will not adopt an operator configuration'
-  }
   $launchers = Join-Path $Config 'launchers'
   if (Test-Path -LiteralPath $launchers) {
     foreach ($record in @(Get-ChildItem -LiteralPath $launchers -Filter '*.pid' -File -Recurse)) {

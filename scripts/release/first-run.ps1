@@ -24,11 +24,13 @@ try {
   $config = Get-WaConfigDirectory
   switch ($Command) {
     'setup' {
+      Assert-WaSetupAllowed $config $Mode
       $current = Read-WaConfiguration $config
       if (-not $Mode) {
         if ($NonInteractive) { throw 'mode_required: personal or guest' }
         $Mode = Read-Host 'Choose personal (your model) or guest (await assisted enrollment)'
         if ($Mode -notin @('personal', 'guest')) { throw 'invalid_mode' }
+        Assert-WaSetupAllowed $config $Mode
       }
       if (-not $Name) {
         if ($NonInteractive) { throw 'name_required' }
@@ -66,7 +68,7 @@ try {
       Write-Output "Configuration saved for $Name. Existing identity, memory and sessions were preserved."
       if ($Mode -eq 'guest') {
         Write-Output 'GUEST DISCONNECTED: no operator is authorized and no network enrollment occurred.'
-        Write-Output 'Customer invitations and grants are not enabled in this preview. Do not connect through the legacy installer.'
+        Write-Output 'Open wa for the terminal. Optional assistance: /bind requires your own consent and separate approval.'
       } elseif ($ValidateProvider) {
         Test-WaProvider (Read-WaConfiguration $config)
       } else {
@@ -105,6 +107,10 @@ try {
       . (Join-Path $PSScriptRoot 'lib/release-package.ps1')
       Test-WaReleasePackage $install | Out-Null
       $profile = Read-WaEnrollment $config
+      if ($profile.service -isnot [string]) { throw 'invalid_enrollment' }
+      if ($profile.service -cnotmatch '^http://127\.0\.0\.1:[0-9]+$' -and ($AcceptAccess -or [Console]::IsInputRedirected)) {
+        throw 'local_CONNECT_required'
+      }
       if (-not $AcceptAccess -and -not (Confirm-WaAccess $profile.service $profile.operators $Hours)) { throw 'access_not_approved' }
       Renew-WaEnrollment -Config $config -Hours $Hours -Consent
       try { Start-WaLocalUi -Install $install -Config $config -Port $profile.port -NoOpen }

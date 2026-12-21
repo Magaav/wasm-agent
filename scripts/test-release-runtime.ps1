@@ -25,7 +25,7 @@ try {
   Check ($hash -eq $ExpectedSha256) 'archive matches independently supplied checksum'
   New-Item -ItemType Directory -Path $work | Out-Null
   foreach ($entry in @(Get-ChildItem Env: | Where-Object {
-    $_.Name -like 'WASM_AGENT_*' -or $_.Name -like 'WA_*' -or $_.Name -in @('OPENAI_API_KEY', 'OPENCODE_GO_API_KEY')
+    $_.Name -like 'WASM_AGENT_*' -or $_.Name -like 'WA_*' -or $_.Name -in @('OPENAI_API_KEY', 'OPENCODE_GO_API_KEY', 'ANTHROPIC_API_KEY')
   })) {
     $environment[$entry.Name] = $entry.Value
     [Environment]::SetEnvironmentVariable($entry.Name, $null, 'Process')
@@ -101,7 +101,42 @@ try {
     try { Test-WaProvider $values | Out-Null } catch { $failure = $_.Exception.Message }
     Check ($failure -like 'provider_validation_failed:*' -and $failure -notmatch 'wrong-fixture-key|must never appear') 'bad credentials fail without echoing provider body or secret'
     & $command setup -NonInteractive -Mode guest -Name 'Guest' -Workspace $workspace
+    Check ($LASTEXITCODE -ne 0 -and (Read-WaConfiguration $config).WASM_AGENT_NODE_ROLE -eq 'master') 'cannot change personal role through setup'
+    $env:WASM_AGENT_HOME = Join-Path $work 'clean guest'
+    $config = Get-WaConfigDirectory
+    & $command setup -NonInteractive -Mode guest -Name 'Guest' -Workspace $workspace
     Check ($LASTEXITCODE -eq 0 -and (Read-WaConfiguration $config).WASM_AGENT_RENDEZVOUS -eq '') 'guest setup remains disconnected'
+    & $command setup -NonInteractive -Mode personal -Name 'Me' -Workspace $workspace -BaseUrl $url -Model fixture
+    Check ($LASTEXITCODE -ne 0 -and (Read-WaConfiguration $config).WASM_AGENT_NODE_ROLE -eq 'guest') 'setup does not promote guest'
+
+    # Exercise the Latest launcher and native identity against this verified build,
+    # not the public installer. Keep generated files outside the verified package.
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'install-windows.ps1'), [ref]$null, [ref]$errors)
+    if ($errors) { throw ($errors | Out-String) }
+    foreach ($def in $ast.EndBlock.Statements) {
+      if ($def -is [Management.Automation.Language.FunctionDefinitionAst]) { . ([scriptblock]::Create($def.Extent.Text)) }
+    }
+    $client = Join-Path $work 'Latest client/bin'
+    $homeDir = Join-Path $work 'Latest client/guest'
+    New-Item -ItemType Directory -Path $client | Out-Null
+    foreach ($file in 'wa.exe','wa-term.exe','wa-operations-supervisor.exe','wa-window.exe','WebView2Loader.dll','ui') {
+      Copy-Item -LiteralPath (Join-Path $installed $file) -Destination $client -Recurse
+    }
+    Write-WaClientShim $client
+    $shim = Join-Path $client 'cli/wa.cmd'
+    $env:WASM_AGENT_NODE_ROLE = 'master'
+    $env:WASM_AGENT_NODE_KEY = Join-Path $work 'must not create.key'
+    $env:WA_SCRIPT = 'must-not-run.lua'
+    $probe = New-WaLocalGuest $homeDir 'Guest Test' (Join-Path $client 'wa.exe')
+    $id = Invoke-WaGuestIdentity $probe (Join-Path $homeDir '.wasm-agent')
+    $roundTrip = & $shim node | Out-String | ConvertFrom-Json
+    Check ($LASTEXITCODE -eq 0 -and $roundTrip.node_id -eq $id -and !(Test-Path -LiteralPath $env:WASM_AGENT_NODE_KEY)) 'client shim preserves isolated identity'
+    Check ((& $shim --version | Out-String) -match 'wasm-agent') 'client passes through version'
+    Check ((& $shim setup | Out-String).Contains($id)) 'guest setup identifies the same local node'
+    & $shim setup -Mode personal
+    Check ($LASTEXITCODE -ne 0 -and !(Test-Path -LiteralPath (Join-Path $homeDir '.wasm-agent/binding.json'))) 'client setup refuses promotion or implicit binding'
+    Check ((& $shim setup fonts --help | Out-String) -match 'wa setup fonts') 'native fonts command is not masked'
   } finally { Pop-Location }
   Write-Output "packaged runtime: $checks passed (synthetic provider)."
   Write-Output 'NOT TESTED: unfamiliar clean Windows VM, real model quality, customer enrollment, or public release safety.'
