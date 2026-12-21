@@ -137,8 +137,13 @@ if [ -n "$PRE" ] && [ -z "${WA_RELEASE_INSTALL_HANDOFF:-}" ] && [ "${WA_RELEASE_
       [ "$KIT_GOT" = "$KIT_SHA" ] \
         || { rm -rf "$PRE"; fail "release_installer_mismatch: $KIT is ${KIT_GOT:-unreadable}, the signed SHA256SUMS of $TAG pins $KIT_SHA; it was not run and nothing was installed"; }
       # Only the installer's own files, by relative name: no absolute path, no .., nothing beside scripts/.
-      KIT_BAD="$(tar -tf "$PRE/$KIT" 2>/dev/null | grep -vE '^scripts/(release-install\.sh|lib/[A-Za-z0-9_.-]+\.sh)$' | head -1)"
-      if [ -n "$KIT_BAD" ] || ! tar -tf "$PRE/$KIT" 2>/dev/null | grep -qx 'scripts/release-install.sh'; then
+      # THE LISTING IS READ ONCE INTO A VARIABLE, AND NOT THROUGH `grep -q` (20/12): under `set -o pipefail`
+      # `tar -tf ... | grep -qx` exits on the first match, tar takes SIGPIPE (141 with GNU tar 1.30; measured
+      # on nextcloud), and a valid kit read as `release_installer_malformed`. grep -c reads every line.
+      KIT_LIST="$(tar -tf "$PRE/$KIT" 2>/dev/null || true)"
+      KIT_BAD="$(printf '%s\n' "$KIT_LIST" | grep -vE '^scripts/(release-install\.sh|lib/[A-Za-z0-9_.-]+\.sh)$' | head -1)"
+      KIT_HAS="$(printf '%s\n' "$KIT_LIST" | grep -cx 'scripts/release-install.sh' || true)"
+      if [ -n "$KIT_BAD" ] || [ "${KIT_HAS:-0}" = "0" ]; then
         rm -rf "$PRE"
         fail "release_installer_malformed: $KIT carries ${KIT_BAD:-no scripts/release-install.sh}; it was not run and nothing was installed"
       fi
@@ -267,8 +272,16 @@ fi
 PARTS_ENV=()
 # The pre-restart UI copy (including relocated UI) must use the signed tree too.
 [ -z "$PARTS_DIR" ] || PARTS_ENV=(WA_UPGRADE_PARTS_DIR="$PARTS_DIR" WA_SOURCE_UI_DIR="$PARTS_DIR/ui")
+# THE COMMIT BEING INSTALLED RUNS ITS OWN upgrade.sh WHEN ITS PARTS CARRY ONE (20/12): the installed
+# upgrade.sh reads scripts/lib/shipped-set.mjs from beside itself, and two live nodes (nextcloud, apps-vnic)
+# had lost that file from their installed scripts/ - a refusal of `parts_incomplete` before the new parts
+# were ever read. The parts are this commit's own tree, with its own libs and stamp, so the check that
+# judges them is theirs.
+if [ -n "$PARTS_DIR" ] && [ -f "$PARTS_DIR/scripts/upgrade.sh" ]; then
+  UPGRADE="$PARTS_DIR/scripts/upgrade.sh"
+fi
 
-say "upgrading: bash scripts/upgrade.sh $CANDIDATE --release $DIR"
+say "upgrading: bash $UPGRADE $CANDIDATE --release $DIR"
 # THE TWO FACTS THE INSTALLER CANNOT COMPUTE ON A TREE-LESS NODE, handed to the one place that judges a cover
 # (scripts/upgrade.sh: release_cover_lua_unknown / _unrecorded / _mismatch). WA_UPGRADE_REQUESTED_COMMIT is the
 # commit this node is being moved TO; WA_RELEASE_LUA_INPUTS is that commit's Lua-tree digest, from the caller

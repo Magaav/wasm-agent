@@ -934,6 +934,12 @@ screen_view:accepted("is this lost?")
 ok(has(visible(since(screen_out, mark)), "\226\157\175 is this lost?"),
   "an accepted line is committed to the transcript, after the `❯` user-turn mark")
 mark = #screen_out + 1
+screen_view:accepted("!df -h")
+do
+  local command = since(screen_out, mark)
+  ok(has(command, "\27[1m!\27[22m df -h") and not has(visible(command), "❯"), "a bold shell prompt replaces the user chevron")
+end
+mark = #screen_out + 1
 screen_view:accepted("two\nlines")
 local turn_rows = visible(since(screen_out, mark))
 ok(has(turn_rows, "\226\157\175 two") and has(turn_rows, "  lines"), "a second line sits under the first one's text")
@@ -1375,7 +1381,7 @@ do
   bash_view:replay({ { role = "user", phase = "bash",
     content = "<bash-input>git status</bash-input>\n<bash-stdout>clean tree</bash-stdout><bash-stderr></bash-stderr>" } })
   local drawn = table.concat(bash_written)
-  ok(drawn:find("!git status", 1, true) and drawn:find("clean tree", 1, true), "a bash row is replayed as its command and output")
+  ok(drawn:find("! git status", 1, true) and drawn:find("clean tree", 1, true), "a bash row is replayed with a spaced shell prompt")
   ok(not drawn:find("<bash-input>", 1, true), "without its tags")
   ok(not drawn:find("Bash(", 1, true) and not drawn:find("exit 0", 1, true), "no duplicate tool heading or success footer in replay")
   local output, captured = capture({ live = false, limit = 24 })
