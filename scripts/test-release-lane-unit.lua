@@ -139,8 +139,166 @@ land.exec = function(cmd) if tostring(cmd):find("systemd%-run %-%-user") then ca
 local refused, problem = land.release_lane_spawn(plan, argv)
 ok(refused == false and problem.error == "release_lane_unit_failed" and contains(problem.observed, "Failed to connect to bus"),
   "a unit that did not start is a refusal by name, with systemd's own words", problem and problem.observed)
-ok(contains(problem.next, "--in-lane"), "and the fix it names is the cut run here instead", problem and problem.next)
+ok(problem.next == "wa factory status", "a failed start never proposes a direct cut", problem.next)
 land.exec = saved
+
+-- Simulate a lost admission response and a second submission while the first
+-- writer is still present. Only systemd's name exclusion is atomic here.
+do
+  local retry = land.release_lane_plan()
+  local occupied, starts = {}, 0
+  land.exec = function(cmd)
+    if cmd:find("mkdir -p ", 1, true) == 1 then return { code = 0 } end
+    local unit = assert(cmd:match("%-%-unit '([^']+)'"))
+    if occupied[unit] then return { code = 1, stderr = "Unit already exists" } end
+    occupied[unit], starts = true, starts + 1
+    return { code = 124, stderr = "reply lost" }
+  end
+  local first, lost = land.release_lane_spawn(plan, argv)
+  local second, busy = land.release_lane_spawn(retry, argv)
+  land.exec = saved
+  ok(plan.unit == "wa-release-cut-active" and retry.unit == plan.unit and starts == 1,
+    "one writer slot across all release requests", starts)
+  ok(plan.log ~= retry.log and plan.attempt ~= retry.attempt, "each attempt has a distinct log, even within a second")
+  ok(not first and lost.error == "release_lane_admission_unknown" and lost.next == "wa factory status",
+    "a timeout does not mean the writer was refused", lost.error)
+  ok(not second and busy.next == "wa factory status" and not contains(busy.next, "--in-lane"),
+    "the competing request must check status, never bypass the lane", busy.next)
+  local question = land.release_lane_command(plan, { "factory", "release", "--dry-run" }, "wait")
+  local rendered = table.concat(land.release_environment_lines(plan, true), "\n")
+  if inside_unit then
+    ok(contains(rendered, plan.inside) and not contains(rendered, plan.check_unit) and not contains(rendered, plan.log),
+      "a dry run already inside the lane uses that unit, not a new child or log")
+  elseif plan.do_run then
+    ok(contains(rendered, plan.check_unit) and not contains(rendered, plan.log) and not contains(rendered, plan.unit),
+      "the dry run reports its own unit and does not advertise a writer log")
+  end
+  ok(contains(question, "WA_RELEASE_LANE_UNIT=" .. plan.check_unit) and plan.check_unit ~= retry.check_unit,
+    "each foreground child carries its own non-writer identity")
+  ok(contains(question, "--unit 'wa-release-check-") and not contains(question, "--unit '" .. plan.unit .. "'"),
+    "a dry run never occupies the writer's name")
+  ok(contains(command, "WA_RELEASE_LANE_ATTEMPT=" .. tostring(plan.attempt)), "the writer knows its own attempt")
+end
+
+-- Real files in the scratch home, no manager, network, signer or cut. A caller
+-- delayed until after unit collection must still lose to the original request.
+do
+  local json = dofile("lua/vendor/json.lua")
+  local function request(id, pin, previous)
+    return { id = id, fresh = previous == nil, source = previous, journal = { run = id, tree_commit = pin } },
+      { release = true, release_commit = pin, no_deploy = true, named_release = previous ~= nil }
+  end
+  local one, opts = request("release-1", sha)
+  local accepted = land.claim_release(one, opts)
+  ok(accepted and one.journal.operation == one.id and one.journal.attempt, "admission binds the run and first attempt")
+  local two, other = request("release-2", sha)
+  local claimed, owner = land.claim_release(two, other)
+  ok(not claimed and owner == one.id, "delayed duplicate finds the first operation before its journal exists", owner)
+  other.no_deploy = nil
+  claimed, owner = land.claim_release(two, other)
+  ok(not claimed and owner == one.id, "another scope never starts a competing cut", owner)
+  local record = json.decode(host.read_file(land.release_claim_path(sha)))
+  ok(record.run == one.id and record.commit == sha and record.no_deploy == true and record.attempt == one.journal.attempt,
+    "the immutable claim keeps the exact target, scope and attempt")
+  local lost, lost_opts = request("release-3", ("a"):rep(40))
+  local links = 0
+  land.exec = function(cmd, ...)
+    local result = saved(cmd, ...)
+    if contains(cmd, "ln -T ") then links = links + 1; return { code = 124 } end
+    return result
+  end
+  local maybe = land.claim_release(lost, lost_opts)
+  land.exec = saved
+  local replay, original = land.claim_release(request("release-4", lost_opts.release_commit))
+  ok(links == 1 and not maybe and not replay and original == lost.id, "lost link acknowledgment never authorizes a second writer")
+  -- A rehearsal stops before signing. It must not take the production slot.
+  local rehearsal, bounded = request("release-rehearsal", ("e"):rep(40))
+  bounded.until_step = "artifacts"
+  ok(land.claim_release(rehearsal, bounded) and not host.read_file(land.release_claim_path(bounded.release_commit)),
+    "a pre-sign rehearsal leaves the commit available")
+  local signing, production = request("release-production", bounded.release_commit)
+  production.until_step = "sign"
+  ok(land.claim_release(signing, production) and not land.claim_release(request("release-other", bounded.release_commit)),
+    "the sign boundary itself requires exclusive admission")
+  local malformed, retry = request("release-broken", ("f"):rep(40), "stopped")
+  local broken = land.release_claim_path(retry.release_commit)
+  assert(host.write_file(land.journal_path(malformed.id), malformed.source))
+  assert(host.write_file(broken, json.encode({ schema = 1, run = malformed.id, commit = retry.release_commit, no_deploy = true })))
+  ok(not land.claim_release(malformed, retry) and not host.read_file(broken .. ".stop-" .. host.sha256(malformed.source)),
+    "a matching name cannot authorize a retry from a reservation missing its attempt")
+  local legacy, request_opts = request("release-legacy", ("9"):rep(40), "legacy stop")
+  assert(host.write_file(land.journal_path(legacy.id), legacy.source))
+  land.exec = function(cmd, ...)
+    local result = saved(cmd, ...)
+    if contains(cmd, "ln -T ") and not contains(cmd, ".stop-") then return { code = 124 } end
+    return result
+  end
+  local uncertain = land.claim_release(legacy, request_opts)
+  land.exec = saved
+  ok(not uncertain and not host.read_file(land.release_claim_path(request_opts.release_commit, nil, host.sha256(legacy.source))),
+    "a lost first claim reply on a legacy continuation must not be mistaken for a previous owner")
+  local conflict, restricted = request(one.id, sha, "new stop")
+  assert(host.write_file(land.journal_path(one.id), conflict.source))
+  restricted.no_deploy = nil
+  ok(not land.claim_release(conflict, restricted), "a named continuation cannot widen a reserved no-deploy scope")
+  local resume, again = request(one.id, sha, "stopped revision one")
+  host.write_file(land.journal_path(one.id), resume.source)
+  ok(land.claim_release(resume, again), "one writer can continue the original stop")
+  ok(not land.claim_release(request(one.id, sha, resume.source)), "two continuations of one revision cannot both run")
+  host.write_file(land.journal_path(one.id), "stopped revision two")
+  ok(not land.claim_release(request(one.id, sha, resume.source)), "a stale decision cannot overwrite a changed journal")
+  local later, new_opts = request(one.id, sha, "stopped revision two")
+  new_opts.expected_stop = host.sha256(resume.source)
+  ok(not land.claim_release(later, new_opts), "a delayed command cannot continue a different stop")
+  new_opts.expected_stop = host.sha256(later.source)
+  ok(land.claim_release(later, new_opts) and later.journal.operation == one.id, "a later approved stop retains the same operation")
+  local factory = dofile("lua/core/factory.lua")
+  ok(land.release_claim_path(sha, factory.data_dir()) == land.release_claim_path(sha), "door and writer see the same claim")
+  -- Stop before even attempting preflight. No command in this fixture may start a release.
+  local id, preflights = "release-inherited", 0
+  local bytes = json.encode({ schema = 1, run = id, start = { release = true, no_deploy = true },
+    release = true, result = "in_progress", tree_commit = sha, steps = {} })
+  assert(host.write_file(land.journal_path(id), bytes))
+  local preflight = land.release_preflight
+  land.release_preflight = function() preflights = preflights + 1; return {}, false end
+  local inherited = land.cli({ "land", "--run", id, "--resume" })
+  local unnamed = land.cli({ "land", "--release", "--resume" })
+  land.release_preflight = preflight
+  ok(inherited == 2 and unnamed == 2 and preflights == 0 and host.read_file(land.journal_path(id)) == bytes,
+    "a CLI landing or unbound --resume cannot enter a release through the journal", preflights)
+end
+
+-- Inspect every published journal revision as a competing reader would. Stop
+-- the retry at the gate; no real step or production directory is involved.
+do
+  local lane = dofile("lua/core/land.lua")
+  local json = dofile("lua/vendor/json.lua")
+  local recovery = dofile("lua/core/release_recovery.lua")
+  local id, pin = "release-journal-visibility", ("c"):rep(40)
+  local path = lane.journal_path(id)
+  local stopped = { schema = 1, run = id, release = true, result = "stopped", stopped_at = "gate",
+    updated_at = 123, tree_commit = pin, start = { release = true, release_commit = pin, no_deploy = true },
+    steps = { collect = { state = "done" }, plan = { state = "done" }, review = { state = "skipped" },
+      merge = { state = "skipped" }, gate = { state = "failed" }, report = { state = "done" } } }
+  local source = json.encode(stopped)
+  assert(host.write_file(path, source))
+  local writes, write = {}, host.write_file
+  host.write_file = function(file, bytes)
+    if file == path then writes[#writes + 1] = json.decode(bytes) end
+    return write(file, bytes)
+  end
+  lane.release_preflight = function() return {}, true end
+  lane.impl = { gate = function() return false, { error = "fixture" } end, report = function() return true end }
+  local code = lane.release_cli({ "factory", "release", "--in-lane", "--run", id, "--commit", pin,
+    "--expected-stop", host.sha256(source) })
+  host.write_file = write
+  local exposed = 0
+  for i = 1, #writes - 1 do if recovery.resumable(writes[i], lane) then exposed = exposed + 1 end end
+  local final = json.decode(host.read_file(path))
+  ok(code == 1 and #writes > 1 and exposed == 0 and recovery.resumable(final, lane)
+    and final.steps.gate.error == "fixture", "only the final revision of a failed retry is resumable", exposed)
+  ok(final.prior_stops and final.prior_stops[1].at == 123, "resuming keeps the original stop time")
+end
 
 -- THE DRY RUN'S OWN LINES: printed by `wa factory release --dry-run` before any ready line.
 local lines = table.concat(land.release_environment_lines(plan), "\n")

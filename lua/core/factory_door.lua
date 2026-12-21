@@ -272,7 +272,8 @@ local function cut_running(F)
   local code, out, err = sh(F, "systemctl --user list-units 'wa-release-cut-*' --state=active,activating,reloading,deactivating --plain --no-legend --no-pager --full")
   if code ~= 0 then return nil, "release unit check failed (exit " .. code .. "): " .. err:sub(1, 180) end
   if out == "" then return nil end
-  local unit = out:match("^(wa%-release%-cut%-%d+%.service)%f[%s%z]")
+  local unit = out:match("^(wa%-release%-cut%-active%.service)%f[%s%z]")
+    or out:match("^(wa%-release%-cut%-%d+%.service)%f[%s%z]")
   if not unit or out:find("\n") then return nil, "ambiguous release units: " .. out:gsub("\n", "; "):sub(1, 200) end
   return unit
 end
@@ -731,6 +732,20 @@ local function release_machine()
 end
 local function completed(j) return recovery.completed(j, release_machine()) end
 
+-- A failed read or stat can mean permission denied or an I/O error. Enumerate
+-- each level, accepting a missing child only from a successful directory read.
+local function claim_absent(F, path)
+  local rc = sh(F, "cd " .. q(F.data_dir()) .. " || exit 1; "
+    .. 'for dir in release-lane claims; do '
+    .. 'test -x . && test -r . || exit 1; '
+    .. 'entry=$(find . -mindepth 1 -maxdepth 1 -name "$dir" -print -quit) || exit 1; '
+    .. 'test -n "$entry" || exit 0; test ! -L "$entry" && cd "$entry" || exit 1; done; '
+    .. 'test -x . && test -r . || exit 1; '
+    .. 'entry=$(find . -mindepth 1 -maxdepth 1 -name ' .. q(path:match("[^/]+$"))
+    .. ' -print -quit) && test -z "$entry"')
+  return rc == 0
+end
+
 local function cut_snapshot(F, sha)
   local dir = F.data_dir() .. "/land"
   local names = {}
@@ -775,6 +790,31 @@ local function cut_snapshot(F, sha)
     elseif target == sha or (i == 1 and not completed(j)) then
       snapshot.journal, snapshot.text, snapshot.target = j, text, target
       if i ~= 1 or target ~= sha or j.result ~= "stopped" then break end
+    end
+  end
+  -- The writer can exit between linking a reservation and saving its first journal.
+  -- A green health verdict or an empty unit list cannot disprove that admission.
+  local path = release_machine().release_claim_path(sha, F.data_dir())
+  local bytes = F.read(path)
+  if bytes == nil then
+    if not claim_absent(F, path) then return nil, "cannot verify release reservation at " .. path end
+  else
+    local owner = decode(bytes)
+    if not release_machine().valid_release_claim(owner, sha) then
+      return nil, "invalid release reservation at " .. path
+    end
+    local j = snapshot.journal
+    if not j or snapshot.target ~= sha or j.run ~= owner.run or j.operation ~= owner.run
+      or type(j.start) ~= "table" or (j.start.no_deploy == true) ~= owner.no_deploy then
+      return nil, "release reservation for " .. owner.run .. " has no matching journal; inspect " .. path
+    end
+    snapshot.claim = bytes
+  end
+  local j = snapshot.journal
+  if j and snapshot.target == sha and (j.result == "stopped" or j.result == "stopped_at_until") then
+    local stop = release_machine().release_claim_path(sha, F.data_dir(), host.sha256(snapshot.text))
+    if F.read(stop) ~= nil or not claim_absent(F, stop) then
+      return nil, "cannot confirm an unclaimed stop for " .. j.run .. "; inspect " .. stop
     end
   end
   return snapshot
@@ -831,7 +871,7 @@ local function installed_is(F, repo, installed, commit)
 end
 
 local function admitted(code, out)
-  if code == 124 or code == 125 then return nil end
+  if code == 124 or code == 125 or out:find("release: unknown(release_lane_admission_unknown)", 1, true) then return nil end
   if code ~= 0 then return false end
   if out:find("release: queued", 1, true) or out:find("release: done (run ", 1, true)
     or out:find("release: resuming run ", 1, true) then return true end
@@ -863,9 +903,13 @@ local function released(F, repo, root, door, facts, tip, sha, installed)
     end
   end
   if unit then
+    facts[#facts + 1] = unit .. " is cutting a release; the unit alone does not identify its commit"
+    -- The writer name is reused. Do not attribute an earlier invocation's log to it.
+    if unit == "wa-release-cut-active.service" then
+      return answer(door, "cutting", facts, "systemctl --user status " .. unit .. " --no-pager", "inspect the current writer")
+    end
     local stamp = unit:match("cut%-(%d+)")
     local _, last = sh(F, "grep '^land:' " .. q(F.data_dir() .. "/release-lane/cut-" .. stamp .. ".log") .. " 2>/dev/null | tail -n 1 | cut -c1-200")
-    facts[#facts + 1] = unit .. " is cutting a release; the unit alone does not identify its commit"
     if last ~= "" then facts[#facts + 1] = "last step: " .. last end
     return answer(door, "cutting", facts, "journalctl --user -u " .. unit .. " -n 30 --no-pager", "read this unit, not a new cut")
   end
@@ -875,7 +919,8 @@ local function released(F, repo, root, door, facts, tip, sha, installed)
   local function recheck()
     local now, failure = read_cut(F, sha)
     if not now then return hold(failure) end
-    if now.names ~= snapshot.names or now.head ~= snapshot.head or now.text ~= snapshot.text or main_tip(F, repo) ~= tip then
+    if now.names ~= snapshot.names or now.head ~= snapshot.head or now.text ~= snapshot.text
+      or now.claim ~= snapshot.claim or main_tip(F, repo) ~= tip then
       return hold("release journal or origin/main changed during the check")
     end
     local owner, err = cut_running(F)
@@ -898,7 +943,8 @@ local function released(F, repo, root, door, facts, tip, sha, installed)
       return answer(door, "cut stopped", facts, "wa factory release --commit " .. sha, "continue only this cut")
     end
     -- --run inherits the original signer, ring and no_deploy; never start a fresh cut as a fallback.
-    local code, out, err = sh(F, "wa factory release --run " .. q(j.run) .. " --commit " .. sha, repo)
+    local code, out, err = sh(F, "wa factory release --run " .. q(j.run) .. " --commit " .. sha
+      .. " --expected-stop " .. host.sha256(snapshot.text), repo)
     for _, line in ipairs(lines_of(out ~= "" and out or err, 6)) do facts[#facts + 1] = line end
     if admitted(code, out) == nil then
       return hold("resume outcome unknown: " .. err:sub(1, 200), j, "resume unknown")
@@ -1014,7 +1060,7 @@ function M.release(F, opts)
     if blocked then return blocked end
     local ccode, cout, cerr = sh(F, "wa factory release --commit " .. sha .. " --no-deploy", repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
-      if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
+      if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: unknown") then facts[#facts + 1] = line end
     end
     if admitted(ccode, cout) == nil then
       facts[#facts + 1] = "cut admission not confirmed: " .. cerr:sub(1, 200)

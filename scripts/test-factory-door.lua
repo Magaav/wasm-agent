@@ -490,6 +490,9 @@ do
   check(has(table.concat(a.facts, "\n"), "couldn't create a temp dir"), "with the step it stopped at and the detail")
   check(did(ran, "wa factory release --run 'release-2'") ~= nil, "by naming the SAME run: " .. tostring(did(ran, "wa factory release --run")))
   check(not did(ran, "--no-deploy"), "and no new cut is started beside it")
+  local lost = world({ { "wa factory release --run ", 125, "release: unknown(release_lane_admission_unknown): attempt x" } }, stopped)
+  local reply = door.release(lost, {})
+  check(reply.state == "resume unknown" and reply.next == "wa land status --run release-2", "lost reply: inspect the original journal")
   local R, rran = world({ { "wa factory release --run 'release-2'", 0, "release: resuming run release-2" } }, stopped)
   local r = door.release(R, {})
   shaped(r, "release/stopped then resumed")
@@ -507,6 +510,10 @@ do
   a = door.release(F, {})
   shaped(a, "release/cut refused")
   check(a.state == "cut refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "release_commit_not_judged"), "a refusal of the cut is carried in its own words")
+  F = world({ { "wa factory release --commit", 1, "release: unknown(release_lane_admission_unknown): attempt x" } }, green)
+  local uncertain = door.release(F, {})
+  check(uncertain.state == "cut unknown" and uncertain.next == "wa factory status" and has(table.concat(uncertain.facts, "\n"), "attempt x"),
+    "unknown admission stays unknown across a wrapper that normalized exit status")
   -- AN INNER REFUSAL IS PRINTED (factory-boring item 3, 14/12): the inner command refused in words that are not a
   -- `release:` line, and the door said "cut refused" with no reason at all.
   F = world({ { "wa factory release --commit", 1, "land: gate: building", "cut: refused(build_lock_held): the node build lock is held by pid 42" } }, green)
@@ -632,6 +639,71 @@ do
   local land = dofile("lua/core/land.lua")
   local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green" }) }
   local path = "/data/land/release-2/journal.json"
+  -- A process can die after linking the reservation but before saving its first journal.
+  -- No service or journal is visible, so a reader that only looks at those would dispatch again.
+  do
+    local claim = "/data/release-lane/claims/" .. MAIN .. ".json"
+    local owner = json.encode({ schema = 1, commit = MAIN, run = "release-2", no_deploy = true, attempt = "old" })
+    for _, bytes in ipairs({ owner, "{", json.encode({ schema = 1, commit = SHA, run = "release-1" }) }) do
+      local F, calls = world({ { "wa factory release --commit", 0, "release: queued" } },
+        { [claim] = bytes, ["/health.json"] = green["/health.json"] })
+      for _, a in ipairs({ door.next(F), door.release(F, {}) }) do
+        check(a.state == "release unknown" and a.next == "wa factory status" and a.code ~= 0,
+          "claim without a verified journal: " .. a.door .. " must not offer another cut")
+        if bytes == owner then check(has(table.concat(a.facts, "\n"), "release-2"), "name the owner even before the journal") end
+      end
+      check(not did(calls, "wa factory release"), "orphan or unreadable claim is not an invitation to dispatch")
+    end
+    local F, calls = world({}, green)
+    local read, seen = F.read, 0
+    F.read = function(file)
+      if file == claim then seen = seen + 1; if seen > 1 then return owner end end
+      return read(file)
+    end
+    local answer = door.release(F, {})
+    check(answer.next == "wa factory status" and not did(calls, "wa factory release"), "new reservation during the probes cancels dispatch")
+    local denied, tried = world({ { "for dir in release-lane claims", 1 } }, green)
+    for _, reply in ipairs({ door.next(denied), door.release(denied, {}) }) do
+      check(reply.state == "release unknown" and reply.next == "wa factory status",
+        "an inaccessible reservation directory is not evidence of absence")
+    end
+    check(not did(tried, "wa factory release"), "unreadable inventory never dispatches")
+    -- Run only the inventory probe against real files. Other commands,
+    -- especially dispatch, are still handled by the fixture.
+    local run = dofile("lua/core/factory.lua").run
+    local tmp = run("mktemp -d")
+    local root = tmp.stdout:gsub("%s+$", "")
+    assert(tmp.code == 0 and root ~= "" and not root:find("'", 1, true))
+    local function setup(cmd) assert(run(cmd, root).code == 0, cmd) end
+    local function probe(absent, label)
+      local localF, log = world({ { "wa factory release --commit", 0, "release: queued fixture" } }, green)
+      local stub = localF.run
+      localF.data_dir = function() return root end
+      localF.run = function(cmd, cwd)
+        if has(cmd, "for dir in release-lane claims") and has(cmd, root) and not has(cmd, "wa factory") then return run(cmd, cwd) end
+        return stub(cmd, cwd)
+      end
+      local next_step, cut = door.next(localF), door.release(localF, {})
+      check(next_step.next == (absent and "wa factory release" or "wa factory status")
+        and cut.state == (absent and "cut started" or "release unknown")
+        and (did(log, "wa factory release") ~= nil) == absent, label)
+    end
+    local file = "release-lane/claims/" .. MAIN .. ".json"
+    probe(true, "first use without a lane")
+    setup("mkdir -p release-lane/claims && touch " .. file)
+    probe(false, "nil read of existing claim")
+    for _, dir in ipairs({ "release-lane/claims", "release-lane" }) do
+      setup("chmod 000 " .. dir)
+      local ran, err = pcall(probe, false, "unsearchable " .. dir)
+      setup("chmod 700 " .. dir)
+      assert(ran, err)
+    end
+    setup("rm " .. file .. " && ln -s missing " .. file)
+    probe(false, "dangling claim")
+    setup("rm " .. file)
+    probe(true, "searchable empty inventory")
+    assert(run("rmdir '" .. root .. "/release-lane/claims' '" .. root .. "/release-lane' '" .. root .. "'").code == 0)
+  end
   local unit = { "list-units 'wa-release-cut-", 0, "wa-release-cut-35.service loaded active running" }
   local download = { "wa_deploy_proven", 0 }
   local pin = { "--end-of-options 'bbbbbbbb^{commit}'", 0, MAIN }
@@ -669,6 +741,34 @@ do
     end
     quiet(ran, label)
   end
+  do
+    local claim = "/data/release-lane/claims/" .. MAIN .. ".json"
+    local j = journal("stopped", "linux")
+    j.operation = j.run
+    local scoped = with(j, green)
+    scoped[claim] = json.encode({ schema = 1, run = j.run, commit = MAIN, no_deploy = true, attempt = "first" })
+    local F, calls = world({}, scoped)
+    check(door.next(F).state == "cut stopped", "a matching reservation still permits a verified stop")
+    quiet(calls, "matched reservation")
+    -- A continuation can die after winning this exact stop and before updating its journal.
+    local stop_path = claim .. ".stop-" .. host.sha256(scoped[path])
+    scoped[stop_path] = json.encode({ schema = 1, run = j.run, commit = MAIN, no_deploy = true,
+      revision = host.sha256(scoped[path]), attempt = "retry" })
+    held(F, calls, "unchanged stop already reserved", "release unknown")
+    scoped[stop_path] = nil
+    local race, attempts = world({}, scoped)
+    local read, seen = race.read, 0
+    race.read = function(file)
+      if file == stop_path then seen = seen + 1; if seen > 1 then return "{" end end
+      return read(file)
+    end
+    check(door.release(race, {}).state == "release unknown", "reservation of the stop during probes cancels continuation")
+    quiet(attempts, "changed stop reservation")
+    scoped[claim .. ".stop-" .. host.sha256("previous")] = "old"
+    check(door.next(F).state == "cut stopped", "previous stop reservations do not block a new revision")
+    scoped[claim] = json.encode({ schema = 1, run = j.run, commit = MAIN, no_deploy = false, attempt = "first" })
+    held(F, calls, "changed release scope", "release unknown")
+  end
   local saved = INSTALLED
   INSTALLED = MAIN
   local files = with(journal("in_progress", "linux"), green)
@@ -676,6 +776,13 @@ do
   local F, ran = world(rules, files)
   held(F, ran, "node published, linux running, installed and gap", "cutting")
   check(not did(ran, "wa_deploy_proven") and not did(ran, "wa_release_latest_client_gap"), "the unit precedes both network probes")
+  unit[3] = "wa-release-cut-active.service loaded active running"
+  for _, reply in ipairs({ door.next(F), door.release(F, {}) }) do
+    check(reply.state == "cutting" and reply.next == "systemctl --user status wa-release-cut-active.service --no-pager",
+      "the singleton writer is busy; inspect its current invocation")
+  end
+  quiet(ran, "singleton writer before admission")
+  unit[3] = "wa-release-cut-35.service loaded active running"
   local stop = journal("stopped", "linux")
   stop.steps.linux.error = "linux_channel_component_release_incomplete" -- v0.1.35, before upload
   files[path] = json.encode(stop)
@@ -686,7 +793,8 @@ do
   quiet(ran, "notice lost, next")
   rules[#rules + 1] = { "wa factory release --run", 0, "release: queued in wa-release-cut-36" }
   a = door.release(F, {})
-  check(a.state == "cut resumed" and a.next == status and did(ran, "wa factory release") == "wa factory release --run 'release-2' --commit " .. MAIN,
+  check(a.state == "cut resumed" and a.next == status and did(ran, "wa factory release") == "wa factory release --run 'release-2' --commit " .. MAIN
+    .. " --expected-stop " .. host.sha256(files[path]),
     "continues the admitted journal once; no fresh cut, --resume or overrides of --no-deploy")
   unit[3] = "wa-release-cut-36.service"
   local moved = { "rev-parse origin/main", 0, SHA }

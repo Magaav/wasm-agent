@@ -36,7 +36,7 @@ local function world(record, fetch_code)
     -- This world is reachable and idle. A failed probe now means unknown,
     -- not the absence of a release. Keep unrecognised commands failing.
     if command:find("fetch -q origin", 1, true) then return { code = fetch_code or 0, stdout = "" } end
-    for _, probe in ipairs({ "list-units 'wa-release-cut-", "find land", "wa_release_latest_client_gap", ":releases/index-linux.json" }) do
+    for _, probe in ipairs({ "list-units 'wa-release-cut-", "find land", "for dir in release-lane claims", "wa_release_latest_client_gap", ":releases/index-linux.json" }) do
       if command:find(probe, 1, true) then return { code = 0, stdout = "" } end
     end
     -- nothing is proven, nothing runs, nothing loads the same

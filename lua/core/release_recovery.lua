@@ -46,6 +46,8 @@ local BEFORE_UPLOAD = { linux_channel_not_signed = true, linux_channel_component
 -- remains a bounded operation. Merely specifying a boundary never authorizes a retry
 -- of an ambiguous write.
 function M.resumable(j, land, boundary)
+  -- A stop is not a handoff while its writer is still rendering the report.
+  if j.finalizing_stop then return false end
   if j.schema ~= 1 or j.release ~= true or type(j.start) ~= "table" or j.start.release ~= true
     or not j.tree_commit or not cut_target(j) or type(j.steps) ~= "table" then return false end
   if boundary and not land.step_index(boundary) then return false end
