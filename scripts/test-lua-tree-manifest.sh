@@ -16,11 +16,13 @@
 #   3. the reader is in the same file as the writer, and nothing else defines it;
 #   4. deploy.sh writes the manifest through the library, and rollback-node.sh sources it.
 #
-# Hermetic: a fixture tree in a scratch directory, no git, no network, no install, no node.
+# Hermetic: local scratch trees and Git only. No network, signing, install or node.
 set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 . scripts/lib/lua-tree.sh
+. scripts/lib/git-env.sh || exit 1
+wa_git_isolate
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wa-lua-manifest-XXXXXX")" || { echo "test-lua-tree-manifest: no scratch directory" >&2; exit 1; }
 trap 'rm -rf "$WORK"' EXIT
@@ -102,6 +104,93 @@ wa_lua_tree_manifest_identity "$WORK/m.test" "$COMMIT" "zz" 2>/dev/null && fail 
 ok
 grep -q '^lua_inputs=' "$WORK/m.test" && fail "a refused identity write still appended a row"
 ok
+
+# A record for A must not change when the checkout advances to B. Compare it to the
+# original schema-1 bytes (path, space, Git blob ID), not to another call to the writer.
+repo="$WORK/old tree"
+cp -R "$ROOT" "$repo" && mkdir -p "$repo/scripts/lib" "$repo/lua/vendor/sub" || fail 'fixture'
+cp scripts/lib/{node-binaries,lua-tree}.sh "$repo/scripts/lib/" || fail 'fixture libraries'
+printf 'old sql\n' > "$repo/lua/vendor/sub/old = file.sql"
+printf 'ignored\n' > "$repo/lua/core/readme.md"
+commit_fixture() {
+  git -C "$repo" add -A && git -C "$repo" -c user.name=test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false commit -qm fixture && git -C "$repo" rev-parse HEAD
+}
+git init -q "$repo" || fail 'git init'
+first=$(commit_fixture) || fail 'first commit'
+expected=$({
+  printf '%s\n' 'wasm-agent-lua-tree/1'
+  wa_lua_tree_files "$repo" | while IFS= read -r file; do
+    oid=$(git -C "$repo" rev-parse "$first:$file") || exit 1
+    printf '%s %s\n' "$file" "$oid"
+  done
+} | wa_node_sha256_stdin) || fail 'reference digest'
+[ "$(wa_lua_tree_digest "$repo" "$first")" = "$expected" ] || fail 'schema-1 digest changed'
+ok
+record="$WORK/record"
+write_record() { bash scripts/publish-lua-tree.sh --repo "$repo" --commit "$first" --out "$record" "$@"; }
+write_record > "$WORK/before" || fail 'first record'
+cp "$record/node-lua-tree.manifest" "$WORK/expected" || fail 'copy reference'
+verify_record() { bash scripts/publish-lua-tree.sh --repo "$repo" --verify "$repo" --out "$record"; }
+verify_record > "$WORK/verified" && grep -q 'record ok: 8 file(s)' "$WORK/verified" || fail 'complete checkout did not verify'
+ok
+# The header alone still has the right Git digest after loss of the last row.
+for damage in truncated omitted; do
+  case "$damage" in
+    truncated) head -c "$(( $(wc -c < "$WORK/expected") - 5 ))" "$WORK/expected" ;;
+    omitted) sed '$d' "$WORK/expected" ;;
+  esac > "$record/node-lua-tree.manifest" || fail 'damage fixture'
+  rc=0
+  verify_record > "$WORK/error" 2>&1 || rc=$?
+  [ "$rc" -eq 5 ] && grep -q 'record_checksum_mismatch:' "$WORK/error" || fail "damaged record not refused: $damage"
+  ok
+done
+cp "$WORK/expected" "$record/node-lua-tree.manifest" || fail 'restore reference'
+rm "$repo/lua/vendor/sub/old = file.sql" || fail 'remove SQL'
+rc=0
+verify_record > "$WORK/error" 2>&1 || rc=$?
+[ "$rc" -eq 5 ] && grep -qF 'lua/vendor/sub/old = file.sql' "$WORK/error" || fail 'file containing = was skipped'
+ok
+second=$(commit_fixture) || fail 'second commit'
+[ "$(wa_lua_tree_digest "$repo" "$first")" = "$expected" ] || fail 'an old digest lost a file removed from the checkout'
+ok
+[ "$(wa_lua_tree_digest "$repo" "$second")" != "$expected" ] || fail 'deletion did not change the digest'
+ok
+printf 'untracked\n' > "$repo/lua/core/extra.lua"
+printf 'different\n' > "$repo/lua/core/agent.lua"
+plan=$(write_record --check) || fail 'dry run'
+[[ $plan == *'over 8 file(s)'* && $plan == *"lua_inputs: $expected"* ]] || fail 'dry run did not use committed inputs'
+ok
+write_record > "$WORK/after" || fail 'historical record'
+cmp -s "$WORK/expected" "$record/node-lua-tree.manifest" || fail 'moving the checkout changed the frozen record'
+ok
+
+# A failed Git producer can still emit bytes. Neither its partial listing
+# nor the successful hash of a failed cat-file may become a release record.
+mkdir "$WORK/fault" || fail 'fault fixture'
+export REAL_GIT
+REAL_GIT=$(command -v git) || fail 'no git'
+cat > "$WORK/fault/git" <<'FAULT'
+#!/usr/bin/env bash
+case "$FAULT:${3:-}" in
+  list:ls-tree) "$REAL_GIT" "$@"; exit 17 ;;
+  truncated:ls-tree) "$REAL_GIT" "$@"; printf 'truncated'; exit 0 ;;
+  blob:cat-file) printf 'partial bytes'; exit 17 ;;
+esac
+exec "$REAL_GIT" "$@"
+FAULT
+chmod +x "$WORK/fault/git" || fail 'fault shim'
+cp "$record/SHA256SUMS" "$WORK/expected.sums" || fail 'save sums'
+for fault in list truncated blob; do
+  rc=0
+  PATH="$WORK/fault:$PATH" FAULT=$fault write_record > "$WORK/error" 2>&1 || rc=$?
+  case "$fault" in
+    blob) [ "$rc" -eq 5 ] && grep -q 'blob_unreadable:' "$WORK/error" || fail 'failed blob read not refused' ;;
+    *) [ "$rc" -eq 2 ] && grep -q 'lua_inputs_unavailable:' "$WORK/error" || fail "bad listing not refused: $fault" ;;
+  esac
+  cmp -s "$WORK/expected" "$record/node-lua-tree.manifest" && cmp -s "$WORK/expected.sums" "$record/SHA256SUMS" || fail "damaged previous record: $fault"
+  ok
+done
 
 # ---- 4. the two callers use the library, not their own copy of the format ----------------------
 grep -q 'wa_lua_tree_stage "\$ROOT" "\$LUA_STAGE" "\$COMMIT" "\$NEW_DIGEST"' scripts/deploy.sh || fail "deploy.sh does not stage its Lua tree through the library's one stager (wa_lua_tree_stage)"

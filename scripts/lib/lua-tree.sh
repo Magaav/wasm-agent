@@ -19,6 +19,7 @@ if ! command -v wa_node_sha256 >/dev/null 2>&1; then
 fi
 
 WA_LUA_TREE_SCHEMA='wasm-agent-lua-tree/1'
+WA_LUA_TREE_DOCS=(AGENTS.orchestrator.md AGENTS.subagents.md AGENTS.omarchy.md AGENTS.sandbox.md)
 
 # <repo> -> the shipped tree's paths, one per line, LC_ALL=C sorted. A path that does not exist is
 # printed anyway (the caller's copy/sha step then fails by name) - this function answers "which paths",
@@ -27,29 +28,48 @@ wa_lua_tree_files() {
   local root="${1:-}"
   ( cd "$root" 2>/dev/null || exit 1
     { find lua/core lua/vendor -type f \( -name '*.lua' -o -name '*.sql' \) 2>/dev/null
-      printf '%s\n' AGENTS.orchestrator.md AGENTS.subagents.md AGENTS.omarchy.md AGENTS.sandbox.md
+      printf '%s\n' "${WA_LUA_TREE_DOCS[@]}"
     } | LC_ALL=C sort )
 }
 
-# <repo> [commit] -> sha256 over `<schema>` + one `<path> <sha256 of its content>` line per shipped path,
-# on stdout. With a commit, the paths and their blobs come from THAT commit's tree (git ls-tree), so a
-# record can be made for a landed commit from any checkout; without one, from the working tree through
-# `git cat-file` on HEAD's index... no: without a commit it reads the files on disk, which is what a
-# deploy stages. 2 when the commit is unknown, 7 when no sha tool exists.
+# One recursive Git walk, never a walk of a different checkout. Git emits
+# leaves in bytewise path order (a directory sorts as its name plus '/').
+# Use NUL records on input: quoted names and spaces are not separators.
+# Output is path<TAB>blob, for both the legacy key and the release writer.
+wa_lua_tree_blobs() (
+  set -o pipefail
+  local root=$1 commit=$2 entry meta path oid
+  commit=$(git -C "$root" rev-parse --verify -q --end-of-options "${commit}^{commit}") || return 2
+  git -C "$root" ls-tree -rz --full-tree "$commit" -- lua/core lua/vendor "${WA_LUA_TREE_DOCS[@]}" |
+    while :; do
+      IFS= read -r -d '' entry || { [ -z "$entry" ] && break; return 2; }
+      [[ $entry == *$'\t'* ]] || return 2
+      meta=${entry%%$'\t'*}; path=${entry#*$'\t'}
+      case "$path" in
+        lua/core/*|lua/vendor/*) case "$path" in *.lua|*.sql) ;; *) continue ;; esac ;;
+        */*) return 2 ;;
+      esac
+      # A non-regular object or a separator the manifest cannot represent
+      # must not become an omitted or misidentified shipped file.
+      [[ $meta =~ ^100(644|755)' blob '([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 2
+      oid=${BASH_REMATCH[2]}
+      [[ $path != *[$'\t\r\n']* ]] || return 2
+      printf '%s\t%s\n' "$path" "$oid" || return 2
+    done
+)
+
+# The schema-1 release key uses Git blob IDs; installed trees use content SHA-256.
+wa_lua_tree_blob_digest() (
+  set -o pipefail
+  { printf '%s\n' "$WA_LUA_TREE_SCHEMA"; tr '\t' ' '; } | wa_node_sha256_stdin
+)
+
 wa_lua_tree_digest() {
-  local root="${1:-}" commit="${2:-}" path blob
+  local root="${1:-}" commit="${2:-}" path blobs
   [ -n "$root" ] || return 2
   if [ -n "$commit" ]; then
-    git -C "$root" rev-parse --verify -q "${commit}^{commit}" >/dev/null 2>&1 || return 2
-    {
-      printf '%s\n' "$WA_LUA_TREE_SCHEMA"
-      wa_lua_tree_files "$root" | while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        blob="$(git -C "$root" ls-tree -r --full-tree "$commit" -- "$path" 2>/dev/null | awk '{print $3}' | head -1)"
-        [ -n "$blob" ] || continue
-        printf '%s %s\n' "$path" "$blob"
-      done
-    } | wa_node_sha256_stdin
+    blobs=$(wa_lua_tree_blobs "$root" "$commit") || return 2
+    printf '%s' "${blobs:+$blobs$'\n'}" | wa_lua_tree_blob_digest
     return
   fi
   {
