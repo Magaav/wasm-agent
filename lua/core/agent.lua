@@ -948,7 +948,7 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
       lines[#lines+1]='More than one call, filtering or looping is ONE codemode script returning only what you need. Use direct calls for trivial work, approvals, receipts (send, deploy) or names code mode refuses.'
       lines[#lines+1]='`ALL_TOOLS` lists `tools`; `capabilities()` shows grants and workspace status. `searchTools(query)` returns an array of {name, description, callable, route}; `searchTools("select:a,b")` adds each one\'s full schema.'
       if available.read then
-        lines[#lines+1]='Independent reads: `const [a,b]=await Promise.all([tools.read({path:"a"}),tools.read({path:"b"})]); return [a.content.length,b.content.length]`'
+        lines[#lines+1]='Both reads required: `const [a,b]=await Promise.all([tools.read({path:"a"}),tools.read({path:"b"})]); return [a.content.length,b.content.length]`'
       end
       -- Spend the repeated discovery line on the first call instead. Only show examples the
       -- current catalogue accepts, using the same one-line script as a direct call.

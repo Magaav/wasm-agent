@@ -49,8 +49,8 @@ local function text_of(result)
 end
 -- A script that reports what happened to ONE call: returned (with its code) or threw (with its fields).
 local function probe(call)
-  local code = 'try { const r = await ' .. call .. '; text(JSON.stringify({returned:true, code:r.code, stdout:r.stdout, stderr:r.stderr})); }'
-    .. ' catch (e) { text(JSON.stringify({threw:true, code:e.code, stdout:e.stdout, stderr:e.stderr, command:e.command,'
+  local code = 'try { const r = await ' .. call .. '; text(JSON.stringify({returned:true, code:r.code, success:r.success, stdout:r.stdout, stderr:r.stderr})); }'
+    .. ' catch (e) { text(JSON.stringify({threw:true, code:e.code, success:e.success, stdout:e.stdout, stderr:e.stderr, command:e.command,'
     .. ' message:String(e && e.message || e)})); }'
   local result = run(code)
   local ok, decoded = pcall(json.decode, text_of(result) or '')
@@ -84,7 +84,7 @@ for _, case in ipairs({
   { 'git diff', 'cd ' .. dir .. ' && git diff --no-index a b' },
   { 'git grep', 'git -C ' .. dir .. '/repo grep zzz' } }) do
   local got = probe('tools.bash({command:' .. json.encode(case[2]) .. '})')
-  check(got.returned == true and got.code == 1, '2: ' .. case[1] .. ' exit 1 returns: ' .. json.encode(got):sub(1, 400))
+  check(got.returned == true and got.code == 1 and got.success == false, '2: ' .. case[1] .. ' exit 1 returns: ' .. json.encode(got):sub(1, 400))
 end
 local grep2 = probe('tools.bash({command:"grep zzz ' .. dir .. '/no-such-file"})')
 check(grep2.threw == true and grep2.code == 2, '2: grep exit 2 (an error, not a no) throws: ' .. json.encode(grep2):sub(1, 300))
@@ -99,16 +99,16 @@ local function collected(command, opts)
     .. ',wait_s:0})).op,' .. (opts or '{}') .. ')')
 end
 local one = collected('echo diagnostic >&2; exit 1')
-check(one.threw and one.code == 1 and has(one.stderr, 'diagnostic') and has(one.message, 'exited 1'),
+check(one.threw and one.code == 1 and one.success == false and has(one.stderr, 'diagnostic') and has(one.message, 'exited 1'),
   'wait preserves a settled exit 1 and its stderr: ' .. json.encode(one):sub(1, 400))
 local skipped = collected('echo precondition >&2; false && grep alpha ' .. dir .. '/a')
 check(skipped.threw and skipped.code == 1 and has(skipped.stderr, 'precondition'),
   'a skipped search cannot turn an earlier failure into no matches: ' .. json.encode(skipped):sub(1, 400))
 local quiet_one = collected('echo diagnostic >&2; exit 1', '{nothrow:true}')
-check(quiet_one.returned and quiet_one.code == 1 and has(quiet_one.stderr, 'diagnostic'),
+check(quiet_one.returned and quiet_one.code == 1 and quiet_one.success == false and has(quiet_one.stderr, 'diagnostic'),
   'nothrow keeps both facts: ' .. json.encode(quiet_one):sub(1, 400))
 local success = collected('false; echo last-ok')
-check(success.returned and success.code == 0 and has(success.stdout, 'last-ok'),
+check(success.returned and success.code == 0 and success.success == true and has(success.stdout, 'last-ok'),
   'a successful last command still reports its own exit: ' .. json.encode(success):sub(1, 400))
 local no = collected('grep nonmatching ' .. dir .. '/a')
 check(no.returned and no.code == 1, 'a real no-match still returns through wait: ' .. json.encode(no):sub(1, 400))
@@ -117,7 +117,7 @@ check(no.returned and no.code == 1, 'a real no-match still returns through wait:
 local quiet = probe('tools.bash({command:"echo out; echo err >&2; exit 3", nothrow:true})')
 check(quiet.returned == true and quiet.code == 3 and has(quiet.stdout, 'out'), '3: nothrow returns the failing result: ' .. json.encode(quiet):sub(1, 300))
 local caught = probe('tools.bash({command:"echo out; echo err >&2; exit 3"})')
-check(caught.threw == true and caught.code == 3, '3: it throws with the code: ' .. json.encode(caught):sub(1, 400))
+check(caught.threw == true and caught.code == 3 and caught.success == false, '3: it throws with the code: ' .. json.encode(caught):sub(1, 400))
 check(has(caught.stdout, 'out') and has(caught.stderr, 'err'), '3: and the streams')
 check(has(caught.command, 'exit 3'), '3: and the command')
 local bad = probe('tools.bash({command:"false", nothrow:"yes"})')
@@ -134,7 +134,7 @@ check(has(peer_shown, 'exited 2') and has(peer_shown, 'rejected'), '4: uncaught,
 -- The run's own message is redacted here; the whole answer is redacted again at the model boundary (lua/core/redact.lua).
 check(not has(peer_run.message, SECRET) and not has(peer_run.error, SECRET), '4: and its message carries no secret: ' .. tostring(peer_run.message):sub(1, 300))
 local peer_quiet = probe('tools.at("scratch-peer").bash({command:"x", nothrow:true})')
-check(peer_quiet.returned == true and peer_quiet.code == 2, '4: nothrow on a peer returns: ' .. json.encode(peer_quiet):sub(1, 300))
+check(peer_quiet.returned == true and peer_quiet.code == 2 and peer_quiet.success == false, '4: nothrow on a peer returns: ' .. json.encode(peer_quiet):sub(1, 300))
 
 -- 5. FAN-OUT.
 local all = run('try { await Promise.all([tools.bash({command:"echo a"}), tools.bash({command:"exit 4"})]); text("no"); } catch (e) { text("rejected " + e.code); }')

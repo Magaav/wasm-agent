@@ -28,7 +28,7 @@
 local M = {}
 
 M.KEEP = {
-  stdout = true, stderr = true, code = true, ok = true, node = true,
+  stdout = true, stderr = true, code = true, success = true, ok = true, node = true,
   operation_id = true, timeout_ms = true,
   stdout_truncated = true, stderr_truncated = true, output_truncated = true, output_complete = true,
   stdout_elided_bytes = true, stderr_elided_bytes = true, stdout_bytes = true, stderr_bytes = true,
@@ -132,6 +132,12 @@ function M.slim(value, args)
   if type(exit) == 'number' then
     if out.code == nil then out.code = exit
     elseif out.code ~= exit then out.process_exit_code = exit end
+  end
+  -- `ok` can describe an accepted answer (nothrow or a search miss). Derive the command
+  -- verdict after normalizing legacy peer exits, never from that flag or a peer's verdict.
+  if type(out.code) == 'number' then
+    out.success = out.code == 0 and out.process_exit_code == nil and out.error == nil
+      and out.output_complete ~= false
   end
   -- THE HINT FOLLOWS THE TEXT (mission bash-is-true, 04/12): with both streams on the answer, the hint is what
   -- the facts say - a call that reads the part left out, or nothing. An answer whose body another layer OMITTED

@@ -21,8 +21,7 @@ end
 
 -- VERBATIM, from the spec. A paraphrase is not the instruction Victor approved.
 local SENT = 'One run(code) can do a whole step: read, search, edit and check in the same script, '
-  .. 'with Promise.all for the parts that do not depend on each other, and return only what you need '
-  .. 'to decide the next step. Prefer one script per step over many small calls.'
+  .. 'and return only what you need to decide the next step. Prefer one script per step over many small calls.'
 ok(raw.BATCHING == SENT, 'M.BATCHING is the sentence verbatim:\n  got: ' .. tostring(raw.BATCHING))
 
 -- (a) the native run tool's description

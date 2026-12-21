@@ -56,6 +56,11 @@ local function with(envelope, fn)
 end
 
 local TOOL_CALL = raw.guidance_for()
+local CODEMODE = [[<codemode>
+vars.name persists data and reusable functions across steps. Each Bash call starts a fresh shell.
+tools.bash({command}) normally throws on nonzero exits. Use nothrow:true to inspect any exit code. Use cwd for working directories, stdin for scripts, wait_s:0 for background execution, and timeout_seconds to limit execution time.
+Use Promise.allSettled() for independent exploration, Promise.all() when every result is required. Serialize dependent operations.
+</codemode>]]
 has(TOOL_CALL, 'await tools.bash({command:', 'a first node command is ready to use')
 has(TOOL_CALL, 'timeout_seconds:', 'the example uses the Bash deadline in seconds')
 has(TOOL_CALL, 'no `tools.exec`', 'exec is not a tool')
@@ -100,6 +105,7 @@ for _, envelope in ipairs({ 'progressive', 'full' }) do
   end
   eq(master.transport, 'tool_call', envelope .. ': the one transport is the tool call')
   eq(count(master.system, 'Work in code'), 1, envelope .. ': exactly one guidance sentence')
+  eq(count(master.system, CODEMODE), 1, envelope .. ': the session, Bash and concurrency block appears once')
   has(master.system, TOOL_CALL, envelope .. ': the one guidance is the run-tool sentence')
   has(master.system, 'One run(code) can do a whole step', envelope .. ': it carries the batching sentence')
   for _, forbidden in ipairs(FORBIDDEN) do
@@ -112,6 +118,7 @@ for _, envelope in ipairs({ 'progressive', 'full' }) do
   local child = build(envelope, true)
   eq(child.tools, 'run', envelope .. ': a child that can run code declares the run tool alone')
   eq(count(child.system, 'Work in code'), 1, envelope .. ': the child gets one guidance sentence too')
+  eq(count(child.system, CODEMODE), 1, envelope .. ': a code-mode child sees the same block once')
   has(child.system, TOOL_CALL, envelope .. ': the child gets the run-tool sentence')
   for _, forbidden in ipairs(FORBIDDEN) do
     has_not(child.system, forbidden, envelope .. ': the child is not offered the codemode guidance')
@@ -123,6 +130,7 @@ end
 -- carried a sentence for every child.
 local plain_child = build('progressive', 'explore')
 eq(plain_child.tools, 'bash,read,run', 'a profile without code mode keeps exactly the tools it allows')
+has_not(plain_child.system, '<codemode>', 'a plain child does not get code-mode instructions')
 eq(count(plain_child.system, 'Work in code'), 0, 'and gets no code-mode guidance')
 
 -- ---------------------------------------------------------------- item 2: nothing measures a second door

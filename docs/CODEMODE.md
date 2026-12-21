@@ -162,7 +162,7 @@ from the row in the shared `run_script` (`lua/core/codemode.lua`, `session_vars`
 `tools.bash` - and a peer's `bash`, `tools.at(node).bash` (the same call with one argument more, mission
 peer-is-local P3) - answers what a caller ACTS on, and nothing else:
 
-`stdout`, `stderr`, `code`, `ok`, `node` (the machine that ran it: a peer's answer names the peer,
+`stdout`, `stderr`, `code`, `success`, `ok`, `node` (the machine that ran it: a peer's answer names the peer,
 and a LOCAL one names this node since 23/11 - measured at 12 bytes on a 261-byte direct answer in a
 checkout whose directory is `wt`, 15 on a node called `avell`; before that, "this machine" was the
 meaning of an ABSENT key, which is the first thing a compacted context loses),
@@ -174,6 +174,11 @@ call did not do what it was asked - `queue_state`/`queue_waited_ms` (it timed ou
 "it never started", not "it ran and broke"), `blocked_on`/`blocked_note` (parked on a lock, and whose),
 and `settled` (whether the work ended at all). The last three families were added on 23/11, when the
 mission's own narrowed run caught a settled queue timeout arriving without the queue's own name.
+
+`success` reports the command verdict, not whether the script accepted the answer. For example,
+`await tools.bash({command:"exit 7", nothrow:true})` returns `code: 7`, `success: false` and
+both streams even when `ok` is true. An expected search miss also has `success: false`. A pending
+handle has no verdict yet. A clean exit 0 has `success: true`.
 
 `code` is the overall command result. Only when the shell's own exit differs does the answer also
 carry `process_exit_code`. For example, a shell that exits 0 leaving a descendant can still get
@@ -206,7 +211,7 @@ filesystem layout. A command that prints `hi` cost 1,408 bytes of JSON on the ba
 same way: the text and the exit code, one pointer to the rest.
 
 A command that RAN and exited non-zero THROWS in a script (bash contract item D, `lua/core/bash_fails.lua`):
-the error carries `code`, `stdout`, `stderr` and `command`, and uncaught it is the run's answer (the exit, the
+the error carries `code`, `success`, `stdout`, `stderr` and `command`, and uncaught it is the run's answer (the exit, the
 stderr tail, the stdout tail). Exit 1 from a line whose last command is grep, rg, egrep, fgrep, diff, test, `[`,
 find, git diff or git grep normally returns as a negative answer. If `&&` could have skipped that final
 pipeline and stderr contains a diagnostic, the exit is ambiguous and throws instead. This does not

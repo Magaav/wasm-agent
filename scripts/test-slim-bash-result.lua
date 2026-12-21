@@ -80,7 +80,8 @@ check(#removed > 20 and #removed > #keys(old_local) / 2,
 -- 1. The allow-list, on the recorded answers.
 local slim_local = bash_result.slim(old_local)
 check(#outside(slim_local) == 0, 'no field outside the kept set: ' .. table.concat(outside(slim_local), ','))
-check(#keys(slim_local) == #keys(old_local) - #removed, 'exactly the kept fields of the recorded answer survive')
+check(#keys(slim_local) == #keys(old_local) - #removed + 1 and slim_local.success == true,
+  'only the kept fields and the derived exit verdict survive')
 for _, key in ipairs(removed) do
   check(slim_local[key] == nil, 'removed field survives in the answer: ' .. key)
 end
@@ -99,6 +100,11 @@ check(slim_remote.stdout_path == nil and slim_remote.stderr_path == nil,
   'the peer filesystem paths are not in the answer any more')
 check(slim_remote.stdout == old_remote.stdout and slim_remote.code == old_remote.code, 'the peer output and code survive')
 check(#keys(bash_result.slim(slim_local)) == #keys(slim_local), 'slimming twice is the same answer')
+local legacy = bash_result.slim({ stdout = '', process_exit_code = 7, ok = true, success = true })
+check(legacy.code == 7 and legacy.success == false and bash_result.slim(legacy).success == false,
+  'the normalized exit beats stale peer flags, even on a second projection')
+check(bash_result.slim({ code = -1, process_exit_code = 0, ok = false }).success == false,
+  'a supervisor failure is not a success even when the shell exited zero')
 
 -- 2. A shape that is not a command envelope is not rewritten. Unknown is not empty.
 local transport = { error = 'remote_unreachable', node = 'gone', retryable = true, next = 'start the node' }
@@ -140,13 +146,16 @@ check(type(scripted.operation_id) == 'string' and scripted.operation_id ~= '',
 -- The other producer: a DIRECT call (the agent loop's own path) gets the same shape.
 local direct = tools.dispatch(memory, 'bash', { command = 'echo hi' }, 'master', ctx)
 check(#outside(direct) == 0, 'a direct bash call has nothing outside the kept set')
+check(direct.success == true and scripted.success == true, 'both paths report success for exit 0')
 check(direct.stdout == 'hi\n' and direct.code == 0 and direct.ok == true, 'the direct answer is the output the command printed')
 check(direct.operation_id == scripted.operation_id or type(direct.operation_id) == 'string',
   'the direct answer names its operation too')
 
 -- 5. THE ONE READER THAT DEPENDED ON A REMOVED FIELD: a non-zero exit is a result, not a throw.
-local failed = run('text(JSON.stringify(await tools.bash({command:"exit 3", nothrow:true})));')
-check(failed.ok == true and failed.code == 3, 'a command that exited 3 is an answer with code 3, not an error')
+local failed = run('text(JSON.stringify(await tools.bash({command:"printf out; printf err >&2; exit 7", nothrow:true})));')
+check(failed.ok == true and failed.code == 7 and failed.success == false,
+  'nothrow returns the answer but exit 7 is not a command success')
+check(failed.stdout == 'out' and failed.stderr == 'err', 'both streams survive the nonzero exit')
 check(#outside(failed) == 0, 'and that answer keeps the same shape')
 
 -- A promoted answer - the shell exited and its descendants are supervised - keeps the one sentence a
