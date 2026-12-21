@@ -1,4 +1,5 @@
 # Hermetic configuration tests. No provider calls, live user state or installations.
+param([switch]$ClientOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'lib/first-run.ps1')
@@ -16,11 +17,159 @@ function Refuse([scriptblock]$Action, [string]$Reason) {
   try { & $Action } catch { $message = $_.Exception.Message }
   Check ($message -like "*$Reason*") "refuses $Reason"
 }
+# Parse just the functions; never run the installer, download, execute a ZIP
+# member or change PATH. Also runs under pwsh on non-Windows (-ClientOnly).
+function Test-Client {
+  $errors = $null
+  $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'install-windows.ps1'), [ref]$null, [ref]$errors)
+  if ($errors) { throw ($errors | Out-String) }
+  foreach ($def in $ast.EndBlock.Statements) {
+    if ($def -is [Management.Automation.Language.FunctionDefinitionAst]) { . ([scriptblock]::Create($def.Extent.Text)) }
+  }
+  $docs = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../docs/INSTALL.md'))
+  $line = [regex]::Match($docs,'(?m)^powershell.exe -NoProfile -Command "(.+ -Guest)"').Groups[1].Value
+  $pin = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'install-windows.ps1')).Hash
+  [void][Management.Automation.Language.Parser]::ParseInput($line, [ref]$null, [ref]$errors)
+  Check (!$errors -and !$line.Contains('$') -and $line -match "ComputeHash.*$pin.*throw.*scriptblock.*-Guest") 'paste line parses, avoids caller interpolation and pins staged installer before invocation'
+  # Exercise only the hash condition from the line against local bytes.
+  # No WebClient, script invocation or fixture data is evaluated as a command.
+  $condition = [regex]::Match($line, '; if \((\[BitConverter\].+?)\) \{ throw ').Groups[1].Value
+  $expected = "[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne '$pin'"
+  if ($condition -ne $expected) { throw 'unexpected_paste_condition' }
+  $mismatch = [scriptblock]::Create($condition)
+  Set-Variable waBytes ([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'install-windows.ps1')))
+  Check (!(& $mismatch)) 'paste condition accepts reviewed script'
+  $waBytes[0] = $waBytes[0] -bxor 1
+  Check (& $mismatch) 'paste condition rejects changed script'
+  $bootDocs = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../docs/ONBOARDING.md'))
+  Check ($bootDocs -match (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'bootstrap-windows.ps1')).Hash) 'managed script pin matches reviewed bytes'
+  $local = Join-Path $work 'local with spaces'
+  $profileDir = Join-Path $work 'profile'
+  $bin = Join-Path $local 'WA-Client/bin'
+  $data = Join-Path $local 'WA-Client/guest'
+  $config = Join-Path $data '.wasm-agent'
+  $commandFixture = $null
+  $processFixture = $null
+  function Get-Command { if ($commandFixture) { $commandFixture } }
+  function Get-Process { if ($processFixture) { $processFixture } }
+  Check ((Get-WaClientPlan $local $profileDir $true) -eq 'new-guest') 'fresh guest plan'
+  Check ((Get-WaClientPlan $local $profileDir $false) -eq 'standalone') 'standalone plan'
+  $standalone = Join-Path $work 'standalone'
+  $owned = Join-Path $standalone 'WA-Client/bin'
+  [IO.Directory]::CreateDirectory($owned) | Out-Null
+  [IO.File]::WriteAllText((Join-Path $owned '.wa-client'),'')
+  Check ((Get-WaClientPlan $standalone $profileDir $false) -eq 'standalone') 'prior standalone marker compatible'
+  Refuse { Get-WaClientPlan $standalone $profileDir $true } 'existing_client'
+  foreach ($part in 'wasm-agent-service', 'wasm-agent-service-data', 'wasm-agent-service-cli') {
+    $path = Join-Path $local $part
+    [IO.Directory]::CreateDirectory($path) | Out-Null
+    Refuse { Get-WaClientPlan $local $profileDir $true } 'managed_installation_exists*doctor*disconnect*Recovery'
+    Refuse { Get-WaClientPlan $local $profileDir $false } 'managed_installation_exists'
+    [IO.Directory]::Delete($path)
+  }
+  $preview = Join-Path $local 'wasm-agent-preview/bin/wa.cmd'
+  [IO.Directory]::CreateDirectory((Split-Path $preview)) | Out-Null
+  [IO.File]::WriteAllText($preview,'fixture')
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'wa_command_conflict'
+  $managedDir = Join-Path $local 'wasm-agent-service-data'
+  [IO.Directory]::CreateDirectory($managedDir) | Out-Null
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'managed_installation_exists*Recovery'
+  [IO.Directory]::Delete($managedDir)
+  Remove-Item -LiteralPath $preview
+  $commandFixture = [pscustomobject]@{CommandType='Application';Source='other';Path='other'}
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'wa_command_conflict'
+  $commandFixture = $null
+  $legacy = Join-Path $profileDir '.wasm-agent'
+  [IO.Directory]::CreateDirectory($legacy) | Out-Null
+  [IO.File]::WriteAllText((Join-Path $legacy 'node.key'),'unchanged')
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'existing_identity_or_override'
+  [IO.File]::WriteAllText((Join-Path $legacy 'enrollment.json'),'existing')
+  Refuse { Get-WaClientPlan $local $profileDir $false } 'managed_home_exists'
+  Remove-Item -LiteralPath (Join-Path $legacy 'enrollment.json')
+  Refuse { Assert-WaSetupAllowed $legacy personal } 'unmanaged_configuration'
+  $profileDir = Join-Path $work 'new profile'
+  $env:WASM_AGENT_HOME = $legacy
+  $env:WASM_AGENT_NODE_ROLE = 'master'
+  $env:WASM_AGENT_RENDEZVOUS = 'https://unused.invalid'
+  $env:WASM_AGENT_NODE_KEY = Join-Path $legacy 'node.key'
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'existing_identity_or_override'
+  Refuse { New-WaLocalGuest $data "bad`nname" 'unused' } 'invalid_guest_name'
+  $probe = New-WaLocalGuest $data 'My guest' 'unused'
+  Check ($probe.Arguments -eq 'node' -and $probe.EnvironmentVariables['WASM_AGENT_HOME'] -eq $data -and
+    !@($probe.EnvironmentVariables.Keys | Where-Object { $_ -match '^(WASM_AGENT_|WA_|(OPENAI|OPENCODE_GO|ANTHROPIC)_API_KEY$)' -and $_ -ne 'WASM_AGENT_HOME' }).Count) 'identity probe isolates ambient state'
+  Check ([IO.File]::ReadAllText((Join-Path $config 'node.role')).Trim() -ceq 'guest' -and
+    [IO.File]::ReadAllText((Join-Path $config 'node.name')).Trim() -ceq 'My guest' -and
+    @(Get-ChildItem -LiteralPath $config -Force).Count -eq 2) 'only guest role and name, no access or credentials'
+  Check ([IO.File]::ReadAllText((Join-Path $legacy 'node.key')) -eq 'unchanged') 'legacy key unchanged'
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'guest_state_exists'
+  [IO.Directory]::CreateDirectory($bin) | Out-Null
+  $marker = Join-Path $bin '.wa-client'
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'not owned'
+  [IO.File]::WriteAllText($marker,'guest-v1')
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'guest_state_incomplete'
+  [IO.File]::WriteAllText((Join-Path $config 'node.key'),'original')
+  [IO.File]::WriteAllText((Join-Path $config 'binding.json'),'pinned')
+  Refuse { Assert-WaSetupAllowed $config personal } 'bound_setup_refused'
+  Refuse { Get-WaClientPlan $local $profileDir $false } 'guest_client_exists'
+  Write-WaClientShim $bin
+  $shim = Join-Path $bin 'cli/wa.cmd'
+  $cmd = [IO.File]::ReadAllText($shim)
+  Check ($cmd.Contains('WASM_AGENT_NODE_ROLE=guest') -and $cmd.Contains('wa.exe" %*') -and !$cmd.Contains('wa.exe" bind')) 'shim chooses guest and forwards native CLI without binding'
+  $commandFixture = [pscustomobject]@{CommandType='Application';Path=$shim;Source=$shim}
+  Check ((Get-WaClientPlan $local $profileDir $true) -eq 'update-guest' -and [IO.File]::ReadAllText((Join-Path $config 'binding.json')) -eq 'pinned') 'update preserves guest and pins'
+  [IO.File]::WriteAllText((Join-Path $config 'enrollment.json'),'pinned')
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'managed_state_conflict'
+  Remove-Item -LiteralPath (Join-Path $config 'enrollment.json')
+  $processFixture = [pscustomobject]@{Path=($bin + '\wa-term.exe')}
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'client_in_use'
+  $processFixture = $null
+  [IO.File]::WriteAllText((Join-Path $config 'node.role'),'master')
+  Refuse { Get-WaClientPlan $local $profileDir $true } 'guest_role_conflict'
+  $managed = Join-Path $work 'managed'
+  [IO.Directory]::CreateDirectory($managed) | Out-Null
+  $pins = Join-Path $managed 'enrollment.json'
+  [IO.File]::WriteAllText($pins,'keep-promoted-role-and-pins')
+  Refuse { Save-WaSetup -Config $managed -Mode personal } 'managed_setup_refused'
+  Refuse { Save-WaSetup -Config $managed -Mode guest } 'managed_setup_refused'
+  . (Join-Path $PSScriptRoot 'lib/managed-guest.ps1')
+  Refuse { Save-WaEnrollment -Config $managed } 'explicit_remote_access_consent_required'
+  Refuse { Save-WaEnrollment -Config $managed -Consent } 'fresh_guest_home_required'
+  Check ([IO.File]::ReadAllText($pins) -eq 'keep-promoted-role-and-pins') 'managed state not touched'
+  [IO.File]::WriteAllText((Join-Path $managed 'env'),"WASM_AGENT_ONBOARDING_MODE=guest`nWASM_AGENT_NODE_ROLE=guest`n")
+  Remove-Item -LiteralPath $pins
+  Refuse { Save-WaSetup -Config $managed -Mode personal } 'role_change_refused'
+
+  Add-Content -LiteralPath (Join-Path $managed 'env') -Value 'WASM_AGENT_RELAY=https://unused.invalid'
+  Refuse { Save-WaSetup -Config $managed -Mode guest } 'network_configuration_exists'
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = Join-Path $work 'wa-windows-x64.zip'
+  $out = Join-Path $work 'out'
+  $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
+  try {
+    foreach ($member in 'wa.exe','wa-term.exe','wa-window.exe','wa-operations-supervisor.exe','WebView2Loader.dll','ui/index.html','scripts/lib/windows-bash.ps1') {
+      $stream = $archive.CreateEntry($member).Open()
+      try { $stream.WriteByte(1) } finally { $stream.Dispose() }
+    }
+  } finally { $archive.Dispose() }
+  [IO.File]::WriteAllText("$zip.sha256", (('0' * 64) + '  wa-windows-x64.zip'))
+  Refuse { Expand-WaClient $zip "$zip.sha256" $out } 'Invalid SHA-256'
+  Check (!(Test-Path -LiteralPath $out)) 'bad checksum fails before extraction'
+  [IO.File]::WriteAllText("$zip.sha256", ((Get-FileHash $zip).Hash + '  wa-windows-x64.zip'))
+  Expand-WaClient $zip "$zip.sha256" $out
+  Check (Test-Path -LiteralPath (Join-Path $out 'wa-term.exe')) 'valid fixture includes native terminal'
+  $bad = [IO.Compression.ZipFile]::Open($zip, 'Update')
+  try { [void]$bad.CreateEntry('ui/../other') } finally { $bad.Dispose() }
+  [IO.File]::WriteAllText("$zip.sha256", ((Get-FileHash $zip).Hash + '  wa-windows-x64.zip'))
+  Refuse { Expand-WaClient $zip "$zip.sha256" "$out-bad" } 'unexpected_client_member'
+  Remove-Item Env:WASM_AGENT_HOME,Env:WASM_AGENT_NODE_ROLE,Env:WASM_AGENT_RENDEZVOUS,Env:WASM_AGENT_NODE_KEY
+}
 try {
   foreach ($entry in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'WASM_AGENT_*' })) {
     $oldEnvironment[$entry.Name] = $entry.Value
     [Environment]::SetEnvironmentVariable($entry.Name, $null, 'Process')
   }
+  Test-Client
+  if ($ClientOnly) { Write-Output "client fixtures: $checks passed; no Windows execution"; return }
   $env:WASM_AGENT_HOME = $work
   New-Item -ItemType Directory -Force -Path $workspace | Out-Null
   Check ((Get-WaConfigDirectory) -eq $config) 'native isolated config directory'
@@ -67,9 +216,13 @@ try {
   $launchers = Join-Path $config 'launchers/test'
   New-Item -ItemType Directory -Force -Path $launchers | Out-Null
   [IO.File]::WriteAllText((Join-Path $launchers 'serve.pid'), [string]$PID)
-  Refuse { Save-WaSetup -Config $config -Mode guest -Name 'Guest' -Workspace $workspace } 'server_still_running'
+  Refuse { Save-WaSetup -Config $config -Mode personal -Name 'Me' -Workspace $workspace } 'server_still_running'
   Remove-Item -LiteralPath (Join-Path $config 'launchers') -Recurse -Force
+  Refuse { Save-WaSetup -Config $config -Mode guest -Name 'Guest' -Workspace $workspace } 'role_change_refused'
+  Check ((Get-FileHash -LiteralPath (Join-Path $config 'env')).Hash -eq $before) 'guest mode never inherits personal configuration'
+  $config = Join-Path $work 'fresh guest/.wasm-agent'
   Save-WaSetup -Config $config -Mode guest -Name 'Guest' -Workspace $workspace
+  Refuse { Save-WaSetup -Config $config -Mode personal -Name 'Me' -Workspace $workspace } 'role_change_refused'
   $guest = Read-WaConfiguration $config
   Check ($guest.WASM_AGENT_NODE_ROLE -eq 'guest' -and $guest.WASM_AGENT_RENDEZVOUS -eq '') 'guest staged offline, never implicitly authorized'
   Refuse { Start-WaLocalUi -Install $work -Config $config -Port 18990 -Browser } 'personal_setup_required'

@@ -19,22 +19,35 @@ $enrolled = $false
 $connected = $false
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-  if ($ManifestPath) { $release = [IO.File]::ReadAllText([IO.Path]::GetFullPath($ManifestPath)) | ConvertFrom-Json }
-  else {
-    if (([Uri]$ReleaseManifestUri).Scheme -ne 'https') { throw 'release_manifest_requires_https' }
-    $release = Invoke-RestMethod -Uri $ReleaseManifestUri -TimeoutSec 30
-  }
-  if ($release.schema -ne 1 -or $release.available -ne $true) {
-    throw 'service_release_not_published: operator must publish the tested package and enable managed rendezvous first'
-  }
-  if ($release.sha256 -cnotmatch '^[a-f0-9]{64}$' -or @($release.operators).Count -eq 0) { throw 'invalid_release_descriptor' }
   $local = [Environment]::GetFolderPath('LocalApplicationData')
   if (-not $InstallDir) { $InstallDir = Join-Path $local 'wasm-agent-service' }
   if (-not $NodeHome) { $NodeHome = Join-Path $local 'wasm-agent-service-data' }
   $InstallDir = [IO.Path]::GetFullPath($InstallDir)
   $NodeHome = [IO.Path]::GetFullPath($NodeHome)
-  if (Test-Path -LiteralPath $InstallDir) { throw 'installation_exists: use wa connect or the external upgrade procedure' }
-  if (Test-Path -LiteralPath $NodeHome) { throw 'data_home_exists: refusing to adopt or overwrite existing identity or credentials' }
+  $bin = Join-Path $local 'wasm-agent-service-cli'
+  # Fail before network, the install job or a grant. A partial install is not a new user.
+  if ((Test-Path -LiteralPath $InstallDir) -or (Test-Path -LiteralPath $NodeHome) -or
+      (!$NoRegisterCommand -and (Test-Path -LiteralPath $bin))) {
+    throw "installation_exists: preserve $NodeHome and operator pins. Use the original $bin\wa.cmd doctor, access or disconnect; for recovery/upgrade see docs/ONBOARDING.md (Recovery)."
+  }
+  if (!$NoRegisterCommand -and ((Get-Command wa -ErrorAction SilentlyContinue) -or
+      (Test-Path -LiteralPath (Join-Path $local 'WA-Client/bin')))) {
+    throw 'wa_command_conflict: refusing a second default. Keep the original wa; use /bind for optional pairing.'
+  }
+  if ($ManifestPath) { $release = [IO.File]::ReadAllText([IO.Path]::GetFullPath($ManifestPath)) | ConvertFrom-Json }
+  else {
+    if (([Uri]$ReleaseManifestUri).Scheme -ne 'https') { throw 'release_manifest_requires_https' }
+    $release = Invoke-RestMethod -Uri $ReleaseManifestUri -TimeoutSec 30
+  }
+  if ($release.schema -ne 1 -or $release.available -isnot [bool] -or !$release.available) {
+    throw 'service_release_not_published: operator must publish the tested package and enable managed rendezvous first'
+  }
+  if ($release.sha256 -isnot [string] -or $release.sha256 -cnotmatch '^[a-f0-9]{64}$' -or @($release.operators).Count -eq 0) { throw 'invalid_release_descriptor' }
+  if ($release.service -isnot [string] -or $release.service -match '[\r\n\x00]') { throw 'invalid_release_descriptor' }
+  # The unattended compatibility switch is only for the packaged loopback fixture.
+  $fixture = $ManifestPath -and $NoRegisterCommand -and $release.service -cmatch '^http://127\.0\.0\.1:[0-9]+$'
+  if (!$fixture -and ([Uri]$release.service).Scheme -ne 'https') { throw 'service_requires_https' }
+  if (!$fixture -and ($AcceptAccess -or [Console]::IsInputRedirected)) { throw 'local_CONNECT_required' }
   New-Item -ItemType Directory -Path $scratch | Out-Null
   # Install concurrently with the name/consent prompts. The child never launches WA.
   $job = Start-Job -ArgumentList @($release, $scratch, $InstallDir, [bool]$ManifestPath) -ScriptBlock {
@@ -69,8 +82,8 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $install 'manifest.json'))) { throw 'background_install_failed' }
   }
   Write-Host 'Downloading and verifying WA in the background. No node has been connected.'
-  while (-not $Name -or $Name.Trim().Length -eq 0) { $Name = Read-Host 'Name this node' }
-  if ($Name.Length -gt 80 -or $Name -match '[\r\n\x00]') { throw 'invalid_node_name' }
+  if (-not $Name) { $Name = Read-Host 'Name this node (blank cancels)' }
+  if ([string]::IsNullOrWhiteSpace($Name) -or $Name.Length -gt 80 -or $Name -match '[\r\n\x00]') { throw 'invalid_node_name' }
   # Consent is collected before starting a runtime, never inferred from a node name.
   Write-Host "Allow the operator at $($release.service) to automate this Windows account for $Hours hours?"
   Write-Host ('Pinned operator IDs: ' + ((@($release.operators) | ForEach-Object { $_.node_id }) -join ', '))
@@ -88,12 +101,13 @@ try {
   # Never inherit a developer/operator provider key or Lua override into a customer.
   $environmentIsolated = $true
   foreach ($entry in @(Get-ChildItem Env: | Where-Object {
-    $_.Name -like 'WASM_AGENT_*' -or $_.Name -like 'WA_*' -or $_.Name -in @('OPENAI_API_KEY','OPENCODE_GO_API_KEY')
+    $_.Name -like 'WASM_AGENT_*' -or $_.Name -like 'WA_*' -or $_.Name -in @('OPENAI_API_KEY','OPENCODE_GO_API_KEY','ANTHROPIC_API_KEY')
   })) {
     $environment[$entry.Name] = $entry.Value
     [Environment]::SetEnvironmentVariable($entry.Name, $null, 'Process')
   }
   $env:WASM_AGENT_HOME = $NodeHome
+  New-Item -ItemType Directory -Path $NodeHome | Out-Null
   $workspace = Join-Path $NodeHome 'workspace'
   New-Item -ItemType Directory -Path $workspace | Out-Null
   $config = Get-WaConfigDirectory
@@ -117,7 +131,6 @@ try {
   }
   if (-not $registered) { throw 'registration_or_relay_attachment_not_verified' }
   if (-not $NoRegisterCommand) {
-    $bin = Join-Path $local 'wasm-agent-service-cli'
     if (Test-Path -LiteralPath $bin) { throw 'command_shim_exists: refusing to overwrite it' }
     New-Item -ItemType Directory -Path $bin | Out-Null
     # Keep mutable launch configuration outside the immutable release inventory.
@@ -144,7 +157,7 @@ try {
   }
   if ($environmentIsolated) {
     foreach ($entry in @(Get-ChildItem Env: | Where-Object {
-      $_.Name -like 'WASM_AGENT_*' -or $_.Name -like 'WA_*' -or $_.Name -in @('OPENAI_API_KEY','OPENCODE_GO_API_KEY')
+      $_.Name -like 'WASM_AGENT_*' -or $_.Name -like 'WA_*' -or $_.Name -in @('OPENAI_API_KEY','OPENCODE_GO_API_KEY','ANTHROPIC_API_KEY')
     })) { [Environment]::SetEnvironmentVariable($entry.Name,$null,'Process') }
     foreach ($key in $environment.Keys) { [Environment]::SetEnvironmentVariable($key,$environment[$key],'Process') }
   }
