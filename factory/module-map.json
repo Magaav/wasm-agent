@@ -33813,7 +33813,8 @@
       "id": "shell-gate-cargo-codemode",
       "kind": "shell",
       "paths": [
-        "scripts/gate-cargo-codemode.sh"
+        "scripts/gate-cargo-codemode.sh",
+        "scripts/gate-cargo-whatsapp.sh"
       ],
       "checks": [
         "cli-help",

@@ -124,4 +124,38 @@ cmp "$fixture/published" "$descriptor"
 printf damaged >> "$cache"
 refuses archive_corrupt
 cmp "$fixture/published" "$descriptor"
-echo "test-publish-windows: passed (fixture: $fixture)"
+# Exercise the real packager too: fake only the compiler/container and the asset verifier.
+cp "$source_tree/scripts/release-windows.sh" scripts/
+mkdir -p scripts/lib target/windows-x64-release "$fixture/assets"
+touch target/windows-x64-release/neighbor
+printf 'target/\n' > .gitignore
+printf 'export function verifyAssets() {}\n' > scripts/codemode-build.mjs
+printf "function Get-WaReleaseFiles {\n  'wa.exe','wa-term.exe','wa-operations-supervisor.exe','wa-sentinel.exe','wa-window.exe','one','two','three','four','five','six'\n}\n" > scripts/lib/release-package.ps1
+touch one two three four five six
+git add . && git -c user.name=fixture -c user.email=fixture@invalid commit -qm packaging
+cat > "$fixture/bin/docker" <<'SH'
+#!/usr/bin/env bash
+set -eu
+for arg; do
+  case $arg in CARGO_TARGET_DIR=/source/target/*)
+    dir=${arg#CARGO_TARGET_DIR=/source/}
+    echo "$dir" >> "$fixture/targets"
+    out=$dir/x86_64-pc-windows-gnu/release
+    mkdir -p "$out"
+    [ "${FAIL_BUILD:-0}" = 0 ] || exit 1
+    for exe in wa wa-term wa-operations-supervisor wa-sentinel wa-window; do echo 'v2|' > "$out/$exe.exe"; done
+    exit 0 ;;
+  esac
+done
+SH
+package() { bash scripts/release-windows.sh "$version" --assets "$fixture/assets" --out "$fixture/package"; }
+if FAIL_BUILD=1 package; then echo 'failed build returned success'; exit 1; fi
+failed=$(head -1 "$fixture/targets")
+package
+(cd "$fixture/package" && sha256sum -c "$name.sha256")
+[[ -d $failed && -f target/windows-x64-release/neighbor ]]
+[[ $(wc -l < "$fixture/targets") == 4 ]]
+while read -r target; do [[ ! -e ${target%/*} ]]; done < <(tail -3 "$fixture/targets")
+cd "$source_tree"
+rm -rf -- "$fixture"
+echo 'test-publish-windows: passed (archive retained, only successful build scratch retired)'

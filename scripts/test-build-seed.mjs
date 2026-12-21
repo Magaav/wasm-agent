@@ -149,12 +149,12 @@ spawnSync('git', ['worktree', 'add', '-q', '--detach', TREE_B, 'HEAD'], {cwd: TR
 
 // ---- 5. reflink unsupported: cold, never a full copy ------------------------------------------------
 {
-  const probe = spawnSync('bash', ['-c', 'echo x > ' + NO_REFLINK_ROOT + '/rl-probe-$$ && cp --reflink=always ' + NO_REFLINK_ROOT + '/rl-probe-$$ ' + NO_REFLINK_ROOT + '/rl-probe2-$$'], {encoding: 'utf8'});
-  if (!fs.existsSync(NO_REFLINK_ROOT) || probe.status === 0) {
-    console.log('skip - reflink works on ' + NO_REFLINK_ROOT + ', so the no-reflink path cannot be driven there');
+  const tmpHome = fs.existsSync(NO_REFLINK_ROOT) ? fs.mkdtempSync(path.join(NO_REFLINK_ROOT, 'wa-seed-home-')) : null;
+  if (tmpHome) fs.writeFileSync(path.join(tmpHome, 'probe'), 'x');
+  const probe = tmpHome && spawnSync('cp', ['--reflink=always', 'probe', 'copy'], {cwd: tmpHome});
+  if (!tmpHome || probe.status === 0) {
+    console.log('skip - no non-reflink fixture on ' + NO_REFLINK_ROOT);
   } else {
-    // The HOME (and so the child, and so where the copy lands) must be on the non-reflink filesystem.
-    const tmpHome = fs.mkdtempSync(path.join(NO_REFLINK_ROOT, 'wa-seed-home-'));
     fs.mkdirSync(path.join(tmpHome, '.wasm-agent', 'build', 'target'), {recursive: true});
     const g = makeTree(path.join(WORK, 'wt-shmroot'), 2);
     const tA = path.join(WORK, 'wt-shmA');
@@ -175,6 +175,9 @@ spawnSync('git', ['worktree', 'add', '-q', '--detach', TREE_B, 'HEAD'], {cwd: TR
     const bin = path.join(dirB, 'debug', 'app');
     check('the cold tree still produced its own binary', fs.existsSync(bin) && runOne(bin) === 'base=2', bin);
   }
+  if (tmpHome) fs.rmSync(tmpHome, {recursive: true});
 }
 
+// Only after every check and child has finished. Failed runs keep their evidence.
+fs.rmSync(WORK, {recursive: true});
 console.log('build-seed ok (' + passed + ' checks)');

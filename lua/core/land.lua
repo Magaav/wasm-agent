@@ -525,7 +525,7 @@ M.DEFAULT_CHECKS = {
   { name = "cargo-codemode",
     command = "bash scripts/gate-cargo-codemode.sh",
     timeout = 1800, min_tests = 1, detail = "the code-mode Rust tests (wa-capabilities: the seam and quickjs)" },
-  { name = "cargo-wa-whatsapp", command = "cargo test --lib --offline", cwd = "rust/components/wa-whatsapp",
+  { name = "cargo-wa-whatsapp", command = "bash ../../../scripts/gate-cargo-whatsapp.sh", cwd = "rust/components/wa-whatsapp",
     timeout = 1200, min_tests = 1, detail = "the wa-whatsapp component's own crate" },
   -- Does each test this branch adds or changes actually fail on the code the branch had before its
   -- non-test changes? A test that still passes there would not have caught the bug it was written for,

@@ -84,7 +84,12 @@ mission dir, never the repo). `run.sh` exports, before it launches anything:
     # launcher that exports the removed switch makes every run refuse by name
     export RUSTUP_HOME="$TOOLCHAIN/rustup" CARGO_HOME="$TOOLCHAIN/cargo"
     export PATH="$TOOLCHAIN/cargo/bin:$PATH"
-    export CARGO_TARGET_DIR="$TARGET"     # ~/wasm-agent/target/m-<name>, this mission's own
+    export CARGO_TARGET_DIR="$TARGET"     # the per-worktree onebuild child
+
+New missions register their canonical worktree in the node's managed build cache. Once `clean`
+removes that worktree, the next ordinary build sweep can evict its output, subject to live build
+holds. Staging itself never runs a sweep. An explicit `MISSIONS_TARGET_ROOT` still selects
+`<root>/m-<name>`; these custom paths and previously staged targets are not migrated or removed.
 
 **`start` is ONE answer, and everything else refuses.** A launch happens when, and only when, all
 three of these hold. They are checked under one lock (below), and any other answer refuses by name:
