@@ -185,16 +185,13 @@ it is bundled) and published with `--publish-bundle`; `scripts/test-linux-releas
 installer's fixture suite, `scripts/test-linux-launcher.sh` proves the paste-able line above refreshes its
 clone (no network).
 
-### Windows x64: normal client
+### Windows x64: local guest or standalone client
 
-Once GitHub Latest carries the Windows assets, paste into **CMD or PowerShell**:
-
-```text
-powershell -nop -c "[Net.ServicePointManager]::SecurityProtocol=3072;iex ((New-Object Net.WebClient).DownloadString('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1'))"
-```
-
-No admin or enrollment. Open a new terminal and run `wa --version`. Re-running
-updates the client without changing identity or data. See [Windows installation and release wiring](docs/INSTALL.md#windows-x64-github-latest-client).
+Once GitHub Latest ships the signed Windows client, use the
+[verified CMD or PowerShell command](docs/INSTALL.md#windows-x64-github-latest-client).
+It checks the installer before execution and verifies the signed client before extraction.
+No admin or enrollment. The default command creates a local guest. For a standalone client,
+omit `-Guest`. Rerun in the same mode to update without changing identity or data.
 
 ## Running the developer preview
 

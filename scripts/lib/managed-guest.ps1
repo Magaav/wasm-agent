@@ -4,7 +4,7 @@ function Assert-WaService([string]$Service, $Operators) {
   Assert-WaProviderUrl $Service
   if (@($Operators).Count -eq 0) { throw 'operator_pins_required' }
   $reply = Invoke-RestMethod -Uri ($Service.TrimEnd('/') + '/service') -TimeoutSec 15
-  if ($reply.protocol -ne 1 -or $reply.enrollment_ready -ne $true) { throw 'managed_service_not_ready' }
+  if ($reply.protocol -ne 1 -or $reply.enrollment_ready -isnot [bool] -or !$reply.enrollment_ready) { throw 'managed_service_not_ready' }
   foreach ($operator in @($Operators)) {
     if ($operator.node_id -cnotmatch '^[a-f0-9]{32}$' -or $operator.public_key -cnotmatch '^[a-f0-9]{64}$') {
       throw 'invalid_operator_pin'
@@ -19,7 +19,7 @@ function Save-WaEnrollment {
   param([string]$Config, [string]$Service, $Operators, [string]$Name, [string]$Workspace,
         [int]$Port, [ValidateRange(1, 8760)][int]$Hours = 24, [switch]$Consent)
   if (-not $Consent) { throw 'explicit_remote_access_consent_required' }
-  if (Test-Path -LiteralPath (Join-Path $Config 'env')) { throw 'fresh_guest_home_required' }
+  if (Test-Path -LiteralPath $Config) { throw 'fresh_guest_home_required' }
   Assert-WaService $Service $Operators
   Save-WaSetup -Config $Config -Mode guest -Name $Name -Workspace $Workspace
   $settings = [IO.File]::ReadAllText((Join-Path $Config 'env'))
@@ -37,10 +37,10 @@ function Save-WaEnrollment {
 function Write-WaGuestShim([string]$Path, [string]$Install, [string]$NodeHome) {
   $quotedHome = $NodeHome.Replace('%','%%')
   $quotedCommand = (Join-Path $Install 'bin/wa.cmd').Replace('%','%%')
-  $lines = @('@echo off', 'setlocal',
+  $lines = @('@echo off', 'setlocal DisableDelayedExpansion',
     'for /f "tokens=1 delims==" %%V in (''set WASM_AGENT_ 2^>nul'') do set "%%V="',
     'for /f "tokens=1 delims==" %%V in (''set WA_ 2^>nul'') do set "%%V="',
-    'set "OPENAI_API_KEY="', 'set "OPENCODE_GO_API_KEY="',
+    'set "OPENAI_API_KEY="', 'set "OPENCODE_GO_API_KEY="', 'set "ANTHROPIC_API_KEY="',
     ('set "WASM_AGENT_HOME=' + $quotedHome + '"'), ('"' + $quotedCommand + '" %*'),
     'exit /b %ERRORLEVEL%')
   Write-WaPrivateText $Path (($lines -join "`r`n") + "`r`n")

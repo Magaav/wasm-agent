@@ -1,5 +1,11 @@
 # Managed guest onboarding (protocol 1)
 
+For a **new local Windows guest**, use the [verified Latest line](INSTALL.md#windows-x64-github-latest-client).
+That guest starts unbound. `wa setup` identifies it; setup neither authorizes automation nor changes
+roles. Optional `/bind` uses two-sided approval. The preview package's interactive `setup` is separate:
+choose `guest` for offline setup or `personal` for your own model on a **fresh** home. It refuses to
+switch an existing role or reconfigure a bound, managed or unrecognized home.
+
 For an already-running personal CLI on Linux or Windows, use the two-sided
 [`/bind` flow](BINDING.md): preserve identity/session/local model, explicitly
 approve expiring remote account access, and have a configured administrator
@@ -8,7 +14,7 @@ accept the exact pairing request before attachment. It requires
 Windows fresh-install bootstrap below remains compatible and is not silently
 migrated or treated as approval for an existing personal node.
 
-Target: paste one PowerShell command, choose a name while a verified package is
+Managed channel only: choose a name while a verified package is
 installed in the background, approve remote assistance, and connect outbound as
 a guest. No model key, Git checkout, compiler or inbound customer port is needed.
 The operator's agent reasons on the operator side and sends signed tool calls.
@@ -72,6 +78,26 @@ the background installation job; no consent means no network connection. If an
 installation completed before cancellation, report its location rather than
 silently claiming nothing happened.
 
+## Recovery
+
+A managed install is not a Latest client. If either installer finds the managed program, data or
+command directory, **do not install another default, delete the home, run setup or repeat enrollment**.
+
+1. For an intact installation use the original command shim, not the package's bare executable.
+   In PowerShell run `& "$env:LOCALAPPDATA\wasm-agent-service-cli\wa.cmd" doctor`, then use
+   the same full path with `access` to check role, consent and attachment. These checks may contact
+   the service. Use `disconnect` to revoke, or `connect` **only** to explicitly authorize again.
+   Never reconnect just to check a version. An old shim may still have its original behavior.
+2. Missing shim, key, enrollment, broken integrity or interrupted install? Stop. Record the paths,
+   error and version if known. Recover the matching program and shim from a trusted backup with
+   the operator. Preserve `%LOCALAPPDATA%\wasm-agent-service-data` intact, including `.wasm-agent`
+   (key, enrollment, operator pins, sessions and role). Do not send secrets or hand-edit a grant.
+3. Upgrade via the operator's external maintenance procedure, not `install.ps1` or a client ZIP.
+   Arrange an idle window, back up program, shim and private state securely, verify the approved
+   package and retain rollback. Keep the original home, identity, role and pins; check integrity,
+   identity and consent again before resuming. There is no in-place managed updater in this bootstrap.
+   For custom installations use the recorded paths instead of these defaults.
+
 ## Operator preparation (not performed by the bootstrap)
 
 1. Build and verify a versioned Windows package. Publish that exact ZIP to a public
@@ -85,15 +111,16 @@ silently claiming nothing happened.
    `version`, `package_url`, the exact lowercase `sha256`, `service`, and an
    `operators` array of approved `{node_id, public_key}` pairs. Do not infer trust
    from a display name or automatically trust every discovered master.
-4. Only after merge/publication and service verification, the intended user command is:
-
-   ```powershell
-   & ([scriptblock]::Create((Invoke-RestMethod https://rendezvous.colmeio.com/releases/install.ps1)))
-   ```
-
-   The command becomes live only when the hosted descriptor says `available: true`.
-   For isolated testing, `-ManifestPath` accepts a local descriptor and a `file:`
-   package URL; production downloads require HTTPS.
+4. Use a reviewed copy of `scripts/bootstrap-windows.ps1` only after service verification.
+   If fetched as `https://rendezvous.colmeio.com/releases/install.ps1`, save it locally first,
+   compare `Get-FileHash -Algorithm SHA256` with the independently reviewed release pin, then run
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` only on a match.
+   This checkout's CRLF script SHA-256 is `d35ab2dd4faa4be0e5edb0790ab363a60da8738c0fc929d1b5d3543cfe809917`;
+   the package publisher updates the descriptor and ZIP, **not** that hosted script.
+   Never run a remote script body directly. Public enrollment and renewal require local `CONNECT`.
+   For isolated fixtures `-ManifestPath` can name a local descriptor with a `file:` archive;
+   unattended `-AcceptAccess` is limited to HTTP IPv4 loopback test service URLs (initial setup also
+   requires `-ManifestPath` and `-NoRegisterCommand`).
 
 ## Deployment gate
 
