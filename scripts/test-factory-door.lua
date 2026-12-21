@@ -589,6 +589,9 @@ index 1234567..abcdef0 100644
   check(a.state == "a public client cut is due" and a.next == "wa factory release" and has(table.concat(a.facts, "\n"), reason),
     "installed node and index coverage do not hide missing Latest assets")
   check(not did(ran, "wa factory release --commit"), "next does not start the cut")
+  local probe = did(ran, "wa_release_latest_client_gap")
+  check(has(probe, 'wa_release_latest_client_gap "$2" "$3"') and has(probe, "'/repo' '" .. MAIN .. "'"),
+    "Latest is checked against the requested repository and full main SHA, not the running tools")
   a = door.release(F, {})
   check(a.state == "cut started" and did(ran, "wa factory release --commit " .. MAIN .. " --no-deploy"),
     "green metadata tip uses the canonical cut with the next version, not a retry of the indexed commit")

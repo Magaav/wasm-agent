@@ -958,8 +958,8 @@ local function released(F, repo, root, door, facts, tip, sha, installed)
 
   local gap, gap_code
   if sha == tip then
-    local code, reason = sh(F, "bash -c " .. q('. "$1" && wa_release_latest_client_gap') .. " _ "
-      .. q(root .. "/scripts/lib/release-latest.sh"))
+    local code, reason = sh(F, "bash -c " .. q('. "$1" && wa_release_latest_client_gap "$2" "$3"') .. " _ "
+      .. q(root .. "/scripts/lib/release-latest.sh") .. " " .. q(repo) .. " " .. q(sha))
     gap_code = code
     if code == 0 and reason ~= "" then gap = reason; facts[#facts + 1] = gap end
   end

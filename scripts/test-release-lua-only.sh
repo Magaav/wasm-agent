@@ -48,7 +48,15 @@ esac
 SH
 chmod +x "$WORK/bin/curl"
 export PATH="$WORK/bin:$PATH"
-export LATEST_JSON='{"tag_name":"v0.1.24","assets":[{"name":"install-windows.ps1"},{"name":"wa-windows-x64.zip"},{"name":"wa-windows-x64.zip.sha256"}]}'
+# Use the exact checkout bytes for the release's Windows installer, not the
+# LF-only git blob. No live requests: the fixture supplies GitHub's inventory.
+inventory() {
+  jq -cn --arg pin "sha256:$1" '{tag_name:"v0.1.24",draft:false,prerelease:false,
+    assets:(["install-windows.ps1","wa-windows-x64.zip","wa-windows-x64.zip.sha256","SHA256SUMS","SHA256SUMS.sig"]
+      | map({name:.,state:"uploaded",size:1,digest:$pin}))}'
+}
+LATEST_JSON=$(inventory "$(sha256sum "$REPO/scripts/install-windows.ps1" | cut -d' ' -f1)")
+export LATEST_JSON
 
 commit_with() {
   printf '%s\n' "$2" >> "$REPO/$1"; git -C "$REPO" add "$1"; git -C "$REPO" commit -qm "probe $1"; git -C "$REPO" rev-parse HEAD
@@ -69,10 +77,15 @@ ok $([ $rc = 0 ] && has "$out" "lua_only: $TAG" && has "$out" "0 component bytes
 sed -i 's/^M.PRODUCT_VERSION = .*/M.PRODUCT_VERSION = "0.1.25"/' "$REPO/lua/core/build_identity.lua"
 git -C "$REPO" add lua/core/build_identity.lua
 META="$(commit_with releases/index-linux.json '')"
-out="$(LATEST_JSON='{"tag_name":"v0.1.24","assets":[]}' run --commit "$META")"; rc=$?
+out="$(LATEST_JSON="$(jq -c '.assets=[]' <<< "$LATEST_JSON")" run --commit "$META")"; rc=$?
 ok $([ $rc = 3 ] && has "$out" 'GitHub Latest v0.1.24 lacks Windows client assets: install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256' && echo 0 || echo 1) "a Linux-only Latest needs a public client cut (rc=$rc): $out"
 out="$(run --commit "$META")"; rc=$?
 ok $([ $rc = 0 ] && has "$out" "lua_only: $TAG" && echo 0 || echo 1) "complete Latest keeps the Lua-only optimization on the metadata tip (rc=$rc): $out"
+stale=$(inventory "$(printf '%064d' 0)")
+for target in "$BASE" "$META"; do
+  out="$(LATEST_JSON="$stale" run --commit "$target")"; rc=$?
+  ok $([ $rc = 3 ] && has "$out" "installer digest differs from ${target:0:12}" && echo 0 || echo 1) "stale installer is not covered or Lua-only (rc=$rc): $out"
+done
 for unknown in unavailable '{"tag_name":"v0.1.24"}'; do
   out="$(LATEST_JSON="$unknown" run --commit "$META")"; rc=$?
   ok $([ $rc = 0 ] && has "$out" "lua_only: $TAG" && echo 0 || echo 1) "unknown Latest is not evidence of a gap (rc=$rc): $out"
@@ -86,7 +99,9 @@ for path in scripts/install-windows.ps1 scripts/lib/windows-bash.ps1 scripts/rel
   WIRINGC="$(commit_with "$path" "$probe")"
   git -C "$REPO" checkout -q --detach "$WIRINGC"
   TIP="$(commit_with lua/core/factory_door.lua '-- probe')"
-  out="$(run --commit "$TIP")"; rc=$?
+  # Hold the public digest current to isolate the wiring comparison below.
+  installer=$(git -C "$REPO" cat-file --filters "$TIP:scripts/install-windows.ps1" | sha256sum)
+  out="$(LATEST_JSON="$(inventory "${installer%% *}")" run --commit "$TIP")"; rc=$?
   if [ "$path" = scripts/test-linux-channel.sh ]; then
     ok $([ $rc = 0 ] && has "$out" "lua_only: $TAG" && echo 0 || echo 1) "unrelated test keeps the Lua-only optimization (rc=$rc): $out"
   else

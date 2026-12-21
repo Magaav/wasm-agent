@@ -114,6 +114,45 @@ grep -q 'release-latest.sh' "$ROOT/scripts/release-linux.sh" && ok 'and the lib 
 windows_assets=$'install-windows.ps1\nwa-windows-x64.zip\nwa-windows-x64.zip.sha256'
 same 'all Windows client assets present' "$(wa_release_missing_windows_client "$windows_assets")" ''
 same 'Windows ZIP name must match exactly' "$(wa_release_missing_windows_client $'install-windows.ps1\nx-wa-windows-x64.zip\nwa-windows-x64.zip.sha256')" 'wa-windows-x64.zip'
+
+# Query a local API fixture. The target can differ from the checkout (the
+# release planner runs from its own tree and may be asked about another one).
+test_client_gap() {
+  local revision digest changed inventory response stale bad_filter
+  git -C "$T" init -q
+  mkdir "$T/scripts"
+  printf '*.ps1 text eol=crlf\n' >"$T/.gitattributes"
+  printf 'reviewed\r\n' >"$T/scripts/install-windows.ps1"
+  git -C "$T" add .
+  git -C "$T" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm reviewed
+  revision=$(git -C "$T" rev-parse HEAD)
+  digest=$(sha256sum "$T/scripts/install-windows.ps1" | cut -d' ' -f1)
+  printf 'edited\r\n' >"$T/scripts/install-windows.ps1"
+  changed=$(sha256sum "$T/scripts/install-windows.ps1" | cut -d' ' -f1)
+  inventory=$(jq -cn --arg pin "sha256:$digest" '{tag_name:"v1.2.3",draft:false,prerelease:false,
+    assets:(["install-windows.ps1","wa-windows-x64.zip","wa-windows-x64.zip.sha256","SHA256SUMS","SHA256SUMS.sig"]
+      | map({name:.,state:"uploaded",size:1,digest:$pin}))}')
+  curl() { [ "$response" != unavailable ] || return 22; printf '%s\n' "$response"; }
+  probe() {
+    response=$1
+    local line rc
+    line=$(wa_release_latest_client_gap "$T" "${2:-$revision}" 2>"$T/probe.err"); rc=$?
+    printf '%s:%s' "$rc" "$line"
+  }
+  same 'exact release CRLF bytes, not dirty checkout or LF blob' "$(probe "$inventory")" '0:'
+  stale=$(jq -c --arg digest "sha256:$changed" '.assets[0].digest=$digest' <<<"$inventory")
+  has 'same filenames but stale installer is a measured gap' "$(probe "$stale")" '0:GitHub Latest v1.2.3 installer digest differs'
+  has 'missing signature is not complete coverage' "$(probe "$(jq -c 'del(.assets[4])' <<<"$inventory")")" '0:GitHub Latest v1.2.3 lacks Windows client assets: SHA256SUMS.sig'
+  same 'unreadable target is not a reason to publish' "$(probe "$inventory" "$(printf '%040d' 0)")" '2:'
+  same 'API error is not a reason to publish' "$(probe unavailable)" '2:'
+  for bad_filter in '.assets += [.assets[0]]' '.assets[0].digest=null' '.assets[0].digest="sha256:broken"' \
+                    '.assets[0].state="new"' '.assets[1].size=0' '.draft=true' '.prerelease=true' '.assets[0].name="a\nb"'; do
+    same "ambiguous Latest is unknown: $bad_filter" "$(probe "$(jq -c "$bad_filter" <<<"$stale")")" '2:'
+  done
+  unset -f curl probe
+}
+test_client_gap
+
 printf 'release-latest-gate: %s checks, %s failed\n' "$checks" "$failed"
 if [ "$failed" -eq 0 ]; then echo 'release-latest-gate ok'; exit 0; fi
 exit 1
