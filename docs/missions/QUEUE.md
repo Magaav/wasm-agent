@@ -85,7 +85,8 @@ longer blocks `mission.sh start`).
 | Factory dependency closure | landed #450 ec93ead81 | require verified components before node publication |
 | Retry reporting | landed #450 ec93ead81 | preserve prior stops; report step sum and elapsed separately |
 | Factory status | landed #451 b0b5ccb91, replay matched | gate 296 s; published 668 s; cut 1524 s; local healthy 49 s; settled 64 s |
-| [fh-cut-state](fh-cut-state.md) | change/fh-recheck-a6c613a5 | #453 reverted by health (#847): queue cited a draft instead of the integrated #452 commit. Recheck recovery and queue together. Original evidence: 4,485 focused checks; 71 projected journals with stubbed probes (0/29 unfinished counted as released). |
+| [fh-cut-state](fh-cut-state.md) | landed #454 3d1673ed1 | #453 reverted for queue ancestry, corrected in #454. 3,996 focused checks including 19 queue checks. Original replay: 71 projected journals with stubbed probes (0/29 unfinished counted as released). |
+| Speed board fixture | change/fh-speed-a6c613a5 | Reproduced main-health's two failures with four CPUs; pin core count alongside load, without changing the production guard. |
 | [fh-signed-client](fh-signed-client.md) | landed #452 d824a91d1 (5bbd0fac4) | 82 channel checks incl. signed publisher-to-installer fixture, 35 Latest and 24 end-to-end checks; not published |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |
