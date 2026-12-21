@@ -472,8 +472,11 @@ function M.notes(ctx,frozen,report,opts)
  local text=compose(report,frozen,{ctx=ctx,catalog=opts.catalog})
  local memory=dofile('lua/core/memory.lua')
  if not memory.session(ctx.session_id) then return {} end
- local ok=pcall(memory.append_turn,ctx.session_id,{id=host.uuid(),role='user',content=text,
-   debug=false,phase='session_update'})
+ -- Keep the trigger with the note, not in the model's text. Replay needs it too.
+ local row={id=host.uuid(),role='user',content=text,debug=false,phase='session_update',
+   trace={{kind='session_update', reasons=report.reasons or {}, parts=(report.detail or {}).parts}}}
+ local ok,seq=pcall(memory.append_turn,ctx.session_id,row)
+ row.seq=seq
  if not ok then return {} end
  local record=frozen.record
  local updated={v=record.v,at=record.at,system=record.system,system_sha256=record.system_sha256,
@@ -494,12 +497,7 @@ function M.notes(ctx,frozen,report,opts)
     table.concat(report.reasons or {},','),{bytes=#text,reasons=report.reasons,
       orchestration=report.orchestration and true or false})
  end)
- if opts.emit then
-  local reasons=table.concat(report.reasons or {},',')
-  pcall(opts.emit,'session update appended ('..reasons..', '..#text
-    ..' bytes): the prompt prefix is unchanged')
- end
- return {text}
+ return {text},row
 end
 
 return M

@@ -54,6 +54,23 @@ owner/master permission boundary (including invalid/revoked credential refusal
 and trusted local default), not a transcript read or a derived-state lookup.
 It cannot mint deployment or return authority. See [SENTINEL.md](SENTINEL.md).
 
+## Inspecting context in the terminal
+
+A muted `[session_update] · policy (guidelines)` topic identifies the change. Click its title or
+character count, or focus it with Ctrl+Up and use Right/Left, to inspect the redacted text. Ctrl+O
+toggles the focused or newest expandable block. The same display covers the session prefix, wakes,
+inbox items, hooks and harness corrections. The prompt and transient additions are **local editor
+output**, not new chat messages or server events. Replay reads the frozen prefix and durable rows;
+a transient hook is not written to history just to draw it. Compaction shows the before/after text
+sizes, percentage change and expandable summary. Old summaries without measurements show their size.
+
+`/context` is a snapshot of the last model input, not a sum of successive API calls. It counts Unicode
+characters in message text and JSON tool definitions/calls, excluding transport framing, image data
+and private reasoning. Each copy of a wake's notes counts toward Notes, not Self wakes. Shares are of
+the character total. Only a consistent provider-reported input token total appears, never per-source
+token guesses. Only the counts are stored as session/user/role-scoped local metadata; opening the
+view does not rebuild the prompt, start a turn or invalidate the prompt cache.
+
 ## Unfinished sessions (recovery)
 
 A session is unfinished when its transcript just *ends* — after a question, after a
