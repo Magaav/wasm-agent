@@ -82,7 +82,14 @@ write_probe('probe-remote', probe({ 400, 400, 400 }))
 write_probe('probe-esc-stop', probe({ 150, 150, 150 }))
 write_probe('probe-piped-start', probe({ 500, 500, 500 }))
 
-local board = 'bash "' .. root .. '/scripts/speed-board.sh"'
+-- Load 12 is busy but below the ceiling on 16 cores, and guarded on
+-- main-health's four. Pin both inputs to the fixture, not the real board.
+local nproc = work .. '/nproc'
+local stub = assert(io.open(nproc, 'w'))
+stub:write('#!/bin/sh\necho 16\n')
+stub:close()
+assert(sh('chmod +x "' .. nproc .. '"').code == 0)
+local board = 'PATH="' .. work .. ':$PATH" bash "' .. root .. '/scripts/speed-board.sh"'
 -- EVERY CALL READS THIS TEST'S OWN RECORDS (mission speed-board-landing-kinds, 23/11). The board takes the
 -- landing record and the release journal from $HOME, so a run inside the fast path read the operator's
 -- ~/Work/missions/_quick/landings.jsonl and ~/.wasm-agent/land/release-* - the row's answer depended on
@@ -134,6 +141,8 @@ check(check_run.code == 3, '--check exits 3 while a row is red')
 write_probe('probe-cold-start', probe({ 900, 900, 900 }))
 local busy = sh(env_pin .. 'WA_SPEED_LOAD=12 ' .. board .. ' --measure --probes "' .. work .. '/probes" --history "' .. history .. '" --sha c0003 --bin /bin/true --samples 3 2>&1')
 check(busy.code == 0, 'a busy but valid measurement is not RED (' .. tostring(busy.code) .. ')')
+check(sh([[jq -es 'last | .sha == "c0003" and .cores == 16 and .load == 12' "]] .. history .. '"').code == 0,
+  'the busy measurement records the fixture core count and load')
 check(print_table('c0003'):find('no_baseline: 0 of 3 comparable points', 1, true) ~= nil,
   'the busy row says it has no comparable point: ' .. tostring(print_table('c0003'):match('  start[^\n]*')))
 
