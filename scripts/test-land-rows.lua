@@ -560,7 +560,7 @@ local report_text = land.report_text({ run = "report-check", result = "done", pl
   deploy = { { node = "work", mode = "tree", wave = 1, state = "installed", seconds = 12 } } })
 contains(report_text, "## cost", "the report has a cost table")
 contains(report_text, "`lua-scripts-only`", "it names the path the round took")
-contains(report_text, "total | 2m30s", "it states the total in the same units as the plan")
+contains(report_text, "step sum | 2m30s", "the sum of step times is not the wall clock")
 contains(report_text, "journal average", "and the journal's average to compare with")
 contains(report_text, "deploy order: canary work -> parallel mail+nextcloud -> account openclaw",
   "the report names the deploy's waves")
