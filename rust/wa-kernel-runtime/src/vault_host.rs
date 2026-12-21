@@ -213,12 +213,24 @@ pub(crate) fn run_secrets(
     if grants.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let service = match VaultService::from_env() {
-        Ok(service) => Some(service),
-        Err(reason) if reason == "vault_uninitialized" && std::env::var_os("WASM_AGENT_VAULT_DIR").is_none() => None,
-        Err(_) => return Err("service_vault_unavailable".into()),
-    };
+    let dir = std::env::var_os("WASM_AGENT_VAULT_DIR").map(PathBuf::from);
+    let service = service_for_run(VaultService::from_env(), dir.as_deref(), &default_dir())?;
     resolve_secrets(component, grants, service.as_ref())
+}
+
+// wa-host binds the default path into the environment even on a fresh node.
+// An empty default location is not a failed operator override. Partial stores,
+// unreadable roots and non-default missing paths must still stop the guest.
+fn service_for_run(
+    opened: Result<VaultService, String>,
+    dir: Option<&Path>,
+    default: &Path,
+) -> Result<Option<VaultService>, String> {
+    match opened {
+        Ok(service) => Ok(Some(service)),
+        Err(reason) if reason == "vault_uninitialized" && dir.unwrap_or(default) == default => Ok(None),
+        Err(_) => Err("service_vault_unavailable".into()),
+    }
 }
 
 fn resolve_secrets(
@@ -279,6 +291,28 @@ mod tests {
         let dir = home.path().join(".wasm-agent/vault");
         assert_eq!(VaultService::existing(&dir, &home.path().join("policy.json")).err().as_deref(), Some("vault_uninitialized"));
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn host_bound_default_accepts_only_ordinary_files_on_fresh_nodes() {
+        let home = tempdir::Temp::new("bound-default");
+        let dir = home.path().join(".wasm-agent/vault");
+        let file = home.path().join("legacy");
+        std::fs::write(&file, b"synthetic\n").unwrap();
+        let open = |path: &Path| service_for_run(
+            VaultService::existing(path, &home.path().join("policy.json")), Some(path), &dir,
+        );
+        let service = open(&dir).unwrap();
+        assert!(service.is_none());
+        let ordinary = BTreeMap::from([("TOKEN".into(), file.to_str().unwrap().into())]);
+        assert_eq!(resolve_secrets("demo", &ordinary, service.as_ref()).unwrap()["TOKEN"], "synthetic");
+        let explicit = BTreeMap::from([("TOKEN".into(), "vault:work".into())]);
+        assert_eq!(resolve_secrets("demo", &explicit, service.as_ref()).unwrap_err(), "service_vault_refused:TOKEN");
+        assert!(open(&home.path().join("missing-override")).is_err());
+        assert!(!dir.exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(wa_vault::store::DOC_FILE), b"{}").unwrap();
+        assert!(open(&dir).is_err());
     }
 
     #[test]
