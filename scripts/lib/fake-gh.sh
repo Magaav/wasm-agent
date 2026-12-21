@@ -30,12 +30,24 @@ if [ "$verb" = api ]; then
     */releases/latest)
       [ -f "$STATE/latest" ] && cat "$STATE/latest" && exit 0
       echo 'HTTP 404' >&2; exit 1 ;;
+    */git/ref/tags/*)
+      [ -f "$STATE/${1##*/}.commit" ] && exit 0
+      echo 'HTTP 404' >&2; exit 1 ;;
     */commits/*) cat "$STATE/${1##*/}.commit"; exit $? ;;
     */releases/tags/*)
-      python3 - "$STATE/${1##*/}" <<'PYAPI'
+      [ "$FAIL" != unknown_release ] || { echo 'HTTP 503' >&2; exit 1; }
+      [ -d "$STATE/${1##*/}" ] || { echo 'HTTP 404' >&2; exit 1; }
+      python3 - "$STATE/${1##*/}" "$FAIL" <<'PYAPI'
 import hashlib, json, pathlib, sys
-print(json.dumps({'assets': [{'name': p.name, 'digest': 'sha256:' + hashlib.sha256(p.read_bytes()).hexdigest()}
-                             for p in pathlib.Path(sys.argv[1]).iterdir() if p.is_file()]}))
+release, fault = pathlib.Path(sys.argv[1]), sys.argv[2]
+assets = [{'name': p.name, 'size': p.stat().st_size, 'state': 'uploaded',
+           'digest': 'sha256:' + hashlib.sha256(p.read_bytes()).hexdigest()}
+          for p in release.iterdir() if p.is_file()]
+if fault == 'partial_api':
+    assets = [a for a in assets if a['name'] != 'SHA256SUMS.sig']
+if fault == 'duplicate_api':
+    assets.append(assets[0])
+print(json.dumps({'tag_name': release.name, 'assets': assets}))
 PYAPI
       exit $? ;;
   esac
@@ -43,6 +55,7 @@ fi
 [ "$verb" = release ] || exit 1
 sub=$1; shift || exit 1
 tag=$1; shift || exit 1
+case "$sub" in create|upload|edit) printf '%s %s\n' "$sub" "$tag" >> "$STATE/mutations" ;; esac
 case "$sub" in
   view)
     [ -d "$STATE/$tag" ] || exit 1
@@ -87,6 +100,7 @@ case "$sub" in
     done
     case "$FAIL" in
       missing_client) rm -f "$STATE/$tag/install-windows.ps1" ;;
+      moved_tag) echo moved > "$STATE/$tag.commit" ;;
       corrupt_client) printf X | dd of="$STATE/$tag/wa-windows-x64.zip" conv=notrunc status=none ;;
     esac
     [ "$FAIL" = readback ] && rm -f "$STATE/$tag"/*.tar.gz

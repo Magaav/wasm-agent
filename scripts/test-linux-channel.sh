@@ -64,9 +64,7 @@ wa_fake_gh_install "$T/bin" || { printf 'FAIL fake_gh_unavailable
 ' >&2; exit 1; }
 export FAKE_GH_STATE="$T/gh"
 
-sign_fixture() { python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$1" --key A >/dev/null 2>&1; }
-# The fixture tree's signer stand-in calls this, so it is exported for every case below (a per-command export
-# was set on one helper and never reached the publisher's own subprocess).
+# The fixture stand-in must sign the supplied bytes, not regenerate the rows.
 export WA_TEST_FIXTURE_SIGNER="$ROOT/scripts/lib/release-fixture-sign.py"
 
 # ---------------------------------------------------------------- the fixture repository
@@ -95,25 +93,35 @@ cat > "$repo/scripts/publish-windows.sh" <<'WINDOWS'
 set -eu
 [ "$1" = --tree ] && [ "$3" = --commit ] && [ "$5" = --version ] && [ "$7" = --build-only ] && [ "$#" = 7 ]
 [ "$6" = "${EXPECTED_TAG#v}-${4:0:12}" ]
-digest=$(python3 - "$HOME/candidate.zip" "${WINDOWS_COMMIT_OVERRIDE:-$4}" <<'PYZIP'
+echo build >> "$HOME/windows-builds"
+path="$HOME/wasm-agent-$6-windows-x64.zip"
+digest=$(python3 - "$path" "${WINDOWS_COMMIT_OVERRIDE:-$4}" "$6" "${FAKE_GH_FAIL:-}" <<'PYZIP'
 import hashlib, json, pathlib, sys, zipfile
-path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
+path, commit, version, fault = pathlib.Path(sys.argv[1]), *sys.argv[2:]
 names = ['wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
          'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE']
 with zipfile.ZipFile(path, 'w') as package:
     records = []
     for name in names:
-        data = name.encode()
+        data = (name + commit).encode()
         package.writestr(name, data)
         records.append(dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
-    package.writestr('manifest.json', json.dumps(dict(schema=1, source_commit=commit,
-                     target='x86_64-pc-windows-gnu', files=records)))
+    if fault == 'duplicate_record': records.append(records[0])
+    if fault == 'duplicate_member': package.writestr('WA.EXE', b'other')
+    if fault == 'bad_member': records[0]['bytes'] += 1
+    target = 'aarch64-pc-windows-msvc' if fault == 'wrong_target' else 'x86_64-pc-windows-gnu'
+    package.writestr('manifest.json', json.dumps(dict(schema=1, source_commit=commit, version=version,
+                     target=target, files=records)))
 digest = hashlib.sha256(path.read_bytes()).hexdigest()
 path.with_suffix('.zip.sha256').write_text(f'{digest}  {path.name}\n')
 print(digest)
 PYZIP
 )
-printf 'windows-channel\tbuilt\t%s\t%s\t%s\n' "$6" "$digest" "$HOME/candidate.zip"
+case "${FAKE_GH_FAIL:-}" in
+  receipt_swap) digest=$(printf '%064d' 0) ;;
+  duplicate_receipt) printf 'windows-channel\tbuilt\t%s\t%s\t%s\n' "$6" "$digest" "$path" ;;
+esac
+printf 'windows-channel\tbuilt\t%s\t%s\t%s\n' "$6" "$digest" "$path"
 WINDOWS
 wa_fake_gh_seed_components "$repo" "$FAKE_GH_STATE" || exit 1
 component_dir=$(printf '%s\n' "$FAKE_GH_STATE"/components-*)
@@ -164,10 +172,19 @@ set -uo pipefail
 sums=$1; out=${2:-$1.sig}
 case "${WA_TEST_SIGN:-ok}" in
   fail) echo 'sign-release: release_signing_unavailable: fixture' >&2; exit 3 ;;
-  untrusted) printf 'wa-release-signature v1\nkey someone-else\nalg ed25519\nsha256 %s\nsig %s\n' \
-      "$(head -c 32 /dev/zero | od -An -v -tx1 | tr -d ' \n')" "$(head -c 64 /dev/zero | od -An -v -tx1 | tr -d ' \n')" > "$out"; exit 0 ;;
-  *) python3 "${WA_TEST_FIXTURE_SIGNER:-true}" "$(dirname "$out")" --key A >/dev/null || exit 8 ;;
 esac
+# Same public test seeds and fixture implementation as release-fixture-sign.py.
+python3 - "$WA_TEST_FIXTURE_SIGNER" "$sums" "$out" "${WA_TEST_SIGN:-ok}" <<'PY'
+import hashlib, pathlib, runpy, sys
+fixture = runpy.run_path(sys.argv[1])
+vault = fixture['load']('fixture', fixture['ROOT'] + '/vault/wa_vault.py')
+seed = fixture['fixture_seed']('X' if sys.argv[4] == 'untrusted' else 'A')
+key = hashlib.sha256(vault.ed25519_public(seed)).hexdigest()[:16]
+digest = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).digest()
+sig = vault.ed25519_sign(seed, digest).hex()
+pathlib.Path(sys.argv[3]).write_text(f'wa-release-signature v1\nkey release-signing-{key}\n'
+                                    f'alg ed25519\nsha256 {digest.hex()}\nsig {sig}\n')
+PY
 SIGN
 chmod +x "$repo/scripts/sign-release.sh"
 printf '{\n  "schema": "wasm-agent-linux-release-index",\n  "schema_version": 1,\n  "notes": "newest first",\n  "releases": []\n}\n' > "$repo/releases/index-linux.json"
@@ -382,27 +399,114 @@ out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --verify-comp
   && ok 'reuse: complete components verify without rewriting the index' || bad 'reuse success' "$out"
 
 # The real Windows stager and actual publication order, with no network or cross-build.
-for fault in candidate tag missing_client corrupt_client ok; do
-  export EXPECTED_TAG=v0.2.0
-  rm -rf "$FAKE_GH_STATE/$EXPECTED_TAG" "$FAKE_GH_STATE/$EXPECTED_TAG.commit" "$FAKE_GH_STATE/latest"
-  before=$(index_now)
+cut="$T/signed cut"; mutations="$FAKE_GH_STATE/mutations"
+export EXPECTED_TAG=v0.2.0
+latest() { bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" --latest-client --out "$cut" "$@"; }
+client_files=(install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256)
+archives=("wa-linux-arm64-musl-$short.tar.gz" "wa-linux-x64-musl-$short.tar.gz")
+check_cut() (
+  cd "$1" || exit 1
+  . "$repo/scripts/lib/release-signing.sh"
+  wa_release_verify_sums "$PWD" && cmp install-windows.ps1 "$repo/scripts/install-windows.ps1" \
+    && sha256sum "${client_files[@]}" "${archives[@]}" | LC_ALL=C sort -k2 | cmp - SHA256SUMS \
+    && sha256sum -c wa-windows-x64.zip.sha256 >/dev/null
+)
+for fault in candidate wrong_target bad_member duplicate_record duplicate_member receipt_swap duplicate_receipt \
+             tag orphan_tag unknown_release missing_client corrupt_client partial_api duplicate_api moved_tag ok; do
+  release="$FAKE_GH_STATE/$EXPECTED_TAG"
+  rm -rf "$release" "$release.commit" "$FAKE_GH_STATE/latest" "$mutations"
+  before=$(index_now); expected=windows_client_stage_failed; changes=0
   case "$fault" in
-    candidate) export WINDOWS_COMMIT_OVERRIDE=$OLD; expected=windows_client_stage_failed ;;
-    tag) mkdir "$FAKE_GH_STATE/$EXPECTED_TAG"; echo "$OLD" > "$FAKE_GH_STATE/$EXPECTED_TAG.commit"; expected=release_commit_mismatch ;;
-    *) expected=publish_not_readback ;;
+    candidate) export WINDOWS_COMMIT_OVERRIDE=$OLD ;;
+    tag|orphan_tag)
+      [ "$fault" != tag ] || mkdir "$release"
+      echo "$OLD" > "$release.commit"; expected=release_commit_mismatch ;;
+    unknown_release) expected=release_unknown ;;
+    moved_tag) changes=1; expected=release_commit_mismatch ;;
+    missing_client|corrupt_client|partial_api|duplicate_api) changes=1; expected=publish_not_readback ;;
   esac
-  out=$(FAKE_GH_FAIL=$fault bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" --latest-client 2>&1); rc=$?
+  out=$(FAKE_GH_FAIL=$fault latest 2>&1); rc=$?
   unset WINDOWS_COMMIT_OVERRIDE
   if [ "$fault" = ok ]; then
     [ "$rc" = 0 ] && [ "$(cat "$FAKE_GH_STATE/latest")" = "$EXPECTED_TAG" ] \
-      && [ "$(cat "$FAKE_GH_STATE/$EXPECTED_TAG.commit")" = "$NEW" ] \
-      && ok 'same-commit Windows and Linux assets uploaded and verified before promotion' || bad 'combined publication' "$out"
+      && [ "$(cat "$release.commit")" = "$NEW" ] && check_cut "$release" \
+      && ok 'same-commit Windows and Linux assets signed together, verified before promotion' || bad 'combined publication' "$out"
   else
     [ "$rc" = 1 ] && grep -q "$expected" <<<"$out" && [ ! -e "$FAKE_GH_STATE/latest" ] \
-      && [ "$(index_now)" = "$before" ] \
+      && [ "$(index_now)" = "$before" ] && { [ "$changes" = 1 ] || [ ! -e "$mutations" ]; } \
       && ok "combined publication refuses $fault before promotion" || bad "combined refusal: $fault" "$out"
   fi
 done
+
+rm -f "$mutations"
+before=$(index_now)
+out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" --out "$cut" --upload-only 2>&1); rc=$?
+[ "$rc" = 1 ] && grep -q client_mode_required <<<"$out" && [ ! -e "$mutations" ] && [ "$(index_now)" = "$before" ] \
+  && ok 'omitting --latest-client cannot bypass a combined upload gate' || bad 'combined mode omission' "$out"
+out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" 2>&1); rc=$?
+[ "$rc" = 1 ] && grep -q client_mode_required <<<"$out" && [ ! -e "$mutations" ] && [ "$(index_now)" = "$before" ] \
+  && ok 'Linux-only retry cannot inherit unmeasured Windows rows' || bad 'combined carry-over' "$out"
+out=$(latest --no-publish 2>&1); rc=$?
+[ "$rc" = 0 ] && check_cut "$cut" && [ ! -e "$mutations" ] && [ "$(index_now)" = "$before" ] \
+  && ok 'offline Latest signs the exact complete set without publishing' || bad 'offline combined cut' "$out"
+out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --targets x86_64-unknown-linux-musl 2>&1); rc=$?
+[ "$rc" = 0 ] && (cd "$FAKE_GH_STATE/v0.1.0" && sha256sum "${archives[@]}" wa-linux-{arm64,x64}-musl-"${MID:0:12}".tar.gz | LC_ALL=C sort -k2 | cmp - SHA256SUMS) \
+  && ok 'Linux-only retry still accumulates Linux targets' || bad 'Linux-only carry-over' "$out"
+
+# Only the sums travel to the routed signer. Remove the source archive before
+# upload; any cache hit, rebuild or attempt to sign different bytes is a bug.
+export EXPECTED_TAG=v0.2.1
+release="$FAKE_GH_STATE/$EXPECTED_TAG"
+rm -f "$mutations" "$HOME/windows-builds"
+before=$(index_now)
+out=$(latest --build-only 2>&1); rc=$?
+[ "$rc" = 0 ] && [ ! -e "$cut/SHA256SUMS.sig" ] && [ ! -e "$mutations" ] && [ "$(index_now)" = "$before" ] \
+  && (cd "$cut" && sha256sum "${client_files[@]}" "${archives[@]}" | LC_ALL=C sort -k2 | cmp - SHA256SUMS) \
+  && ok 'routed build writes the complete unsigned set and clears stale signature' || bad 'deferred build' "$out"
+rm -f "$HOME"/wasm-agent-*-windows-x64.zip*
+sign_cut() { bash "$repo/scripts/sign-release.sh" "$cut/SHA256SUMS"; }
+sign_cut && check_cut "$cut" && cp -a "$cut" "$T/saved" || exit 1
+for fault in unsigned untrusted duplicate_key missing_row duplicate_row swapped_rows installer zip sidecar missing_file missing_checksum archive \
+             wrong_tag target_subset duplicate_target signed_installer wrong_checksum; do
+  args=()
+  case "$fault" in
+    unsigned) rm "$cut/SHA256SUMS.sig" ;;
+    untrusted) WA_TEST_SIGN=untrusted sign_cut || exit 1 ;;
+    duplicate_key) sed -i '1a key other' "$cut/SHA256SUMS.sig" ;;
+    missing_row) sed -i '/  wa-windows-x64.zip$/d' "$cut/SHA256SUMS"; sign_cut || exit 1 ;;
+    duplicate_row) head -1 "$T/saved/SHA256SUMS" >> "$cut/SHA256SUMS"; sign_cut || exit 1 ;;
+    swapped_rows) sed -i 's/  install-windows.ps1$/  TMP/;s/  wa-windows-x64.zip$/  install-windows.ps1/;s/  TMP$/  wa-windows-x64.zip/' "$cut/SHA256SUMS"; sign_cut || exit 1 ;;
+    installer) echo tamper >> "$cut/install-windows.ps1" ;;
+    zip) (cd "$cut" && echo tamper >> wa-windows-x64.zip && sha256sum wa-windows-x64.zip > wa-windows-x64.zip.sha256) ;;
+    sidecar) echo tamper >> "$cut/wa-windows-x64.zip.sha256" ;;
+    missing_file) rm "$cut/wa-windows-x64.zip" ;;
+    missing_checksum) rm "$cut/wa-windows-x64.zip.sha256" ;;
+    archive) cp "$cut/${archives[0]}" "$cut/${archives[1]}" ;;
+    wrong_tag) args=(--tag v0.3.0) ;;
+    target_subset) args=(--targets x86_64-unknown-linux-musl) ;;
+    duplicate_target) args=(--targets 'x86_64-unknown-linux-musl x86_64-unknown-linux-musl') ;;
+    signed_installer|wrong_checksum)
+      if [ "$fault" = signed_installer ]; then echo wrong >> "$cut/install-windows.ps1"; else echo wrong > "$cut/wa-windows-x64.zip.sha256"; fi
+      (cd "$cut" && sha256sum "${client_files[@]}" "${archives[@]}" | LC_ALL=C sort -k2 > SHA256SUMS) || exit 1
+      sign_cut || exit 1 ;;
+  esac
+  out=$(latest --upload-only "${args[@]}" 2>&1); rc=$?
+  [ "$rc" = 1 ] && [ ! -e "$mutations" ] && [ "$(index_now)" = "$before" ] \
+    && ok "routed $fault rejected before any mutation" || bad "routed refusal: $fault" "$out"
+  rm -rf "$cut" && cp -a "$T/saved" "$cut" || exit 1
+done
+out=$(latest --upload-only 2>&1); rc=$?
+[ "$rc" = 0 ] && check_cut "$release" && cmp "$T/saved/SHA256SUMS" "$release/SHA256SUMS" \
+  && cmp "$T/saved/SHA256SUMS.sig" "$release/SHA256SUMS.sig" && [ "$(cat "$HOME/windows-builds")" = build ] \
+  && [ "$(cat "$FAKE_GH_STATE/latest")" = "$EXPECTED_TAG" ] \
+  && ok 'routed upload reuses exact verified bytes without a second build' || bad 'routed publication' "$out"
+rm -f "$mutations"
+out=$(latest --upload-only 2>&1); rc=$?
+[ "$rc" = 0 ] && [ ! -e "$mutations" ] && ok 'Latest retry verifies without clobber' || bad 'Latest retry' "$out"
+printf X | dd of="$release/SHA256SUMS.sig" conv=notrunc status=none
+out=$(latest --upload-only 2>&1); rc=$?
+[ "$rc" = 1 ] && grep -q publish_not_readback <<<"$out" && [ ! -e "$mutations" ] \
+  && ok 'Latest retry rejects corrupt signature readback without repair' || bad 'Latest corrupt retry' "$out"
 
 [ "${failed:-0}" = 0 ] && printf '\nlinux-channel: %d checks passed\n' "$pass" && exit 0
 printf '\nlinux-channel: %d passed, %d FAILED\n' "$pass" "$failed" >&2
