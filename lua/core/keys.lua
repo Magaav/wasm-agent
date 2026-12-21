@@ -2,7 +2,7 @@
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
 
-local M = { MASK = "xxxx[...value_masked]" }
+local M = { MASK = "[...masked]" }
 
 -- Short enough to type, safe as a file name and as a shell word: no path, no dot, no space.
 M.NAME = "^[%a_][%w_%-]*$"
@@ -34,6 +34,7 @@ local function valid_id(name)
 end
 
 function M.control(request)
+  if tostring(request.action):match('^mask_') then return {error='invalid_action'} end
   if request.action == nil then request.action = request.list == true and 'list' or 'set' end
   if request.action ~= 'list' and not valid_id(request.name) then return {error='invalid_key_name'} end
   local ok, result = pcall(function() return json.decode(host.vault_string_control(json.encode(request))) end)
@@ -47,6 +48,27 @@ end
 
 function M.set(name, value)
   return M.control({action='set', name=name, value=value})
+end
+
+function M.manage_mask(line, ask)
+  local action, name = line:match('^/mask%s+(%a+)%s+(%S+)%s*$')
+  local request
+  if line == '/mask' or line == '/mask list' then
+    request = {action='mask_list'}
+  elseif (action == 'add' or action == 'remove') and valid_id(name) then
+    local removing = action == 'remove'
+    local answer = ask({title=action .. ' mask/' .. name, input='secret',
+      lines={removing and 'Type the rule name to confirm removal.' or 'Enter a regex privately. Never paste a secret as a rule.'},
+      placeholder=removing and 'rule name' or 'regex'})
+    if not answer or answer == '' or (removing and answer ~= name) then return 'cancelled' end
+    request = {action='mask_' .. action, name=name}
+    if removing then request.confirm=answer else request.value=answer end
+  else return 'usage: /mask list or /mask add|remove <name>' end
+  local ok, reply = pcall(function() return json.decode(host.vault_string_control(json.encode(request))) end)
+  if not ok or type(reply) ~= 'table' then return 'vault_unavailable' end
+  if not reply.ok then return reply.error or 'vault_unavailable' end
+  if not name then return #reply.names == 0 and 'none' or table.concat(reply.names, ', ') end
+  return (action == 'add' and 'added ' or 'removed ') .. name
 end
 
 function M.manage(line, ask)
@@ -128,9 +150,8 @@ end
 function M.prompt_line()
   local names = M.names()
   if #names == 0 then return nil end
-  return "Stored keys (values are never shown to you; output containing one is redacted): "
-    .. table.concat(names, ", ") .. ". Each is the file " .. M.dir() .. "/<name>.key; use it by reference inside "
-    .. "the command, e.g. \"$(cat " .. M.dir() .. "/<name>.key)\", never print, echo or copy it."
+  return "Legacy credential names: " .. table.concat(names, ", ")
+    .. ". Use only an authorized reference. Never read a key file into chat or tool output."
 end
 
 return M

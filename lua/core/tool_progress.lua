@@ -263,7 +263,7 @@ local function scrub(text, extra)
   local cleaned = select(1, redact.secrets(text))
   for _, value in ipairs(extra or {}) do
     if type(value) == 'string' and #value >= 8 then
-      cleaned = cleaned:gsub((value:gsub("%p", "%%%0")), "<redacted>")
+      cleaned = cleaned:gsub((value:gsub("%p", "%%%0")), "[...masked]")
     end
   end
   return redact.text(cleaned)

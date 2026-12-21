@@ -54,6 +54,7 @@ ok(redacted.code == 0, "non-string fields are untouched")
 local pasted = "sk-" .. string.rep("Ab1", 12)
 local shaped, shape_hits = redact.value({ stdout = "token " .. pasted .. " in task-runner and sk-short" },
   { tool = "bash", args = { command = "cat notes.txt" } })
+ok(shaped.stdout:find('token [...masked] in task-runner', 1, true), 'script shape matches the chat marker')
 ok(not shaped.stdout:find(pasted, 1, true) and shape_hits.KEY_SHAPE == 1, "an sk- key nobody configured is masked")
 ok(shaped.stdout:find("task-runner", 1, true) and shaped.stdout:find("sk-short", 1, true),
   "ordinary words and short sk- strings are left alone")
@@ -114,8 +115,10 @@ host.exec = function()
 end
 local step = 0
 local real_stream = host.http_stream
-host.http_stream = function()
+local requests = {}
+host.http_stream = function(_, _, _, body)
   step = step + 1
+  requests[step] = body
   if step == 1 then
     return json.encode({ status = 200, content = "", finish_reason = "tool_calls",
       tool_calls = { { id = "c1", type = "function",
@@ -126,11 +129,15 @@ end
 local sid = memory.ensure_session("redact-e2e", "local", "redact")
 local agent = agentlib.new(sid, function() end, "master", "redact-e2e", "local")
 agent.stream = true
-local ran = pcall(agent.run, agent, "run env")
+local ran = pcall(agent.run, agent, "run env with " .. pasted)
 host.exec = real_exec
 host.http_stream = real_stream
 os.remove(leak_file)
 ok(ran, "the end-to-end turn must run")
+ok(requests[1] and requests[1]:find('run env with [...masked]', 1, true), 'the provider sees the marker in user prose')
+for _, body in ipairs(requests) do
+  ok(not body:find(pasted, 1, true), 'no provider round gets the pasted value')
+end
 local leaked = false
 for _, row in ipairs(memory.session_messages(sid, { all = true })) do
   if tostring(row.content or ""):find(SECRET, 1, true) then leaked = true end

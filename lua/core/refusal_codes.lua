@@ -208,6 +208,7 @@ return {
   ['integration_merge_tree_unreadable']='integrate.lua',
   ['integration_provenance_missing']='integrate.lua',
   ['internal_error']='binding.lua',
+  ['invalid_action']='keys.lua',
   ['invalid_audit_']='patch_audit.lua',
   ['invalid_audit_evidence']='patch_audit.lua',
   ['invalid_audit_outcome']='patch_audit.lua',

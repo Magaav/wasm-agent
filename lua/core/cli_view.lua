@@ -2626,10 +2626,10 @@ function METHODS:accepted(text)
   if self.stdout then self:refresh_limit() end
   -- The shell prefix takes the prompt's two cells, not a third cell of command text.
   -- Keep `text` intact for the host to match the row it drew at Enter.
-  local prompt, body_text = PROMPT, text
+  local prompt, body_text = PROMPT, dofile("lua/core/redact.lua").user(text)
   if text:sub(1, 1) == "!" then
     prompt = self.live and "\27[1m!\27[22m " or "! "
-    body_text = text:sub(2):gsub("^ +", "")
+    body_text = body_text:sub(2):gsub("^ +", "")
   end
   -- White on a grey bar the width of the screen, the way the message stands out from the replies.
   local shown, first = {}, true
@@ -4372,7 +4372,7 @@ function METHODS:replay(rows, opts)
       if self.screen then self:accepted("!" .. command) else self:line("! " .. command) end
       self:bash_result({ stdout = stdout, stderr = stderr })
     elseif role == "user" then
-      local text = text_of(row.content)
+      local text = redact.user(row.content or "")
       if self.screen then self:accepted(text)
       else self:line(PROMPT .. text); self:line("") end
     elseif role == "assistant" then

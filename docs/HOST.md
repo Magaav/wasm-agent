@@ -989,6 +989,7 @@ read_file            read-only
 read_image_base64    read-only
 read_range           read-only
 relay                network
+vault_mask           read-only
 vault_string_control writes files
 remove_file          writes files
 rename_file          writes files

@@ -930,6 +930,13 @@ ok(has(since(screen_out, mark), "\27[11;1H"), "the status line is drawn on the s
 
 -- The reader's line is moved into the transcript before the input row is reused.
 mark = #screen_out + 1
+do
+  local fixture = 'sk-' .. string.rep('Test99', 5)
+  screen_view:accepted('use ' .. fixture)
+  local rendered = visible(since(screen_out, mark))
+  ok(has(rendered, 'use [...masked]') and not has(rendered, fixture), 'accepted bubble hides a pasted credential')
+end
+mark = #screen_out + 1
 screen_view:accepted("is this lost?")
 ok(has(visible(since(screen_out, mark)), "\226\157\175 is this lost?"),
   "an accepted line is committed to the transcript, after the `❯` user-turn mark")

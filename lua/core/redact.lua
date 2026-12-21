@@ -233,12 +233,42 @@ function M.scan(text)
   return found
 end
 
+-- Batch strings before replacing any substring: a short legacy value must not
+-- break a longer sealed one. Never ask for a vault value. Older Lua-only hosts
+-- still receive their legacy exact-value and shape checks below.
+local function sealed(input)
+  if not host or not host.vault_mask then return nil end
+  local fields, seen = {}, {}
+  local function collect(v)
+    if type(v) == 'string' and v ~= '' and not seen[v] then
+      fields[#fields+1] = v; seen[v] = true
+    elseif type(v) == 'table' then
+      for k,x in pairs(v) do collect(k); collect(x) end
+    end
+  end
+  collect(input)
+  if #fields == 0 then return {} end
+  local ok, clean = pcall(function()
+    local codec = dofile('lua/vendor/json.lua')
+    return codec.decode(host.vault_mask(codec.encode(fields)))
+  end)
+  local result = {}
+  for i,original in ipairs(fields) do
+    local value = ok and type(clean) == 'table' and #clean == #fields and clean[i]
+    if value ~= original then result[original] = type(value) == 'string' and value or '[...masked]' end
+  end
+  return result
+end
+
 -- Redact the node's own secret values from a string, exactly. Returns the text and
 -- `{NAME = count, ...}` for whatever it replaced.
 function M.secrets(value)
   local text, hits = tostring(value or ""), {}
+  local original, masks = text, sealed(text)
+  if masks and masks[text] then text = masks[text]; hits.VAULT_MASK = 1 end
   for _, secret in ipairs(M.secret_values()) do
     local replaced, count = text:gsub(secret.escape, secret.mask or "<redacted>")
+    if masks and masks[original] then count = select(2, original:gsub(secret.escape, '')) end
     if count > 0 then
       text = replaced
       hits[secret.name] = (hits[secret.name] or 0) + count
@@ -253,12 +283,13 @@ end
 -- file the agent read - which the exact-value pass cannot know about.
 local RESULT_PREFIXES = { "sk%-", "sk_live_", "sk_test_", "rk_live_", "gsk_", "hf_", "ghp_", "gho_",
   "ghs_", "github_pat_", "glpat%-", "xoxb%-", "xoxp%-", "npm_", "AKIA", "AIza" }
+local VAULT_MASK = dofile("lua/core/keys.lua").MASK
 local function mask_shapes(text, hits)
   for _, prefix in ipairs(RESULT_PREFIXES) do
     text = text:gsub("%f[%w_]" .. prefix .. "[%w_%-]+", function(token)
       if #token < 20 then return token end
       hits.KEY_SHAPE = (hits.KEY_SHAPE or 0) + 1
-      return mask(token)
+      return VAULT_MASK
     end)
   end
   return text
@@ -282,7 +313,7 @@ local function mask_key_file(text, hits)
   return (text:gsub("[%w_%-%.%+=]+", function(token)
     if #token < 16 or token:find("^[%a_%.%-]+$") then return token end
     hits.KEY_FILE = (hits.KEY_FILE or 0) + 1
-    return "<redacted .key content>"
+    return VAULT_MASK
   end))
 end
 
@@ -298,10 +329,17 @@ function M.value(v, ctx)
   local secrets = M.secret_values()
   local hits = {}
   local key_file = touches_key_file(ctx)
+  local masks = sealed(v)
   local function walk(x, field)
     if type(x) == "string" then
+      local original = x
+      if masks and masks[x] then
+        if ctx and not field then mask_shapes(x, hits) end
+        x = masks[x]; hits.VAULT_MASK = (hits.VAULT_MASK or 0) + 1
+      end
       for _, secret in ipairs(secrets) do
         local replaced, count = x:gsub(secret.escape, secret.mask or "<redacted>")
+        if masks and masks[original] then count = select(2, original:gsub(secret.escape, '')) end
         if count > 0 then
           x = replaced
           hits[secret.name] = (hits[secret.name] or 0) + count
@@ -345,6 +383,29 @@ function M.value(v, ctx)
     return x
   end
   return walk(v), hits
+end
+
+-- Work on a copy only where a value changed; do not strip typed JSON tags,
+-- change object keys, or touch outbound authentication headers. This last pass
+-- also covers stored history from before a new /mask rule was enrolled.
+function M.messages(messages)
+  local masks = sealed(messages)
+  if not masks or not next(masks) then return messages end
+  local function copy(value)
+    if type(value) == 'string' then return masks[value] or value end
+    if type(value) ~= 'table' then return value end
+    local result = {}
+    for k, v in pairs(value) do result[k] = copy(v) end
+    return setmetatable(result, getmetatable(value))
+  end
+  return copy(messages)
+end
+
+-- User prose gets the same exact and credential-shape pass as script output.
+-- Do not use this to rewrite a local command or its private input.
+function M.user(text)
+  if type(text) ~= 'string' or text == '' then return text end
+  return (M.value(text, { tool = 'user' }))
 end
 
 return M

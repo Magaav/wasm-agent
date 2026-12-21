@@ -126,7 +126,8 @@ function METHODS:held()
   local shown = {}
   for index, entry in ipairs(self.pending) do
     local line = entry.text
-    shown[index] = line:match("^%s*/vault%s") and dofile("lua/core/keys.lua").masked(line:gsub("^%s+", "")) or line
+    shown[index] = line:match("^%s*/vault%s") and dofile("lua/core/keys.lua").masked(line:gsub("^%s+", ""))
+      or dofile("lua/core/redact.lua").user(line)
   end
   pcall(hold, json.encode(shown))
 end

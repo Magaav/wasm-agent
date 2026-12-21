@@ -185,6 +185,24 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "import-string" => {
+            let id = options.required(0)?;
+            let name = fleet_sync::string_entry_name(&id)?;
+            if options.positional.len() != 1 || options.flags.iter().any(|(k,v)| {
+                !matches!(k.as_str(), "--dir" | "--from") || v.is_none()
+                    || options.flags.iter().filter(|(other,_)| other == k).count() != 1
+            }) {
+                return Err("string_flag_invalid".into());
+            }
+            let path = options.flag("--from").ok_or("string_source_required")?;
+            let bytes = read_string_file(Path::new(&path))?;
+            let mut vault = open_vault(&options)?;
+            if vault.get_meta(&name).is_some() { return Err("key_already_exists".into()); }
+            vault.set(&name, Kind::Secret, &bytes, &operator_actor())?;
+            if !vault.value_matches(&name, &bytes) { return Err("string_verify_failed".into()); }
+            println!("vault:{id} [...masked]");
+            Ok(())
+        }
         "import-provider-keys" => {
             let dir = options
                 .flag("--from")
@@ -581,6 +599,7 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
                               `wa fleet keygen` and node.key hold; --shred zeroes and
                               removes the source after the entry verified, and the audit
                               chain records that it did
+  import-string <name> --from <path>   create a sealed /vault string; no overwrite or echo
   import-provider-keys --from <keys-dir>
   audit verify | audit tail [--lines N]
   fleet ...                   fleet SSH recovery entries (wa vault fleet help)";
@@ -590,7 +609,30 @@ pub fn control_string(request: &serde_json::Value) -> Result<serde_json::Value, 
     static CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = CONTROL.lock().map_err(|_| "vault_locked")?;
     let mut vault = open_vault(&Flags::parse(&[])?).map_err(|_| "vault_unavailable")?;
+    if request["action"].as_str().is_some_and(|a| a.starts_with("mask_")) {
+        return crate::masking::control(&mut vault, &operator_actor(), request);
+    }
     fleet_sync::string_control(&mut vault, &operator_actor(), request)
+}
+
+// No value in argv, diagnostics or stdout. Preserve final newlines (not read_value).
+fn read_string_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    const LIMIT: u64 = 1024 * 1024;
+    let refused = "string_source_invalid";
+    let meta = path.symlink_metadata().map_err(|_| refused)?;
+    if !meta.is_file() || meta.len() > LIMIT { return Err(refused.into()); }
+    let file = std::fs::File::open(path).map_err(|_| refused)?;
+    let opened = file.metadata().map_err(|_| refused)?;
+    if !opened.is_file() { return Err(refused.into()); }
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) { return Err(refused.into()); }
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(opened.len().min(LIMIT) as usize));
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| refused)?;
+    if bytes.len() as u64 > LIMIT { return Err(refused.into()); }
+    fleet_sync::check_string(&bytes)?;
+    Ok(bytes)
 }
 
 fn operator_actor() -> Actor {

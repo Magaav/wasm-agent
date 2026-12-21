@@ -51,6 +51,9 @@ local function check_case(label, role, sections, declared, catalog, mode)
   -- Full mode lists every visible skill's metadata; a description names the tools its procedure
   -- uses (often operator tools a guest may still read about). It is file content, not a call
   -- instruction, so it is excluded here; loading a skill is gated by the skill tool itself.
+  ok(sections.generic:find('[...masked] means a value is present but hidden from you.', 1, true)
+    and sections.generic:find('Use its authorized reference, never the marker itself.', 1, true)
+    and sections.generic:find('ask for a reference, not the secret.', 1, true), label .. ': masked value contract')
   local strict = (sections.generic or "") .. "\n" .. stack:gsub("<available_skills>.-</available_skills>", "")
   for name in pairs(mentioned(strict)) do
     local via_call = strict:find('tool_call(name="' .. name .. '"', 1, true) ~= nil

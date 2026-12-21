@@ -65,8 +65,10 @@ M.commands = {
     hint = "apply that change again after an undo: here, or on the node that holds the file",
   },
   { name = "/wake", usage = "/wake cancel <id>", hint = "cancel one pending self-wake" },
-  { name = "/vault", usage = "/vault <name> <value>", effect = "after_turn", why = "it changes a credential the running turn was pinned to",
-    hint = "store a key as <name>.key: the agent uses it by name, never sees it" },
+  { name = "/mask", usage = "/mask add|remove|list", effect = "after_turn", why = "it changes secret masking for later turns",
+    hint = "add a named regex privately, remove one by name, or list names" },
+  { name = "/vault", usage = "/vault <name>", effect = "after_turn", why = "it changes a credential the running turn was pinned to",
+    hint = "store a private value in wa-vault; only the name and mask are shown" },
   {
     name = "/new",
     usage = "/new",
