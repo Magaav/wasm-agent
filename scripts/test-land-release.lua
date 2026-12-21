@@ -193,4 +193,46 @@ eq(land.build_plan({ id = "case31c", journal = { repo = tree_root } }, lua_paths
   land.build_plan({ id = "case31c", journal = { repo = tree_root } }, lua_paths, nil, nil).steps.ship.action,
   "skip", "no ring named: the configured ring decides, and it is all tree nodes")
 
+-- A node tag (even one left by an interrupted publication) cannot stand in for its lock.
+-- The fake runner refuses every unknown effect, including a real shell or a network call.
+do
+  local original, attempts, views, ready = land.exec, 0, 0, false
+  local verify_only = 0
+  local sha = string.rep("a", 40)
+  local run = { id = "release-dependency", tree = repo, journal = { release = true, tree_commit = sha,
+    artifacts = { ref = "fake", signed = true, dir = journal_root .. "/release-dependency/release" } } }
+  land.exec = function(command, cwd)
+    if command:find("--verify-components-only", 1, true) then
+      verify_only = verify_only + 1
+      contains(command, sha, "routed publication checks the same pin")
+      return { code = 1, stdout = "", stderr = "component_release_incomplete" }
+    end
+    if command:find("--ensure-components-only", 1, true) then
+      attempts = attempts + 1
+      contains(command, sha, "component check pinned to release commit")
+      return { code = ready and 0 or 1, stdout = "", stderr = ready and "" or "component_release_incomplete" }
+    end
+    if command:match("^gh release view") then
+      views = views + 1
+      return { code = 0, stdout = "present\n", stderr = "" }
+    end
+    return { code = 1, stdout = "", stderr = "unexpected command" }
+  end
+  local passed, result = land.impl.publish(run, { release = true })
+  eq(passed, false, "missing lock bundle must stop even a resumed release")
+  eq(result.error, "publish_components_unverified", "named component refusal")
+  eq(views, 0, "no node publication before component verification")
+  eq(run.journal.publish, nil, "no published receipt on refusal")
+  passed = land.impl.publish(run, { release = true, account = "other" })
+  eq(passed, false, "routed publication refuses missing dependencies")
+  eq(verify_only, 1, "routed publication uses read-only verification")
+  eq(attempts, 1, "routed publication does not ask this account to repair")
+  ready = true
+  passed = land.impl.publish(run, { release = true })
+  land.exec = original
+  eq(passed, true, "retry accepts verified components")
+  eq(attempts, 2, "each attempt rechecks the pinned bundle")
+  eq(views, 1, "retry recognizes existing node tag without publishing twice")
+end
+
 print(string.format("land ok (%d checks)", R.count()))

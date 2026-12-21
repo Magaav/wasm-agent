@@ -4301,6 +4301,24 @@ impl.publish = function(run, options)
   local start = run.journal.start or {}
   local account = trim(options.account or start.account)
   local routed = account ~= "" and account ~= "local" and account ~= "this"
+  -- The shipped PUBLISH.sh uploads the node files only. Prove the lock's entire public
+  -- dependency set FIRST, even if this is a retry and the node tag is already there.
+  -- A routed publisher never implicitly authorizes writes from this account.
+  if run.journal.release or options.release then
+    local mode = routed and "--verify-components-only" or "--ensure-components-only"
+    local check = "bash scripts/publish-linux-channel.sh " .. mode .. " --tree " .. quote(slashes(tree)) ..
+      " --commit " .. quote(sha)
+    if not routed and artifacts.dir then check = check .. " --out " .. quote(slashes(artifacts.dir)) end
+    evidence(command_line("verify release dependencies", check))
+    local checked = M.exec(check, slashes(tree), 1800) or {}
+    evidence((checked.stdout or "") .. (checked.stderr or ""))
+    if checked.code ~= 0 then
+      return false, { error = "publish_components_unverified",
+        detail = "cannot confirm the pinned component bundle; no node publication attempted",
+        observed = first_line(trim(checked.stderr) ~= "" and checked.stderr or checked.stdout),
+        next = "resolve the component refusal in " .. M.evidence_path(run.id, "publish") .. " and resume this cut" }
+    end
+  end
   -- WHETHER THE RELEASE EXISTS IS A FACT, AND IT IS ASKED FIRST (21/11, hand fix 5). This used to run AFTER
   -- the credentials gate, so `wa land --resume` on a round whose release HAD been published stopped at
   -- publish_needs_credentials for ever; a systemd user unit met the same gate first, because gh auth lives in
@@ -6336,8 +6354,9 @@ function M.report_text(journal)
   local result = tostring(journal.result or "in_progress")
   add("# wa land " .. tostring(journal.run))
   add("")
-  add(string.format("result: **%s**%s", result, journal.stopped_at and (" at `" .. journal.stopped_at .. "`") or ""))
-  if journal.stop_detail then add("") add("why: " .. journal.stop_detail) end
+  local stopped = result == "stopped" or result == "stopped_at_until"
+  add(string.format("result: **%s**%s", result, stopped and journal.stopped_at and (" at `" .. journal.stopped_at .. "`") or ""))
+  if stopped and journal.stop_detail then add("") add("why: " .. journal.stop_detail) end
   add("")
   add("| field | value |")
   add("| --- | --- |")
@@ -6450,7 +6469,12 @@ function M.report_text(journal)
   add("| what | value |")
   add("| --- | --- |")
   add("| path | `" .. tostring((journal.plan or {}).category or "not planned") .. "` |")
-  add("| total | " .. M.duration_text(total) .. " (" .. tostring(total) .. "s) |")
+  add("| step sum | " .. M.duration_text(total) .. " (" .. tostring(total) .. "s) |")
+  local created, updated = tonumber(journal.created_at), tonumber(journal.updated_at)
+  if created and updated and updated >= created then
+    local elapsed = updated - created
+    add("| elapsed | " .. M.duration_text(elapsed) .. " (" .. tostring(elapsed) .. "s) |")
+  end
   if journal.plan and tonumber(journal.plan.expected_seconds) then
     local expected = tonumber(journal.plan.expected_seconds)
     add(string.format("| expected | %s (%s), actual %s |", M.duration_text(expected),
@@ -6579,8 +6603,8 @@ function M.run_step(run, name, options)
   local step = step_of(run.journal, name)
   step.state = "running"
   step.started_at = now()
-  step.finished_at = nil
-  step.error = nil
+  step.finished_at, step.seconds = nil, nil
+  step.error, step.detail, step.observed, step.next, step.evidence = nil, nil, nil, nil, nil
   save(run)
   print("land: " .. name .. " ...")
   local called, outcome, payload = pcall(M.impl[name], run, options)
@@ -6762,6 +6786,16 @@ function M.run(options)
     run.journal.gate_landing = options.gate and true or nil
   end
   if options.landing and not (run.journal.landing) then run.journal.landing = true end
+  -- Keep the previous stop as history, never as the current verdict of a retry.
+  local journal = run.journal
+  if journal.stopped_at then
+    local prior = (journal.steps or {})[journal.stopped_at] or {}
+    journal.prior_stops = journal.prior_stops or {}
+    table.insert(journal.prior_stops, { step = journal.stopped_at, detail = journal.stop_detail,
+      result = journal.result, at = journal.updated_at, seconds = prior.seconds, error = prior.error,
+      observed = prior.observed, next = prior.next, evidence = prior.evidence })
+  end
+  journal.stopped_at, journal.stop_detail = nil, nil
   run.journal.result = "in_progress"
   save(run)
   local order = M.steps_for(run.journal, options)

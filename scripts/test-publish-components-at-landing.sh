@@ -182,6 +182,71 @@ ok "$([ "$rc" != 0 ] && echo 1)" "an asset whose status cannot be read refuses t
 ok "$(printf '%s' "$out" | grep -q 'components_publish_unanswerable' && echo 1)" "by name: components_publish_unanswerable" "$(printf '%s' "$out" | tail -2)"
 ok "$(! grep -q '^release upload \|^release create ' "$GH_LOG" && echo 1)" "and nothing was uploaded" "$(cat "$GH_LOG")"
 unset WA_RELEASE_DOWNLOAD_BASE
+# Factory cut: the downloader and uploader share a fake GitHub. A zero from
+# upload is NOT a receipt; the public bundle has to pass the real pin check.
+(
+  export WA_RELEASE_DOWNLOAD_BASE="$WA_RELEASE_DOWNLOAD_BASE_LOCAL"
+  export FAKE_GH_STATE="$W/srv/Magaav/wasm-agent/releases/download"
+  . "$SRC/scripts/lib/fake-gh.sh"
+  wa_fake_gh_install "$W/cut-bin" || exit 1
+  export PATH="$W/cut-bin:$PATH"
+  mv "$W/cut-bin/gh" "$W/cut-bin/real-fixture-gh" || exit 1
+  cat > "$W/cut-bin/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  'release download') [ "${CUT_FETCH_FAIL:-}" != 1 ] || exit 1 ;;
+  'release create'|'release upload')
+    printf '%s\n' "$*" >> "$GH_LOG"
+    [ "${CUT_LOST_UPLOAD:-}" != 1 ] || exit 0 ;;
+esac
+exec real-fixture-gh "$@"
+GH
+  chmod +x "$W/cut-bin/gh" || exit 1
+  cp "$SRC/scripts/publish-linux-channel.sh" "$REPO/scripts/" || exit 1
+  cp "$SRC/scripts/lib/"{release-completeness,landing-components-publish}.sh "$REPO/scripts/lib/" || exit 1
+  mkdir -p "$W/cut/components" || exit 1
+  cp "$BUNDLE"/svc-alpha.* "$REPO/components.lock" "$W/cut/components/" || exit 1
+  unset WA_COMPONENTS_BUNDLE WA_PUBLISH_COMPONENTS
+  rm -rf -- "$DIST"; rm -f -- "$API_TAG"
+  cut() { bash "$REPO/scripts/publish-linux-channel.sh" --tree "$REPO" --commit "$COMMIT" --ensure-components-only --out "$W/cut"; }
+  if WA_PUBLISH_COMPONENTS=0 cut || [ -e "$DIST" ]; then exit 11; fi
+  cut || exit 12
+  cmp "$DIST/components.lock" "$REPO/components.lock" || exit 13
+  cmp "$DIST/svc-alpha.wasm" "$BUNDLE/svc-alpha.wasm" || exit 14
+  touch "$API_TAG"
+  : > "$GH_LOG"
+  FAKE_GH_FAIL=publish cut || exit 15
+  rm "$DIST/svc-alpha.json" || exit 1
+  # The API still knows this release. A failed download is not evidence of a gap.
+  if CUT_FETCH_FAIL=1 cut || [ -s "$GH_LOG" ]; then exit 17; fi
+  if WA_RELEASE_DOWNLOAD_BASE=http://127.0.0.1:1 cut || [ -s "$GH_LOG" ]; then exit 18; fi
+  # A public 404 for a file gh just downloaded is not an invitation to upload.
+  if WA_RELEASE_DOWNLOAD_BASE="$WA_RELEASE_DOWNLOAD_BASE_LOCAL/empty" cut || [ -s "$GH_LOG" ]; then exit 26; fi
+  printf '{"name":"other"}\n' > "$W/cut/components/svc-alpha.json"
+  if cut || [ -s "$GH_LOG" ]; then exit 27; fi
+  cp "$BUNDLE/svc-alpha.json" "$W/cut/components/" || exit 1
+  # One missing file must not hide a corrupted sibling (even with the right length).
+  printf X | dd of="$DIST/svc-alpha.wasm" conv=notrunc status=none || exit 1
+  if cut || [ -s "$GH_LOG" ]; then exit 19; fi
+  cp "$BUNDLE/svc-alpha.wasm" "$DIST/" || exit 1
+  printf 'other lock\n' > "$DIST/components.lock"
+  if cut || [ -s "$GH_LOG" ]; then exit 20; fi
+  cp "$REPO/components.lock" "$DIST/" || exit 1
+  if CUT_LOST_UPLOAD=1 cut || ! grep -q '^release upload ' "$GH_LOG"; then exit 21; fi
+  : > "$GH_LOG"
+  cut || exit 22
+  cmp "$BUNDLE/svc-alpha.json" "$DIST/svc-alpha.json" || exit 23
+  : > "$GH_LOG"
+  printf 'not json\n' > "$DIST/svc-alpha.json"
+  if cut || [ -s "$GH_LOG" ]; then exit 24; fi
+  cp "$BUNDLE/svc-alpha.json" "$DIST/" || exit 1
+  printf 'corrupt\n' > "$DIST/svc-alpha.wasm"
+  if cut || [ "$(cat "$DIST/svc-alpha.wasm")" != corrupt ]; then exit 16; fi
+  [ ! -s "$GH_LOG" ] || exit 25
+  exit 0
+) > "$W/cut.log" 2>&1; rc=$?
+ok "$([ "$rc" = 0 ] && echo 1)" "cut: disabled means no write, missing tag repaired, retry read-only, bad bytes never blessed or replaced" "rc=$rc $(tail -10 "$W/cut.log")"
+
 # ---- 5. a bundle that is not the pins is refused, and nothing is uploaded ------------------------------
 printf 'tampered\n' > "$BUNDLE/svc-alpha.wasm"
 : > "$GH_LOG"

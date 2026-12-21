@@ -46,6 +46,7 @@
 #                    (the second half of a deferred signature; it refuses an unsigned directory)
 #   --latest-client  include the Windows x64 client and verify the complete cut before promoting Latest
 #   --verify-components-only  check the released component set without building or publishing (factory reuse)
+#   --ensure-components-only  repair missing component assets, then prove downloads before node publication
 #
 # Exit codes: 0 published (or built, with --no-publish); 1 a named refusal, printed as `linux-channel: <name>`.
 set -uo pipefail
@@ -67,8 +68,10 @@ while [ "$#" -gt 0 ]; do
     --build-only) build_only=1; shift ;;
     --upload-only) upload_only=1; shift ;;
     --latest-client) latest_client=1; shift ;;
-    --verify-components-only) components_only=1; shift ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --verify-components-only|--ensure-components-only)
+      [ "$components_only" = 0 ] || { echo 'linux-channel: modes_conflict: choose one component mode' >&2; exit 1; }
+      components_only=$1; shift ;;
+    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "linux-channel: unknown_option: $1" >&2; exit 1 ;;
   esac
 done
@@ -98,14 +101,46 @@ verify_components() {
     || fail 'component_release_incomplete: released components could not be verified'
 }
 
-if [ "$components_only" = 1 ]; then
+# A cold cut can move components.lock even when the previous *installed* node
+# already had those bytes. A successful readback is the fast path. Only the
+# existing no-clobber publisher may fill confirmed holes; an unknown is a stop.
+ensure_components() (
+  command -v gh >/dev/null 2>&1 || fail 'gh_missing: cannot verify public components'
+  . "$ROOT/scripts/lib/release-completeness.sh" || fail 'release_completeness_lib_missing'
+  OUT=$(mktemp -d "${TMPDIR:-/tmp}/wa-cut-components.XXXXXXXX") || fail 'components_stage_failed'
+  trap 'rm -rf -- "$OUT"' EXIT
+  local rc=0
+  wa_release_verify_components "$tree" "$commit" "$REPO" "$OUT/repair" || rc=$?
+  case "$rc" in
+    0) exit 0 ;;
+    3) ;; # only verified gaps may proceed to the independent publisher probes
+    *) fail 'component_release_incomplete: corrupt or unverified assets; no repair attempted' ;;
+  esac
+  [ "${WA_PUBLISH_COMPONENTS:-1}" = 1 ] || fail 'component_release_incomplete: component publication disabled'
+  . "$ROOT/scripts/lib/deploy-components.sh" || fail 'deploy_components_lib_missing'
+  . "$ROOT/scripts/lib/landing-components-publish.sh" || fail 'component_publisher_missing'
+  # Reuse the bundle built by the artifacts step if present. publish-components.sh
+  # verifies this directory against the checked-out lock before any upload.
+  if [ -z "${WA_COMPONENTS_BUNDLE:-}" ] && [ -n "$out" ] && [ -f "$out/components/components.lock" ]; then
+    WA_COMPONENTS_BUNDLE="$out/components"
+  fi
+  ROOT=$tree COMMIT=$commit REPO_SLUG=$REPO
+  components_step "$OUT/repair" || fail 'component_release_incomplete: could not safely resolve pinned components'
+  verify_components
+)
+
+if [ "$components_only" != 0 ]; then
   if [ "$check" = 1 ]; then
     say "would verify released components for $commit"
     exit 0
   fi
   [ "$publish" = 1 ] && [ "$build_only" = 0 ] && [ "$upload_only" = 0 ] \
-    || fail 'modes_conflict: --verify-components-only is a separate online check'
-  verify_components
+    || fail 'modes_conflict: component verification is a separate online check'
+  if [ "$components_only" = --ensure-components-only ]; then
+    ensure_components || exit 1
+  else
+    verify_components
+  fi
   exit 0
 fi
 

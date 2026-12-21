@@ -327,7 +327,7 @@ while [ $# -gt 0 ]; do
     --out) out=$2; shift 2 ;;
     --index) index=$2; shift 2 ;;
     --latest-client) shift ;;
-    --verify-components-only) verify_only=1; shift ;;
+    --verify-components-only|--ensure-components-only) verify_only=1; shift ;;
     --reason) shift 2 ;;
     *) shift ;;
   esac
