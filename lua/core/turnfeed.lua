@@ -1,15 +1,9 @@
 -- Turn feed: the model's own `<turn>` notes, collected, grouped and ranked into a queue.
 --
--- WHY. Every session ends with a note - what hurt the reasoning, what removing it would buy, and the
--- one harness optimisation to focus on (`lua/core/agent.lua`, the `turn` prompt section). Every real
--- fix this fleet landed began with one of them: empty connector schemas, a value buried in an evidence
--- envelope, `json_number_invalid` from a no-argument call, nameless tool calls, a comment asserting a
--- fix on the path not taken. But they were found by a human reading transcripts by chance, because
--- nothing collected them. This module is the collection: it reads the notes out of the ledger, groups
--- the ones that describe the same problem, ranks the groups by session reach, observed cost and recency, and answers
--- with a mission brief skeleton an operator can hand to a session.
+-- Both report paths read the journal; message rows only supply telemetry.
+-- Missing evidence (e.g. compacted messages) does not erase the complaint.
 --
--- The three parts are the model's OWN words about the harness (that is what the section asks for), so a
+-- The note fields are the model's OWN words about the harness (that is what the section asks for), so a
 -- note is evidence about the tool surface, not about the operator's data. It can still quote user data -
 -- a model writing "the WhatsApp message said ..." - which is why every record goes through `M.redact`
 -- before it is stored, printed, digested or sent to a peer. Stripping happens at collection, not at
@@ -434,74 +428,41 @@ local function node_name()
 end
 M.node_name = node_name
 
--- Every note this node holds, normalized and redacted. `opts.since` is seconds (see `M.parse_since`),
--- `opts.limit` caps the result.
+-- Stable complaint ids are independent of other notes, the report window,
+-- the model's cost estimate, and the grouping threshold. Similarity is only
+-- for presentation. Never use a session title as a public mission label.
+function M.issue_id(note)
+  local symptom = trim(note.focus or "")
+  if symptom == "" or symptom:lower():match("^none%.?$") then symptom = note.hurt or "" end
+  local function key(s) return trim(s or ""):lower():gsub("`", ""):gsub("%s+", " "):gsub("%.$", "") end
+  return "T-" .. host.sha256(key(note.tool) .. "\n" .. key(symptom)):sub(1, 16)
+end
+
 function M.notes(opts)
   opts = opts or {}
-  local since = tonumber(opts.since)
-  local limit = math.max(1, math.min(tonumber(opts.limit) or M.MAX_NOTES, M.MAX_NOTES))
-  local statement = [[SELECT m.id, m.session_id, m.seq, m.content, m.trace, m.created_at,
-      s.title, s.user_id, s.node_id
-    FROM messages m LEFT JOIN sessions s ON s.id=m.session_id
-    WHERE m.role='assistant' AND instr(m.content,'<turn>')>0]]
-  local params = {}
-  if since then
-    statement = statement .. " AND m.created_at>=?"
-    params[#params + 1] = since
-  end
-  -- THE NEWEST ARE KEPT, AND A CAP IS SAID (08/12). This read was `ORDER BY ... ASC LIMIT`, which cuts
-  -- from the new end: `wa turns --since 720h` on avell answered 18-27/11 and nothing later - 2,000 notes,
-  -- no word that a cap had been reached, and the comment on MAX_NOTES promising the opposite. An old note
-  -- is not the queue, so the cap keeps the newest; one row past the cap is asked for, so that "capped"
-  -- is observed and never inferred from a full page.
-  statement = statement .. " ORDER BY m.created_at DESC, m.seq DESC LIMIT ?"
-  params[#params + 1] = limit + 1
-  local rows = query(statement, params)
-  local capped = nil
-  if #rows > limit then
-    rows[#rows] = nil
-    local count_statement = "SELECT COUNT(*) AS n FROM messages m"
-      .. " WHERE m.role='assistant' AND instr(m.content,'<turn>')>0"
-    local count_params = {}
-    if since then
-      count_statement = count_statement .. " AND m.created_at>=?"
-      count_params[1] = since
-    end
-    local counted = query(count_statement, count_params)
-    capped = { limit = limit, total = tonumber(counted[1] and counted[1].n) or (limit + 1) }
-  end
-  -- Oldest first again: every reader of this list (grouping, recency, "the latest note of a cluster")
-  -- takes the order the notes were written in.
-  for low = 1, math.floor(#rows / 2) do
-    local high = #rows + 1 - low
-    rows[low], rows[high] = rows[high], rows[low]
-  end
-  local name = opts.node or node_name()
-  local out = {}
+  local ok, rows, capped = pcall(journal.page, { since = opts.since, since_text = opts.since_text,
+    limit = opts.limit or M.MAX_NOTES, cursor = opts.cursor, telemetry = true })
+  if not ok then return nil, "turn_journal_unreadable" end
+  if not rows then return nil, capped end
+  local name, out = opts.node or node_name(), {}
   for _, row in ipairs(rows) do
-    local parsed = M.parse(row.content)
-    if parsed then
-      local hurt = cap(M.redact(parsed.hurt), M.MAX_FIELD)
-      local buys = cap(M.redact(parsed.buys), M.MAX_FIELD)
-      local focus = cap(M.redact(parsed.focus), M.MAX_FIELD)
-      local measured = turn_cost(row.session_id, tonumber(row.seq) or 0)
-      local cost, delta = M.cost(measured, { hurt = hurt, buys = buys, focus = focus })
-      out[#out + 1] = {
-        schema = M.SCHEMA,
-        node = name,
-        session = tostring(row.session_id or ""),
-        message = tostring(row.id or ""),
-        seq = tonumber(row.seq) or 0,
-        at = tonumber(row.created_at) or 0,
-        title = cap(row.title or "", 120),
-        model = model_name(model_of(row.trace or "")),
-        hurt = hurt, buys = buys, focus = focus,
-        quote = cap(focus ~= "" and focus or hurt, M.QUOTE),
-        quote_field = focus ~= "" and "focus" or "hurt",
-        cost = cost, delta = delta,
-        measured = measured,
-      }
-    end
+    local function field(value) return cap(M.redact(value or ""), M.MAX_FIELD) end
+    local hurt, buys, focus = field(row.hurts), field(row.buys), field(row.focus)
+    local seq = tonumber(row.seq)
+    local measured = seq and turn_cost(row.session_id, seq) or {}
+    local cost, delta = M.cost(measured, { hurt = hurt, buys = buys, focus = focus })
+    local mission = tostring(row.mission or ""):match("^mission:([%w][%w._%-]*)$") or journal.mission_name(row.mission)
+    local note = {
+      schema = M.SCHEMA, node = name, session = tostring(row.session_id or ""),
+      message = tostring(row.message_id or ""), seq = seq or 0, at = tonumber(row.at) or 0,
+      model = model_name(row.model ~= "" and row.model or model_of(row.trace or "")),
+      mission = mission and field(mission), tool = field(row.tool), reported_cost = field(row.cost),
+      hurt = hurt, buys = buys, focus = focus,
+      quote = cap(focus ~= "" and focus or hurt, M.QUOTE), quote_field = focus ~= "" and "focus" or "hurt",
+      cost = cost, delta = delta, measured = measured,
+    }
+    note.issue = M.issue_id(note)
+    out[#out+1] = note
   end
   return out, capped
 end
@@ -525,6 +486,9 @@ local function abstains(value)
   value = value:gsub(" in the wa harness ", " "):gsub(" in wa ", " "):gsub(" from wa ", " ")
   value = value:gsub("^no harness ", "no "):gsub(" this turn$", "")
   if no_point(value) or value == "nada no harness neste turno" then return true end
+  if value == "no friction or improvement identified"
+    or value == "no improvement needed" or value == "nothing in the harness"
+    or value == "no friction worth changing" or value == "no change needed" then return true end
   if value == "nothing hurt" or value == "nothing hurt my reasoning" or value == "nothing got in my way"
     or value == "no change warranted" or value == "no increment warranted" or value == "nothing in this turn" then return true end
   local tail = value:match("^no friction (.+)$")
@@ -675,7 +639,7 @@ function M.note_signals(notes)
   local enriched = {}
   for index, note in ipairs(notes) do
     enriched[index] = { note = note,
-      signals = M.signals(table.concat({ note.hurt, note.buys, note.focus }, " ")) }
+      signals = M.signals(table.concat({ note.tool or "", note.hurt, note.buys, note.focus }, " ")) }
   end
   normalize_paths(enriched)
   local out = {}
@@ -740,7 +704,20 @@ local function clusters_of(notes)
       if cluster.weights[token] == 1 then words[#words + 1] = token end
     end
     local anchor = table.concat(named, "|") .. "#" .. table.concat(words, "|")
-    cluster.id = "T-" .. host.sha256(anchor):sub(1, 6)
+    cluster.legacy_id = "T-" .. host.sha256(anchor):sub(1, 6)
+    -- Surface a real issue, not a hash of the page's changing vocabulary.
+    local issues, missions = {}, {}
+    for _, note in ipairs(cluster.notes) do
+      note.issue = M.issue_id(note)
+      issues[note.issue] = true
+      if note.mission then missions[note.mission] = true end
+    end
+    cluster.issues, cluster.missions = {}, {}
+    for id in pairs(issues) do cluster.issues[#cluster.issues+1] = id end
+    for name in pairs(missions) do cluster.missions[#cluster.missions+1] = name end
+    table.sort(cluster.issues)
+    table.sort(cluster.missions)
+    cluster.id = cluster.notes[#cluster.notes].issue
   end
   return clusters
 end
@@ -811,8 +788,8 @@ end
 -- silence: "no cluster has been fixed" and "the file is broken" are different answers.
 function M.fixed(opts)
   opts = opts or {}
-  local store = read_json(M.fixed_path())
-  if store == nil then return {}, nil end
+  local store, problem = read_json(M.fixed_path())
+  if store == nil then return {}, problem end
   if type(store.clusters) ~= "table" then return {}, "store_corrupt" end
   return store.clusters, store.error
 end
@@ -841,6 +818,8 @@ function M.mark_fixed(cluster, sha, opts)
   opts = opts or {}
   if type(cluster) ~= "string" or cluster == "" then return nil, "missing_cluster" end
   if type(sha) ~= "string" or sha == "" then return nil, "missing_sha" end
+  if opts.mission and (not opts.mission:match("^[%w][%w._%-]*$") or #opts.mission > 120
+    or M.redact(opts.mission) ~= opts.mission) then return nil, "invalid_mission" end
   local at, problem = M.commit_time(sha)
   local source = "commit"
   if not at then
@@ -851,10 +830,12 @@ function M.mark_fixed(cluster, sha, opts)
       return nil, problem
     end
   end
-  local store = read_json(M.fixed_path()) or { clusters = {} }
-  if type(store.clusters) ~= "table" then store.clusters = {} end
+  local clusters, problem = M.fixed()
+  if problem then return nil, problem end
+  local store = {clusters = clusters}
   store.clusters[cluster] = { cluster = cluster, sha = sha, at = at, at_source = source,
-    marked_at = host.now(), node = opts.node or node_name(), note = cap(opts.note or "", 200) }
+    marked_at = host.now(), node = opts.node or node_name(), note = cap(M.redact(opts.note or ""), 200),
+    mission = opts.mission, exact = #cluster == 18 and cluster:match("^T%-%x+$") ~= nil }
   if not write_fixed(store.clusters) then return nil, "store_write_failed" end
   return store.clusters[cluster]
 end
@@ -869,12 +850,13 @@ end
 
 -- Was this cluster's problem seen after its fix? The answer is the count of notes newer than the
 -- commit, so "quiet" is a measurement, not an absence.
-function M.status(cluster, markers, now)
-  local marker = (markers or {})[cluster.id]
+function M.status(cluster, markers, now, partial)
+  markers = markers or {}
+  local marker = markers[cluster.id] or markers[cluster.legacy_id]
   if not marker then return { state = "unfixed" } end
   local after, newest = 0, 0
   for _, note in ipairs(cluster.notes) do
-    if note.at > (marker.at or 0) then
+    if (not marker.exact or note.issue == marker.cluster) and note.at > (marker.at or 0) then
       after = after + 1
       if note.at > newest then newest = note.at end
     end
@@ -884,8 +866,38 @@ function M.status(cluster, markers, now)
     return { state = "still_hurting", after = after, sha = marker.sha, at = marker.at,
       at_source = marker.at_source, days = days, newest = newest }
   end
-  return { state = "quiet", after = 0, sha = marker.sha, at = marker.at,
+  return { state = partial and "partial" or (marker.exact and "not_seen_in_window" or "quiet"),
+    after = 0, sha = marker.sha, at = marker.at,
     at_source = marker.at_source, days = days, newest = newest }
+end
+
+-- A fix may have no visible cluster at all. Report every registered issue
+-- independently of --top, and never infer quiet from an incomplete page.
+function M.recurrence(notes, markers, partial)
+  local fixes = {}
+  for id, marker in pairs(markers) do
+    if marker.exact then
+      fixes[id] = {sha = marker.sha, mission = marker.mission, after = 0, at = marker.at,
+        at_source = marker.at_source, status = partial and "partial" or "not_seen_in_window"}
+    end
+  end
+  for _, note in ipairs(notes) do
+    local fix = fixes[note.issue]
+    if fix and note.at > fix.at then
+      fix.after, fix.status = fix.after + 1, "still_hurting"
+    end
+  end
+  return fixes
+end
+
+local function fix_lines(fixes)
+  local lines = {}
+  for id, fix in pairs(fixes or {}) do
+    lines[#lines+1] = string.format("%s %s%s: %s (%d after fix on this page)", id, fix.sha:sub(1,12),
+      fix.mission and (" mission " .. fix.mission) or "", fix.status, fix.after)
+  end
+  table.sort(lines)
+  return lines
 end
 
 -- --------------------------------------------------------------------------- peers
@@ -898,8 +910,9 @@ function M.serve(args)
   args = args or {}
   local since, problem = M.parse_since(args.since, host.now())
   if problem then return { error = problem, schema = M.SCHEMA } end
-  local notes = M.notes({ since = since, limit = args.limit })
-  return { schema = M.SCHEMA, node = node_name(), collected_at = host.now(), count = #notes, notes = notes }
+  local notes, capped = M.notes({ since = since, limit = args.limit, since_text = args.since, cursor = args.cursor })
+  if not notes then return { error = capped, schema = M.SCHEMA } end
+  return { schema = M.SCHEMA, node = node_name(), collected_at = host.now(), count = #notes, notes = notes, capped = capped }
 end
 
 local function node_list(opts)
@@ -929,10 +942,25 @@ function M.peer_notes(opts)
       local ok, answer = pcall(nodeslib.remote_call, node.node_id or name, "turns",
         { since = opts.since_text, limit = opts.limit, schema = M.SCHEMA })
       if ok and type(answer) == "table" and type(answer.notes) == "table" then
+        if answer.capped then failures[#failures+1] = {node = name, error = "partial page; continue on peer",
+          next_cursor = answer.capped.next_cursor} end
         for _, note in ipairs(answer.notes) do
           if type(note) == "table" then
-            note.node = tostring(note.node or name)
-            notes[#notes + 1] = note
+            -- Older peers included raw titles. Only accept the observation
+            -- fields we publish, never an arbitrary peer envelope.
+            local observation = { node = name, model = model_name(note.model),
+              session = tostring(note.session or ""), message = tostring(note.message or ""),
+              seq = tonumber(note.seq) or 0, at = tonumber(note.at) or 0, delta = tonumber(note.delta) or 0,
+              quote_field = note.quote_field == "hurt" and "hurt" or "focus", measured = {} }
+            for _, k in ipairs({"steps", "tool_errors", "tool_calls", "retries", "tokens"}) do
+              observation.measured[k] = tonumber(type(note.measured)=="table" and note.measured[k] or nil) or 0
+            end
+            for _, k in ipairs({"hurt", "buys", "focus", "tool", "reported_cost", "mission", "quote"}) do
+              if note[k] then observation[k] = cap(M.redact(note[k]), M.MAX_FIELD) end
+            end
+            observation.cost = measured_cost(observation.measured)
+            observation.issue = M.issue_id(observation)
+            notes[#notes + 1] = observation
           end
         end
       else
@@ -1023,6 +1051,8 @@ end
 
 local function status_line(status)
   if status.state == "unfixed" then return "unfixed" end
+  if status.state == "partial" then return "partial page; no recurrence seen on this page" end
+  if status.state == "not_seen_in_window" then return "not seen after fix in this window" end
   local sha = string.sub(tostring(status.sha or "?"), 1, 8)
   if status.state == "still_hurting" then
     return string.format("still hurting: %d note(s) after %s (%.1f days since the fix)", status.after, sha, status.days)
@@ -1047,15 +1077,21 @@ function M.report(opts)
     plural(#(opts.nodes or {}), "node"), plural(#clusters, "cluster"),
     opts.since_text and (" (since " .. opts.since_text .. ")") or " (all time)")
   lines[#lines + 1] = header
+  for _, line in ipairs(fix_lines(opts.fixes)) do lines[#lines+1] = "  " .. line end
   for _, failure in ipairs(opts.failures or {}) do
-    lines[#lines + 1] = string.format("  peer %s: not collected (%s)", failure.node, failure.error)
+    if failure.next_cursor then
+      lines[#lines+1] = string.format("  peer %s: partial page; continue there with --cursor %s", failure.node, failure.next_cursor)
+    else
+      lines[#lines+1] = string.format("  peer %s: not collected (%s)", failure.node, failure.error)
+    end
   end
   -- What this report does NOT show is said under the header, in words: a count that silently covers part
   -- of the window reads as the whole window.
   if type(opts.capped) == "table" then
     lines[#lines + 1] = string.format("  capped: the newest %d of %d turn notes in this window are read;"
-      .. " the older ones are left out (a shorter --since reads fewer)",
+      .. " the older ones are left out",
       tonumber(opts.capped.limit) or 0, tonumber(opts.capped.total) or 0)
+    if opts.capped.next_cursor then lines[#lines+1] = "  next local page: --no-peers --cursor " .. opts.capped.next_cursor end
   end
   local quiet_count = tonumber(opts.quiet_count) or 0
   if quiet_count > 0 then
@@ -1070,7 +1106,7 @@ function M.report(opts)
   local shown = math.min(#clusters, tonumber(opts.top) or 10)
   for index = 1, shown do
     local cluster = clusters[index]
-    local status = M.status(cluster, markers, now)
+    local status = M.status(cluster, markers, now, opts.partial or opts.capped)
     local block = brief(cluster, status)
     lines[#lines + 1] = ""
     lines[#lines + 1] = string.format("%2d. %s  count %d  nodes %s  cost %d  score %.1f", index, cluster.id,
@@ -1079,6 +1115,7 @@ function M.report(opts)
     -- Not wrapped in quotes: the model's own words often contain a quotation, and a line that ends in
     -- two sets of marks reads as a malformed quote rather than as one remark.
     lines[#lines + 1] = "    " .. (latest.quote_field or "focus") .. ": " .. latest.quote
+    if #cluster.missions > 0 then lines[#lines+1] = "    missions: " .. table.concat(cluster.missions, ", ") end
     lines[#lines + 1] = "    named: " .. block.named
     lines[#lines + 1] = "    status: " .. status_line(status)
     lines[#lines + 1] = "    brief:"
@@ -1108,21 +1145,30 @@ function M.digest(opts)
     plural(#(opts.nodes or {}), "node"), plural(#clusters, "cluster"),
     opts.since_text and (" since " .. opts.since_text) or " (all time)")
   out[#out + 1] = ""
+  if opts.capped then
+    out[#out+1] = string.format("Partial local page: %d of %d. Next: `--no-peers --cursor %s`.",
+      opts.capped.limit, opts.capped.total, opts.capped.next_cursor or "")
+  end
   out[#out + 1] = "Notes are the model's own `<turn>` retrospectives, redacted at collection: quoted third-party"
   out[#out + 1] = "text, addresses, numbers and connector payloads are stripped before they reach this file."
   out[#out + 1] = ""
   for _, line in ipairs(M.model_lines(opts.models)) do out[#out + 1] = "-" .. line end
+  for _, line in ipairs(fix_lines(opts.fixes)) do out[#out+1] = "- " .. line end
+  for _, failure in ipairs(opts.failures or {}) do
+    out[#out+1] = "- Incomplete peer: " .. failure.node .. (failure.next_cursor and ("; cursor " .. failure.next_cursor) or "")
+  end
   out[#out + 1] = ""
   if #clusters == 0 then
     out[#out + 1] = "No `<turn>` note matched, so there is nothing to rank."
   end
   for index, cluster in ipairs(clusters) do
-    local status = M.status(cluster, markers, now)
+    local status = M.status(cluster, markers, now, opts.partial or opts.capped)
     local block = brief(cluster, status)
     out[#out + 1] = string.format("## %d. %s - %s, cost %d, score %.1f", index, cluster.id,
       plural(cluster.count, "note"), cluster.cost, cluster.score)
     out[#out + 1] = ""
     out[#out + 1] = "- **nodes**: " .. table.concat(cluster.nodes, ", ")
+    if #cluster.missions > 0 then out[#out+1] = "- **missions**: " .. table.concat(cluster.missions, ", ") end
     out[#out + 1] = "- **named**: " .. block.named
     out[#out + 1] = "- **status**: " .. status_line(status)
     local latest = cluster.notes[#cluster.notes]

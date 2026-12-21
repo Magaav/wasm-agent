@@ -1,31 +1,24 @@
 # The turn feed: the model's own complaints become the queue
 
-Every answer this node produces ends with a `<turn>` block - what hurt the reasoning, what removing it
-would buy, and the one harness optimisation the turn exposed (`lua/core/agent.lua`, the `turn` prompt
-section). Every real fix this fleet landed began with one of them: an empty connector schema, a value
-buried in an evidence envelope, `json_number_invalid` from a no-argument call, nameless tool calls, a
-resumed turn re-deriving work that was already in flight. Until now they were found by a human reading
-transcripts by chance.
+Only actual harness friction warrants an optional `<turn>` block. A clean answer needs no
+retrospective. Missing feedback is not a measurement of success. The answer is never stripped;
+`turn_journal.split` parses the same bytes the reader sees. Mission resume and amendments rely on
+run state or a matching runner exit receipt, never the model printing a tag.
 
-**The block stays in the answer.** It used to be cut out of what the reader sees and kept only in the
-ledger; that was over-engineering for a temporary signal (Victor, 19/11 09:15: "once we mature the
-harness we just remove it"). `turn_journal.split` therefore PARSES the note and returns the
-answer unchanged - `visible` is the text it was handed, byte for byte - so the answer a
-reader gets, the answer a parent reads and the answer the ledger keeps are one text. The run journal
-still records the row (session, mission, build, mode, the three fields and the block), which is what
-the readers below work from.
-
-`wa turns` is the reader. It parses the notes out of the ledger on this node and, over the mesh, on every
+`wa turns` is the reader. It reads `turn_notes` from the journal on this node and, over the mesh, on every
 peer that answers; groups the ones that describe the same problem; ranks the groups by session reach, observed cost and
 recency; and prints a brief per group: **problem**, **evidence**, **acceptance**.
 
 ```text
 wa turns                            the top 10 clusters, all time
 wa turns --since 24h                only notes written in the last day
-wa turns --since 7d --top 25        a week, the whole list
+wa turns --since 7d --top 25        a week, top 25 groups on the page
 wa turns --json --no-digest         the machine form, no file written
 wa turns digest --since 24h         write today's digest and print its path
-wa turns fixed <cluster> --sha <commit>   mark a cluster fixed by that commit
+wa turns --day 2026-12-20 --top 10 --json   ten daily themes
+wa turns --since 7d --no-peers --limit 100 --observations --json --no-digest
+wa turns --since 7d --cursor TOKEN --limit 100 --observations --json --no-digest
+wa turns fixed <issue> --sha <commit> [--mission NAME]   link a fix and its mission
 wa turns unfixed <cluster>                take the marker back
 wa turns markers                          what is marked, and by which commit
 ```
@@ -36,15 +29,15 @@ The block, in the message that closes a turn:
 
 ```text
 <turn>
-**what hurt** — what in this turn damaged the reasoning, and what would have removed it
-**what it buys** — fewer steps, or only better context, with a number
-**focus** — exactly one harness optimisation
+tool: wa turns
+cost: 2 extra rounds
+hurt: A full report hid older notes; return a continuation cursor.
 </turn>
 ```
 
 `turn_journal.split` owns the grammar for both the journal and the report. Tags open a line,
 close outside code fences and never change the answer. `what buys` and `what it buys` name the
-same field; lean `tool`/`cost`/`hurt` notes and unlabelled one-line notes also parse. A fenced
+same field; historical `what hurt`/`what it buys`/`focus` and one-line notes still parse. A fenced
 example or an incomplete block is not feedback. No prompt or model-specific instructions are needed.
 
 **Quiet is counted, not ranked.** `turnfeed.is_quiet` recognizes whole abstentions, including
@@ -52,24 +45,28 @@ example or an incomplete block is not feedback. No prompt or model-specific inst
 focus or an unrecognized qualification stays in the queue. This is conservative language matching,
 not semantic classification: review mixed replies and novel wording. Missing notes are not quiet notes.
 
-A window holds at most 2,000 notes on one node, and when it holds more **the newest are the ones read**.
-The report then says so on a `capped:` line ("the newest 2000 of N"), and `--json` carries `capped`
-with the cap and the total; a report with no such line read the whole window.
+Ranked reports page through up to 2,000 local journal notes; `--day` pages through up to 500.
+`--limit` lowers the page size; `--top` limits groups or themes, not note counts. Follow `next_cursor`
+with the same `--since` or `--day` until absent. A local cursor pins the lower time bound and resumes
+strictly before the last `(at,id)` pair. It does not repeat peer results. Continue capped peers on
+those nodes (see `failures`). Rankings, totals remaining and fix counts describe a page; they are
+not a ranking of unseen history. Use `--observations --json` on ranked reports for individual redacted
+records. Continuations do not overwrite the first page's daily digest.
 
 ## What one record holds
 
-The record is **derived from the ledger on every run**, not copied into a second table: the note is
-already stored there (with its session, its time and its model in the turn's own trace), and a
-normalized copy would be a stale replica of the source of truth - the failure this repository's memory
-rule is written against. What persists is what the ledger cannot hold: the daily digest
-(`<config>/reports/turns-<date>.md`) and the fix markers (`<config>/turns/fixed.json`).
-`wa turns --json` returns one document, including the digest path or error unless `--no-digest`.
-The following fields belong to individual observations, not a transcript export.
+The journal is authoritative. The writer stores the original note block with run/session/message
+IDs, timestamp, build, mode, model and parsed fields. Identical nonempty `(session,build,tool,hurt)`
+observations are suppressed. A new build can report the same problem. Launcher markers bind the
+mission name once; plain titles and worktree paths are not report labels. Missing older fields are
+unknown, not inferred from a different session. Transcripts are not reparsed or backfilled; message
+IDs link to available telemetry. Compaction can remove measurements, not the journal note.
 
-| field | where it comes from |
+| field || field | where it comes from |
 | --- | --- |
 | `node`, `session`, `message`, `seq`, `at` | the ledger row the note was found in |
-| `model` | the last non-failed `model_call` in this reply's trace, or a direct `model`/`context.model`; `unknown` if absent or unsafe |
+| `mission`, `tool`, `reported_cost` | launcher name when known, affected tool and model estimate (not ranking inputs) |
+| `model` | recorded journal model, falling back to the last non-failed `model_call` in this reply's trace, or a direct `model`/`context.model`; `unknown` if absent or unsafe |
 | `hurt`, `buys`, `focus`, `quote` | the note, **redacted** (see below), capped at 1200 bytes |
 | `measured.steps`, `.tool_calls`, `.tool_errors`, `.retries`, `.tokens` | the turn's span in `messages`: every row after the user's message up to and including the answer |
 | `cost`, `delta` | `tool_errors + retries + floor(steps/10)`; separately, the largest stated numeric `5 → 2` or `5 -> 2` difference in the note |
@@ -93,9 +90,10 @@ paths (weight 3) - and ordinary words (weight 1).
   their weight (Dice coefficient), or when half their weight agrees on words alone. Otherwise it starts
   its own.
 
-So "why are these together?" has one answer, printed with the cluster: the signals it names. The
-cluster's id is a short hash of those signals - **content-derived**, so the same problem seen on another
-node or another month answers with the same id, which is what makes a `fixed` marker addressable.
+So "why are these together?" has one answer, printed with the cluster: the signals it names. A cluster is a presentation group, not a permanent key. `issues` lists its stable complaint IDs;
+`id` identifies the displayed (latest) example. An ID hashes the normalized tool and focus (or hurt
+when focus is absent), not the page's vocabulary, measured cost or mission. A paraphrase may form a
+new issue. `missions` lists the known mission names contributing evidence.
 
 ## Ranking
 
@@ -113,7 +111,7 @@ node or another month answers with the same id, which is what makes a `fixed` ma
 window before `--top` and in each cluster. Each row has `model`, `notes`, `quiet` and distinct
 `sessions`; cluster counts cover ranked notes only. A session switching models can appear in both.
 The terminal and digest show window coverage too. `--day YYYY-MM-DD` reports the same
-model fields and excludes quiet notes from themes. It counts the **journal page** (session/tool/hurt
+model fields and excludes quiet notes from themes. It counts the **journal page** (session/build/tool/hurt
 repetitions are suppressed at write time; at most 500 per day), not the transcript window. These are reported observations, **not** failure
 rates: there is no denominator of all model calls, and task mixes and builds differ. Attribution
 uses the recorded trace label, not verification of what a provider served. Older peers can report
@@ -124,15 +122,11 @@ same order.
 
 ## Closing the loop: fixed, still hurting, quiet
 
-A marker is two facts: which cluster, and **the time of the commit that claims it** (`git show -s
---format=%ct`, resolved when the marker is written). The report then counts the cluster's notes newer
-than that time:
-
-```text
-status: unfixed
-status: still hurting: 2 note(s) after 4dd6ddee (1.4 days since the fix)
-status: quiet since 4dd6ddee (6.0 days)
-```
+Use `wa turns fixed <issue> --sha <commit> --mission <name>` after verifying the landed fix.
+A marker is not inferred from a branch name. The `fixes` map is independent of `--top` and counts
+matching observations strictly after the commit time (`git show -s --format=%ct`). `still_hurting`
+means recurrence, `partial` means incomplete coverage, and `not_seen_in_window` is not proof of a fix.
+Existing six-digit cluster markers still match their historical cluster fingerprint when available.
 
 A node with no repository to ask records `at_source: marked_at` and says *"mark time: no repository
 here"* rather than pretending the mark time is the commit's. Markers live on the node that wrote them

@@ -273,8 +273,8 @@ local function source_of(path)
   return host.read_file(lua_root .. "/" .. path) or host.read_file(path) or ""
 end
 local agent_source = source_of("lua/core/agent.lua")
-ok(agent_source:find("The block stays in your answer exactly where you write it", 1, true) ~= nil,
-  "added: the envelope tells the model its block is NOT removed from the answer")
+ok(agent_source:find("Otherwise omit the block.", 1, true) ~= nil,
+  "the envelope does not require quiet replies to manufacture a note")
 
 -- ---- #2: wa turns --day answers the day it was asked for ---------------------------------------
 -- The real dispatcher, not a copy of its rule: M.run is what "wa turns" calls, and the defect this
@@ -544,6 +544,11 @@ local capped_json = captured(function()
 local capped_ok, capped_body = pcall(json.decode, capped_json)
 ok(capped_ok and capped_body.total == 3 and capped_body.notes == 2 and capped_body.truncated == true,
   "item 4: --json carries the day's real total and says the page was truncated")
+local more = captured(function()
+  return cli.run({"turns", "--day", "2020-01-02", "--cursor", capped_body.next_cursor, "--json"}) end)
+local tail = json.decode(more)
+eq(tail.notes, 1, "daily cursor returns the older note once")
+eq(tail.next_cursor, nil, "no cursor on the last page")
 -- (c) an inner bash call is judged by the SAME rule as a direct one.
 ok(agent_lib.script_effect({ ok = true, calls = { { name = "bash", read_only = true } } }) == false,
   "item 4: a read-only bash inside a script is not an effect, like the direct path")

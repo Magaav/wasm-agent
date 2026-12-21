@@ -314,8 +314,8 @@ Measured 23/11 (`release-publishes-public-bundle` 01:30Z, `deploy-prunes-pins` 0
   `env` and `serve.env` (each, when it is there, with `set -a` so a child sees them), and when a mission has
   neither the command refuses **by name** before anything says `resumed` (`no_provider_env` in `amend.log`).
 - **"Resumed" is a claim about a turn, not about a pid.** After the spawn, `amend` waits for the turn itself: the
-  node's run lease for that session saying `active` after the spawn, or the turn's own completed answer
-  (`</turn>`) in `out.log`. A runner that exits before that is `resume_failed`, quoting what it said, and the
+  node's run lease for that session saying `active` after the spawn, or this attempt’s own `rc=0` receipt in
+  `done` (a matching launch ID, never an optional feedback tag in `out.log`). A runner that exits before that is `resume_failed`, quoting what it said, and the
   command exits non-zero; a runner still there with no turn after `AMEND_RESUME_WAIT_SECONDS` (60) is
   `resume_unconfirmed`, also non-zero - unknown is never yes. `resume_failed` is retryable: the same command
   appends nothing and resumes the same session with the same text, unless its recorded pid is still alive (then

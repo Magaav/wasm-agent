@@ -1,20 +1,8 @@
 -- The turn note's own store (mission change/turn-signal, #33: the operator's "ensure models output
 -- their friction so we can focus and nail it").
 --
--- The model ends every answer with a `<turn>` block - what hurt the reasoning, what removing it would
--- buy, and the one harness point to focus on. The block is the fleet's best evidence about its own
--- harness, and it must stay: what changes is where it lands.
---
--- Two facts decide the shape of this module:
---   1. the block is KEPT, every turn, AND IT STAYS IN THE ANSWER (Victor, 19/11 09:15: removing it from
---      what the reader sees was over-engineering for a temporary signal - "once we mature the harness
---      we just remove it"). Nothing is cut from the reply any more: `M.split` parses, it does not
---      strip, and the transcript and the answer are the same bytes.
---   2. it is STORED in the run journal with the run's own facts (session, mission, build, mode and the
---      three fields), so a reader can ask "what hurt, on which build, in which mode" without parsing
---      a transcript - and `wa turns --day` can print a day's themes and counts for docs/evolution.
---
--- This module adds the journal row and answers the note it parsed; it never rewrites the ledger.
+-- Feedback is optional. Keep the answer intact, but read notes from the journal,
+-- not by re-parsing every transcript. The old and lean grammars share one parser.
 local json = dofile("lua/vendor/json.lua")
 local M = {}
 
@@ -62,6 +50,7 @@ local HEADINGS = {
   { key = "hurt", label = "hurt" },
   { key = "buys", label = "what it buys" },
   { key = "buys", label = "what buys" },
+  { key = "buys", label = "buys" },
   { key = "focus", label = "focus" },
 }
 local function heading(line)
@@ -216,7 +205,7 @@ local SCHEMA = {
     block TEXT NOT NULL DEFAULT '',
     at REAL NOT NULL
   )]],
-  [[CREATE INDEX IF NOT EXISTS turn_notes_at_idx ON turn_notes(at)]],
+  [[CREATE INDEX IF NOT EXISTS turn_notes_page_idx ON turn_notes(at,id)]],
   [[CREATE INDEX IF NOT EXISTS turn_notes_session_idx ON turn_notes(session_id, at)]],
 }
 
@@ -255,17 +244,23 @@ end
 --      running (a string, or a table naming `build_source_commit`);
 --   2. `host.runtime_info().build_source_commit` - the commit the release build embedded
 --      (rust/wa-capabilities/src/host.rs, `WA_BUILD_SOURCE_COMMIT`).
--- Nothing else: `commit`, `build` and `version` are not the build's source commit, and a guess here
+-- Only build_identity may name its source `commit`; runtime_info.build and version are not commits. A guess here
 -- would be recorded as a fact. An empty answer means UNKNOWN and is stored empty (a reader prints
 -- `(unknown build)`); it is never filled from HEAD, because this process cannot know which tree the
 -- RUNNING binary came from. `h` is injectable so a test drives the rule without a node.
-M.BUILD_KEYS = { "build_source_commit" }
+M.BUILD_KEYS = { "build_source_commit", "commit" }
 M.MAX_BUILD = 200
 
 local function identity_commit(value)
   if type(value) == "string" then
     local text = trim(value)
-    return text ~= "" and text:sub(1, M.MAX_BUILD) or nil
+    if text:sub(1, 1) == "{" then
+      local ok, obj = pcall(json.decode, text)
+      if not ok or type(obj) ~= "table" then return nil end
+      value = obj
+    else
+      return text ~= "" and text:sub(1, M.MAX_BUILD) or nil
+    end
   end
   if type(value) == "table" then
     for _, key in ipairs(M.BUILD_KEYS) do
@@ -292,7 +287,7 @@ function M.build_of(h)
     local decoded_ok, decoded = pcall(json.decode, raw)
     info = decoded_ok and decoded or nil
   end
-  return identity_commit(info) or ""
+  return identity_commit(type(info) == "table" and info.build_source_commit) or ""
 end
 
 -- The mode the run worked in: code mode's own spelling (`only`, `first`, `codemode`...) because that
@@ -303,14 +298,32 @@ function M.mode_of()
   return "native"
 end
 
--- The mission, when the session has one: its objective or its title, first line only, bounded. Empty
--- when the session is a plain conversation - a note about a chat is not a note about a mission.
+-- The two launchers share the first-line `mission NAME in WORKTREE` marker.
+-- Never promote arbitrary chat titles/objectives or the path into report labels.
+function M.mission_name(value)
+  local name = tostring(value or ""):match("^mission ([%w][%w._%-]*) in %S")
+  if name and #name <= 120 and not name:find("..", 1, true) then return name end
+end
+
 function M.mission_of(session_id)
-  local ok, session = pcall(function() return dep("memory").session(session_id) end)
-  if not ok or type(session) ~= "table" then return "" end
-  local text = tostring(session.objective or "")
-  if text == "" or text == "subagent" then text = tostring(session.title or "") end
-  return (trim(text:match("^[^\n]*") or "")):sub(1, 200)
+  M.setup()
+  -- Read only the launch marker and the first previously bound mission,
+  -- never a session summary. A later rename must not reassign its evidence.
+  local ok, rows = pcall(sql, "sql_query", [[SELECT title, objective,
+      (SELECT mission FROM turn_notes WHERE session_id=s.id AND mission LIKE 'mission:%'
+       ORDER BY at,id LIMIT 1) AS bound,
+      (SELECT substr(content,1,160) FROM messages WHERE session_id=s.id AND role='user'
+       ORDER BY seq LIMIT 1) AS launch
+    FROM sessions s WHERE id=?]], { session_id })
+  if not ok then return "" end
+  local session = rows[1] or {}
+  if tostring(session.bound):match("^mission:[%w][%w._%-]*$") then return session.bound end
+  local name = M.mission_name(session.launch) or M.mission_name(session.title) or M.mission_name(session.objective)
+  return name and ("mission:" .. name) or ""
+end
+
+function M.build_label(value)
+  return identity_commit(value) or ""
 end
 
 -- Record one note. Answers the row id, or nil and a named reason: a journal write that failed is
@@ -320,16 +333,13 @@ function M.record(note, ctx)
   if type(note) ~= "table" then return nil, "turn_note_missing" end
   local ok, id = pcall(function()
     M.setup()
-    -- NOT TWICE IN ONE SESSION FOR THE SAME CAUSE (27/11, turn-note-is-lean item c). A model that hits the same wall
-    -- twice in a session wrote the same note twice, and the feed then counted one friction as two. The key is
-    -- (session, tool, hurt): the SAME cause in the SAME session is journalled once, and the second attempt is
-    -- answered by name instead of being silently dropped. A different cause, or the same cause in another session,
-    -- still records.
+    -- Once per session and build: the same symptom on a new build is
+    -- recurrence evidence, not a duplicate of the pre-fix observation.
     local tool = tostring(note.tool or "")
     local hurt = tostring(note.hurt or "")
     if hurt ~= "" then
-      local seen = sql("sql_query", [[SELECT id FROM turn_notes WHERE session_id=? AND tool=? AND hurts=? LIMIT 1]],
-        { tostring(ctx.session_id or ""), tool, hurt })
+      local seen = sql("sql_query", [[SELECT id FROM turn_notes WHERE session_id=? AND tool=? AND hurts=? AND build=? LIMIT 1]],
+        { tostring(ctx.session_id or ""), tool, hurt, tostring(ctx.build or "") })
       local rows = seen.rows or seen
       if type(rows) == "table" and #rows > 0 then return nil, "turn_note_duplicate" end
     end
@@ -351,6 +361,67 @@ function M.record(note, ctx)
   return id
 end
 
+-- Read-only on peers, including a brand new node where no note has been
+-- written yet. Keyset pagination uses the exact stored timestamp (not a
+-- rounded JSON float), with the unique journal id breaking equal-time ties.
+-- Freeze a relative lower bound when the first page is read.
+function M.page(opts)
+  local limit = math.max(1, math.min(math.floor(tonumber(opts.limit) or 500), 2000))
+  local since, before = opts.since or 0, nil
+  local scope = opts.day and ("day-" .. opts.day) or opts.since_text or "all"
+  if opts.cursor then
+    local key, lower, id = tostring(opts.cursor):match("^v1:([^:]+):([%d%.]+):([%w_%-]+)$")
+    if key ~= scope or not tonumber(lower) or #id > 128 then return nil, "invalid_turn_cursor" end
+    since, before = tonumber(lower), id
+  end
+  local function rows(statement, params)
+    local result = sql("sql_query", statement, params)
+    return result.rows or result
+  end
+  local columns = rows("SELECT name FROM pragma_table_info('turn_notes')", {})
+  if not columns[1] then
+    if before then return nil, "expired_turn_cursor" end
+    return {}
+  end
+  local where, params = "n.at>=?", { since }
+  if opts.until_at then
+    where = where .. " AND n.at<?"
+    params[#params+1] = opts.until_at
+  end
+  if before then
+    if not rows("SELECT 1 FROM turn_notes WHERE id=?", {before})[1] then return nil, "expired_turn_cursor" end
+    where = where .. " AND (n.at,n.id)<(SELECT at,id FROM turn_notes WHERE id=?)"
+    params[#params+1] = before
+  end
+  local statement = [[SELECT n.id,n.at,n.session_id,n.model,n.build,n.mode,n.focus,n.hurts,n.tool,n.buys
+    FROM turn_notes n]]
+  if opts.telemetry then
+    statement = [[SELECT n.id,n.at,n.session_id,n.model,n.mission,n.message_id,n.focus,n.hurts,n.tool,n.cost,n.buys,
+      m.seq,CASE WHEN n.model='' THEN m.trace END AS trace
+      FROM turn_notes n LEFT JOIN messages m ON m.id=n.message_id AND m.session_id=n.session_id]]
+  end
+  -- Old read-only peers may predate the optional fields. Do not migrate
+  -- their schema from the peer read capability.
+  local known = {}
+  for _, column in ipairs(columns) do known[column.name] = true end
+  for _, column in ipairs({"tool", "cost"}) do
+    if not known[column] then statement = statement:gsub("n%." .. column, "'' AS " .. column) end
+  end
+  local args = {table.unpack(params)}
+  args[#args+1] = limit + 1
+  local page = rows(statement .. " WHERE " .. where .. " ORDER BY n.at DESC,n.id DESC LIMIT ?", args)
+  local capped
+  if #page > limit then
+    page[#page] = nil
+    local total = rows("SELECT COUNT(*) AS n FROM turn_notes n WHERE " .. where, params)[1].n
+    capped = { limit = limit, total = tonumber(total),
+      next_cursor = string.format("v1:%s:%.9f:%s", scope, since, page[#page].id) }
+  end
+  local ordered = {}
+  for i = #page, 1, -1 do ordered[#ordered+1] = page[i] end
+  return ordered, capped
+end
+
 -- Recent notes, newest last. `day` is a `YYYY-MM-DD` in this node's own zone; without one, the last
 -- `limit` notes.
 function M.recent(opts)
@@ -361,14 +432,7 @@ function M.recent(opts)
   if opts.day and opts.day ~= "" then
     local from, to = M.day_bounds(opts.day)
     if not from then return {} end
-    -- The NEWEST `limit` notes of the day, still answered oldest-first (item 4): a capped page takes
-    -- the newest, because a day report is about what hurt most recently, and the reader is told how
-    -- many it did not see. Taking the oldest meant a busy day's 500-note page was the morning.
-    rows = sql("sql_query", "SELECT * FROM turn_notes WHERE at>=? AND at<? ORDER BY at DESC LIMIT ?",
-      { from, to, limit })
-    local ascending = {}
-    for index = #rows, 1, -1 do ascending[#ascending + 1] = rows[index] end
-    rows = ascending
+    return M.page({day=opts.day, since=from, until_at=to, limit=limit, cursor=opts.cursor})
   elseif opts.session_id and opts.session_id ~= "" then
     rows = sql("sql_query", "SELECT * FROM turn_notes WHERE session_id=? ORDER BY at DESC LIMIT ?",
       { tostring(opts.session_id), limit })
