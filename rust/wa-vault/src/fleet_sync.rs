@@ -717,7 +717,7 @@ pub fn string_entry_name(id: &str) -> Result<String, String> {
     Ok(format!("string/{id}"))
 }
 
-fn check_string(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn check_string(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() || bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return Err("string_invalid".into());
     }

@@ -1236,7 +1236,7 @@ const NOTICE_ROW: &str = crate::build_status::NOTICE;
 pub fn carries_secret(line: &str) -> bool {
     let line = line.trim_start();
     line.strip_prefix("/vault").map(|rest| rest.starts_with(char::is_whitespace)
-        && rest.split_whitespace().nth(1).is_some()).unwrap_or(false)
+        && (rest.contains(':') || rest.split_whitespace().nth(1).is_some())).unwrap_or(false)
 }
 
 /// The most queued lines listed above the status line; the last row counts any beyond.
@@ -2120,6 +2120,7 @@ mod tests {
     #[test]
     fn a_vault_line_with_a_value_never_enters_the_history() {
         assert!(carries_secret("/vault github ghp_abc"));
+        assert!(carries_secret("/vault github:example"));
         assert!(carries_secret("  /vault a b c"));
         assert!(!carries_secret("/vault github"), "a name alone is not a secret");
         assert!(!carries_secret("/vaults x y"));

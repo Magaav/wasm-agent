@@ -51,6 +51,12 @@ local shown
 local clean, kept = bash_mode.run("cat '" .. path .. "'", {
   view = { bash_result = function(_, result) shown = result.stdout end },
 })
+local _, same = bash_mode.run("printf '%s' " .. secret, {exec=function(command)
+  assert(command:find(secret, 1, true), 'local command unchanged')
+  return {code=0, stdout=secret}
+end})
+ok(not same:find(secret, 1, true) and same:find('<bash-stdout>[...masked]</bash-stdout>', 1, true),
+  'the local command and its output are both masked in model context')
 host.remove_file(path)
 ok(clean.code == 0 and shown and shown:find(keys.MASK, 1, true) and not shown:find(secret, 1, true),
   "a key printed by a ! command is masked before display")

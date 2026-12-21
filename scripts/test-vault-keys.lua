@@ -52,9 +52,10 @@ ok(not redact.text(redact.secrets("x " .. secret)):find(secret, 1, true), "the C
 
 -- 5. The prompt line lists names and the path, never a value.
 local line = keys.prompt_line()
+ok(line and not line:find('$(cat', 1, true) and not line:find(keys.dir(),1,true), 'no shell materialization advice')
 ok(line and line:find("service_x", 1, true) and not line:find(secret, 1, true), "the prompt names the key only", line)
 
-local mask = 'xxxx[...value_masked]'
+local mask = '[...masked]'
 local nested = redact.value({ payload = { [secret] = { stderr = secret } } })
 ok(not json.encode(nested):find(secret, 1, true), 'nested field names and values are scrubbed')
 ok(nested.payload[mask].stderr == mask, 'vault output uses the terminal mask')
@@ -144,4 +145,30 @@ ok(control('update', secret).replaced and entry == secret, 'update')
 ok(control('delete', nil, 'wrong').error == 'confirmation_required', 'require confirmation')
 ok(control('bogus', text).error and control(nil, text).replaced, 'unknown action refused; legacy set')
 ok(control('delete', nil, 'sample').removed and control('get').error == 'key_not_found', 'delete')
+-- Drive the same host batch boundary for a value not known to the file reader.
+local original_host = host
+local sealed_value = 'synthetic-opaque-marker'
+host = setmetatable({vault_mask=function(body)
+  local fields = json.decode(body)
+  for i, field in ipairs(fields) do fields[i] = field:gsub('synthetic%-opaque%-marker', mask) end
+  return json.encode(fields)
+end}, {__index=original_host})
+local history = {{role='user',content=sealed_value}}
+local wire = redact.messages(history)
+ok(wire[1].content == mask and history[1].content == sealed_value, 'history protected without mutation')
+ok(redact.user(sealed_value) == mask, 'sealed pasted value')
+ok(redact.value({stdout=sealed_value}).stdout == mask, 'sealed script value')
+host.vault_mask=function() error('unavailable') end
+ok(redact.user(sealed_value) == mask, 'broken native reply fails closed')
+host.vault_string_control=function(body)
+  local r=json.decode(body)
+  if r.action=='mask_list' then return json.encode({ok=true,names={'demo'}}) end
+  assert(r.action=='mask_add' and r.name=='demo' and r.value=='demo-[0-9]+')
+  return json.encode({ok=true})
+end
+ok(keys.manage_mask('/mask add demo',function(page) assert(page.input=='secret');return 'demo-[0-9]+' end)=='added demo','private mask prompt')
+ok(keys.manage_mask('/mask list',error)=='demo','names only')
+ok(keys.manage_mask('/mask add demo inline',error):match('usage'), 'no inline regex')
+ok(keys.manage_mask('/mask remove demo',function()return 'wrong' end)=='cancelled','confirm removal')
+host=original_host
 print("vault keys ok (" .. checks .. " checks)")

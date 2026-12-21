@@ -76,7 +76,7 @@ function M.run(command, opts)
   else result = type(raw) == "table" and raw or {} end
   local clean = redact.value(result, { tool = "bash", args = args })
   if view then view:bash_result(clean) end
-  local content = M.context(command, clean)
+  local content = M.context(redact.user(command), clean)
   local record = opts.record or function(session_id, turn) return dofile("lua/core/memory.lua").append_turn(session_id, turn) end
   if opts.session_id then record(opts.session_id, { role = "user", phase = "bash", content = content }) end
   return clean, content

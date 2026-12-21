@@ -1674,6 +1674,15 @@ pub extern "C-unwind" fn rename_file(l: *mut LuaState) -> c_int {
     1
 }
 
+/// One vault snapshot per structured result. Never send decrypted entries to Lua.
+pub extern "C-unwind" fn vault_mask(l: *mut LuaState) -> c_int {
+    let mut fields: Vec<String> = arg_string(l, 1)
+        .and_then(|body| serde_json::from_str(&body).ok()).unwrap_or_default();
+    wa_vault::masking::mask_batch(&crate::vault_cli::vault_dir(), &mut fields);
+    push_json(l, &json!(fields));
+    1
+}
+
 /// Trusted operator UI; not registered as a model tool. Returns one JSON string with metadata or an error.
 pub extern "C-unwind" fn vault_string_control(l: *mut LuaState) -> c_int {
     let reply = arg_string(l, 1)
@@ -4425,6 +4434,7 @@ const PAST_ANY_ROW: usize = u32::MAX as usize;
 /// (chat.lua masks its value before the transcript sees it; the input side must not show it first).
 fn echo_at_enter(text: &str, running: bool) -> bool {
     !running && !text.trim().is_empty() && !text.trim_start().starts_with("/vault")
+        && wa_vault::masking::masked(&crate::vault_cli::vault_dir(), text) == text
 }
 
 fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
@@ -7069,8 +7079,12 @@ pub extern "C-unwind" fn input_commands(l: *mut LuaState) -> c_int {
 /// What the editor lists above the status line as queued: the lines Lua took but holds (a slash
 /// command waits for the run's end; `input_held`), then the lines not taken yet. True if it changed.
 fn sync_queued(state: &mut ConsoleInput) -> bool {
-    let queued: Vec<String> = state.held.iter()
-        .chain(state.lines.iter().map(|line| &line.text)).cloned().collect();
+    let mut queued: Vec<String> = state.held.iter().cloned()
+        .chain(state.lines.iter().map(|line| {
+            if line.text.trim_start().starts_with("/vault") { "/vault [...masked]".into() }
+            else { line.text.clone() }
+        })).collect();
+    if !queued.is_empty() { wa_vault::masking::mask_batch(&crate::vault_cli::vault_dir(), &mut queued); }
     match state.editor.as_ref() {
         Some(editor) if editor.queued != queued => {
             set_editor(state, crate::screen::EditorSetup { queued: Some(queued), ..Default::default() });

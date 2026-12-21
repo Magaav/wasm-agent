@@ -2170,6 +2170,8 @@ end
 -- WASM_AGENT_LLM_SUMMARY_MODEL is set, otherwise the main model).
 function M.complete_with(model, messages, tools, stream, opts)
   opts=opts or {}
+  -- Apply current policy to prior turns and summaries too, before any transport.
+  messages = redact.messages(messages)
   -- The gateway owns the call when it is enabled: it picks the model by task class, enforces the session's
   -- data label against each provider's `allowed_labels`, applies the fallback chain, the breaker and the
   -- budgets, and returns the same result shape this function does. A missing capability or an unset flag

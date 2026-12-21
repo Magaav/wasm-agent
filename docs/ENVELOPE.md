@@ -13,6 +13,10 @@ model and no tools. `lua/core/agent.lua` builds context and the tool list;
 that prepared input to its own provider wire request. Neither the selected settings
 nor a predicted next context is the exact request of a past model call.
 
+The shared work instructions explain `[...masked]`: a value is present but hidden.
+Use an authorized reference, not the marker. The marker grants no access and does
+not identify a credential. Ask for a reference rather than plaintext.
+
 The **tool surface** (`tools[]`) is built in `lua/core/tools.lua` from the role
 and, for a subagent, its approved profile. Dispatch independently enforces the
 capability policy: advertising a schema does not itself grant execution. The
