@@ -88,7 +88,8 @@ longer blocks `mission.sh start`).
 | [fh-cut-state](fh-cut-state.md) | landed #454 3d1673ed1 | #453 reverted for queue ancestry, corrected in #454. 3,996 focused checks including 19 queue checks. Original replay: 71 projected journals with stubbed probes (0/29 unfinished counted as released). |
 | Speed board fixture | landed #455 fbfd9039a | Pinned the test core count, not the production guard. Main health green, 845 checks. |
 | Release admission | landed #457 4f2153464 | Exclusive writer, dry-run isolation and lost-reply protection. Main health green, 845 checks, 2 skipped. |
-| Windows client reruns | change/fh-winrepeat-a6c613a5 | Recheck signed downloads, repair changed files and avoid redundant backups. Not published or tested natively. |
+| Windows client reruns | landed #459 104f5b874 | 102 PowerShell fixtures on Linux, 82 channel checks. Not published or tested natively. |
+| Latest installer coverage | change/fh-latest-a6c613a5 | Compare the published Windows installer digest with the release target before reporting coverage. |
 | [fh-signed-client](fh-signed-client.md) | landed #452 d824a91d1 (5bbd0fac4) | 82 channel checks incl. signed publisher-to-installer fixture, 35 Latest and 24 end-to-end checks; not published |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |

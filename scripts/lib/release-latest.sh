@@ -11,7 +11,7 @@
 # and only when the tag is a FULL version (v<d>.<d>.<d>), every expected target has its asset, and the version is
 # GREATER than the release that currently holds Latest (a patch of an older line must not take the badge).
 #
-# Contract: every function prints its answer on stdout and nothing else; callers pass values in, never paths.
+# Contract: stdout holds the answer. Only the client coverage probe also needs the target repository and SHA.
 
 # The substring an asset name must carry for a target. Measured against the published names
 # (wa-linux-x64-musl-<sha12>.tar.gz) and scripts/release-linux.sh line 112 ($name.tar.gz).
@@ -33,17 +33,42 @@ wa_release_missing_windows_client() {
   done
 }
 
-# Read-only coverage check. Print a reason only for a measured gap; an API
-# failure or malformed response is not evidence that a new cut is due.
+# Read-only planning signal, not a signature or installation verdict. Compare
+# GitHub's inventory with the release target, never the caller's working copy.
+# Malformed metadata or an unreadable commit is unknown (2), not a new cut.
 wa_release_latest_client_gap() {
-  local release tag assets missing
+  local repo=${1:-} commit=${2:-} release tag assets missing name actual expected
+  [ -n "$repo" ] && [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 2
   release=$(curl -fsS --max-time 8 https://api.github.com/repos/Magaav/wasm-agent/releases/latest) || return 2
-  tag=$(jq -er '.tag_name | strings' <<< "$release") && wa_release_full_tag "$tag" || return 2
-  assets=$(jq -r 'if (.assets | type) == "array" and all(.assets[]; (.name | type) == "string")
-                  then .assets[].name else error("invalid asset list") end' <<< "$release") || return 2
-  missing=$(wa_release_missing_windows_client "$assets")
+  tag=$(jq -ser '
+    select(length == 1) | .[0] |
+    select(.draft == false and .prerelease == false and
+           (.tag_name | type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+\\z")) and
+           (.assets | type == "array" and
+             (map(.name | ascii_downcase) | unique | length) == length and
+             all(.[]; (.name | type == "string" and test("^[A-Za-z0-9_.-]+\\z")) and
+                      .state == "uploaded" and (.size | type == "number" and . > 0 and . == floor) and
+                      (.digest | type == "string" and test("^sha256:[0-9a-f]{64}\\z"))))) |
+    .tag_name' <<< "$release") || return 2
+  assets=$(jq -r '.assets[].name' <<< "$release") || return 2
+  missing=$(wa_release_missing_windows_client "$assets") || return 2
+  if [ -z "$missing" ]; then
+    for name in SHA256SUMS SHA256SUMS.sig; do
+      if ! grep -Fxq -- "$name" <<< "$assets"; then missing=$name; break; fi
+    done
+  fi
+  # Use the same filters as the publisher (notably *.ps1 eol=crlf), with
+  # attributes from the requested tree. A failed git read must not hash as empty.
+  expected=$(set -o pipefail; git -C "$repo" --attr-source="$commit" cat-file --filters "$commit:scripts/install-windows.ps1" | sha256sum) || return 2
+  expected=${expected%% *}
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 2
   if [ -n "$missing" ]; then
     printf 'GitHub Latest %s lacks Windows client assets: %s\n' "$tag" "$(paste -sd ' ' <<< "$missing")"
+    return 0
+  fi
+  actual=$(jq -er '.assets[] | select(.name == "install-windows.ps1") | .digest' <<< "$release") || return 2
+  if [ "$actual" != "sha256:$expected" ]; then
+    printf 'GitHub Latest %s installer digest differs from %s (published %s, expected %s)\n' "$tag" "${commit:0:12}" "${actual#sha256:}" "$expected"
   fi
 }
 
