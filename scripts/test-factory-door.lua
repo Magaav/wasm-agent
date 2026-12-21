@@ -1034,7 +1034,7 @@ do
   shaped(a, "deploy/same bytes")
   check(a.state == "installed" and a.code == 0, "a tip that changes nothing this node loads is installed")
   check(not did(ran, "request deploy"), "and the sentinel is asked nothing")
-  check(did(ran, "verify-deployed.sh' --commit " .. INSTALLED) ~= nil, "the install verified is the installed commit")
+  check(did(ran, "verify-deployed.sh' --commit '" .. INSTALLED .. "'") ~= nil, "the install verified is the installed commit")
   check(has(table.concat(a.facts, "\n"), "changes nothing this node loads"), "and the answer says why")
   F, ran = world({ { "wa_compiled_inputs_digest", 0 } })
   a = door.next(F, {})
@@ -1042,6 +1042,47 @@ do
   F, ran = world({})
   a = door.deploy(F, {})
   check(a.state == "requested", "bytes that differ are still asked")
+  INSTALLED = saved
+end
+
+-- Exercise the actual verifier pipeline against a temporary script. All git,
+-- network and Sentinel calls stay in world(), including any unexpected requests.
+do
+  local saved, run = INSTALLED, dofile("lua/core/factory.lua").run
+  INSTALLED = ("e"):rep(40)
+  local tmp = run("mktemp -d")
+  local root = tmp.stdout:gsub("%s+$", "")
+  assert(tmp.code == 0 and root ~= "" and not root:find("'", 1, true))
+  local repo = root .. "/test checkout"
+  local verifier = "'" .. repo .. "/scripts/verify-deployed.sh'"
+  assert(run("mkdir -p 'test checkout/scripts'", root).code == 0)
+  local function verify(line, code)
+    assert(run("printf '%s\\n' 'echo \"" .. line .. "\"' 'exit " .. code .. "' > " .. verifier, root).code == 0)
+    local F, ran = world({ { "wa_compiled_inputs_digest", 0 } })
+    local stub = F.run
+    F.repo = function() return repo end
+    F.run = function(cmd, cwd)
+      if has(cmd, verifier) then return run(cmd, cwd) end
+      return stub(cmd, cwd)
+    end
+    local a = door.deploy(F, { status = true })
+    check(not did(ran, "request deploy"), "verification cannot trigger installation")
+    return a
+  end
+  local pass = "verify-deployed: PASS (17 checks)"
+  local a = verify(pass, 0)
+  check(a.state == "installed" and a.code == 0, "the real success line verifies")
+  check(has(a.next, INSTALLED:sub(1, 12)), "a byte-identical tip is not the installed commit")
+  for _, case in ipairs({ { pass, 1 }, { pass, 124 }, { "diagnostic: PASS", 0 },
+      { "verify-deployed: PASS (0 checks)", 0 }, { "verify-deployed: FAILED (1 of 17)", 1 } }) do
+    a = verify(case[1], case[2])
+    check(a.state == "installed, not verified" and a.code == 1,
+      "no false success: " .. case[1] .. " exit " .. case[2])
+    check(not has(table.concat(a.facts, "\n"), "PASS"), "failed verification prints no success verdict")
+    check(a.next == "bash " .. verifier .. " --commit '" .. INSTALLED .. "'",
+      "a diagnostic retry quotes the script and checks the same installed commit")
+  end
+  assert(run("rm -rf -- '" .. root .. "'").code == 0)
   INSTALLED = saved
 end
 
@@ -1100,7 +1141,7 @@ do
   local saved = INSTALLED
   INSTALLED = MAIN
   a, ran = exact({ { "rev-parse origin/main", 0, SHA } })
-  check(a.state == "installed" and did(ran, "verify-deployed.sh' --commit " .. MAIN) and not did(ran, "request deploy"),
+  check(a.state == "installed" and did(ran, "verify-deployed.sh' --commit '" .. MAIN .. "'") and not did(ran, "request deploy"),
     "the exact commit is already installed: verify it, not the tip, and ask nothing")
   INSTALLED = saved
 end
