@@ -1829,6 +1829,9 @@ function M:maybe_compact(messages, force)
   -- message bodies: the request also carries the system prompt, AGENTS.md and
   -- every tool schema (several thousand tokens), which an estimate of the
   -- transcript alone misses entirely.
+  -- Callers can omit messages. Keep the same pre-compaction snapshot for
+  -- both token measurement and the context topic; the rewrite replaces it.
+  messages = messages or self:build_context()
   local before,estimate_source = self:context_tokens(messages)
   local measurement_reason=self.context_measurement_reason
   -- Pi compacts at capacity. A smaller engineering budget is an explicit choice,
@@ -2036,6 +2039,7 @@ function M:compact_now(messages, opts)
   for path in pairs(modified_files) do file_lines[#file_lines+1]="modified: "..path end
   table.sort(file_lines)
   if #file_lines>0 then merged=merged.."\n\n<file-operations>\n"..table.concat(file_lines,"\n").."\n</file-operations>" end
+  local chars_before = context_topics.measure(messages, self.tool_list).total
   memory.set_session_summary(self.session_id, cut.seq, merged)
   if self.run_counts and self.run_counts.context_growth then
     self.run_counts.context_growth.compactions=self.run_counts.context_growth.compactions+1
@@ -2044,7 +2048,6 @@ function M:compact_now(messages, opts)
   context_usage.reset(self)
   local rebuilt = self:build_context()
   local after = self:context_tokens(rebuilt)
-  local chars_before = context_topics.measure(messages, self.tool_list).total
   local chars_after = context_topics.measure(rebuilt, self.tool_list).total
   -- Record it in the transcript so a compaction (and the cache invalidation it
   -- causes) is visible in the session view instead of being invisible work.

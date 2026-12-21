@@ -15871,7 +15871,9 @@
         "scripts/test-context-topics.lua",
         "scripts/test-local-views.lua",
         "scripts/test-nodes-instant.lua",
+        "scripts/test-observability.lua",
         "scripts/test-prompt-cache.lua",
+        "scripts/test-retry-context.lua",
         "scripts/test-run-follow.lua"
       ]
     },
