@@ -299,10 +299,12 @@ release commit and asset digests before promoting an eligible version to Latest.
 The separate managed Windows step reuses the cached build and still publishes to the
 rendezvous channel. No manual ZIP staging or Windows-only tag is needed.
 
-If an older cut published Linux without the Windows client, `wa factory next`
-reports the missing assets and points to `wa factory release`. The normal cut
-uses main's next version, with the same release gates; it does not rewrite the
-existing Latest release. An unavailable GitHub response does not trigger a cut.
+`wa factory next` checks GitHub Latest for the Windows assets, signed checksum files and
+installer digest. An older installer can have the right name but fail the paste command's pin.
+The factory compares the advertised SHA-256 with the exact CRLF script at the target commit.
+A measured gap calls for a public client cut, not a Lua-only update. An unavailable or malformed
+API response is not evidence that a cut is due. This inventory check does not attest to downloaded
+bytes: signature verification, release health and the normal publication gates still apply.
 
 ## The trust chain, end to end
 
