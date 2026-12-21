@@ -18,6 +18,11 @@ check(services.validate({name='Bad'})=='invalid_service_name','name fenced')
 check(services.validate({name='x',net={'evil host:1'}})=='invalid_service_net','net fenced')
 check(services.validate({name='x',env={K='/etc/passwd'}})=='service_credentials_require_references','env takes names')
 check(services.validate({name='x',file_env={K='/home/u/token'}})==nil,'file_env takes a path')
+check(services.validate({name='x',file_env={K='vault:work.a-1'}})==nil,'sealed file_env reference')
+check(services.validate({name='x',env={K='vault:work'}})=='service_credentials_require_references','not an environment grant')
+for _,source in ipairs({'vault:', 'vault:.', 'vault:..', 'vault:broker/v1', 'vault:abc\n', 'vault:'..string.rep('x',49)})do
+ check(services.validate({name='x',file_env={K=source}})=='service_credentials_require_references','invalid sealed reference')
+end
 check(services.validate({name='x',program='node'})=='unsupported_service_definition_field:program','no command fields')
 check(services.control({action='list'},{role='guest'}).error=='forbidden','guest refused')
 check(services.control({action='list'},{role='master',subagent={}}).error=='services_management_forbidden_for_subagent','child refused')

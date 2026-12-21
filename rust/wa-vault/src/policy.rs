@@ -19,7 +19,8 @@
 //! `entry: "*"` is allowed on purpose: a component that owns a whole namespace (the WhatsApp
 //! component's media keys) gets one line instead of a list that drifts. `component: "*"` is **not**
 //! special-cased - a wildcard component would be a grant that names nobody, which is how a policy
-//! stops being readable. Write the component's name.
+//! stops being readable. Write the component's name. Private `string/` entries always require
+//! an explicit entry grant: old wildcards cannot anticipate operator imports.
 use serde::Deserialize;
 
 use crate::Actor;
@@ -90,6 +91,6 @@ impl Policy {
         };
         self.reveal
             .iter()
-            .any(|grant| grant.component == *component && (grant.entry == "*" || grant.entry == name))
+            .any(|grant| grant.component == *component && (grant.entry == name || (grant.entry == "*" && !name.starts_with("string/"))))
     }
 }

@@ -594,6 +594,7 @@ fn run_once(installed: &Installed, grant: &Grant, module: &Module, shared: &Arc<
         builder.env("WA_COMPONENT_CONFIG", config);
     }
     for (key, name) in &grant.file_env {
+        if name.starts_with("vault:") { return format!("vault_requires_credentials_get:{key}"); }
         let path = if name.starts_with('/') || name.as_bytes().get(1) == Some(&b':') { name.clone() } else { std::env::var(name).unwrap_or_default() };
         match std::fs::read_to_string(&path) {
             Ok(value) => {
