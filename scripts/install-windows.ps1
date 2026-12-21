@@ -120,14 +120,41 @@ function Get-WaClientPlan([string]$Local, [string]$Profile, [bool]$Guest) {
   return 'standalone'
 }
 
+# Two fixed slots beside (never in) bin: the verifier and the client ZIP.
+# Callers supply a compiled-in pin or a signed digest, then verify the bytes
+# again at import/extraction. A cache path never confers trust.
+function Get-WaClientAsset([string]$File, [string]$Uri, [string]$Digest) {
+  $target = [IO.FileInfo]::new($File)
+  $cache = Join-Path $target.Directory.Parent.FullName ('.wa-cache-' + $target.Name)
+  try {
+    $prior = [IO.FileInfo]::new($cache)
+    if ($prior.Exists -and !($prior.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        (Get-FileHash -LiteralPath $cache -Algorithm SHA256).Hash -eq $Digest) { return $cache }
+  } catch { Write-Verbose 'Unreadable cache; downloading instead.' }
+  Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $File -TimeoutSec 180
+  if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Digest) { throw 'download_digest_mismatch' }
+  # Write only to fresh files in this attempt's staging directory. A failed
+  # cache update must not invalidate an otherwise verified download.
+  try {
+    $copy = $File + '.copy'
+    [IO.File]::Copy($File,$copy)
+    if (![IO.File]::Exists($cache)) { [IO.File]::Move($copy,$cache) }
+    elseif (!([IO.File]::GetAttributes($cache) -band [IO.FileAttributes]::ReparsePoint)) {
+      [IO.File]::Replace($copy,$cache,($File + '.old'))
+    }
+  } catch { Write-Verbose 'Cannot update cache; using verified download.' }
+  return $File
+}
+
+function Get-WaVerifierPin { return 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241' }
+
 # Windows PowerShell 5.1 has no Ed25519 API. Pin the NuGet package before
 # parsing it, and load just the dependency-free .NET Framework assembly from
 # verified memory. Never resolve a verifier via PATH or the untrusted client.
-function Get-WaEd25519 {
+function Get-WaEd25519([string]$Stage) {
   $url = 'https://api.nuget.org/v3-flatcontainer/bouncycastle.cryptography/2.7.0/bouncycastle.cryptography.2.7.0.nupkg'
-  $web = New-Object Net.WebClient
-  try { $bytes = $web.DownloadData($url) } finally { $web.Dispose() }
-  return Import-WaEd25519 $bytes
+  $file = Get-WaClientAsset (Join-Path $Stage 'verifier.nupkg') $url (Get-WaVerifierPin)
+  return Import-WaEd25519 ([IO.File]::ReadAllBytes($file))
 }
 
 function Get-WaDigest([byte[]]$Bytes) {
@@ -137,7 +164,7 @@ function Get-WaDigest([byte[]]$Bytes) {
 }
 
 function Import-WaEd25519([byte[]]$Package) {
-  if ((Get-WaDigest $Package) -cne 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241') {
+  if ((Get-WaDigest $Package) -cne (Get-WaVerifierPin)) {
     throw 'release_verifier_package_mismatch'
   }
   Add-Type -AssemblyName System.IO.Compression
@@ -160,7 +187,7 @@ function ConvertFrom-WaHex([string]$Hex) {
   for ($i = 0; $i -lt $Hex.Length; $i += 2) { [Convert]::ToByte($Hex.Substring($i, 2), 16) }
 }
 
-function Assert-WaReleaseSignature([byte[]]$Sums, [string]$Envelope) {
+function Assert-WaReleaseSignature([byte[]]$Sums, [string]$Envelope, [string]$Stage) {
   # Reviewed public anchor from config/release-keys.txt, not from Latest.
   $anchor = 'release-signing-9356608c52260ed9 ba764ea07822bf540b63305705d7771c8dde8eaa536b110e8b586a462e7424dc'
   $keyId, $keyHex = $anchor.Split(' ')
@@ -174,7 +201,7 @@ function Assert-WaReleaseSignature([byte[]]$Sums, [string]$Envelope) {
   [byte[]]$signature = ConvertFrom-WaHex $Matches[3]
   [byte[]]$key = ConvertFrom-WaHex $keyHex
   [byte[]]$message = ConvertFrom-WaHex $digest
-  $ed = Get-WaEd25519
+  $ed = Get-WaEd25519 $Stage
   if (!$ed::Verify($signature, 0, $key, 0, $message, 0, $message.Length)) { throw 'invalid_release_signature' }
 }
 
@@ -190,7 +217,7 @@ function Get-WaVerifiedSums([string]$Stage, $Release) {
   $envelope = [IO.File]::ReadAllBytes($sig)
   if ((Get-WaDigest $sums) -cne $Release.Assets['SHA256SUMS'] -or
       (Get-WaDigest $envelope) -cne $Release.Assets['SHA256SUMS.sig']) { throw 'release_metadata_changed' }
-  Assert-WaReleaseSignature $sums ([Text.Encoding]::ASCII.GetString($envelope))
+  Assert-WaReleaseSignature $sums ([Text.Encoding]::ASCII.GetString($envelope)) $Stage
   $text = [Text.Encoding]::ASCII.GetString($sums)
   if (!$text.EndsWith("`n")) { throw 'invalid_release_manifest' }
   $short = $Release.Commit.Substring(0,12)
@@ -226,7 +253,7 @@ function Assert-WaZipBinding([IO.Stream]$Stream, $Release) {
   } finally { $reader.Dispose() }
 }
 
-function Expand-WaClient([string]$Stage, [byte[]]$Installer, [string]$Destination, $Release) {
+function Expand-WaClient([string]$Stage, [byte[]]$Installer, [string]$Destination, $Release, [string]$Base) {
   $hashes = Get-WaVerifiedSums $Stage $Release
   $asset = 'wa-windows-x64.zip'
   $zip = Join-Path $Stage $asset
@@ -234,6 +261,7 @@ function Expand-WaClient([string]$Stage, [byte[]]$Installer, [string]$Destinatio
   if ((Get-WaDigest $Installer) -cne $hashes['install-windows.ps1']) { throw 'signed_installer_mismatch' }
   if ((Get-WaDigest $checksum) -cne $hashes["$asset.sha256"]) { throw 'signed_checksum_mismatch' }
   if ([Text.Encoding]::ASCII.GetString($checksum) -cne ($hashes[$asset] + "  $asset`n")) { throw 'invalid_client_checksum' }
+  if ($Base) { $zip = Get-WaClientAsset $zip "$Base/$asset" $hashes[$asset] }
   # Deny replacement between hashing, member inspection and extraction on Windows.
   $lock = [IO.File]::Open($zip, 'Open', 'Read', 'Read')
   try {
@@ -260,6 +288,67 @@ function Expand-WaVerifiedArchive([string]$Zip, [string]$Destination) {
     $file = Get-Item -LiteralPath (Join-Path $Destination $member) -ErrorAction SilentlyContinue
     if (!$file -or $file.PSIsContainer -or !$file.Length) { throw "Missing or empty release member: $member" }
   }
+}
+
+# Compare the entire verified staging tree, including generated files, before
+# deciding not to swap. Never follow an installed junction into another tree.
+function Test-WaClientFiles([string]$Next, [string]$Bin) {
+  if (![IO.Directory]::Exists($Bin)) { return $false }
+  $installed = [IO.DirectoryInfo]::new($Bin)
+  if ($installed.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+  $expected = [IO.DirectoryInfo]::new($Next).GetFileSystemInfos()
+  if ($expected.Length -ne $installed.GetFileSystemInfos().Length) { return $false }
+  foreach ($item in $expected) {
+    $path = [IO.Path]::Combine($Bin, $item.Name)
+    if ($item -is [IO.DirectoryInfo]) {
+      if (!(Test-WaClientFiles $item.FullName $path)) { return $false }
+    } else {
+      $live = [IO.FileInfo]::new($path)
+      if (!$live.Exists -or ($live.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+          $live.Length -ne $item.Length) { return $false }
+      $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+      if (!$hash -or $hash -cne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash) { return $false }
+    }
+  }
+  return $true
+}
+
+function Set-WaClientPath([string]$CommandDir) {
+  $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $other = @($path -split ';' | Where-Object { $_ -and $_.Trim().TrimEnd('\') -ne $commandDir })
+  $newPath = (@($commandDir) + $other) -join ';'
+  if ($path -cne $newPath) { [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') }
+}
+
+function Install-WaClientFiles([string]$Stage, [string]$Bin, [string]$CommandDir, [bool]$FreshGuest) {
+  $next = Join-Path $Stage 'new'
+  $old = Join-Path $stage 'previous'
+  $unchanged = !$freshGuest -and (Test-WaClientFiles $next $bin)
+  if (!$unchanged -and (Test-Path -LiteralPath $bin)) {
+    try { [IO.Directory]::Move($bin, $old) }
+    catch { throw "Cannot move $bin. Close running WA programs and retry: $_" }
+  }
+  $swapped = $false
+  $created = $false
+  try {
+    if (!$unchanged) {
+      [IO.Directory]::Move($next, $bin)
+      $swapped = $true
+    }
+    if ($freshGuest) {
+      $guestHome = Join-Path ([IO.Directory]::GetParent($Bin).FullName) 'guest'
+      [IO.Directory]::Move((Join-Path $Stage 'guest'), $guestHome)
+      $created = $true
+    }
+    Set-WaClientPath $CommandDir
+  } catch {
+    # Never roll a published identity back into the disposable staging tree.
+    if ($created) { throw "Guest installed, but PATH update failed. Run $commandDir\wa.cmd directly or rerun -Guest: $_" }
+    if ($swapped) { [IO.Directory]::Move($bin, $next) }
+    if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $bin) }
+    throw
+  }
+  return $unchanged
 }
 
 function New-WaLocalGuest([string]$Directory, [string]$Name, [string]$Exe) {
@@ -368,7 +457,7 @@ try {
   $zip = Join-Path $stage $asset
   $checksum = "$zip.sha256"
   $manifest = Join-Path $stage 'SHA256SUMS'
-  foreach ($file in @($manifest, "$manifest.sig", $checksum, $zip)) {
+  foreach ($file in @($manifest, "$manifest.sig", $checksum)) {
     $name = Split-Path -Leaf $file
     try { Invoke-WebRequest -UseBasicParsing "$base/$name" -OutFile $file -TimeoutSec 180 }
     catch { throw "Cannot download $name from GitHub Latest: $_" }
@@ -377,7 +466,7 @@ try {
   # The pinned paste line creates a script block from the exact UTF-8 script.
   # Bind the running copy to the release, not a second download of the script.
   $installer = [Text.Encoding]::UTF8.GetBytes($MyInvocation.MyCommand.ScriptBlock.ToString())
-  Expand-WaClient $stage $installer $next $release
+  Expand-WaClient $stage $installer $next $release $base
   # Only signed, validated package members may run from here on.
   . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $next 'scripts/lib/windows-bash.ps1'))))
   Install-WaBash
@@ -418,43 +507,20 @@ try {
   }
   if ((Get-WaClientPlan $env:LOCALAPPDATA $env:USERPROFILE $Guest) -ne $plan) { throw 'installation_changed: retry' }
   Assert-WaClientUpdate $bin $release
-  $old = Join-Path $stage 'previous'
-  if (Test-Path -LiteralPath $bin) {
-    try { [IO.Directory]::Move($bin, $old) }
-    catch { throw "Cannot move $bin. Close running WA programs and retry: $_" }
-  }
-  $swapped = $false
-  $created = $false
-  try {
-    [IO.Directory]::Move($next, $bin)
-    $swapped = $true
-    if ($freshGuest) {
-      [IO.Directory]::Move($guestStage, $guestHome)
-      $created = $true
-    }
-    $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $other = @($path -split ';' | Where-Object { $_ -and $_.Trim().TrimEnd('\') -ne $commandDir })
-    $newPath = (@($commandDir) + $other) -join ';'
-    if ($path -cne $newPath) { [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') }
-  } catch {
-    # Never roll a published identity back into the disposable staging tree.
-    if ($created) { throw "Guest installed, but PATH update failed. Run $commandDir\wa.cmd directly or rerun -Guest: $_" }
-    if ($swapped) { [IO.Directory]::Move($bin, $next) }
-    if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $bin) }
-    throw
-  }
+  $unchanged = Install-WaClientFiles $stage $bin $commandDir $freshGuest
   # The persisted user PATH is not reloaded by the shell that invoked this script.
   # Keep process-only entries; never write them back to the user's PATH.
   $remaining = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ne $commandDir })
   $env:Path = (@($commandDir) + $remaining) -join ';'
+  if ($unchanged) { Write-Output 'Client already matches the verified release; no swap or new backup.' }
   if ($Guest) {
     $entry = Join-Path $commandDir 'wa.cmd'
     Write-Output "Guest terminal: $entry (wa in a new terminal). State: $guestHome"
     if ($freshGuest) {
       Write-Output "Local guest $id. Not enrolled. wa setup explains optional pairing; only approve operators you trust."
       $launch = $true
-    } else { Write-Output 'Guest client updated; no identity, access or running terminal changed.' }
-  } else { Write-Output "Installed to $bin. Run wa --version in this PowerShell session or a new terminal." }
+    } elseif (!$unchanged) { Write-Output 'Guest client updated; no identity, access or running terminal changed.' }
+  } elseif (!$unchanged) { Write-Output "Installed to $bin. Run wa --version in this PowerShell session or a new terminal." }
 } catch {
   Write-Error "WA install: $_" -ErrorAction Continue
   exit 1
