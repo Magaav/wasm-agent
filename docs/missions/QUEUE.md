@@ -85,7 +85,7 @@ longer blocks `mission.sh start`).
 | Factory dependency closure | landed #450 ec93ead81 | require verified components before node publication |
 | Retry reporting | landed #450 ec93ead81 | preserve prior stops; report step sum and elapsed separately |
 | Factory status | landed #451 b0b5ccb91, replay matched | gate 296 s; published 668 s; cut 1524 s; local healthy 49 s; settled 64 s |
-| [fh-cut-state](fh-cut-state.md) | change/fh-recovery-a6c613a5 | 4,367 offline checks; replayed 71 projected journals with stubbed probes (0/29 unfinished counted as released); same-run recovery, boundaries, uncertain effects |
+| [fh-cut-state](fh-cut-state.md) | change/fh-recovery-a6c613a5 | 4,485 focused checks including module ownership and ordinary gate retries (corrected after aa0b92e06 proof); replayed 71 projected journals with stubbed probes (0/29 unfinished counted as released); same-run recovery, boundaries, uncertain effects |
 | [fh-signed-client](fh-signed-client.md) | landed #452 d824a91d1 (ea81dca49) | 82 channel checks incl. signed publisher-to-installer fixture, 35 Latest and 24 end-to-end checks; not published |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |

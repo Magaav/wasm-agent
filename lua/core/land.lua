@@ -6660,8 +6660,9 @@ local function remember_start(run, options)
   end
   if options.branches and #options.branches > 0 then start.branches = options.branches end
   run.journal.start = start
-  -- Even a failure *before* reaching the requested boundary was a bounded run.
-  run.journal.until_step = options.until_step
+  -- Keep the requested release boundary even if a step fails before reaching it.
+  -- Ordinary landing gate rows have their own retry contract.
+  if options.release then run.journal.until_step = options.until_step end
   save(run)
   return start
 end
@@ -6791,7 +6792,8 @@ function M.run(options)
   -- boundary was the whole point of that run (a preflight asks the gate and nothing else), and a resume
   -- that silently dropped it would turn the answer into a landing and a release (review r1, BLOCKER 1).
   -- The branches are printed so the deliberate command is in front of the operator.
-  if not run.fresh and (run.journal.result == "stopped_at_until" or run.journal.until_step) and not options.until_step then
+  if not run.fresh and (run.journal.result == "stopped_at_until" or (options.release and run.journal.until_step))
+      and not options.until_step then
     local names = {}
     for _, branch in ipairs(run.journal.branches or {}) do
       names[#names + 1] = tostring(branch.name or branch.sha or "")
