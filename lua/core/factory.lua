@@ -227,37 +227,102 @@ function M.ship(history, status, now)
   return out
 end
 
--- RELEASE and DEPLOY, from the newest release journal under <data>/land.
+-- Sentinel runs independently of the release journal. Use its own request ID,
+-- never the current installation or a commit inferred from a nearby release.
+local function read_record(path)
+  local ok, record = pcall(function() return json.decode(M.read(path) or "") end)
+  if ok and type(record) == "table" then return record end
+end
+
+local function local_deploy(data, now)
+  local root = data .. "/sentinel/"
+  local dir = root .. "deploy-outcome"
+  local latest, at
+  for _, name in ipairs(M.list(dir)) do
+    local id = tostring(name):match("^([%w%-]+)%.json$")
+    local row = id and read_record(dir .. "/" .. name)
+    local start = row and row.schema == 1 and row.id == id and seconds(row.requested_at)
+    if start and (not at or start > at or (start == at and id > latest.id)) then
+      latest, at = row, start
+    end
+  end
+  if not latest then return { measured = false } end
+  local id = latest.id
+  local deploy = { measured = false, source = "sentinel", node = "local", request_id = id, at = at, state = "unknown" }
+  if latest.state == "pending" then deploy.state = "pending"; return deploy end
+  local settled, started = seconds(latest.settled_at), seconds(latest.started_at)
+  if latest.state ~= "settled" or not settled or settled < at or (now and settled > now) then return deploy end
+  deploy.state = label(latest.outcome) or "unknown"
+  deploy.seconds, deploy.measured = settled - at, true
+  if started and (started < at or started > settled) then return deploy end
+  if started then deploy.queue_s = started - at end
+  -- A notice can be lost or delayed. Neither its text nor its delivery time
+  -- measures health. The installer receipt may already have been retired.
+  local result = read_record(root .. "deploy-protocol/" .. id .. "/result.json")
+    or read_record(root .. "deploy-protocol-retired/" .. id .. "/result.json")
+  if not result or result.request_id ~= id then
+    if latest.outcome == "success" then deploy.receipt_error = "no matching installer receipt" end
+    return deploy
+  end
+  deploy.commit = label(result.commit)
+  deploy.expected_sha = label(result.expected_sha)
+  if deploy.expected_sha and (not deploy.commit or #deploy.expected_sha ~= 40 or #deploy.commit < 7
+    or deploy.expected_sha:sub(1, #deploy.commit) ~= deploy.commit) then
+    deploy.receipt_error = "target conflict"
+  elseif latest.outcome == "success" and (result.ok ~= true or result.verdict ~= "installed") then
+    deploy.receipt_error = "installer verdict conflict"
+  end
+  local written, healthy = seconds(result.at_epoch), seconds(result.healthy_epoch)
+  if written and written >= (started or at) and written <= settled then
+    deploy.installer_s = written - at
+    if not deploy.receipt_error and latest.outcome == "success" and result.ok == true and result.verdict == "installed"
+      and healthy and healthy >= (started or at) and healthy <= written then
+      deploy.healthy_s = healthy - at
+    end
+  end
+  return deploy
+end
+
 function M.release(data, now)
+  local deploy = local_deploy(data, now)
   local dir = data .. "/land"
   local newest
   for _, name in ipairs(M.list(dir)) do
     -- release-lane and release-cut-v013.db sort after every dated run.
     if tostring(name):match("^release%-%d") and (not newest or name > newest) then newest = name end
   end
-  if not newest then return { measured = false }, { measured = false } end
-  local ok, journal = pcall(json.decode, M.read(dir .. "/" .. newest .. "/journal.json") or "")
-  if not ok or type(journal) ~= "table" then return { measured = false, run = newest }, { measured = false } end
-  local gate_s
+  local journal = newest and read_record(dir .. "/" .. newest .. "/journal.json")
+  if not journal then return { measured = false, run = newest }, deploy end
+  local checks_s
   if type(journal.gate) == "table" and #journal.gate > 0 then
-    gate_s = 0
+    checks_s = 0
     for _, check in ipairs(journal.gate) do
       local elapsed = type(check) == "table" and seconds(check.seconds)
-      if not elapsed then gate_s = nil; break end
-      gate_s = gate_s + elapsed
+      if not elapsed then checks_s = nil; break end
+      checks_s = checks_s + elapsed
     end
   end
-  local release = { measured = true, run = newest, at = tonumber(journal.created_at), gate_s = gate_s,
-    commit = tostring(journal.base or ""):sub(1, 12), finished = journal.finished_at or journal.done_at }
-  -- GO -> PUBLISHED, from the ONE owner (lua/core/release_measure.lua): the number this lane's line has always
-  -- named a target for, decided exactly as "wa land status" decides it. Absent is absent - a run that published
-  -- nothing prints no number, never a zero.
+  local gate = type(journal.steps) == "table" and journal.steps.gate
+  local gate_s = type(gate) == "table" and seconds(gate.seconds) or nil
+  if type(gate) == "table" then
+    local first, last = seconds(gate.started_at), seconds(gate.finished_at)
+    if first and last and last >= first then gate_s = last - first end
+  end
+  local release = { measured = true, run = newest, at = measure.go_at(journal), gate_s = gate_s or checks_s,
+    gate_checks_s = checks_s, gate_source = gate_s and "step" or (checks_s and "check_sum" or nil),
+    commit = tostring(journal.tree_commit or journal.base or ""):sub(1, 12), result = journal.result,
+    finished = seconds(journal.finished_at or journal.done_at) }
   release.published_s = measure.go_to_published(journal)
-  local deploy = { measured = false }
+  if journal.result == "done" then
+    release.finished = release.finished or seconds(journal.updated_at)
+    if release.finished and release.at and release.finished >= release.at then
+      release.elapsed_s = release.finished - release.at
+    end
+  end
   for _, entry in ipairs(type(journal.deploy) == "table" and journal.deploy or {}) do
-    local seconds = tonumber(entry.seconds)
-    if seconds and (not deploy.seconds or (tonumber(entry.started_at) or 0) > (deploy.at or 0)) then
-      deploy = { measured = true, seconds = seconds, node = entry.node, at = tonumber(entry.started_at), state = entry.state }
+    local duration = type(entry) == "table" and seconds(entry.seconds)
+    if duration and (not deploy.measured and not deploy.at or (seconds(entry.started_at) or 0) > (deploy.at or 0)) then
+      deploy = { measured = true, seconds = duration, node = entry.node, at = seconds(entry.started_at), state = entry.state }
     end
   end
   return release, deploy
@@ -517,13 +582,25 @@ function M.render(report)
       v.state == "red" and "RED" or tostring(v.state), v.behind and tostring(v.behind) or "?", v.age or "", v.phases and ("; " .. v.phases) or "")
   end
   local deploy = L.deploy or {}
-  out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
-    deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
-    or string.format("deploy   not measured (target %d s)", t.deploy.seconds)
+  local function clock(value) return value and (value .. " s") or "not measured" end
+  if deploy.source == "sentinel" then
+    local phases = {}
+    for _, field in ipairs({ "queue", "healthy", "installer" }) do
+      if deploy[field .. "_s"] then phases[#phases + 1] = field .. " " .. clock(deploy[field .. "_s"]) end
+    end
+    phases[#phases + 1] = "settled " .. clock(deploy.seconds)
+    if deploy.receipt_error then phases[#phases + 1] = deploy.receipt_error end
+    out[#out + 1] = string.format("deploy   local %s %s, %s (target %d s)  %s", deploy.commit or deploy.request_id,
+      deploy.state, table.concat(phases, ", "), t.deploy.seconds, ago(now, deploy.at))
+  else
+    out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
+      deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
+      or string.format("deploy   not measured (target %d s)", t.deploy.seconds)
+  end
   local release = L.release or {}
-  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %s, go->published %s (target cut->published %d min)  %s",
-    release.run, release.commit, release.gate_s and (release.gate_s .. " s") or "not measured",
-    release.published_s and (release.published_s .. " s") or "not measured", t.release.minutes, ago(now, release.at))
+  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, %s %s, go->published %s%s (target cut->published %d min)  %s",
+    release.run, release.commit, release.gate_source == "check_sum" and "gate check sum" or "gate", clock(release.gate_s),
+    clock(release.published_s), release.elapsed_s and (", elapsed " .. clock(release.elapsed_s)) or "", t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
   local art = report.artifacts
   if art then
