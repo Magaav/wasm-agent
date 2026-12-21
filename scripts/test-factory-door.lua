@@ -435,7 +435,7 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------------- release
-local CUT = { ["ls:/data/land"] = { "release-1", "release-2", "other" } }
+local CUT = { ["ls:/data/land"] = { "release-2", "other" } }
 local function with(journal, extra)
   local files = { ["ls:/data/land"] = CUT["ls:/data/land"], ["/data/land/release-2/journal.json"] = json.encode(journal) }
   for key, value in pairs(extra or {}) do files[key] = value end
@@ -477,11 +477,16 @@ end
 do
   -- ASKING AGAIN CONTINUES A STOPPED CUT, AND ONLY THAT CUT (EVOLUTION-PLAN.md section 5, 12/12: --resume is
   -- retired; the verb asked again is how its work is followed, and asking again starts nothing twice).
-  local stopped = with({ base = MAIN, run = "release-2", result = "stopped", stopped_at = "artifacts", stop_detail = "couldn't create a temp dir" })
+  local stopped = with({ schema = 1, release = true, base = MAIN, tree_commit = MAIN, run = "release-2",
+    start = { release = true, release_commit = MAIN, no_deploy = true }, result = "stopped",
+    stopped_at = "artifacts", stop_detail = "couldn't create a temp dir", steps = {
+      collect = { state = "done" }, plan = { state = "done" }, review = { state = "skipped" },
+      merge = { state = "skipped" }, gate = { state = "done" }, push = { state = "skipped" },
+      main = { state = "skipped" }, artifacts = { state = "failed" } } })
   local F, ran = world({ { "wa factory release --run ", 1, "release: refused(release_gate_red): the gate is red\nrelease: next: fix what it names" } }, stopped)
   local a = door.release(F, {})
   shaped(a, "release/stopped")
-  check(a.state == "resume refused" and a.code == 1 and a.next == "wa factory release", "a stopped cut is continued by the same door, and its refusal is that answer: " .. a.state)
+  check(a.state == "resume refused" and a.code == 1 and a.next == "wa land status --run release-2", "a refusal names the same run for inspection, not another attempt: " .. a.state)
   check(has(table.concat(a.facts, "\n"), "couldn't create a temp dir"), "with the step it stopped at and the detail")
   check(did(ran, "wa factory release --run 'release-2'") ~= nil, "by naming the SAME run: " .. tostring(did(ran, "wa factory release --run")))
   check(not did(ran, "--no-deploy"), "and no new cut is started beside it")
@@ -572,7 +577,7 @@ index 1234567..abcdef0 100644
     "installed indexed release wins even when download proof would accept the metadata tip")
   local reason = "GitHub Latest v0.1.19 lacks Windows client assets: install-windows.ps1 wa-windows-x64.zip wa-windows-x64.zip.sha256"
   local gap = { "wa_release_latest_client_gap", 0, reason }
-  F, ran = world({ index, ancestor, version_diff, download, gap }, green)
+  F, ran = world({ index, ancestor, version_diff, download, gap, { "wa factory release --commit", 0, "release: queued" } }, green)
   a = door.next(F)
   check(a.state == "a public client cut is due" and a.next == "wa factory release" and has(table.concat(a.facts, "\n"), reason),
     "installed node and index coverage do not hide missing Latest assets")
@@ -615,10 +620,264 @@ index 1234567..abcdef0 100644
   check(a.state == "cut started", "a tip whose code differs from the last release is cut: " .. a.state)
 end
 do
-  local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
+  local F, ran = world({ { "rev-parse --verify -q --end-of-options 'deadbeef^{commit}'", 0, SHA } })
   local a = door.release(F, { commit = "deadbeef" })
   shaped(a, "release/not on main")
   check(a.state == "not on main" and a.code == 1 and not did(ran, "wa factory release"), "a commit that is not on main is not released")
+end
+
+-- v0.1.35, in the machine's order. No notice seam: a new reader must recover the
+-- answer from the same run and the unit, including when Linux advanced origin/main.
+do
+  local land = dofile("lua/core/land.lua")
+  local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green" }) }
+  local path = "/data/land/release-2/journal.json"
+  local unit = { "list-units 'wa-release-cut-", 0, "wa-release-cut-35.service loaded active running" }
+  local download = { "wa_deploy_proven", 0 }
+  local pin = { "--end-of-options 'bbbbbbbb^{commit}'", 0, MAIN }
+  local ancestor = { "merge-base --is-ancestor", 0 }
+  local gap = { "wa_release_latest_client_gap", 0, "Latest lacks Windows" }
+  local status = "wa land status --run release-2"
+  local function journal(result, step)
+    local j = { schema = 1, release = true, run = "release-2", tree_commit = MAIN, base = MAIN, main_sha = MAIN,
+      start = { release = true, release_commit = MAIN, no_deploy = true }, result = result,
+      publish = { state = "published", tag = "node-bbbbbbbbbbbb", signed = true }, steps = {} }
+    for _, name in ipairs(land.STEPS) do
+      if name == step then
+        if result == "stopped" then
+          j.stopped_at, j.stop_detail = step, "channel refused"
+          j.steps[name] = { state = "failed", error = "linux_channel_not_signed" }
+          j.steps.report = { state = "done" } -- a stop renders a report too
+        else j.steps[name] = { state = "running" } end
+        break
+      end
+      j.steps[name] = { state = land.NO_DEPLOY_SKIPS[name] and "skipped" or "done" }
+    end
+    if j.steps.linux and j.steps.linux.state == "done" then j.linux = { state = "published", tag = "v0.1.35", index_commit = SHA } end
+    if j.steps.fresh and j.steps.fresh.state == "done" then j.fresh = { state = "proved", commit = MAIN, channel = "v0.1.35" } end
+    if j.steps.windows and j.steps.windows.state == "done" then j.windows = { state = "published", commit = MAIN } end
+    return j
+  end
+  local function quiet(ran, label)
+    check(not did(ran, "wa factory release") and not did(ran, "factory-health.sh") and not did(ran, "request deploy"), label .. ": no dispatch")
+  end
+  local function held(F, ran, label, state)
+    for _, a in ipairs({ door.next(F), door.release(F, {}), door.next(F) }) do
+      shaped(a, label)
+      check(a.state == state and (a.next == status or a.next == "wa factory status" or a.next:match("^journalctl %-%-user %-u wa%-release%-cut%-%d+%.service %-n 30 %-%-no%-pager$")),
+        label .. ": safe read only: " .. a.state .. " / " .. a.next)
+    end
+    quiet(ran, label)
+  end
+  local saved = INSTALLED
+  INSTALLED = MAIN
+  local files = with(journal("in_progress", "linux"), green)
+  local rules = { unit, download, gap }
+  local F, ran = world(rules, files)
+  held(F, ran, "node published, linux running, installed and gap", "cutting")
+  check(not did(ran, "wa_deploy_proven") and not did(ran, "wa_release_latest_client_gap"), "the unit precedes both network probes")
+  local stop = journal("stopped", "linux")
+  stop.steps.linux.error = "linux_channel_component_release_incomplete" -- v0.1.35, before upload
+  files[path] = json.encode(stop)
+  held(F, ran, "stop written before unit exits", "cutting")
+  unit[3] = ""
+  local a = door.next(F)
+  check(a.state == "cut stopped" and a.next == "wa factory release --commit " .. MAIN and has(table.concat(a.facts), "linux"), "only the stopped commit is due")
+  quiet(ran, "notice lost, next")
+  rules[#rules + 1] = { "wa factory release --run", 0, "release: queued in wa-release-cut-36" }
+  a = door.release(F, {})
+  check(a.state == "cut resumed" and a.next == status and did(ran, "wa factory release") == "wa factory release --run 'release-2' --commit " .. MAIN,
+    "continues the admitted journal once; no fresh cut, --resume or overrides of --no-deploy")
+  unit[3] = "wa-release-cut-36.service"
+  local moved = { "rev-parse origin/main", 0, SHA }
+  local index = { "show '" .. SHA .. ":releases/index-linux.json'", 0, json.encode({ tag = "v0.1.35", commit = MAIN }) }
+  rules = { unit, moved, index, ancestor, download, pin }
+  for _, step in ipairs({ "fresh", "windows" }) do
+    local j = journal("in_progress", step)
+    j.linux = { state = "published", index_commit = SHA }
+    j.prior_stops = { { step = "linux", result = "stopped" } }
+    files[path] = json.encode(j)
+    F, ran = world(rules, files)
+    held(F, ran, step .. " on original commit after main moved", "cutting")
+    check(has(table.concat(door.next(F).facts), MAIN), "distinguish the cut from the metadata commit")
+    unit[3] = ""
+    held(F, ran, "unit lost during " .. step, "cut incomplete")
+    unit[3] = "wa-release-cut-36.service"
+  end
+  unit[3] = ""
+  local incomplete = journal("done")
+  incomplete.steps.windows = nil
+  files[path] = json.encode(incomplete)
+  held(F, ran, "index commit cannot hide missing Windows proof", "cut incomplete")
+  local done = journal("done")
+  done.prior_stops = { { step = "linux" } }
+  done.publish.state = "already_present"
+  files[path] = json.encode(done)
+  check(door.next(F).state == "up to date", "finished Windows: indexed release is current")
+  a = door.release(F, { commit = "bbbbbbbb" })
+  check(a.state == "released" and a.next == "wa factory deploy --commit " .. MAIN, "explicit completed cut after main moves keeps full SHA")
+  quiet(ran, "completion")
+  INSTALLED = saved
+
+  F, ran = world({ download }, with(stop, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red" }) }))
+  held(F, ran, "red verdict cannot be bypassed by resume", "main is red")
+  for _, step in ipairs({ "publish", "deploy", "windows" }) do
+    local j = journal("stopped", step)
+    j.steps[step].error = "unknown_effect"
+    F, ran = world({ download }, with(j, green))
+    held(F, ran, "no replay of " .. step, "cut incomplete")
+  end
+  for _, change in ipairs({
+    function(j) j.steps.windows = nil end,
+    function(j) j.steps.gate = nil end,
+    function(j) j.publish.signed = nil end,
+    function(j) j.publish.tag = "node-aaaaaaaaaaaa" end,
+    function(j) j.windows.commit = nil end,
+    function(j) j.fresh.commit = nil end,
+    function(j) j.fresh.channel = "v0.1.34" end,
+    function(j) j.linux.tag = nil end,
+    function(j) j.windows = nil end,
+    function(j) j.steps.windows.state = "skipped" end,
+    function(j) j.windows = { commit = MAIN, state = "failed" } end,
+    function(j) j.fresh = { commit = MAIN, state = "failed" } end,
+    function(j) j.steps = nil end,
+  }) do
+    local j = journal("done")
+    change(j)
+    F, ran = world({ download }, with(j, green))
+    held(F, ran, "incomplete compiled acceptance", "cut incomplete")
+  end
+  F, ran = world({ { "wa factory release --run", 0, "no receipt" } }, with(stop, green))
+  a = door.release(F, {})
+  check(a.state == "resume unknown" and a.next == status, "exit zero without admission is not a resume receipt")
+  for _, rc in ipairs({ 0, 124, 125 }) do
+    F, ran = world({ pin, ancestor, { "wa factory release --commit", rc, "", "lost receipt" } }, green)
+    a = door.release(F, { commit = "bbbbbbbb" })
+    check(a.state == "cut unknown" and a.next == "wa factory status" and did(ran, "wa factory release --commit " .. MAIN .. " --no-deploy"),
+      "a missing dispatch receipt never invites a second cut")
+  end
+  F, ran = world({ { "fetch -q origin", 1 }, download }, green)
+  held(F, ran, "stale main", "main unknown")
+  F, ran = world({ pin, ancestor, { "wa factory release --commit", 0, "release: queued" } }, green)
+  a = door.release(F, { commit = "bbbbbbbb" })
+  check(a.state == "cut started" and a.next == "wa factory status" and has(table.concat(a.facts), MAIN), "explicit fresh dispatch keeps the resolved SHA and read-only follow")
+  for _, change in ipairs({
+    function(j) j.result = "stopped_at_until" end,
+    function(j) j.start.until_step = "linux" end,
+    function(j) j.result = "in_progress" end,
+    function(j) j.steps.report.state = "running" end,
+    function(j) j.steps.publish.state = "running" end,
+    function(j) j.steps.linux.error = "step_crashed" end,
+    function(j) j.steps.linux.error = "linux_channel_failed" end,
+    function(j) j.steps.linux.error = "unknown_effect" end,
+    function(j) j.steps.linux.error = "remote_closed_after_write" end,
+    function(j) j.publish.signed = nil end,
+    function(j) j.publish.tag = "node-aaaaaaaaaaaa" end,
+    function(j) j.steps.collect.state = "skipped" end,
+    function(j) j.steps.linux.error = "linux_index_not_readback" end,
+    function(j) j.publish.state = "unknown" end,
+    function(j) j.publish.signed = false end,
+    function(j) j.linux = { state = "published" } end,
+    function(j) j.result = "done"; j.stopped_at = nil end,
+  }) do
+    local j = journal("stopped", "linux")
+    change(j)
+    F, ran = world({ download, gap }, with(j, green))
+    held(F, ran, "conflicting or ambiguous stop", "cut incomplete")
+  end
+  for _, step in ipairs({ "linux", "fresh", "windows" }) do
+    local j = journal("in_progress", step)
+    j.publish.state = "already_present"
+    F, ran = world({ download }, with(j, green))
+    held(F, ran, "already present is not done during " .. step, "cut incomplete")
+    j.result = "done"
+    F, ran = world({ download }, with(j, green))
+    held(F, ran, "contradictory done during " .. step, "cut incomplete")
+  end
+  for _, change in ipairs({
+    function(j) j.run = "release-1" end,
+    function(j) j.tree_commit = SHA end,
+    function(j) j.main_sha = SHA end,
+    function(j) j.start.release_commit = SHA end,
+    function(j) j.windows = { state = "published", commit = SHA } end,
+    function(j) j.landing = true end,
+  }) do
+    local j = journal("stopped", "linux")
+    change(j)
+    F, ran = world({ download }, with(j, green))
+    held(F, ran, "wrong journal identity", "release unknown")
+  end
+  F, ran = world({ moved, download, ancestor, pin }, with(stop, green))
+  held(F, ran, "stopped on another commit", "cut incomplete")
+  stop.publish.state = "already_present"
+  F, ran = world({ moved, ancestor, pin, { "wa factory release --run", 125, "", "notice lost" } }, with(stop, green))
+  a = door.release(F, { commit = "bbbbbbbb" })
+  check(a.code ~= 0 and a.next == status and has(table.concat(a.facts), "notice lost") and did(ran, "wa factory release --run 'release-2' --commit " .. MAIN),
+    "unknown admission of an already-published resume: inspect, never retry as a new cut")
+  F, ran = world({ pin, ancestor }, with({ run = "release-2", base = MAIN, result = "done", plan = { lua_only = "signed tree" } }))
+  a = door.release(F, { commit = "bbbbbbbb" })
+  check(a.state == "released (Lua only)" and a.next == "wa factory status", "an explicit tree release never offers unpinned deploy")
+  F, ran = world({ { "show '" .. MAIN, 0, json.encode({ commit = SHA }) }, pin, ancestor })
+  a = door.release(F, { commit = "bbbbbbbb" })
+  check(a.state == "nothing to release" and a.next == "wa factory status", "no substitution of another indexed SHA for an explicit target")
+
+  for _, rule in ipairs({ { unit[1], 1, "", "bus unavailable" }, { unit[1], 125 }, { unit[1], 0, "garbage" },
+    { unit[1], 0, "wa-release-cut-1.service\nwa-release-cut-2.service" }, { "find land", 1 }, { ":releases/index-linux.json", 128 }, { ":releases/index-linux.json", 0, "not JSON" },
+    { "wa_deploy_proven", 124 }, { "wa_deploy_proven", 2 }, { "wa_deploy_proven", 125 }, { gap[1], 2 } }) do
+    F, ran = world({ rule }, green)
+    held(F, ran, "unknown " .. rule[1] .. " " .. rule[2], "release unknown")
+    check(not has(did(ran, unit[1]), "| awk"), "unit status cannot be masked by a pipeline")
+  end
+  F, ran = world({ download }, with(stop, green))
+  F.list = function() error("inventory unreadable") end
+  held(F, ran, "list failure", "release unknown")
+  F, ran = world({ download }, with(stop, green))
+  F.read = function() return "{" end
+  held(F, ran, "torn journal", "release unknown")
+  local earlier = journal("stopped", "linux")
+  earlier.run = "release-1"
+  F, ran = world({ download }, with(stop, { ["ls:/data/land"] = { "release-1", "release-2" },
+    ["/data/land/release-1/journal.json"] = json.encode(earlier) }))
+  held(F, ran, "competing unresolved runs", "release unknown")
+  F, ran = world({ download }, with(stop, green))
+  local read, reads = F.read, 0
+  F.read = function(file)
+    if file == path then
+      reads = reads + 1
+      if reads > 1 then return json.encode(journal("in_progress", "fresh")) end
+    end
+    return read(file)
+  end
+  check(door.release(F, {}).next == "wa factory status", "changed bytes in the same journal cancel admission")
+  quiet(ran, "changed journal")
+  for _, resume in ipairs({ true, false }) do
+    for _, race in ipairs({ "owner", "bus", "journal", "main" }) do
+      for _, verb in ipairs({ "next", "release" }) do
+        F, ran = world({}, resume and with(stop, green) or green)
+        local run, list, probes, lists = F.run, F.list, 0, 0
+        F.run = function(cmd)
+          local r = run(cmd)
+          if has(cmd, race == "main" and "rev-parse origin/main" or unit[1]) then
+            probes = probes + 1
+            if probes > 1 then
+              if race == "bus" then r.code = 1 end
+              if race == "owner" then r.stdout = "wa-release-cut-37.service" end
+              if race == "main" then r.stdout = SHA end
+            end
+          end
+          return r
+        end
+        F.list = function(dir)
+          lists = lists + 1
+          if race == "journal" and lists > 1 then return { "release-3" } end
+          return list(dir)
+        end
+        a = door[verb](F, {})
+        check(a.next == "wa factory status", verb .. " rechecks " .. race .. " before dispatch or advice")
+        quiet(ran, race)
+      end
+    end
+  end
 end
 
 -- ----------------------------------------------------------------------------------------------------- deploy
@@ -932,7 +1191,7 @@ do
   check(a.state == "a Lua-only release waits to be installed" and a.next == "wa factory deploy", "a finished Lua-only cut of main: deploy is due, not release: " .. a.state)
   -- and one that did not finish is no release
   a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "stopped", plan = { lua_only = "x" } }))))
-  check(a.next == "wa factory release", "a Lua-only cut that stopped is no release: " .. a.next)
+  check(a.next == "wa land status --run release-2", "a Lua-only stop missing its step needs inspection: " .. a.next)
 end
 
 -- ------------------------------------------------------------------------------ the session an operation exported

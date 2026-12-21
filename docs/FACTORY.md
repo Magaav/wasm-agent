@@ -72,6 +72,14 @@ starts a new clock. A merge can require another proof (#421: 296 s of a 318 s me
 fresh phase record, the answer names the merge recheck and where its log **will** be written on completion.
 Without that evidence, `merging` alone does not mean tests are running.
 
+**Following a cut.** `wa factory next` reads the release unit and the recorded steps before
+recommending another action. A published node tag is not a completed release. If a step
+stopped, inspect `wa land status --run <id>`. Asking the release door again can resume a
+known safe stop on the same tree, not an ambiguous remote write. `--run <id>` requires the
+original release journal and never creates a new one. Repeat an explicit `--until <step>`
+boundary even if the run failed before reaching it. Missing evidence or a lost admission
+reply calls for reading status, not submitting another cut.
+
 **One spelling per verb (12/12).** `wa release cut` is retired: `wa factory release` absorbed it, with every
 argument and every guard it had (the cut's own flags - `--dry-run`, `--no-deploy`, `--until <step>`, `--signer`,
 `--run <id>` - travel through the same verb). The old spelling is refused BY NAME, from the list in
