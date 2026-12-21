@@ -477,7 +477,12 @@ end
 do
   -- ASKING AGAIN CONTINUES A STOPPED CUT, AND ONLY THAT CUT (EVOLUTION-PLAN.md section 5, 12/12: --resume is
   -- retired; the verb asked again is how its work is followed, and asking again starts nothing twice).
-  local stopped = with({ base = MAIN, run = "release-2", result = "stopped", stopped_at = "artifacts", stop_detail = "couldn't create a temp dir" })
+  local stopped = with({ schema = 1, release = true, base = MAIN, tree_commit = MAIN, run = "release-2",
+    start = { release = true, release_commit = MAIN, no_deploy = true }, result = "stopped",
+    stopped_at = "artifacts", stop_detail = "couldn't create a temp dir", steps = {
+      collect = { state = "done" }, plan = { state = "done" }, review = { state = "skipped" },
+      merge = { state = "skipped" }, gate = { state = "done" }, push = { state = "skipped" },
+      main = { state = "skipped" }, artifacts = { state = "failed" } } })
   local F, ran = world({ { "wa factory release --run ", 1, "release: refused(release_gate_red): the gate is red\nrelease: next: fix what it names" } }, stopped)
   local a = door.release(F, {})
   shaped(a, "release/stopped")
@@ -648,8 +653,8 @@ do
       end
       j.steps[name] = { state = land.NO_DEPLOY_SKIPS[name] and "skipped" or "done" }
     end
-    if j.steps.linux and j.steps.linux.state == "done" then j.linux = { state = "published", index_commit = SHA } end
-    if j.steps.fresh and j.steps.fresh.state == "done" then j.fresh = { state = "proved", commit = MAIN } end
+    if j.steps.linux and j.steps.linux.state == "done" then j.linux = { state = "published", tag = "v0.1.35", index_commit = SHA } end
+    if j.steps.fresh and j.steps.fresh.state == "done" then j.fresh = { state = "proved", commit = MAIN, channel = "v0.1.35" } end
     if j.steps.windows and j.steps.windows.state == "done" then j.windows = { state = "published", commit = MAIN } end
     return j
   end
@@ -672,6 +677,7 @@ do
   held(F, ran, "node published, linux running, installed and gap", "cutting")
   check(not did(ran, "wa_deploy_proven") and not did(ran, "wa_release_latest_client_gap"), "the unit precedes both network probes")
   local stop = journal("stopped", "linux")
+  stop.steps.linux.error = "linux_channel_component_release_incomplete" -- v0.1.35, before upload
   files[path] = json.encode(stop)
   held(F, ran, "stop written before unit exits", "cutting")
   unit[3] = ""
@@ -723,6 +729,13 @@ do
   end
   for _, change in ipairs({
     function(j) j.steps.windows = nil end,
+    function(j) j.steps.gate = nil end,
+    function(j) j.publish.signed = nil end,
+    function(j) j.publish.tag = "node-aaaaaaaaaaaa" end,
+    function(j) j.windows.commit = nil end,
+    function(j) j.fresh.commit = nil end,
+    function(j) j.fresh.channel = "v0.1.34" end,
+    function(j) j.linux.tag = nil end,
     function(j) j.windows = nil end,
     function(j) j.steps.windows.state = "skipped" end,
     function(j) j.windows = { commit = MAIN, state = "failed" } end,
@@ -757,6 +770,9 @@ do
     function(j) j.steps.linux.error = "step_crashed" end,
     function(j) j.steps.linux.error = "linux_channel_failed" end,
     function(j) j.steps.linux.error = "unknown_effect" end,
+    function(j) j.steps.linux.error = "remote_closed_after_write" end,
+    function(j) j.publish.signed = nil end,
+    function(j) j.publish.tag = "node-aaaaaaaaaaaa" end,
     function(j) j.steps.collect.state = "skipped" end,
     function(j) j.steps.linux.error = "linux_index_not_readback" end,
     function(j) j.publish.state = "unknown" end,

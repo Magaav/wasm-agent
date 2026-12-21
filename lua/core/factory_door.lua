@@ -722,88 +722,14 @@ end
 
 -- ------------------------------------------------------------------------------------------- wa factory release
 
--- The lane is global. The journal is about ONE tree, not whatever origin/main points at when
--- the reader arrives. Linux itself can advance main while fresh and Windows are still pending.
-local function cut_target(j)
-  local start = j.start or {}
-  if type(start) ~= "table" or j.landing or start.landing or j.release == false or start.release == false then return nil end
-  local sha = j.tree_commit or j.base or j.main_sha or start.release_commit
-  if type(sha) ~= "string" or #sha ~= 40 or not sha:match("^%x+$") then return nil end
-  for _, key in ipairs({ "base", "main_sha", "tree_commit" }) do
-    if j[key] ~= nil and j[key] ~= sha then return nil end
-  end
-  for _, key in ipairs({ "publish", "fresh", "windows" }) do
-    local receipt = j[key]
-    if receipt ~= nil and (type(receipt) ~= "table" or (receipt.commit and receipt.commit ~= sha)) then return nil end
-  end
-  local wanted = start.release_commit
-  if wanted and (type(wanted) ~= "string" or #wanted < 7 or sha:sub(1, #wanted) ~= wanted) then return nil end
-  return sha
+local recovery = dofile("lua/core/release_recovery.lua")
+local cut_target, published = recovery.target, recovery.published
+local machine
+local function release_machine()
+  if not machine then machine = dofile("lua/core/land.lua") end
+  return machine
 end
-
-local function published(receipt)
-  return type(receipt) == "table" and receipt.signed ~= false
-    and (receipt.state == "published" or receipt.state == "already_present")
-end
-
--- land.run skips only done/skipped steps. Never send --run if doing so would replay an
--- unsettled earlier effect, drop an intentional boundary, or retry an ambiguous write.
-local function resumable(j)
-  if j.result ~= "stopped" or not j.stopped_at or j.until_step or (j.start or {}).until_step then return false end
-  local land = dofile("lua/core/land.lua")
-  local stop = land.step_index(j.stopped_at)
-  if not stop then return false end
-  if not j.steps then return not j.schema and j.stopped_at == "artifacts" and not j.publish end
-  if type(j.steps) ~= "table" or (j.schema and (not j.tree_commit or j.release ~= true)) then return false end
-  if j.schema and (type(j.steps.collect) ~= "table" or j.steps.collect.state ~= "done") then return false end
-  for i, name in ipairs(land.STEPS) do
-    local step = j.steps[name] or {}
-    if type(step) ~= "table" then return false end
-    if i < stop then
-      if step.state ~= "done" and step.state ~= "skipped" then return false end
-    elseif i == stop then
-      if step.state ~= "failed" and step.state ~= "flaky" then return false end
-      if step.error == "step_crashed" then return false end
-      if name == "linux" then
-        -- A refusal before upload is a stop. A transport failure during upload or
-        -- the push/readback window is not proof that nothing was written.
-        local reason = tostring(step.error or "")
-        if reason == "" or reason == "linux_channel_failed" or reason:find("unknown", 1, true)
-          or reason:find("timeout", 1, true) or reason:find("upload", 1, true)
-          or reason:match("^linux_index_") then return false end
-      end
-    elseif step.state and step.state ~= "pending" and not (name == "report" and step.state == "done") then return false end
-  end
-  for _, name in ipairs({ "publish", "linux", "fresh", "windows" }) do
-    if stop <= land.step_index(name) and j[name] then return false end
-  end
-  if stop > land.step_index("publish") and not (published(j.publish) and j.steps.publish.state == "done") then return false end
-  if stop > land.step_index("linux") and not published(j.linux) then return false end
-  -- Only steps safe to continue: the Linux step checks tag ownership and live index coverage;
-  -- fresh is a scratch proof. Publisher, signer and fleet effects need separate reconciliation.
-  return j.stopped_at == "artifacts" or j.stopped_at == "gate" or j.stopped_at == "linux"
-    or j.stopped_at == "fresh" or j.stopped_at == "report"
-end
-
-local function completed(j)
-  if j.stopped_at or (j.publish and not published(j.publish)) then return false end
-  -- A legacy publish receipt without a step ledger is only useful with independent
-  -- download proof. A modern journal cannot opt out of its own acceptance steps.
-  if not j.steps then return not j.schema and (j.result == "done" or (not j.result and published(j.publish))) end
-  if j.result ~= "done" or type(j.steps) ~= "table" then return false end
-  for _, step in pairs(j.steps) do
-    if type(step) ~= "table" or (step.state ~= "done" and step.state ~= "skipped") then return false end
-  end
-  if type(j.plan) == "table" and j.plan.lua_only and not j.publish then
-    return j.steps.sign and j.steps.sign.state == "done"
-  end
-  for _, name in ipairs({ "publish", "linux", "fresh", "windows" }) do
-    if not j.steps[name] or j.steps[name].state ~= "done" then return false end
-  end
-  if j.schema and (not j.linux or not j.fresh or not j.windows) then return false end
-  return published(j.publish) and (not j.linux or published(j.linux))
-    and (not j.fresh or j.fresh.state == "proved") and (not j.windows or j.windows.state == "published")
-end
+local function completed(j) return recovery.completed(j, release_machine()) end
 
 local function cut_snapshot(F, sha)
   local dir = F.data_dir() .. "/land"
@@ -930,7 +856,7 @@ local function released(F, repo, root, door, facts, tip, sha, installed)
     facts[#facts + 1] = "cut " .. j.run .. " of " .. snapshot.target .. ": " .. tostring(j.result or "legacy receipt")
       .. (published(j.publish) and ("; node " .. j.publish.state) or "")
     if type(j.steps) == "table" then
-      for _, name in ipairs(dofile("lua/core/land.lua").STEPS) do
+      for _, name in ipairs(release_machine().STEPS) do
         local step = j.steps[name]
         if type(step) == "table" and step.state == "running" then facts[#facts + 1] = "journal: " .. name .. " running" end
       end
@@ -963,7 +889,7 @@ local function released(F, repo, root, door, facts, tip, sha, installed)
     if snapshot.target ~= sha or snapshot.head ~= snapshot.text then
       return hold("the stopped or incomplete cut is not the latest cut of the requested tree", j, "cut incomplete")
     end
-    if not resumable(j) then return hold("no unambiguous resume of this journal", j, "cut incomplete") end
+    if not recovery.resumable(j, release_machine()) then return hold("no unambiguous resume of this journal", j, "cut incomplete") end
     -- Collect admitted the original tree. Never override a subsequent red verdict on it.
     if health_of(F, sha) == "red" then return hold("factory health now judges this tree red", j, "main is red") end
     local blocked = recheck()
