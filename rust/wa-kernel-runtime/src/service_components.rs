@@ -444,18 +444,11 @@ pub fn run_once(installed: &Installed, grant: &Grant, component: &Component, sha
             builder.env(key, &value);
         }
     }
-    // Secrets are read by the host from their file and handed only through `credentials.get`.
-    let mut secrets = std::collections::BTreeMap::new();
-    for (key, name) in &grant.file_env {
-        let path = if name.starts_with('/') || name.as_bytes().get(1) == Some(&b':') { name.clone() } else { std::env::var(name).unwrap_or_default() };
-        if let Ok(value) = std::fs::read_to_string(&path) {
-            secrets.insert(key.clone(), value.trim().to_string());
-        }
-    }
-    // docs/VAULT.md: the same granted names, now backed by the vault. The vault answers first (a key the
-    // operator migrated or rotated wins over a stale file); a name it does not have keeps the file's
-    // value, so a node with no vault behaves exactly as before. The overlay reports names, never values.
-    crate::vault_host::overlay_run_secrets(&installed.name, grant.file_env.keys().cloned(), &mut secrets);
+    // Only credentials.get can consume these, after its own credentials.read check.
+    let secrets = match crate::vault_host::run_secrets(&installed.name, &grant.file_env) {
+        Ok(values) => values,
+        Err(reason) => return reason,
+    };
     // Declared in the manifest, capped by the node (`wa_governance::component_limits`): the same
     // resolution in both runners and in the wasip1 one, so a component cannot be given one memory cap
     // by one contract and another by the next.

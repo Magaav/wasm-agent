@@ -34,6 +34,21 @@ Existing: `env`, `file_env`, `net`, `config`. New for services:
 | `listen` | `["127.0.0.1:28787"]` | an accepted-connection handle per client (the operator/MCP API) |
 | `stt` / `ocr` | `true` | `wa_media.transcribe(bytes, language) → text` with the host's bounded worker |
 
+### Sealed service credentials
+
+For a trusted `wa:kernel` 0.1 or 0.2 service only, bind a private string with e.g.
+`"file_env":{"TOKEN":"vault:work"}`. The manifest must declare `file_env` for `TOKEN`, the node
+must permit `credentials.read` for `TOKEN`, and `policy.json` must explicitly grant the installed
+component the entry, e.g. `"vault":{"reveal":[{"component":"demo","entry":"string/work"}]}`.
+An entry wildcard does not cover `string/`. Neither a path nor an environment variable is read for
+that binding. A missing or refused entry prevents guest instantiation even on retries. Check
+service status (last exit and backoff), not just the supervisor start receipt. One-shot and preview1
+environment injection cannot use these bindings.
+
+**The approved component receives plaintext** from `credentials.get`. Trust its code and restrict
+its outputs and network separately. This is not a shell substitution or a way to show a value to a
+model. Restart after rotation or revocation: a running instance keeps its start-time credentials.
+
 ## Runtime shape
 
 - One long-lived instance per service, in its own thread; epoch interruption for fairness, memory cap

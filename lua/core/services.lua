@@ -37,6 +37,11 @@ end
 local function dense(list,max)if type(list)~='table' or #list>max then return false end;for k,v in pairs(list)do if type(k)~='number' or type(v)~='string' then return false end end;return true end
 local function absolute(v)return type(v)=='string' and (v:sub(1,1)=='/' or v:match('^%a:[/\\]')~=nil) end
 
+local function sealed(name)
+ local id=name:match('^vault:([A-Za-z0-9_.%-]+)$')
+ return id and #id<=48 and id~='.' and id~='..'
+end
+
 function M.validate(def)
  if type(def)~='table' then return 'invalid_service_definition' end
  local allowed={name=true,env=true,file_env=true,net=true,config=true,description=true,dirs=true}
@@ -50,7 +55,7 @@ function M.validate(def)
   if def[field]~=nil then
    if type(def[field])~='table' then return 'invalid_service_references' end
    for k,name in pairs(def[field])do
-    if type(k)~='string' or type(name)~='string' or not (name:match('^[A-Za-z_][A-Za-z0-9_]*$') or (field=='file_env' and absolute(name) and not name:find('[\r\n%z]'))) then return 'service_credentials_require_references' end
+    if type(k)~='string' or type(name)~='string' or not (name:match('^[A-Za-z_][A-Za-z0-9_]*$') or (field=='file_env' and (sealed(name) or (absolute(name) and not name:find('[\r\n%z]'))))) then return 'service_credentials_require_references' end
    end
   end
  end

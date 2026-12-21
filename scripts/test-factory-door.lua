@@ -11,8 +11,8 @@
 --     (Victor 07/12: "all doors should not hurt but be nice to your reasoning");
 --   * an argument a door does not declare being read as something else.
 --
--- Hermetic: the factory runner, reader and lister are seams. Only the moving-main fixture uses a scratch Git repo
--- and the real download-proof helper; no live queue, lane, network, sentinel or installer is invoked.
+-- Hermetic: the factory runner, reader and lister are seams. The impact and moving-main fixtures use scratch Git repos
+-- and real comparison / download-proof helpers; no live queue, lane, network, sentinel or installer is invoked.
 local json = dofile("lua/vendor/json.lua")
 local door = dofile("lua/core/factory_door.lua")
 
@@ -45,7 +45,7 @@ local BASE = {
   { "list-units 'wa-deploy-", 0, "" },
   { "wa_deploy_proven", 1 },
   -- Installed and the tip differ in something a node loads, unless a case says otherwise.
-  { "wa_compiled_inputs_digest", 1 },
+  { "wa_compiled_input", 1 },
   { "wa-sentinel' status", 0, "  node:      up    port 8799  pid 1 (wa serve)" },
   { "protocol retirement-status", 0, json.encode({ released = true, id = "previous", phase = "verified" }) },
   { "/session/owner", 0, json.encode({ session = { id = "sess-1", user_id = "master" } }) },
@@ -1024,24 +1024,70 @@ do
   INSTALLED = saved
 end
 
+local same_inputs = { "wa_compiled_input", 0, json.encode({
+  schema = 1, files = { "scripts/deploy-shipped.json" }, directories = { "ui/", "lua/" }, globs = { "scripts/lib/*" },
+  wave_closure_files = { "scripts/gate-check.mjs" },
+}) .. "\0docs/readme\0" }
+
 -- THE TIP CHANGES NOTHING THIS NODE LOADS (08/12: a release cut writes its index commit onto main, and the door asked the
 -- sentinel again for byte-identical bytes). Same binary inputs, Lua tree and scripts read as installed - and nothing is asked.
 do
   local saved = INSTALLED
   INSTALLED = ("e"):rep(40)
-  local F, ran = world({ { "wa_compiled_inputs_digest", 0 } })
+  local F, ran = world({ same_inputs })
   local a = door.deploy(F, {})
   shaped(a, "deploy/same bytes")
   check(a.state == "installed" and a.code == 0, "a tip that changes nothing this node loads is installed")
   check(not did(ran, "request deploy"), "and the sentinel is asked nothing")
-  check(did(ran, "verify-deployed.sh' --commit " .. INSTALLED) ~= nil, "the install verified is the installed commit")
+  check(did(ran, "verify-deployed.sh' --commit '" .. INSTALLED .. "'") ~= nil, "the install verified is the installed commit")
   check(has(table.concat(a.facts, "\n"), "changes nothing this node loads"), "and the answer says why")
-  F, ran = world({ { "wa_compiled_inputs_digest", 0 } })
+  F, ran = world({ same_inputs })
   a = door.next(F, {})
   check(a.state == "up to date", "next agrees: up to date")
   F, ran = world({})
   a = door.deploy(F, {})
   check(a.state == "requested", "bytes that differ are still asked")
+  INSTALLED = saved
+end
+
+-- Exercise the actual verifier pipeline against a temporary script. All git,
+-- network and Sentinel calls stay in world(), including any unexpected requests.
+do
+  local saved, run = INSTALLED, dofile("lua/core/factory.lua").run
+  INSTALLED = ("e"):rep(40)
+  local tmp = run("mktemp -d")
+  local root = tmp.stdout:gsub("%s+$", "")
+  assert(tmp.code == 0 and root ~= "" and not root:find("'", 1, true))
+  local repo = root .. "/test checkout"
+  local verifier = "'" .. repo .. "/scripts/verify-deployed.sh'"
+  assert(run("mkdir -p 'test checkout/scripts'", root).code == 0)
+  local function verify(line, code)
+    assert(run("printf '%s\\n' 'echo \"" .. line .. "\"' 'exit " .. code .. "' > " .. verifier, root).code == 0)
+    local F, ran = world({ same_inputs })
+    local stub = F.run
+    F.repo = function() return repo end
+    F.run = function(cmd, cwd)
+      if has(cmd, verifier) then return run(cmd, cwd) end
+      return stub(cmd, cwd)
+    end
+    local a = door.deploy(F, { status = true })
+    check(not did(ran, "request deploy"), "verification cannot trigger installation")
+    return a
+  end
+  local pass = "verify-deployed: PASS (17 checks)"
+  local a = verify(pass, 0)
+  check(a.state == "installed" and a.code == 0, "the real success line verifies")
+  check(has(a.next, INSTALLED:sub(1, 12)), "a byte-identical tip is not the installed commit")
+  for _, case in ipairs({ { pass, 1 }, { pass, 124 }, { "diagnostic: PASS", 0 },
+      { "verify-deployed: PASS (0 checks)", 0 }, { "verify-deployed: FAILED (1 of 17)", 1 } }) do
+    a = verify(case[1], case[2])
+    check(a.state == "installed, not verified" and a.code == 1,
+      "no false success: " .. case[1] .. " exit " .. case[2])
+    check(not has(table.concat(a.facts, "\n"), "PASS"), "failed verification prints no success verdict")
+    check(a.next == "bash " .. verifier .. " --commit '" .. INSTALLED .. "'",
+      "a diagnostic retry quotes the script and checks the same installed commit")
+  end
+  assert(run("rm -rf -- '" .. root .. "'").code == 0)
   INSTALLED = saved
 end
 
@@ -1063,7 +1109,7 @@ do
     { "main unknown", { { "rev-parse origin/main", 1 } }, "target_not_proven", "wa factory release --commit " .. MAIN },
     { "proof timeout", { { "wa_deploy_proven", 124 } }, "timed out", "check-release-complete.sh" },
     { "proof unknown", { { "wa_deploy_proven", 2 } }, "proof unknown", "check-release-complete.sh" },
-    { "byte-equivalent but different commit", { { "wa_compiled_inputs_digest", 0 } }, "target_not_proven", "wa factory release" },
+    { "byte-equivalent but different commit", { same_inputs }, "target_not_proven", "wa factory release" },
     { "unsettled", { proven, blocked }, prior, "protocol retirement-status" },
     { "guard failed", { proven, { "protocol retirement-status", 1 } }, "reservation unknown", "protocol retirement-status" },
     { "missing receipt", { proven, { "protocol retirement-status", 1, "", "Error: No such file or directory (os error 2)" },
@@ -1100,9 +1146,67 @@ do
   local saved = INSTALLED
   INSTALLED = MAIN
   a, ran = exact({ { "rev-parse origin/main", 0, SHA } })
-  check(a.state == "installed" and did(ran, "verify-deployed.sh' --commit " .. MAIN) and not did(ran, "request deploy"),
+  check(a.state == "installed" and did(ran, "verify-deployed.sh' --commit '" .. MAIN .. "'") and not did(ran, "request deploy"),
     "the exact commit is already installed: verify it, not the tip, and ask nothing")
   INSTALLED = saved
+end
+
+-- A changed path must be judged at BOTH commits, not by walking the files left on disk.
+-- Keep one change per pair: e.g. a script in the UI commit would mask a missed UI update.
+do
+  local F = dofile("lua/core/factory.lua")
+  local function must(cmd, cwd)
+    local r = F.run(cmd, cwd)
+    assert(r.code == 0, cmd .. ": " .. tostring(r.stderr))
+    return (r.stdout:gsub("%s+$", ""))
+  end
+  local root = host.getenv("WASM_AGENT_LUA_ROOT") or "."
+  local repo = must("mktemp -d")
+  assert(repo ~= "" and not repo:find("'", 1, true))
+  local manifest = root .. "/scripts/deploy-shipped.json"
+  must("git init -q -b fixture && mkdir -p scripts docs releases ui skills jobs lua/core && cp '"
+    .. manifest:gsub("'", "'\\''") .. "' scripts/ && echo before > lua/core/gone.lua", repo)
+  local function commit(change)
+    return must(change .. " && git add -A && git -c user.name=test -c user.email=t@example.invalid "
+      .. "-c commit.gpgsign=false commit -qm fixture && git rev-parse HEAD", repo)
+  end
+  local prev = commit("echo first > docs/readme")
+  local function pair(change, same)
+    local tip = commit(change)
+    check(door.loads_same(F, repo, root, prev, tip) == same, "deploy impact: " .. change)
+    prev = tip
+  end
+  pair("echo next > docs/readme", true)
+  local docs = prev
+  pair("echo index > releases/index-linux.json", true)
+  check(door.loads_same(F, repo, root, docs:sub(1, 12), prev), "an unambiguous installed abbreviation works")
+  check(door.loads_same(F, repo, root, prev, prev), "no changed paths is a measured result")
+  for _, response in ipairs({
+    { code = 0, stdout = same_inputs[3], stdout_truncated = true },
+    { code = 0, stdout = same_inputs[3]:sub(1, -2) },
+    { code = 1, stdout = same_inputs[3] },
+  }) do
+    check(not door.loads_same({ run = function() return response end }, repo, root, docs, prev),
+      "an incomplete comparison cannot prove an empty change")
+  end
+  pair("echo ui > 'ui/app with spaces.js'", false)
+  -- A hex-looking ref must not stand in for a missing object, or override a real abbreviated ID.
+  must("git branch 000000000000 HEAD && git branch " .. docs:sub(1, 12) .. " HEAD", repo)
+  check(not door.loads_same(F, repo, root, "000000000000", prev), "a ref is not an installed object ID")
+  check(not door.loads_same(F, repo, root, docs:sub(1, 12), prev), "a ref cannot mask the installed commit")
+  pair("git mv 'ui/app with spaces.js' docs/moved", false)
+  pair("echo skill > skills/SKILL.md", false)
+  pair("echo job > jobs/disk-reclaim.json", false)
+  pair("git rm -q lua/core/gone.lua", false)
+  pair("echo agent > AGENTS.orchestrator.md", false)
+  pair("echo compiled > build.rs", false)
+  pair("echo shipped > scripts/verify-install.sh", false)
+  check(not door.loads_same(F, repo, root, prev, ("0"):rep(40)), "an unknown target never matches")
+  pair([[echo '{"schema":1,"directories":[],"files":["scripts/deploy-shipped.json"],"globs":[]}' > scripts/deploy-shipped.json]], false)
+  pair("echo missed > ui/app.js", false)
+  pair("echo '{}' > scripts/deploy-shipped.json", false)
+  pair("echo unknown > docs/readme", false)
+  must("rm -rf -- '" .. repo .. "'")
 end
 
 -- Resolve an abbreviation in Git, prove A with the factory's artifacts.tsv, then advance the checkout AND

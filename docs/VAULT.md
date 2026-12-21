@@ -648,9 +648,11 @@ operator can read afterwards that the file is gone.
 `wa vault import-provider-keys --from <keys-dir>` (and the node's first start) reads `*.key` files and puts
 each one in the vault: a name that is already there **with the same value** is `kept` (that is what makes a
 second start a no-op), a name that is there **with a different value** is `refused` and never overwritten,
-and the source file is never touched. The node overlays the vault's answer for the granted `file_env` names
-on top of the file's (`wa_kernel_runtime::vault_host::overlay_run_secrets`), so a migrated or rotated key
-wins over a stale copy and a node with no vault behaves exactly as before.
+and the source file is never touched. Both credential-aware service runners resolve `file_env` on each start
+(`wa_kernel_runtime::vault_host::run_secrets`). For ordinary file grants a matching plain vault entry
+wins before reading any file. Only an absent name or unconfigured node permits reading the file;
+a configured but unavailable vault or a failed decryption stops the run. Explicit `vault:NAME`
+references never fall back. See [service grants](SERVICE-COMPONENTS.md#sealed-service-credentials).
 
 The **fleet key** can live in the vault: `wa vault import-ed25519 fleet --from <fleet.key> --shred`, then
 `wa fleet sign|revoke|rotate|anchor ... --key vault:fleet` (`docs/MESH.md` §1) signs with the seed that never
