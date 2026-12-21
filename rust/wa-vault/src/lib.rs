@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub mod audit;
+mod broker;
 pub mod cli;
 pub mod delegation;
 pub mod fleet;
@@ -340,6 +341,7 @@ impl Vault {
     /// `wa vault set` does to a name that exists: it is a rotation, not an overwrite of the same
     /// ciphertext).
     pub fn set(&mut self, name: &str, kind: Kind, value: &[u8], actor: &Actor) -> Result<Meta> {
+        broker::guard(name)?;
         self.authorize_admin(actor)?;
         self.validate_name(name)?;
         self.check_value(kind, value)?;
@@ -355,6 +357,13 @@ impl Vault {
     }
 
     fn insert(&mut self, op: &str, name: &str, kind: Kind, value: &[u8], actor: &Actor) -> Result<Meta> {
+        let meta = self.stage_entry(name, kind, value, actor)?;
+        self.commit(op, actor, name, meta.version, "ok")?;
+        Ok(meta)
+    }
+
+    // Only in a disposable writer: publish the staged entries in a single commit.
+    fn stage_entry(&mut self, name: &str, kind: Kind, value: &[u8], actor: &Actor) -> Result<Meta> {
         let now = self.clock.now();
         let existing = self.doc.entries.get(name).cloned();
         let (version, created, allowed) = match &existing {
@@ -383,7 +392,6 @@ impl Vault {
             allowed,
         };
         self.doc.entries.insert(name.to_string(), Entry { meta: meta.clone(), versions });
-        self.commit(op, actor, name, version, "ok")?;
         Ok(meta)
     }
 
@@ -404,6 +412,11 @@ impl Vault {
 
     /// `sign`: the only operation that reaches an ed25519 seed, and it returns a signature.
     pub fn sign(&mut self, name: &str, actor: &Actor, message: &[u8]) -> Result<Vec<u8>> {
+        broker::guard(name)?;
+        self.sign_inner(name, actor, message)
+    }
+
+    fn sign_inner(&mut self, name: &str, actor: &Actor, message: &[u8]) -> Result<Vec<u8>> {
         let entry = match self.doc.entries.get(name) {
             Some(entry) => entry.clone(),
             None => {
@@ -449,6 +462,7 @@ impl Vault {
     /// `use_by_ref`: the kernel asks for the value to inject it into an outbound credential header.
     /// No other actor is answered, whatever the policy says - there is no grant that opens this door.
     pub fn use_by_ref(&mut self, name: &str, actor: &Actor) -> Result<Zeroizing<Vec<u8>>> {
+        broker::guard(name)?;
         if !actor.is_kernel() {
             self.commit("use_by_ref", actor, name, 0, "refused:kernel_only")?;
             return bad("vault_kernel_only");
@@ -473,6 +487,7 @@ impl Vault {
     /// and this entry. The kernel and the operator's own terminal are the vault's owners; a component
     /// never is.
     pub fn reveal(&mut self, name: &str, actor: &Actor) -> Result<Zeroizing<Vec<u8>>> {
+        broker::guard(name)?;
         // A component's only door is the grant, and the grant names exactly this actor and entry.
         // Kernel and operator are the vault's owners, so neither needs one - and neither can be
         // widened by a component's grant.
@@ -505,6 +520,7 @@ impl Vault {
     /// the window ends. With `new_value` absent the value is re-sealed under a new nonce and version -
     /// the same secret, a new generation.
     pub fn rotate(&mut self, name: &str, actor: &Actor, new_value: Option<&[u8]>) -> Result<Meta> {
+        broker::guard(name)?;
         self.authorize_admin(actor)?;
         let entry = self.doc.entries.get(name).cloned().ok_or_else(|| VaultError("vault_unknown_entry".to_string()))?;
         let value = match new_value {
@@ -525,6 +541,7 @@ impl Vault {
     }
 
     pub fn delete(&mut self, name: &str, actor: &Actor) -> Result<()> {
+        broker::guard(name)?;
         self.authorize_admin(actor)?;
         let removed = self.doc.entries.remove(name);
         match removed {
@@ -605,7 +622,7 @@ impl Vault {
     }
 
     fn seal(&self, name: &str, version: u32, kind: Kind, value: &[u8]) -> Result<String> {
-        let context = format!("{ENTRY_DOMAIN}|{}|{name}|{version}", kind.as_str());
+        let context = format!("{}|{}|{name}|{version}", broker::domain(name), kind.as_str());
         let sealed = self
             .sealer
             .seal(&context, value)
@@ -616,7 +633,7 @@ impl Vault {
     fn unseal(&self, name: &str, entry: &Entry) -> Result<Zeroizing<Vec<u8>>> {
         let version = entry.live()?;
         let sealed = hex::decode(&version.sealed).ok_or_else(|| VaultError("vault_corrupt".to_string()))?;
-        let context = format!("{ENTRY_DOMAIN}|{}|{name}|{}", entry.meta.kind.as_str(), entry.meta.version);
+        let context = format!("{}|{}|{name}|{}", broker::domain(name), entry.meta.kind.as_str(), entry.meta.version);
         let opened = self
             .sealer
             .open(&context, &sealed)

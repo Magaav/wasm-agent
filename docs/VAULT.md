@@ -251,6 +251,43 @@ button for it yet.)
   the public generation and read an upstream answer. It does not refuse `Sec-Fetch-*`: Node's fetch,
   the real client, sends `Sec-Fetch-Mode: cors` (and no Origin, no Sec-Fetch-Site).
 
+## Offline broker staging (Linux, opt-in; not an automatic service upgrade)
+
+`vault/wa_vault.py` can use the in-process Rust `wa-vault` library instead of writing
+credential files. In this mode `broker/v1` holds the encrypted metadata and current
+provider, MCP and OAuth values. `broker/release-signing` is sign-only. Generic vault
+commands cannot reveal, replace or remove these entries. The HTTP adapter is trusted:
+it receives individual credentials for outbound requests. Keep its process, library,
+volume, admin token and unlock material inaccessible to the node and its tools.
+
+Synthetic proof from the checkout, with an isolated Cargo target:
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --offline -p wa-vault --lib --bin wa-vault
+python3 -I -B scripts/test-vault.py --owner-build "${CARGO_TARGET_DIR:-rust/target}/debug"
+```
+
+The fixture runs `--stage-owner <stopped-source>` with a new, empty `WA_VAULT_DATA`,
+a separate `WASM_AGENT_VAULT_DIR` with an existing durable root and an absolute
+`WA_VAULT_OWNER_LIB` pointing at the trusted `libwa_vault.so`. Use private directories
+and the same private service admin token on restart. No secrets go on the command line.
+Staging refuses unspent signing backups, unknown files, missing live generations and
+conflicts. It verifies the reopened snapshot before publishing a nonsecret identity
+receipt. An incomplete destination is not a working service: reconcile before retrying
+in another empty directory. Never delete the marker directory or overwrite a source.
+A migrated directory refuses legacy startup. Unmigrated installations are unchanged.
+
+Only the service operator may switch directories after verifying independent recovery.
+The source is **not** retired by staging. Rollback after new writes requires reconciliation,
+not restarting a stale store. Admin token changes and release key creation or rotation
+require separate operator work; do not use this mode as a transparent upgrade.
+
+Before adding the provider auth header the adapter checks uncompressed JSON against
+current broker credentials. Matching string fields become `[...masked]`; sensitive
+routes, headers or field names are refused. This is an extra check, not a way to give
+the node broker keys. The private ABI limits requests to 8 MiB and replies to about
+4 MiB; larger requests fail closed. It does not protect arbitrary encodings or splits.
+
 ## Production prerequisites (coordinator/operator only)
 
 Provision a **durable isolated** vault service from this source (`python vault/wa_vault.py`, or

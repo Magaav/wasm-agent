@@ -29,6 +29,9 @@ description = "The vault as a component: per-entry XChaCha20-Poly1305 secrets, b
 # - `wa-mesh-core`: the signed mesh roster's parser and verifier (docs/MESH.md section 1). A fleet share
 #   takes the recipient's and the sender's role and key from it, never from the rendezvous alone. Pure
 #   logic (serde, sha2, wa-grant-policy); the ed25519 verify is ring's, supplied here.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 curve25519-dalek = "4.1"
 ml-kem = { version = "=0.3.8", features = ["zeroize", "hazmat"] }

@@ -139,7 +139,199 @@ def now_ms():
 
 # --- the store ---------------------------------------------------------------------------------
 
+# A staged broker uses a *new*, private data directory. Making vault.json a
+# directory also stops an older installer from initializing a plaintext store.
+_owner = None
+
+
+class OwnerStore(dict):
+    """Only metadata is iterable/serializable. Changes belong to this snapshot."""
+    def __init__(self, reply):
+        super().__init__(reply['result'])
+        self.version = reply['version']
+        self.present = set(reply['names'])
+        self.changes = {}
+
+    def use(self, key):
+        return _owner.call('use', key=key, version=self.version)['result']
+
+    def outbound(self, url, headers, body):
+        try:
+            if any(k.lower() == 'content-encoding' and v.lower() != 'identity' for k, v in headers.items()):
+                raise ValueError('encoded body')
+            data = json.loads(body) if body else None
+            if body and not isinstance(data, dict):
+                raise ValueError('not a JSON object')
+            result = _owner.call('outbound', route=[url, urllib.parse.unquote(url), headers],
+                                 body=data, version=self.version)['result']
+            return json.dumps(result, ensure_ascii=False, allow_nan=False).encode() if body else body
+        except (ValueError, RecursionError):
+            raise VaultError(400, 'vault_body_refused', 'expected an uncompressed JSON object') from None
+
+    def save(self):
+        try:
+            self.version = _owner.call('commit', meta=self, changes=self.changes,
+                                       version=self.version)['version']
+            for name, value in self.changes.items():
+                if value is None:
+                    self.present.discard(name)
+                else:
+                    self.present.add(name)
+        finally:
+            self.changes.clear()
+
+
+class RustOwner:
+    """Trusted broker process only. No child process, argv, stdout or HTTP readback."""
+    def __init__(self, identity):
+        import ctypes
+        lib = os.environ.get('WA_VAULT_OWNER_LIB', '')
+        self.directory = os.environ.get('WASM_AGENT_VAULT_DIR', '')
+        if not all(map(os.path.isabs, (lib, self.directory))) or not identity or len(ADMIN_TOKEN) < 24:
+            raise ValueError('owner configuration required')
+        self.identity = identity
+        self.invoke = ctypes.CDLL(lib).wa_vault_broker_v1
+        self.invoke.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        self.invoke.restype = ctypes.c_size_t
+        self.lock = threading.Lock()
+
+    def call(self, op, **fields):
+        import ctypes
+        payload = json.dumps(dict(fields, op=op, dir=self.directory, admin=ADMIN_TOKEN,
+                                  id=self.identity), ensure_ascii=False).encode()
+        with self.lock:
+            buf = ctypes.create_string_buffer((4 << 20) + 1024)
+            n = self.invoke(payload, len(payload), buf, len(buf))
+            if not n:
+                raise VaultError(503, 'vault_owner_refused', 'sealed vault unavailable or changed; reconcile status')
+            try:
+                return json.loads(buf[:n])
+            finally:
+                ctypes.memset(buf, 0, n)
+
+
+def open_owner():
+    global _owner
+    if os.path.islink(STORE_PATH):
+        raise ValueError('indirect broker path')
+    if os.path.isdir(STORE_PATH):
+        with open(os.path.join(STORE_PATH, 'owner-v1'), encoding='ascii') as receipt:
+            owner = RustOwner(receipt.read().strip())
+        owner.call('status')
+        _owner = owner
+    elif 'WA_VAULT_OWNER_LIB' in os.environ or os.path.lexists(os.path.join(DATA_DIR, '.owner-required')):
+        raise ValueError('owner receipt missing')
+
+
+def stage_owner(source):
+    """Offline only. Source remains intact. No live switch, source deletion or automatic retry."""
+    import stat
+    from pathlib import Path
+    src = Path(source)
+    dest = Path(DATA_DIR)
+    sealed = Path(os.environ['WASM_AGENT_VAULT_DIR'])
+    if not all(p.is_absolute() and p.resolve() == p for p in (src, dest, sealed)):
+        raise ValueError('absolute canonical paths required')
+    for a, b in ((src, dest), (src, sealed), (dest, sealed)):
+        if a == b or a in b.parents or b in a.parents:
+            raise ValueError('separate directories required')
+    keys = src / 'keys'
+    for directory in (src, keys, dest, sealed):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError('private directory required')
+    if any(dest.iterdir()):
+        raise ValueError('empty destination required')
+
+    def read(path):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as f:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or not 0 < info.st_size <= 2 << 20):
+                raise ValueError('private regular source required')
+            data = f.read(info.st_size + 1)
+            if len(data) != info.st_size:
+                raise ValueError('source changed')
+            return data
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate field')
+        return obj
+
+    meta = json.loads(read(src / 'vault.json'), object_pairs_hook=unique)
+    identity = str(uuid.UUID(meta['_vault_id']))
+    if identity != meta['_vault_id'] or set(meta) - set(KEY_PROVIDERS) - {
+            '_vault_id', '_go_operations', MCP_STORE, RELEASE_KEY, 'anthropic'}:
+        raise ValueError('unknown broker format')
+    owner = RustOwner(identity)
+    values = {}
+    for provider in KEY_PROVIDERS:
+        path = keys / (provider + '.key')
+        item = meta.get(provider, {})
+        if not isinstance(item, dict) or 'key' in item:
+            raise ValueError('legacy inline key requires reconciliation')
+        if os.path.lexists(path):
+            value = read(path).decode().strip()
+            if not valid_key(value):
+                raise ValueError('invalid provider credential')
+            values[path.name] = value
+        elif item.get('set_at') is not None or item.get('enabled') is True:
+            raise ValueError('missing provider credential')
+    for name, item in meta.get(MCP_STORE, {}).items():
+        path = keys / os.path.basename(mcp_key_path(name, item['generation']))
+        header, prefix = item['header'], item['prefix']
+        token = read(path).decode().strip()
+        if (mcp_upstream(item['upstream']) != item['upstream'] or not MCP_HEADER.fullmatch(header)
+                or header.lower() in MCP_HEADER_REFUSED or len(prefix) > 64
+                or any(not 32 <= ord(c) < 127 for c in prefix) or not 0 < len(token) <= 8192
+                or any(not 32 < ord(c) < 127 for c in token)):
+            raise ValueError('invalid connector binding')
+        values[path.name] = token
+    oauth = meta.get('anthropic', {})
+    accounts = oauth.get('accounts', {})
+    if oauth.get('active') is not None and oauth['active'] not in accounts:
+        raise ValueError('unknown active account')
+    for account in accounts:
+        path = keys / os.path.basename(anthropic_token_path(account))
+        tokens = json.loads(read(path), object_pairs_hook=unique)
+        if not all(isinstance(tokens[k], str) and tokens[k] for k in ('access', 'refresh')):
+            raise ValueError('incomplete OAuth')
+        values[path.name] = tokens
+    seed = None
+    if RELEASE_KEY in meta:
+        seed = read(keys / (RELEASE_KEY + '.ed25519'))
+        item = meta[RELEASE_KEY]
+        if (len(seed) != 32 or item.get('backup_taken') is not True
+                or item['key_id'] != release_key_id(item['public_key']) or ed25519_public(seed).hex() != item['public_key']):
+            raise ValueError('release key not backed up or mismatched')
+        seed = seed.hex()
+    for path in keys.iterdir():
+        if path.name in values or (seed and path.name == RELEASE_KEY + '.ed25519'):
+            continue
+        # Stale generations are never candidates, even if the current one is absent.
+        match = re.fullmatch(r'mcp-(.+)\.([1-9][0-9]*)\.key', path.name)
+        if not match or match[1] not in meta.get(MCP_STORE, {}) or int(match[2]) >= meta[MCP_STORE][match[1]]['generation']:
+            raise ValueError('unaccounted credential')
+    (dest / '.owner-required').touch(mode=0o600, exist_ok=False)
+    (dest / 'vault.json').mkdir(mode=0o700)
+    owner.call('import', meta=meta, changes=values, seed=seed)
+    # Reopen from disk; publish only after matching every live value, binding and public key.
+    verify = owner.call('status')
+    if verify['result'] != meta or any(owner.call('use', version=verify['version'], key=k)['result'] != v
+                                      for k, v in values.items()):
+        raise ValueError('verification failed')
+    with (dest / 'vault.json' / 'owner-v1').open('x', encoding='ascii') as f:
+        f.write(identity + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def read_store():
+    if _owner:
+        return OwnerStore(_owner.call('status'))
     try:
         with open(STORE_PATH, "r", encoding="utf-8") as handle:
             value = json.load(handle)
@@ -149,6 +341,8 @@ def read_store():
 
 
 def write_store(value):
+    if _owner:
+        return value.save()
     # Atomic and private: a temp file in the same directory, mode 600, then a rename.
     os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".vault-", dir=DATA_DIR)
@@ -192,8 +386,10 @@ def key_path(provider):
     return os.path.join(KEYS_DIR, provider + ".key")
 
 
-def read_key(provider):
+def read_key(provider, store=None):
     """The key, for the one header that carries it upstream. Never logged, never returned."""
+    if _owner:
+        return store.use(os.path.basename(key_path(provider)))
     try:
         with open(key_path(provider), "r", encoding="utf-8") as handle:
             value = handle.read().strip()
@@ -202,7 +398,10 @@ def read_key(provider):
         return None
 
 
-def write_key(provider, value):
+def write_key(provider, value, store=None):
+    if _owner:
+        store.changes[os.path.basename(key_path(provider))] = value.strip()
+        return
     write_key_file(key_path(provider), value)
 
 
@@ -229,7 +428,10 @@ def write_key_file(path, value):
         raise
 
 
-def delete_key(provider):
+def delete_key(provider, store=None):
+    if _owner:
+        store.changes[os.path.basename(key_path(provider))] = None
+        return
     try:
         os.unlink(key_path(provider))
     except FileNotFoundError:
@@ -241,7 +443,7 @@ def migrate_keys(store):
     for provider in KEY_PROVIDERS:
         item = entry(store, provider)
         if item.get("key"):
-            if not read_key(provider):
+            if not read_key(provider, store):
                 write_key(provider, item["key"])
             item.pop("key", None)
             store[provider] = item
@@ -258,7 +460,9 @@ def entry(store, provider):
 
 
 def configured(store, provider):
-    return provider in KEY_PROVIDERS and read_key(provider) is not None
+    if _owner:
+        return provider in KEY_PROVIDERS and provider + '.key' in store.present
+    return provider in KEY_PROVIDERS and read_key(provider, store) is not None
 
 
 def enabled(store, provider):
@@ -430,8 +634,11 @@ def release_entry(store):
 
 def release_status(store):
     """What may be said about the signing key: its id and its PUBLIC half. Never the seed."""
-    seed = read_release_seed()
     item = release_entry(store)
+    if _owner and item:
+        return dict(configured=True, key_id=item['key_id'], public_key=item['public_key'],
+                    created_at=item.get('created_at'), backup_taken=True, signatures=item.get('signatures', 0))
+    seed = None if _owner else read_release_seed()
     if seed is None:
         return {"configured": False, "key_id": None, "public_key": None, "created_at": None,
                 "backup_taken": True, "signatures": item.get("signatures", 0)}
@@ -444,6 +651,8 @@ def release_status(store):
 def release_generate(replace=False):
     """Generate the key INSIDE the vault. Answers the public half; the seed stays in its file."""
     def put(store):
+        if _owner:
+            raise VaultError(409, "vault_sign_only", "sealed release keys are sign-only")
         if read_release_seed() is not None and not replace:
             raise VaultError(409, "vault_key_exists",
                              "wa-vault already holds the release-signing key; rotate it only if you mean to "
@@ -505,6 +714,8 @@ def release_backup(path=None):
     file returns the seed. Named risk: with the admin token, this route writes one file at a path of the
     operator's choosing. It refuses to overwrite, it refuses a relative path, and it exists once per key.
     """
+    if _owner:
+        raise VaultError(409, "vault_sign_only", "sealed release keys are sign-only")
     if read_release_seed() is None:
         raise VaultError(404, "vault_key_absent", "wa-vault holds no release-signing key - create it first")
     written = None
@@ -535,8 +746,8 @@ def release_backup(path=None):
 
 def release_sign(payload):
     """Sign a manifest's sha256 (or its bytes). Answers the signature and the key id - nothing else."""
-    seed = read_release_seed()
-    if seed is None:
+    seed = None if _owner else read_release_seed()
+    if not (_owner or seed):
         raise VaultError(404, "vault_key_absent", "wa-vault holds no release-signing key - create it on the vault page")
     if "sha256" in payload:
         digest_hex = payload.get("sha256")
@@ -557,7 +768,8 @@ def release_sign(payload):
         raise VaultError(400, "bad_request", "send the manifest bytes (\"bytes\", base64) or their sha256")
     # What is signed is the DIGEST, on both paths: a node recomputes sha256(SHA256SUMS) and verifies this
     # signature over those 32 bytes, so the vault never has to agree with a node about a file's framing.
-    signature = ed25519_sign(seed, digest)
+    signature = (bytes.fromhex(_owner.call('sign', digest=digest.hex())['result'])
+                 if _owner else ed25519_sign(seed, digest))
 
     def count(store):
         item = release_entry(store)
@@ -670,12 +882,12 @@ def set_provider_key(provider, key, first_only=False, expected=None, operation=N
                 raise VaultError(400, "bad_operation", "a canonical opaque UUIDv4 operation id is required")
             if expected != generation:
                 raise VaultError(409, "vault_stale_generation", "credential changed; reconcile status before a new explicit save")
-        write_key(provider, key)
+        write_key(provider, key, store)
         store[provider] = {"set_at": now_ms(),
             "enabled": True if door else previous.get("enabled", True), "generation": str(uuid.uuid4()),
             "operation": operation or str(uuid.uuid4())}
     update_store(put)
-    log(provider + " key stored in its key file" + (" (from wa chat)" if door else ""))
+    log(provider + " credential stored" + (" (from wa chat)" if door else ""))
 
 
 def set_opencode_key(key, first_only=False, expected=None, operation=None, door=False):
@@ -739,8 +951,10 @@ def mcp_entries(store):
     return value if isinstance(value, dict) else {}
 
 
-def mcp_read_value(name, generation):
+def mcp_read_value(name, generation, store=None):
     """The token of the store's generation, for the one header that carries it upstream. Never logged, never returned."""
+    if _owner:
+        return store.use(os.path.basename(mcp_key_path(name, generation)))
     try:
         with open(mcp_key_path(name, generation), "r", encoding="utf-8") as handle:
             value = handle.read().strip()
@@ -814,7 +1028,12 @@ def mcp_store(name, payload):
         fresh = mcp_key_path(name, old + 1)
         # 1. the new generation's file; 2. the store naming it (THE COMMIT); 3. the old file, only after it.
         try:
-            write_key_file(fresh, token)
+            if _owner:
+                store.changes[os.path.basename(fresh)] = token
+                if old:
+                    store.changes[os.path.basename(mcp_key_path(name, old))] = None
+            else:
+                write_key_file(fresh, token)
         except OSError as error:
             raise VaultError(500, "vault_store_failed", "the key file could not be written (%s); nothing changed" % type(error).__name__)
         entries[name] = {"upstream": upstream, "header": header, "prefix": prefix,
@@ -829,12 +1048,12 @@ def mcp_store(name, payload):
                 pass
             raise VaultError(500, "vault_store_failed",
                              "the store could not be written (%s); the previous token still serves" % type(error).__name__)
-        if old:
+        if old and not _owner:
             try:
                 os.unlink(mcp_key_path(name, old))
             except OSError:
                 pass  # a leftover old file is never read: the store names the generation that is
-    log("mcp " + name + " stored in its key file")
+    log("mcp " + name + " stored")
     return mcp_status(store)[name]
 
 
@@ -851,9 +1070,12 @@ def mcp_delete(name, expected):
             raise VaultError(409, "vault_stale_generation", "the entry changed; read status")
         del entries[name]
         store[MCP_STORE] = entries
+        if _owner:
+            store.changes[os.path.basename(mcp_key_path(name, expected))] = None
         write_store(store)
-        for path in mcp_key_files(name):
-            os.unlink(path)
+        if not _owner:
+            for path in mcp_key_files(name):
+                os.unlink(path)
     log("mcp " + name + " removed")
 
 
@@ -912,7 +1134,9 @@ def anthropic_token_path(account):
     return os.path.join(KEYS_DIR, "anthropic-" + account + ".json")
 
 
-def anthropic_read_tokens(account):
+def anthropic_read_tokens(account, store=None):
+    if _owner:
+        return store.use(os.path.basename(anthropic_token_path(account)))
     try:
         with open(anthropic_token_path(account), "r", encoding="utf-8") as handle:
             value = json.load(handle)
@@ -921,7 +1145,10 @@ def anthropic_read_tokens(account):
         return None
 
 
-def anthropic_write_tokens(account, tokens):
+def anthropic_write_tokens(account, tokens, store=None):
+    if _owner:
+        store.changes[os.path.basename(anthropic_token_path(account))] = tokens
+        return
     os.makedirs(KEYS_DIR, mode=0o700, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".key-", dir=KEYS_DIR)
     try:
@@ -951,16 +1178,21 @@ def anthropic_entry(store):
 
 
 def anthropic_status(store):
+    def signed_in(name):
+        if _owner:
+            return os.path.basename(anthropic_token_path(name)) in store.present
+        return anthropic_read_tokens(name, store) is not None
+
     item = anthropic_entry(store)
     accounts = []
     for name in sorted(item["accounts"]):
         meta = item["accounts"][name] if isinstance(item["accounts"][name], dict) else {}
         accounts.append({"account": name, "label": meta.get("label") or name, "set_at": meta.get("set_at"),
-                         "signed_in": anthropic_read_tokens(name) is not None,
+                         "signed_in": signed_in(name),
                          "refused": meta.get("refused"), "generation": meta.get("generation")})
     active = item.get("active") if item.get("active") in item["accounts"] else None
     active_meta = item["accounts"].get(active) or {}
-    return {"configured": active is not None and anthropic_read_tokens(active) is not None,
+    return {"configured": active is not None and signed_in(active),
             "enabled": item.get("enabled", True) is not False,
             "active": active, "accounts": accounts, "refused": active_meta.get("refused"),
             "last_error": active_meta.get("refused"), "set_at": active_meta.get("set_at"),
@@ -1072,7 +1304,7 @@ def anthropic_login_finish(text, account=None):
                     name = "account-%d" % n
                 n += 1
         anthropic_token_path(name)
-        anthropic_write_tokens(name, tokens)
+        anthropic_write_tokens(name, tokens, store)
         item["accounts"][name] = {"label": tokens["label"] or name, "set_at": now_ms(),
                                   "generation": str(uuid.uuid4()), "refused": None}
         item["active"] = name
@@ -1110,7 +1342,7 @@ def anthropic_credential(store):
     if item.get("enabled", True) is False:
         raise VaultError(403, "vault_provider_disabled", "anthropic is disabled on the vault page")
     with _anthropic_lock:
-        tokens = anthropic_read_tokens(account)
+        tokens = anthropic_read_tokens(account, store)
         if tokens is None:
             raise VaultError(401, "vault_credential_absent", "no Anthropic account is signed in - use /login")
         if now_ms() < int(tokens.get("expires") or 0):
@@ -1118,7 +1350,9 @@ def anthropic_credential(store):
         fresh, failure = anthropic_token_call({"grant_type": "refresh_token", "client_id": ANTHROPIC_CLIENT_ID,
                                                "refresh_token": tokens["refresh"]})
         if failure is None:
-            anthropic_write_tokens(account, fresh)
+            anthropic_write_tokens(account, fresh, store)
+            if _owner:
+                write_store(store)
     if failure:
         if failure[0] in (400, 401, 403):
             anthropic_mark(account, "refresh refused (" + failure[1] + ")")
@@ -1363,6 +1597,8 @@ class ProxyHandler(Handler):
             expected = self.headers.get("X-Wa-Vault-Generation")
             if expected is not None and public_status(store)[provider]["generation"] != expected:
                 raise VaultError(409, "vault_stale_generation", "credential changed since run start; request not sent")
+            if _owner:
+                body = store.outbound(url, headers, body)
             if provider == "anthropic":
                 account, access = anthropic_credential(store)
                 headers["Authorization"] = "Bearer " + access
@@ -1382,7 +1618,7 @@ class ProxyHandler(Handler):
                     if name.lower() == "anthropic-beta":
                         raise VaultError(400, "vault_subscription_header",
                                          "an API-key route does not carry anthropic-beta; the request was not sent")
-                headers["x-api-key"] = read_key(provider)
+                headers["x-api-key"] = read_key(provider, store)
                 for name in [name for name in headers if name.lower() == "anthropic-version"]:
                     del headers[name]
                 headers["anthropic-version"] = ANTHROPIC_VERSION
@@ -1392,7 +1628,7 @@ class ProxyHandler(Handler):
                                      "wa-vault holds no opencode-go key - paste it on the vault page")
                 if not enabled(store, provider):
                     raise VaultError(403, "vault_provider_disabled", "opencode-go is disabled on the vault page")
-                headers["Authorization"] = "Bearer " + read_key(provider)
+                headers["Authorization"] = "Bearer " + read_key(provider, store)
         except VaultError as error:
             return self.send_error_json(error.status, error.code, error.message)
 
@@ -1467,8 +1703,9 @@ class ProxyHandler(Handler):
         # key file and then the store under that lock, so a request can never pair a new value with an old host.
         try:
             with _store_lock:
-                item = mcp_entries(read_store()).get(name)
-                value = mcp_read_value(name, item.get("generation")) if isinstance(item, dict) else None
+                store = read_store()
+                item = mcp_entries(store).get(name)
+                value = mcp_read_value(name, item.get("generation"), store) if isinstance(item, dict) else None
         except VaultError as error:
             return self.send_error_json(error.status, error.code, error.message)
         if not value:
@@ -1591,7 +1828,7 @@ def embedded_go(action, payload):
                 write_store(store)
                 raise VaultError(409, 'vault_stale_generation', 'credential changed; this operation is refused')
             generation = str(uuid.uuid4())
-            write_key('opencode-go', key)
+            write_key('opencode-go', key, store)
             store['opencode-go'] = {'set_at': now_ms(),
                 'enabled': entry(store, 'opencode-go').get('enabled', True), 'generation': generation, 'operation': operation}
             item.update(state='committed', generation=generation)
@@ -1735,7 +1972,7 @@ class AdminHandler(Handler):
                     current = public_status(store)["anthropic-api"]["generation"]
                     if payload.get("expected_generation") != current:
                         raise VaultError(409, "vault_stale_generation", "credential changed; read status")
-                    delete_key("anthropic-api")
+                    delete_key("anthropic-api", store)
                     store["anthropic-api"] = {"generation": str(uuid.uuid4()), "enabled": False}
                 update_store(remove_anthropic_api)
                 log("anthropic-api key removed")
@@ -1749,7 +1986,7 @@ class AdminHandler(Handler):
                     current = public_status(store)["opencode-go"]["generation"]
                     if payload.get("expected_generation") != current:
                         raise VaultError(409, "vault_stale_generation", "credential changed; read status")
-                    delete_key("opencode-go")
+                    delete_key("opencode-go", store)
                     store["opencode-go"] = {"generation": str(uuid.uuid4()), "enabled": False}
                 update_store(remove_go)
                 log("opencode-go key removed")
@@ -1783,11 +2020,11 @@ def test_provider(provider):
         if provider == "anthropic-api":
             # One cheap call with the same two headers the route sends: the version and the key.
             status, body = http_request("GET", ANTHROPIC_BASE + "/v1/models", {
-                "x-api-key": read_key(provider), "anthropic-version": ANTHROPIC_VERSION,
+                "x-api-key": read_key(provider, store), "anthropic-version": ANTHROPIC_VERSION,
                 "Accept": "application/json"})
         else:
             status, body = http_request("GET", OPENCODE_BASE + "/models", {
-                "Authorization": "Bearer " + read_key(provider), "Accept": "application/json",
+                "Authorization": "Bearer " + read_key(provider, store), "Accept": "application/json",
                 "User-Agent": "wasm-agent/0.1 wa-vault"})
         detail = "HTTP %d" % status
         if status == 200:
@@ -1816,9 +2053,21 @@ def main():
         # Refusing is the safe default: an admin API with no token is one the agent can drive.
         log("refusing to start: WA_VAULT_ADMIN_TOKEN must be set (24+ characters)")
         return 2
-    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
-    update_store(lambda store: store.setdefault('_vault_id', str(uuid.uuid4())))
-    update_store(migrate_keys)
+    try:
+        if len(sys.argv) > 1:
+            if len(sys.argv) != 3 or sys.argv[1] != '--stage-owner':
+                return 2
+            stage_owner(sys.argv[2])
+            log('staged and verified; source retained, service not switched')
+            return 0
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+        open_owner()
+    except Exception:
+        log('refused: check the owner configuration, offline source and durable vault')
+        return 2
+    if not _owner:
+        update_store(lambda store: store.setdefault('_vault_id', str(uuid.uuid4())))
+        update_store(migrate_keys)
     proxy = serve(PROXY_PORT, ProxyHandler, "proxy")
     admin = serve(ADMIN_PORT, AdminHandler, "admin", ADMIN_BIND)
     threading.Thread(target=admin.serve_forever, daemon=True).start()

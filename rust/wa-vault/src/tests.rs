@@ -96,6 +96,28 @@ fn component(name: &str) -> Actor {
 }
 
 #[test]
+fn broker_entries_are_not_ordinary_secrets_even_to_an_older_reader() {
+    let dir = temp("broker-domain");
+    let mut vault = open(&dir, Policy::default(), Arc::new(TestClock::new(1)), 0);
+    for (name, kind) in [("broker/v1", Kind::Secret), ("broker/release-signing", Kind::Ed25519)] {
+        let value = [7u8; 32];
+        vault.stage_entry(name, kind, &value, &Actor::Kernel).unwrap();
+        let sealed = crate::hex::decode(&vault.doc.entries[name].live().unwrap().sealed).unwrap();
+        let old_context = format!("vault-entry-v1|{}|{name}|1", kind.as_str());
+        assert!(vault.sealer.open(&old_context, &sealed).is_err());
+        assert!(vault.value_matches(name, &value));
+        assert!(vault.reveal(name, &operator()).is_err());
+        assert!(vault.use_by_ref(name, &Actor::Kernel).is_err());
+        assert!(vault.sign(name, &operator(), b"test").is_err());
+        assert!(vault.set(name, kind, &value, &operator()).is_err());
+        assert!(vault.rotate(name, &operator(), None).is_err());
+        assert!(vault.delete(name, &operator()).is_err());
+    }
+    drop(vault);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_secret_can_be_set_listed_and_is_never_in_the_document_or_the_audit() {
     let dir = temp("set-list");
     let clock = Arc::new(TestClock::new(1_700_000_000));
