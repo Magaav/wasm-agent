@@ -804,6 +804,7 @@ local function save(run)
   if not write(M.journal_path(run.id), json.encode(run.journal)) then
     -- A journal nobody can write is a landing nobody can resume: say it once, here, instead of reporting a
     -- resumable state machine that is not one.
+    if run.journal.operation then error("release journal write failed for " .. run.id .. "; inspect the claim before continuing") end
     print("land: warning: cannot write the journal " .. M.journal_path(run.id))
   end
 end
@@ -6550,10 +6551,12 @@ local function open_run(options)
   if not id then
     id = tostring(options.run_prefix or "land") .. "-" .. os.date("!%Y%m%dT%H%M%SZ", now()) .. "-" .. tostring(host.uuid()):sub(1, 8)
   end
-  local journal = json_file(M.journal_path(id))
+  local source = read(M.journal_path(id))
+  local decoded, value = pcall(json.decode, source or "")
+  local journal = decoded and type(value) == "table" and value or nil
   local fresh = journal == nil
   if fresh then journal = blank_journal(id) end
-  return { id = tostring(id), journal = journal, fresh = fresh,
+  return { id = tostring(id), journal = journal, fresh = fresh, source = source,
            tree = journal.tree, land_branch = journal.land_branch }
 end
 
@@ -6662,9 +6665,9 @@ local function remember_start(run, options)
   run.journal.start = start
   -- Keep the requested release boundary even if a step fails before reaching it.
   -- Ordinary landing gate rows have their own retry contract.
+  -- The caller saves once, after archiving the old stop and setting in_progress.
+  -- Saving here would create a second, apparently resumable version of the stop.
   if options.release then run.journal.until_step = options.until_step end
-  save(run)
-  return start
 end
 
 local function apply_start(run, options)
@@ -6686,12 +6689,76 @@ local function apply_start(run, options)
   return options
 end
 
+-- A transient unit excludes simultaneous launches, not one delayed until after
+-- collection. Link a complete record without replacing an existing owner.
+function M.release_claim_path(sha, root, revision)
+  local dir = root and (root .. "/release-lane") or M.release_lane_work()
+  return dir .. "/claims/" .. sha .. ".json" .. (revision and (".stop-" .. revision) or "")
+end
+
+-- A retry may reuse an existing commit reservation only if both the writer
+-- and the status reader can identify the owner of that same commit.
+function M.valid_release_claim(owner, sha)
+  return type(owner) == "table" and owner.schema == 1 and owner.commit == sha
+    and type(owner.run) == "string" and owner.run:match("^release%-[%w_%-]+$") ~= nil
+    and type(owner.no_deploy) == "boolean" and type(owner.attempt) == "string" and owner.attempt ~= ""
+end
+
+local function link_claim(path, record)
+  local tmp = path .. "." .. host.uuid()
+  local bytes = json.encode(record)
+  if not write(tmp, bytes) then return false end
+  local result = M.exec("ln -T -- " .. quote(tmp) .. " " .. quote(path), "", 30) or {}
+  M.exec("rm -f -- " .. quote(tmp), "", 30)
+  return result.code == 0 and read(path) == bytes
+end
+
+function M.claim_release(run, options)
+  local sha = run.fresh and options.release_commit or run.journal.tree_commit
+  if type(sha) ~= "string" or #sha ~= 40 or not sha:match("^[0-9a-f]+$") then return false end
+  local revision
+  if not run.fresh then
+    if not run.source or read(M.journal_path(run.id)) ~= run.source then return false end
+    revision = host.sha256(run.source)
+    if options.expected_stop and options.expected_stop ~= revision then return false end
+  end
+  local attempt = trim(host.getenv("WA_RELEASE_LANE_ATTEMPT"))
+  if attempt == "" then attempt = host.uuid() end
+  local record = { schema = 1, run = run.id, commit = sha, no_deploy = options.no_deploy == true,
+    until_step = options.until_step, attempt = attempt, at = now() }
+  local path = M.release_claim_path(sha)
+  -- A pre-sign rehearsal must not consume the production slot. A named
+  -- continuation still competes for the exact stop revision below.
+  if not options.until_step or M.step_index(options.until_step) >= M.step_index("sign") then
+    -- Read *before* attempting the link. A failed link followed by a matching
+    -- record may be our own lost acknowledgement, not an earlier admission.
+    local prior = not run.fresh and read(path)
+    if prior then
+      local decoded, owner = pcall(json.decode, prior)
+      if not decoded or not M.valid_release_claim(owner, sha) or read(path) ~= prior then return false end
+      if owner.run ~= run.id or owner.no_deploy ~= record.no_deploy then return false, owner.run end
+    elseif not link_claim(path, record) then
+      local owner = json_file(path)
+      return false, M.valid_release_claim(owner, sha) and owner.run or nil
+    end
+  end
+  if revision then
+    record.revision = revision
+    if not link_claim(M.release_claim_path(sha, nil, revision), record) or read(M.journal_path(run.id)) ~= run.source then
+      return false, run.id
+    end
+  end
+  run.journal.operation, run.journal.attempt = run.id, attempt
+  return true
+end
+
 -- A named release is a continuation, not a factory for new journals. Validate the
 -- exact object opened by the lane, even if the door read a valid stop earlier.
 local function named_release_error(run, options)
   local j = run.journal
   if run.fresh then return "missing or unreadable journal" end
   if j.run ~= run.id then return "journal run does not match its directory" end
+  if options.expected_stop and options.expected_stop ~= host.sha256(run.source) then return "the requested stop changed" end
   local recovery = dofile("lua/core/release_recovery.lua")
   if not recovery.resumable(j, M, options.until_step) then return "no unambiguous stop to resume" end
   local pin = options.release_commit
@@ -6718,6 +6785,14 @@ function M.run(options)
     return 2
   end
   local run = open_run(options)
+  -- Do not let apply_start turn a landing CLI call into a release after the
+  -- command-line admission checks. Even a torn release journal is not a landing.
+  local j = run.journal
+  if options.release_request == false and (run.id:match("^release%-") or j.release or j.operation
+      or (type(j.start) == "table" and j.start.release)) then
+    print("land: refused(release_run): use wa factory release --run <id> to continue a release")
+    return 2
+  end
   if options.named_release then
     local problem = named_release_error(run, options)
     if problem then
@@ -6777,6 +6852,29 @@ function M.run(options)
       end
       print("release: nothing was fetched, built, signed or published")
       return 1
+    end
+    -- Pin the decision before reservation. Collect still checks live origin
+    -- and the health verdict; the reservation is never proof of either.
+    if options.release_request then
+      if run.fresh then
+        local repo = M.repo()
+        if not repo then print("release: refused(no_repository)"); return 1 end
+        local pin = options.release_commit or M.live_main(repo)
+        if not pin then print("release: refused(release_origin_stale)"); return 1 end
+        local checked, answer = M.release_commit_check(repo, pin)
+        if not checked then
+          print("release: refused(" .. answer.error .. "): " .. answer.observed)
+          print("release: next: " .. answer.next)
+          return 1
+        end
+        options.release_commit = answer.sha
+      end
+      local claimed, owner = M.claim_release(run, options)
+      if not claimed then
+        print("release: unknown(release_claim_unconfirmed): " .. (owner or "no verified owner"))
+        print("release: next: " .. (owner and ("wa land status --run " .. owner) or "wa factory status"))
+        return 125
+      end
     end
     -- A resume whose worktree is gone gets it back before a settled collect is skipped over.
     if not run.fresh and run.journal.tree_commit and run.journal.repo then
@@ -6908,6 +7006,8 @@ function M.run(options)
       -- would contradict the line printed right after it.
       elseif after and name ~= "report" then remaining[#remaining + 1] = name end
     end
+    -- The report reads the stop result, but owns the journal until its last write.
+    if options.release then run.journal.finalizing_stop = true end
     run.journal.result = "stopped_at_until"
     run.journal.stopped_at = reached_until
     run.journal.stop_detail = string.format("stopped after %s (--until): %s did not run",
@@ -6916,6 +7016,7 @@ function M.run(options)
     -- The report still runs: an until-stop is a result a human reads, and the gate's rows are in it.
     if reached_until ~= "report" then M.run_step(run, "report", options) end
     write(M.report_path(run.id), M.report_text(run.journal))
+    run.journal.finalizing_stop = nil
     save(run)
     print("")
     print(string.format("land: stopped after %s (--until): nothing after it ran%s", reached_until,
@@ -6933,7 +7034,8 @@ function M.run(options)
   end
   if stopped then
     local step = step_of(run.journal, stopped)
-    run.journal.result = step.state == "flaky" and "stopped" or "stopped"
+    if options.release then run.journal.finalizing_stop = true end
+    run.journal.result = "stopped"
     run.journal.stopped_at = stopped
     run.journal.stop_detail = tostring(step.detail or step.error or "")
     save(run)
@@ -6945,6 +7047,10 @@ function M.run(options)
     end
     -- The report still runs: a stop without a summary is what this file exists to end.
     if stopped ~= "report" then M.run_step(run, "report", options) end
+    if options.release then
+      run.journal.finalizing_stop = nil
+      save(run)
+    end
     print("")
     print(string.format("land: STOPPED at %s: %s", stopped, tostring(step.detail or step.error or "")))
     print("land: evidence: " .. tostring(step.evidence or "-"))
@@ -7733,8 +7839,8 @@ function M.release_lane_path(facts)
   local caller = tostring(facts.path or (host.getenv and host.getenv("PATH") or ""))
   -- A FILE, NOT AN INLINE `bash -c` SCRIPT: the discovery is a loop with quotes, globs and braces in it, and an
   -- inline copy of that is one more language's worth of quoting between the author and the shell.
-  local probe_path = M.release_lane_work() .. "/path-probe.sh"
-  local out_path = M.release_lane_work() .. "/path-probe." .. tostring(now()) .. ".out"
+  -- Other callers (including concurrent dry runs) may discover a different PATH.
+  local probe_path = M.release_lane_work() .. "/path-probe-" .. host.uuid() .. ".sh"
   local script = table.concat({
     "# written by wa factory release: which directories the lane's unit runs with (nothing here is a secret)",
     "set -u",
@@ -7760,9 +7866,9 @@ function M.release_lane_path(facts)
   local dirs, seen = {}, {}
   M.exec("mkdir -p " .. quote(M.release_lane_work()), "", 60)
   if not write(probe_path, script) then return dirs end
-  M.exec("HOME=" .. quote(home) .. " CALLER_PATH=" .. quote(caller) .. " bash " .. quote(probe_path) .. " > " .. quote(out_path) .. " 2>/dev/null", "", 60)
-  local written = read(out_path) or ""
-  M.exec("rm -f " .. quote(out_path), "", 30)
+  local result = M.exec("HOME=" .. quote(home) .. " CALLER_PATH=" .. quote(caller) .. " bash " .. quote(probe_path), "", 60) or {}
+  M.exec("rm -f " .. quote(probe_path), "", 30)
+  local written = result.code == 0 and exec_stdout.full(result, "release PATH probe") or ""
   for dir in tostring(written):gmatch("[^\r\n]+") do
     dir = trim(dir)
     if dir ~= "" and dir:sub(1, 1) == "/" and not seen[dir] then
@@ -7778,9 +7884,12 @@ end
 -- unit - WHY, by name. Pure enough to print in a dry run and to assert in a row: it starts nothing.
 function M.release_lane_plan(facts)
   facts = type(facts) == "table" and facts or {}
-  local stamp = tostring(now())
-  local plan = { unit = "wa-release-cut-" .. stamp, env_file = M.release_lane_env(),
-                 log = M.release_lane_work() .. "/cut-" .. stamp .. ".log" }
+  -- systemd admits only one transient service with this name per user manager.
+  -- The name is the writer slot, NOT an attempt ID, run ID or completion receipt.
+  local attempt = host.uuid()
+  local plan = { unit = "wa-release-cut-active", env_file = M.release_lane_env(),
+                 attempt = attempt, check_unit = "wa-release-check-" .. attempt,
+                 log = M.release_lane_work() .. "/cut-" .. attempt .. ".log" }
   plan.path_dirs = M.release_lane_path(facts)
   plan.path = table.concat(plan.path_dirs, ":")
   local uid = trim(tostring((M.exec("id -u", "", 30) or {}).stdout or ""))
@@ -7833,6 +7942,7 @@ end
 function M.release_lane_command(plan, argv, mode)
   plan = type(plan) == "table" and plan or {}
   local waiting = tostring(mode or "start") == "wait"
+  local unit = waiting and plan.check_unit or plan.unit
   local words, marked = {}, false
   for _, word in ipairs(type(argv) == "table" and argv or {}) do
     words[#words + 1] = tostring(word)
@@ -7849,12 +7959,13 @@ function M.release_lane_command(plan, argv, mode)
   local parts = {
     "export PATH=" .. quote(tostring(plan.spawn_path or (host.getenv and host.getenv("PATH") or ""))) .. ";",
     "export XDG_RUNTIME_DIR=" .. quote(plan.xdg_runtime_dir or "") .. ";",
-    "systemd-run --user --collect --quiet --unit " .. quote(plan.unit) .. (waiting and " --wait --pipe" or ""),
+    "systemd-run --user --collect --quiet --unit " .. quote(unit) .. (waiting and " --wait --pipe" or ""),
     "-p EnvironmentFile=" .. quote(tostring(plan.env_file or "")),
     "--setenv=PATH=" .. quote(tostring(plan.path or "")),
     "--setenv=XDG_RUNTIME_DIR=" .. quote(plan.xdg_runtime_dir or ""),
     "--setenv=DBUS_SESSION_BUS_ADDRESS=" .. quote(plan.dbus_address or ""),
-    "--setenv=" .. quote(M.release_lane_marker() .. "=" .. tostring(plan.unit)),
+    "--setenv=" .. quote(M.release_lane_marker() .. "=" .. unit),
+    "--setenv=" .. quote("WA_RELEASE_LANE_ATTEMPT=" .. plan.attempt),
   }
   -- A WAITED RUN KEEPS ITS OWN OUTPUT (the pipe), because a dry run is a question a person is waiting on; the
   -- backgrounded cut appends to the unit's log instead, so the answer outlives the terminal that asked.
@@ -7883,18 +7994,17 @@ function M.release_lane_command(plan, argv, mode)
   return table.concat(parts, " \\\n  ")
 end
 
--- <plan> <argv> -> started, {unit, log, command, answer} | false, {error, observed, next}. Starts the unit and
--- reads systemd-run's own answer: a start that failed is a refusal BY NAME, and nothing has been fetched or built.
+-- systemd may own the writer even when the caller never received a reply.
+-- Never recommend a second cut in this shell after attempting dispatch.
 function M.release_lane_spawn(plan, argv)
   M.exec("mkdir -p " .. quote(M.release_lane_work()), "", 60)
   local command = M.release_lane_command(plan, argv)
   local result = M.exec(command, tostring(plan.working_directory or ""), 120) or {}
-  if (result.code or 1) ~= 0 then
-    return false, { error = "release_lane_unit_failed",
-      observed = first_line(tostring(result.stderr or "") ~= "" and result.stderr or result.stdout),
-      command = command,
-      next = "wa factory release --in-lane   (run the cut in this shell instead), or read `systemctl --user status " ..
-        tostring(plan.unit) .. "`" }
+  if result.code ~= 0 then
+    local observed = first_line(tostring(result.stderr or "") ~= "" and result.stderr or result.stdout)
+    local refused = result.code == 1 and observed:match("^Failed to connect to bus:")
+    return false, { error = refused and "release_lane_unit_failed" or "release_lane_admission_unknown",
+      observed = observed, command = command, attempt = plan.attempt, next = "wa factory status" }
   end
   return true, { unit = plan.unit, log = plan.log, command = command,
                  answer = trim(tostring(result.stdout or "")) }
@@ -7918,7 +8028,7 @@ end
 
 -- <plan> -> the lines the start and the DRY RUN print: which environment the cut will run in, by name. Never a
 -- value from the environment file - only its path, the PATH, and the two addresses gh needs.
-function M.release_environment_lines(plan)
+function M.release_environment_lines(plan, checking)
   plan = type(plan) == "table" and plan or M.release_lane_plan()
   local lines = {}
   if plan.inside then
@@ -7934,20 +8044,20 @@ function M.release_environment_lines(plan)
     end
     return lines
   end
-  lines[#lines + 1] = "release: environment: a transient user unit " .. tostring(plan.unit) .. ", started by this command"
+  local unit = checking and plan.check_unit or plan.unit
+  lines[#lines + 1] = "release: environment: a transient user unit " .. tostring(unit) .. ", started by this command"
   lines[#lines + 1] = "release:   EnvironmentFile=" .. tostring(plan.env_file) .. " (read by systemd; this program never reads, prints or copies its values)"
   lines[#lines + 1] = "release:   PATH=" .. tostring(plan.path or "")
   lines[#lines + 1] = "release:   gh reads its token from the desktop keyring: XDG_RUNTIME_DIR=" .. tostring(plan.xdg_runtime_dir or "") ..
     ", DBUS_SESSION_BUS_ADDRESS=" .. tostring(plan.dbus_address or "") .. " (addresses only)"
-  lines[#lines + 1] = "release:   code " .. tostring(plan.program or "") .. ", log " .. tostring(plan.log or "") ..
-    " (journalctl --user -u " .. tostring(plan.unit) .. ")"
+  lines[#lines + 1] = "release:   code " .. tostring(plan.program or "") ..
+    (checking and ", dry run (foreground)" or (", log " .. tostring(plan.log or "")))
   if tostring(plan.db or "") ~= "" then lines[#lines + 1] = "release:   ledger " .. tostring(plan.db) end
   return lines
 end
 
 -- <argv> -> nil when this process should run the cut itself, or the EXIT CODE when it did something else.
--- `--dry-run`, `--help`, `--status` and `--in-lane` never start a unit: the first three answer a question, and the
--- last one is this same decision made by a person.
+-- A dry run uses a separate foreground check unit, never the background writer.
 function M.release_lane_enter(argv)
   argv = type(argv) == "table" and argv or {}
   local asked = {}
@@ -7967,7 +8077,7 @@ function M.release_lane_enter(argv)
   -- child's answer and returns its exit code (a refused --commit still exits 2). Nothing is fetched, built,
   -- signed, published or deployed by a dry run, in the unit or out of it.
   if asked["--dry-run"] then
-    for _, line in ipairs(M.release_environment_lines(plan)) do print(line) end
+    for _, line in ipairs(M.release_environment_lines(plan, true)) do print(line) end
     print("release:   the answers below are asked INSIDE that unit (systemd-run --user --wait --pipe):")
     local ran, answer = M.release_lane_run(plan, argv)
     if not ran then
@@ -7982,13 +8092,14 @@ function M.release_lane_enter(argv)
   end
   local started, answer = M.release_lane_spawn(plan, argv)
   if not started then
-    print("release: refused(" .. tostring(answer.error) .. "): " .. tostring(answer.observed or ""))
-    print("release: next: " .. tostring(answer.next))
-    return 1
+    local unknown = answer.error == "release_lane_admission_unknown"
+    print("release: " .. (unknown and "unknown" or "refused") .. "(" .. answer.error .. "): attempt " .. answer.attempt .. ": " .. tostring(answer.observed or ""))
+    print("release: next: " .. answer.next)
+    return unknown and 125 or 1
   end
   for _, line in ipairs(M.release_environment_lines(plan)) do print(line) end
-  print("release: queued in " .. tostring(answer.unit) .. ": it builds, signs, publishes and deploys inside the release lane's own unit")
-  print("release: follow it with `journalctl --user -u " .. tostring(answer.unit) .. " -f` or `tail -f " .. tostring(answer.log) .. "`")
+  print("release: queued in " .. answer.unit .. ": attempt " .. plan.attempt .. " (not a publication receipt)")
+  print("release: follow this attempt with `tail -f " .. quote(answer.log) .. "`")
   return 0
 end
 
@@ -8002,7 +8113,7 @@ function M.release_cli(argv)
   if argv[1] ~= "factory" or argv[2] ~= "release" then return nil end
   -- THE CUT'S ENVIRONMENT, BEFORE ANYTHING ELSE (item 2): a transient user unit that reads the lane's
   -- EnvironmentFile and runs with the PATH the signing and publishing steps need. Nothing is fetched or written
-  -- before it, and a start that failed is a refusal by name with the command that runs the cut here instead.
+  -- before it. After dispatch, check ownership rather than offering a second path around the writer.
   local entered = M.release_lane_enter(argv)
   if entered ~= nil then return entered end
   local forwarded = { "land", "--release" }
@@ -8457,6 +8568,9 @@ function M.cli(argv)
     elseif flag == "--waive-reason" then
       local value = read_value(flag); if not value then return 2 end
       options.waive_reason = value; index = index + 2
+    elseif flag == "--expected-stop" then
+      local value = read_value(flag); if not value then return 2 end
+      options.expected_stop = value; index = index + 2
     elseif flag == "--commit" then
       -- `wa factory release --commit <sha>`: a release of the commit factory health judged (M.release_commit_check).
       local value = read_value(flag); if not value then return 2 end
@@ -8570,6 +8684,13 @@ function M.cli(argv)
   end
   -- Internal callers may name fresh fixture runs. A release CLI --run only resumes.
   options.named_release = options.release and options.run ~= nil
+  if options.expected_stop and not options.named_release then return 2 end
+  if options.release and options.resume then
+    print("release: refused(invalid_resume): use wa factory release --run <id>")
+    return 2
+  end
+  -- false identifies a CLI landing; nil is reserved for internal run() callers.
+  options.release_request = options.release == true
   return M.run(options)
 end
 
