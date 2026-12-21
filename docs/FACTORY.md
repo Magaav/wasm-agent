@@ -86,6 +86,12 @@ with no measurement (`UNJUDGED deploy, release: ...`), because a lane nothing me
 reads green. The numbers come from `wa factory measure` and from the journals; a lane that loses its measurement is
 deleted or given one.
 
+Release clocks distinguish gate wall time from the sum of its checks (labelled as such for older records),
+publication from completed cut time including retries. Deploy status compares the latest release-journal
+attempt with the local Sentinel ledger by request time. A local request has an ID in `--json`; queue,
+health, installer and settlement times all start at enqueue. Only the matching per-request installer
+receipt, live or retired, can supply health. A pending request is not a measurement or a reason to replay.
+
 ## Who lands, and with whom (land-free, Victor 15/12)
 
 **Any top-level session lands its own proven branch, in parallel with every other one, with no lease and no operator

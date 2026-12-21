@@ -152,6 +152,67 @@ do
   check(cut.measured and cut.gate_s == nil, 'a partial gate has no measured total')
 end
 
+-- A cut's wall clock and the independent local Sentinel request are different records.
+do
+  local list, read = factory.list, factory.read
+  local dir, id = '/scratch/sentinel/', '1800000000000000000-42-00000000000000000000'
+  local outcome = { schema=1, id=id, state='settled', outcome='success', requested_at=NOW-64,
+    started_at=NOW-61, settled_at=NOW, prompt='private prompt', session='private session' }
+  local result = { request_id=id, ok=true, verdict='installed', commit='04314f14a', expected_sha='',
+    healthy_epoch=NOW-15, at_epoch=NOW-6 }
+  local cut = { result='done', created_at=NOW-1524, updated_at=NOW, gate={{seconds=246}},
+    steps={gate={started_at=NOW-1000, finished_at=NOW-704, seconds=296}}, publish={seconds_from_go=668} }
+  local function snapshot()
+    return factory.release('/scratch', NOW)
+  end
+  factory.list = function(path)
+    if path == dir .. 'deploy-outcome' then return { id .. '.lock', id .. '.json', '../escape.json', 'older.json' } end
+    return { 'release-2' }
+  end
+  factory.read = function(path)
+    if path:find('..',1,true) then error('outcome filename escaped') end
+    if path == '/scratch/land/release-2/journal.json' then return cut and json.encode(cut) end
+    if path == dir .. 'deploy-outcome/' .. id .. '.json' then return json.encode(outcome) end
+    if path == dir .. 'deploy-outcome/older.json' then return json.encode({schema=1,id='older',state='settled',
+      requested_at=NOW-300,settled_at=NOW-10,outcome='success'}) end
+    if path == dir .. 'deploy-protocol-retired/' .. id .. '/result.json' then return json.encode(result) end
+  end
+  local release, deploy = snapshot()
+  local _
+  check(release.gate_s == 296 and release.gate_checks_s == 246, 'wall clock is not the gate child sum')
+  check(release.elapsed_s == 1524 and release.published_s == 668, 'publish and complete cut have separate clocks')
+  check(deploy.measured and deploy.request_id == id and deploy.seconds == 64 and deploy.queue_s == 3, 'local queue to settlement')
+  check(deploy.healthy_s == 49 and deploy.installer_s == 58, 'retired receipt clocks are relative to original intent')
+  check(deploy.commit == '04314f14a' and not deploy.expected_sha, 'no inferred exact target from installed prefix')
+  local text = factory.render({at=NOW, lanes={release=release,deploy=deploy}})
+  check(text:find('healthy 49 s',1,true) and text:find('settled 64 s',1,true) and text:find('elapsed 1524 s',1,true), 'operator sees all clocks')
+  check(not json.encode(deploy):find('private',1,true), 'no session data copied')
+  cut = nil
+  result.request_id = 'foreign'
+  release, deploy = snapshot()
+  check(not release.measured and deploy.seconds == 64 and not deploy.healthy_s, 'foreign results cannot supply health, missing release does not hide local settlement')
+  check(deploy.receipt_error and not deploy.commit, 'no attribution from mismatched receipt')
+  result.request_id, result.expected_sha = id, ('f'):rep(40)
+  _, deploy = snapshot()
+  check(deploy.receipt_error == 'target conflict' and not deploy.healthy_s, 'conflicting commit cannot supply health')
+  result.expected_sha, result.ok = '', false
+  _, deploy = snapshot()
+  check(deploy.receipt_error == 'installer verdict conflict' and not deploy.healthy_s, 'watcher success is not installer verification')
+  result.ok, result.healthy_epoch = true, NOW+1
+  _, deploy = snapshot()
+  check(deploy.seconds == 64 and not deploy.healthy_s, 'health after settlement is invalid')
+  outcome.outcome = 'failure'
+  _, deploy = snapshot()
+  check(deploy.state == 'failure' and not deploy.healthy_s, 'never call a failed request healthy')
+  outcome.state, outcome.outcome, outcome.settled_at = 'pending', nil, nil
+  _, deploy = snapshot()
+  check(not deploy.measured and deploy.state == 'pending' and not deploy.seconds, 'pending is not the previous success')
+  outcome.state, outcome.outcome, outcome.settled_at = 'settled', 'success', NOW-70
+  _, deploy = snapshot()
+  check(not deploy.measured and not deploy.seconds, 'a reversed clock is not a duration')
+  factory.list, factory.read = list, read
+end
+
 -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"): the queue's status carries
 -- one entry per branch acted on (scripts/landing-queue.mjs recentWho), --json keeps every one, and the screen prints
 -- the two newest - one line each - and names how many more there are.
