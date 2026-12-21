@@ -12,11 +12,8 @@
 //! * nothing in this file returns a value in an error, and no `Debug`/`Display` of this type can print
 //!   one.
 //!
-//! Wiring today, and what is left: the secrets map a component run starts with is built from its
-//! `file_env` grant (`service_components_v2::run`), and [`overlay_vault_secrets`] puts the vault's answer
-//! on top of it — so a key the operator migrated or rotated in the vault wins over a stale file, and a
-//! node that has no vault behaves exactly as before. Mounting `wa:kernel/keystore` as a linkable host
-//! function for the vault *component* is the part that waits for the WASI 0.3 runner (`REPORT.md`).
+//! Both service runners resolve `file_env` on each start. Explicit `vault:ID` references
+//! require an exact component grant. They have no fallback to a file or a plain entry.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -51,6 +48,10 @@ impl VaultService {
     /// Open (and create, on first use) the vault at `dir`. `policy_path` is the node's `policy.json`:
     /// only its `vault` section is read, and a broken one is an error rather than "no grants".
     pub fn open(dir: &Path, policy_path: Option<&Path>) -> Result<Self, String> {
+        Self::open_with_options(dir, Self::read_policy(policy_path)?, wa_keystore::Options::from_env(dir), true)
+    }
+
+    fn read_policy(policy_path: Option<&Path>) -> Result<wa_vault::Policy, String> {
         let policy = match policy_path {
             Some(path) if path.exists() => {
                 let text = std::fs::read_to_string(path)
@@ -59,17 +60,22 @@ impl VaultService {
             }
             _ => wa_vault::Policy::default(),
         };
-        Self::open_with_options(dir, policy, wa_keystore::Options::from_env(dir))
+        Ok(policy)
     }
 
     fn open_with_options(
         dir: &Path,
         policy: wa_vault::Policy,
         options: wa_keystore::Options,
+        initialize: bool,
     ) -> Result<Self, String> {
         let mut keystore =
             wa_keystore::Keystore::open(&options).map_err(|error| error.reason().to_string())?;
-        keystore.ensure_root().map_err(|error| error.reason().to_string())?;
+        if initialize {
+            keystore.ensure_root().map_err(|error| error.reason().to_string())?;
+        } else if !keystore.status().root {
+            return Err("vault_missing_root".to_string());
+        }
         let protection = keystore.protection().as_str();
         let note = keystore.note().map(str::to_string);
         let keystore = std::sync::Arc::new(keystore);
@@ -106,10 +112,21 @@ impl VaultService {
     // The runner and overlay only read secrets. An empty scratch HOME must not
     // initialize a vault (or even probe the uid keyring) just to answer a lookup.
     fn existing(dir: &Path, policy: &Path) -> Result<Self, String> {
-        if !dir.join(wa_keystore::ROOT_FILE).exists() && !dir.join(wa_keystore::MANIFEST_FILE).exists() {
+        let present = |name: &str| match dir.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err("vault_unreadable".to_string()),
+        };
+        if !present(wa_keystore::ROOT_FILE)? && !present(wa_keystore::MANIFEST_FILE)? {
+            if present(wa_vault::store::DOC_FILE)? || present(wa_vault::store::AUDIT_FILE)? {
+                return Err("vault_missing_root".to_string());
+            }
             return Err("vault_uninitialized".to_string());
         }
-        Self::open(dir, Some(policy))
+        if !present(wa_vault::store::DOC_FILE)? && present(wa_vault::store::AUDIT_FILE)? {
+            return Err("vault_missing_document".into());
+        }
+        Self::open_with_options(dir, Self::read_policy(Some(policy))?, wa_keystore::Options::from_env(dir), false)
     }
 
     pub fn dir(&self) -> &Path {
@@ -187,44 +204,69 @@ fn as_string(value: zeroize::Zeroizing<Vec<u8>>) -> zeroize::Zeroizing<String> {
     }
 }
 
-/// Put the vault's answer on top of a run's `file_env` secrets, for the names the component was granted.
-///
-/// This is the whole of the credentials-by-reference wiring on the 0.2 runner: `file_env` still decides
-/// *which* names a component may ask for (the manifest and the policy are unchanged), and the vault
-/// decides *what* the value is when it has one. A name with no vault entry keeps the file's value, so a
-/// node with no vault and a node with an empty vault behave exactly as before.
-///
-/// Returns the names the vault answered for, which the caller may log: names, never values.
-pub fn overlay_vault_secrets(
-    service: &VaultService,
-    granted: impl IntoIterator<Item = String>,
-    secrets: &mut BTreeMap<String, String>,
-) -> Vec<String> {
-    let mut answered = Vec::new();
-    for name in granted {
-        if let Some(value) = service.use_by_ref(&name) {
-            secrets.insert(name.clone(), value.to_string());
-            answered.push(name);
-        }
+/// Resolve once per service start, not once per process: rotations and revoked grants
+/// must be visible on restart. Never silently turn a lock or stale snapshot into absence.
+pub(crate) fn run_secrets(
+    component: &str,
+    grants: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    if grants.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    answered
+    let service = match VaultService::from_env() {
+        Ok(service) => Some(service),
+        Err(reason) if reason == "vault_uninitialized" && std::env::var_os("WASM_AGENT_VAULT_DIR").is_none() => None,
+        Err(_) => return Err("service_vault_unavailable".into()),
+    };
+    resolve_secrets(component, grants, service.as_ref())
 }
 
-/// The one-call form the runners use: open the node's vault once per process and put its answers on top
-/// of a run's secrets. A node with no vault configured (or a host whose keystore will not open) overlays
-/// nothing and starts the component exactly as before: an unconfigured vault is not a broken node.
-pub fn overlay_run_secrets(
+fn resolve_secrets(
     component: &str,
-    names: impl IntoIterator<Item = String>,
-    secrets: &mut BTreeMap<String, String>,
-) {
-    static SERVICE: std::sync::OnceLock<Option<VaultService>> = std::sync::OnceLock::new();
-    let Some(service) = SERVICE.get_or_init(|| VaultService::from_env().ok()) else { return };
-    let answered = overlay_vault_secrets(service, names, secrets);
-    if !answered.is_empty() {
-        // Names only: which credentials this run took from the vault, never what they are.
-        eprintln!("vault: {component} uses {} by reference", answered.join(","));
+    grants: &BTreeMap<String, String>,
+    service: Option<&VaultService>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut secrets = BTreeMap::new();
+    let mut vault = service.map(|s| s.vault.lock()).transpose().map_err(|_| "service_vault_unavailable")?;
+    for (key, source) in grants {
+        let refused = || format!("service_vault_refused:{key}");
+        let explicit = source.strip_prefix("vault:");
+        let entry = match explicit {
+            Some(id) => wa_vault::fleet_sync::string_entry_name(id).map_err(|_| refused())?,
+            None => key.clone(),
+        };
+        if let Some(vault) = vault.as_mut() {
+            if let Some(meta) = vault.get_meta(&entry) {
+                if meta.kind != Kind::Secret {
+                    return Err(refused());
+                }
+                let bytes = if explicit.is_some() {
+                    vault.reveal(&entry, &Actor::Component(component.to_string()))
+                } else {
+                    vault.use_by_ref(&entry, &Actor::Kernel)
+                }.map_err(|_| refused())?;
+                let value = std::str::from_utf8(&bytes).map_err(|_| refused())?;
+                if value.is_empty() || value.contains('\0') {
+                    return Err(refused());
+                }
+                secrets.insert(key.clone(), value.to_owned());
+                continue;
+            }
+        }
+        if explicit.is_some() {
+            return Err(refused());
+        }
+        // Compatibility only: an ordinary file grant with no same-name entry.
+        let path = if source.starts_with('/') || source.as_bytes().get(1) == Some(&b':') {
+            source.clone()
+        } else {
+            std::env::var(source).unwrap_or_default()
+        };
+        if let Ok(value) = std::fs::read_to_string(path) {
+            secrets.insert(key.clone(), value.trim().to_string());
+        }
     }
+    Ok(secrets)
 }
 
 #[cfg(test)]
@@ -239,13 +281,66 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[test]
+    fn a_partial_or_locked_store_is_not_an_absent_store() {
+        let temp = tempdir::Temp::new("incomplete");
+        let dir = temp.path();
+        let open = || VaultService::existing(dir, &dir.join("policy.json")).err().unwrap();
+        std::fs::write(dir.join(wa_vault::store::AUDIT_FILE), b"record").unwrap();
+        assert_eq!(open(), "vault_missing_root");
+        assert!(!dir.join(wa_keystore::ROOT_FILE).exists());
+        std::fs::write(dir.join(wa_keystore::ROOT_FILE), b"broken").unwrap();
+        assert_eq!(open(), "vault_missing_document");
+        std::fs::write(dir.join(wa_vault::store::DOC_FILE), b"{}").unwrap();
+        assert_ne!(open(), "vault_uninitialized");
+        assert_eq!(std::fs::read(dir.join(wa_keystore::ROOT_FILE)).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn sealed_bindings_require_exact_grants_and_have_no_fallback() {
+        let (_temp, service, _) = service("scoped");
+        let grants = BTreeMap::from([("TOKEN".into(), "vault:work".into())]);
+        let lookup = |component| resolve_secrets(component, &grants, Some(&service));
+        let policy = |entry: &str| wa_vault::Policy::new(vec![wa_vault::policy::RevealGrant {
+            component: "demo".into(), entry: entry.into(),
+        }]);
+        let refused = "service_vault_refused:TOKEN";
+        assert_eq!(resolve_secrets("demo", &grants, None).unwrap_err(), refused);
+        {
+            let mut v = service.vault.lock().unwrap();
+            v.set("TOKEN", Kind::Secret, b"stale", &Actor::Kernel).unwrap();
+            v.set_policy(policy("string/work"));
+        }
+        assert_eq!(lookup("demo").unwrap_err(), refused);
+        {
+            let mut v = service.vault.lock().unwrap();
+            v.set("string/work", Kind::Secret, b"  synthetic\n", &Actor::Kernel).unwrap();
+            v.set_policy(policy("*"));
+            assert!(v.policy().allows_reveal(&Actor::Component("demo".into()), "TOKEN"));
+        }
+        assert_eq!(lookup("demo").unwrap_err(), refused);
+        service.vault.lock().unwrap().set_policy(policy("string/other"));
+        assert_eq!(lookup("demo").unwrap_err(), refused);
+        service.vault.lock().unwrap().set_policy(policy("string/work"));
+        assert_eq!(lookup("other").unwrap_err(), refused);
+        assert_eq!(lookup("demo").unwrap()["TOKEN"], "  synthetic\n");
+        service.vault.lock().unwrap().set("string/work", Kind::Secret, b"rotated", &Actor::Kernel).unwrap();
+        assert_eq!(lookup("demo").unwrap()["TOKEN"], "rotated");
+        service.vault.lock().unwrap().set_policy(wa_vault::Policy::default());
+        assert_eq!(lookup("demo").unwrap_err(), refused);
+        assert!(service.verify_audit().unwrap() >= 9);
+        let audit = std::fs::read_to_string(service.dir().join(wa_vault::store::AUDIT_FILE)).unwrap();
+        assert!(!audit.contains("synthetic"));
+        assert_eq!(audit.matches("refused:reveal_not_granted").count(), 4);
+    }
+
     /// A vault in a temp directory, the sealed-file protection with a passphrase this test owns.
     fn service(tag: &str) -> (tempdir::Temp, VaultService, String) {
         let temp = tempdir::Temp::new(tag);
         let options = wa_keystore::Options::new(temp.path())
             .with_protection(wa_keystore::Protection::PassphraseFile)
             .with_passphrase("vault-host-test");
-        let service = VaultService::open_with_options(temp.path(), wa_vault::Policy::default(), options)
+        let service = VaultService::open_with_options(temp.path(), wa_vault::Policy::default(), options, true)
             .expect("vault");
         assert_eq!(service.protection, "passphrase");
         let name = "github".to_string();
@@ -331,12 +426,11 @@ mod tests {
             .expect("lock")
             .set(&name, Kind::Secret, b"from_the_vault", &Actor::Kernel)
             .expect("set");
-        let mut secrets: BTreeMap<String, String> =
-            [(name.clone(), "from_the_file".to_string()), ("other".to_string(), "kept".to_string())]
-                .into_iter()
-                .collect();
-        let answered = overlay_vault_secrets(&service, [name.clone(), "other".to_string()], &mut secrets);
-        assert_eq!(answered, vec![name.clone()], "only names the vault has are overlaid");
+        let file = temp.path().join("old-file");
+        std::fs::write(&file, "kept\n").unwrap();
+        let source = file.to_str().unwrap().to_string();
+        let grants = BTreeMap::from([(name.clone(), source.clone()), ("other".into(), source)]);
+        let secrets = resolve_secrets("demo", &grants, Some(&service)).unwrap();
         assert_eq!(secrets[&name], "from_the_vault");
         assert_eq!(secrets["other"], "kept", "a name the vault lacks keeps the file's value");
         let _ = temp;

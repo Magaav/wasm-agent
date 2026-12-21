@@ -291,7 +291,8 @@ fn string_map(value: Option<&Value>, field: &str) -> Result<BTreeMap<String, Str
     for (key, name) in object {
         let name = name.as_str().ok_or_else(|| anyhow!("invalid_component_grant:{field}"))?;
         let ok = |s: &str| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !ok(key) || !(ok(name) || (field == "file_env" && absolute_path(name))) {
+        let sealed = name.strip_prefix("vault:").is_some_and(|id| wa_vault::fleet_sync::string_entry_name(id).is_ok());
+        if !ok(key) || !(ok(name) || (field == "file_env" && (absolute_path(name) || sealed))) {
             return Err(anyhow!("invalid_component_grant:{field}"));
         }
         out.insert(key.clone(), name.to_string());
@@ -422,6 +423,7 @@ pub fn run(installed: &Installed, grant: &Grant, stdin: Vec<u8>, timeout_ms: u64
         builder.env("WA_COMPONENT_CONFIG", config);
     }
     for (key, name) in &grant.file_env {
+        if name.starts_with("vault:") { return Err(anyhow!("vault_requires_credentials_get:{key}")); }
         let path = if absolute_path(name) { name.clone() } else { std::env::var(name).map_err(|_| anyhow!("component_file_env_unset:{key}"))? };
         let value = std::fs::read_to_string(&path).map_err(|_| anyhow!("component_file_env_unreadable:{key}"))?;
         builder.env(key, value.trim());
@@ -730,6 +732,17 @@ mod tests {
         assert!(Engine::same(second.engine(), &shared), "the shared engine got a component another engine compiled");
         let again = compiled(&other, sha, &bytes).expect("cached for the other engine");
         assert!(Engine::same(again.engine(), &other));
+    }
+
+    #[test]
+    fn sealed_references_only_fit_declared_file_grants() {
+        let grant = Grant::from_request(&json!({"file_env": {"TOKEN": "vault:work.a-1"}})).unwrap();
+        assert!(grant.check(&json!({"capabilities": {"file_env": ["TOKEN"]}})).is_ok());
+        assert!(grant.check(&json!({"capabilities": {"file_env": ["OTHER"]}})).is_err());
+        assert!(Grant::from_request(&json!({"env": {"TOKEN": "vault:work"}})).is_err());
+        for bad in ["vault:", "vault:.", "vault:..", "vault:broker/v1", "vault:a:b", "vault:abc\n"] {
+            assert!(Grant::from_request(&json!({"file_env": {"TOKEN": bad}})).is_err());
+        }
     }
 
     #[test]
