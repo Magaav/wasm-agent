@@ -7,7 +7,7 @@ description: >-
   node data, git worktrees, Docker volumes, installed builds), and report what was removed and what
   was skipped and why. Use it for /clean disk, for any device above ~85%, when a build fails with no
   space, when a deploy is refused for disk, or when build output, finished worktrees or virtual disk
-  images have grown without bound.
+  images have grown without bound. For Linux build and test bloat start with section 1.2.
 ---
 
 # Reclaiming disk on any device
@@ -90,6 +90,117 @@ find "$dir" -xdev -type f -printf '%i %n %s %b\n' | awk '
 - The recipe was checked on this node with a 1 MiB scratch file (2026-11-10): both links in the set ->
   reclaimable 1.0 MiB; one link outside -> reclaimable 0.0 MiB. (`stat -c` and `find -printf` are GNU;
   on macOS use `stat -f '%l %z %N'` and `gfind`, or a `stat -f '%l %z %b'` loop.)
+
+### 1.2 Linux wa nodes: fast inventory before the deletion plan
+
+After `df`, run this read-only block first. It scans known paths instead of walking home, all worktrees
+or the operations store. Adjust roots for this device. **Discovery only: these patterns do not extend
+section 2's allowlist.** The top two paths per group are leads, not a deletion plan. Repeat §1.1 for
+the exact proposed subset and show it before asking for approval.
+
+```bash
+python3 - <<'WA_DISK_INVENTORY'
+import collections, json, os, stat  # Python 3.10+
+from pathlib import Path
+
+home = Path.home()
+groups = {
+    'mission builds': ['wasm-agent/target/*'],
+    'factory builds': ['wasm-agent/checkout/.git/wa-factory/*.target', 'wasm-agent/checkout/.git/windows-check-target'],
+    'shared builds': ['.wasm-agent/build/target/*', '.wasm-agent/target-*'],
+    'worktree builds': ['.wasm-agent/wa-worktree-*/.scratch/target*', '.wasm-agent/wa-worktree-*/.target*',
+                        '.wasm-agent/wa-worktree-*/.cargo-target', '.wasm-agent/wa-worktree-*/.local-target'],
+    'release builds': ['.wasm-agent/land/*/tree/target', '.wasm-agent/land/*/tree/rust/components/*/target'],
+    'peer test builds': ['.wasm-agent/tmp/wa-peer-*/target'],
+    'seed tests': ['wa-seed-??????'], 'heat tests': ['wa-heat-??????'],
+    'Git temp packs': ['Projects/*/.git/objects/pack/tmp_pack_*', 'wasm-agent/checkout/.git/objects/pack/tmp_pack_*'],
+    'periodic': ['.wasm-agent/backups/*-periodic'], 'pre-update': ['.wasm-agent/backups/*-pre-update'],
+}
+
+held = set()
+try:
+    for line in Path('/proc/locks').read_text().splitlines():
+        for field in line.split():
+            if field.count(':') == 2:
+                major, minor, inode = field.split(':')
+                held.add((int(major, 16), int(minor, 16), int(inode)))
+except (OSError, ValueError) as e:
+    print('kernel locks not fully measured:', e)
+
+def measure(root):
+    size = blocks = 0
+    links, flags = {}, set()
+    def visit(entry):
+        nonlocal size, blocks
+        s = entry.stat(follow_symlinks=False)
+        if entry.name == '.git':
+            flags.add('git'); return
+        if entry.name == '.cargo-lock':
+            flags.add('lock')
+            if (os.major(s.st_dev), os.minor(s.st_dev), s.st_ino) in held:
+                flags.add('kernel-lock')
+        if stat.S_ISDIR(s.st_mode):
+            with os.scandir(entry) as entries:
+                for child in entries: visit(child)
+        elif stat.S_ISREG(s.st_mode):
+            if s.st_nlink > 1:
+                key = s.st_dev, s.st_ino
+                if key in links:
+                    links[key][0] += 1
+                    return
+                links[key] = [1, s.st_nlink, s.st_blocks]
+            size += s.st_size
+            blocks += s.st_blocks
+    visit(root)
+    outside = sum(b for seen, total, b in links.values() if seen < total)
+    return size, (blocks - outside)*512, flags
+
+print('Inventory only, GiB before compression and shared extents; skips nested .git and symlinks')
+for name, patterns in groups.items():
+    rows, counts = [], collections.Counter()
+    for pattern in patterns:
+        for p in home.glob(pattern):
+            try:
+                if p.resolve() != p:
+                    print('skip link', p); continue
+                if name != 'Git temp packs' and not stat.S_ISDIR(p.lstat().st_mode): continue
+                if name in ('periodic', 'pre-update'):
+                    manifest = p/'manifest.json'
+                    if manifest.is_symlink() or not manifest.is_file():
+                        print('no regular manifest', p); continue
+                    data = json.loads(manifest.read_text())
+                    if not isinstance(data, dict) or data.get('label') != name:
+                        print('unverified snapshot', p); continue
+                size, bound, flags = measure(p)
+                if name.endswith('builds') and not (p/'CACHEDIR.TAG').is_file(): flags.add('no-tag')
+                counts.update(flags)
+                rows.append((bound, size, str(p), sorted(flags)))
+            except (OSError, ValueError, RuntimeError) as e:
+                print('not measured', p, e)
+    if not rows:
+        print(name, 'no verified matches (check roots and permissions)'); continue
+    print(name, len(rows), 'apparent %.2f GiB, link-adjusted %.2f GiB' %
+          (sum(r[1] for r in rows)/2**30, sum(r[0] for r in rows)/2**30), dict(counts))
+    for bound, _, path, flags in sorted(rows, reverse=True)[:2]:
+        print('  %.2f GiB' % (bound/2**30), path, *flags)
+WA_DISK_INVENTORY
+```
+
+- `lock` counts roots with `.cargo-lock`; `kernel-lock` indicates matches in this process namespace's
+  `/proc/locks` snapshot. Absence is not proof of inactivity. Check `ps -C cargo,rustc` too. Neither
+  overrides §2.1. Stop on `no-tag` too.
+  For otherwise eligible targets run `cargo clean --offline --dry-run --manifest-path <manifest>
+  --target-dir <absolute-target>` first. Honor refusals; never create a tag or remove locks to force it.
+- Inspect `land/<run>/journal.json` (`result`) to separate completed builds from active or unresolved
+  runs. Keep journals, evidence, trees and installed artifacts. Test homes can contain repositories,
+  databases and locks. Never remove a whole test family, `.scratch`, `.git` or `land` by pattern.
+- Confirm temporary packs via `git -C <repo> count-objects -vH`; check outside links, open handles
+  and active Git processes. Git maintenance is separate; do not unlink pack files.
+- Compare manifest-labelled periodic snapshots with `WA_BACKUP_KEEP` (default 7 in `lua/core/backup.lua`).
+  A `.keep` folder is not a snapshot. Report retention drift separately. Never apply pre-update retention
+  to periodic history. Check rollback pins before a retention pass.
+- Link-adjusted rows omit blocks linked outside each root, including between roots. Do not add groups
+  as free space. On Btrfs check `btrfs filesystem du -s <path>` for sharing. Only `df` confirms a gain.
 
 ## 2. Safe targets by platform (tiered)
 
