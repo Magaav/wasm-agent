@@ -74,6 +74,8 @@ check(type(first_id) == 'string', 'the first note records: ' .. tostring(first_w
 local again_id, again_why = journal.record(lean.note, {session_id = 's-dup', build = 'b1', mode = 'm', block = lean.block})
 check(again_id == nil, 'the same cause in the same session is not journalled twice')
 check(again_why == 'turn_note_duplicate', 'and the refusal is named: ' .. tostring(again_why))
+check(journal.record(lean.note, {session_id = 's-dup', build = 'b2'}) ~= nil,
+  'a new build in the same session can report a recurrence')
 local other = {tool = lean.note.tool, cost = '1 round', hurt = 'a different wall altogether'}
 local other_id = journal.record(other, {session_id = 's-dup', build = 'b1', mode = 'm', block = lean.block})
 check(type(other_id) == 'string', 'a DIFFERENT cause in the same session still records')

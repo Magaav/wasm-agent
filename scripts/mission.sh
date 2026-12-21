@@ -1068,7 +1068,7 @@ cmd_start() {
 #
 # "RESUMED" IS A CLAIM THAT A TURN RAN (23/11, the same failures). Saying it before the runner had run anything
 # is how a dead resume read as a live one for 15 minutes. So amend waits for the TURN ITSELF: the node's own run
-# lease for that session saying `active` after the spawn, or the turn's completed answer (`</turn>`) in out.log.
+# lease for that session saying `active` after the spawn, or the runner's own tagged exit receipt.
 # NOT the CLI's "Thinking" line - measured in the fixture, that is printed when the request STARTS, so a turn
 # whose provider answers nothing prints it and never answers. A runner that exits before any of that is
 # `resume_failed`, with its reason, and the command exits non-zero. Nothing is called delivered on a guess
@@ -1145,37 +1145,22 @@ amend_env_files() { # <mission dir>
 
 # HAS THE TURN THIS COMMAND STARTED ACTUALLY RUN? Two answers, both the product's own: the node's run lease
 # for the session saying `active` with an update AFTER the spawn (a run in flight named by the node, never
-# inferred from a pid), or the turn's own completed answer in out.log (`</turn>`, which a runner that never got
-# an answer cannot print). NOT "Thinking · 0.0s · run 1": that line is printed when the model request STARTS,
-# measured in this mission's own fixture - a resumed turn whose provider answers nothing prints it and then
-# fails, and calling that "resumed" is the same false success this check exists to end. Nothing else counts,
-# and "no news" is not a yes: differ.
-amend_turn_started() { # <mission dir> <session id> <epoch the resume started> <out.log offset>
+# inferred from a pid). For fast completions use the runner's own exit receipt below.
+amend_turn_started() { # <session id> <epoch the resume started>
   local row state upd
-  row=$(steer_row "$2") || return 1
+  row=$(steer_row "$1") || return 1
   state=${row%% *}
   upd=$(printf '%s' "$row" | awk '{print $2}')
   upd=${upd%%.*}
   case $upd in ''|*[!0-9]*) upd=0 ;; esac
-  [ "$state" = active ] && [ "$upd" -ge "$3" ] && return 0
-  tail -c +"$(( $4 + 1 ))" "$1/out.log" 2>/dev/null | grep -q '</turn>' && return 0
-  return 1
+  [ "$state" = active ] && [ "$upd" -ge "$2" ]
 }
 
-# THE TURN'S OWN LAST WORD (measured 02/12, mission three-flakies-at-the-source). The marker above says a turn was
-# STARTED, and for a mission whose provider cannot be reached the CLI starts one and fails it in the same breath
-# ("run_failed: provider_unreachable", done says rc=1) - so amend answered RESUMED for a resume that ran nothing and
-# scripts/test-mission-amend-resume.mjs case 3 was red in two proofs of three. The resume runner writes the turn's rc
-# into <mission>/done, so that rc is read here. It is only THIS resume's when the stamp in it is the one the resume
-# started at or later: an older turn's done says nothing about this one.
-amend_done_rc() { # <mission dir> <the UTC stamp this resume started at> -> its rc, or nothing
-  local line stamp
-  line=$(cat "$1/done" 2>/dev/null) || return 0
-  [ -n "$line" ] || return 0
-  stamp=$(printf '%s' "$line" | sed -n 's/.*\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z\)$/\1/p')
-  [ -n "$stamp" ] || return 0
-  [ "$stamp" \< "$2" ] && return 0
-  printf '%s' "$line" | sed -n 's/^rc=\([0-9][0-9]*\).*/\1/p'
+# Match this attempt even when the preceding runner finished in the same second.
+amend_done_rc() {
+  local rc attempt stamp
+  [ -r "$1/done" ] && read -r rc attempt stamp < "$1/done" || return 0
+  if [[ $attempt == "resume=$2" && $rc =~ ^rc=([0-9]+)$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
 }
 
 # WHICH SESSION IS THE WORKER. Three answers, in this order, because the worker's own line is late: the CLI
@@ -1520,7 +1505,7 @@ while :; do
   waited=$((waited + step))
   printf 'deploy-wait %s refused (nothing ran; asking again in %ss)\n' "$(date -u +%FT%TZ)" "$step" >>"$M/lease.log"
 done
-printf 'rc=%s %s\n' "$rc" "$(date -u +%FT%TZ)" > "$M/done"
+printf 'rc=%s resume=%s %s\n' "$rc" "$3" "$(date -u +%FT%TZ)" > "$M/done"
 printf 'amend-resume-exit %s rc=%s session=%s\n' "$(date -u +%FT%TZ)" "$rc" "$sid" >>"$M/lease.log"
 exit "$rc"
 AMEND_RUNNER
@@ -1529,22 +1514,22 @@ AMEND_RUNNER
     die "cannot write $M/amend-run.sh, so nothing was resumed: $stamp is in $brief and undelivered"
   fi
   chmod +x "$M/amend-run.sh" 2>/dev/null || true
-  local out_from err_from started wait_limit waited verdict why
+  local out_from err_from started wait_limit waited verdict why attempt="$BASHPID-$RANDOM-$RANDOM"
   out_from=$(wc -c <"$M/out.log" 2>/dev/null); out_from=${out_from:-0}
   err_from=$(wc -c <"$M/err.log" 2>/dev/null); err_from=${err_from:-0}
   started=$(date +%s)
   if command -v setsid >/dev/null 2>&1; then
-    setsid nohup bash "$(dirname -- "${BASH_SOURCE[0]}")/lib/low-priority.sh" bash "$M/amend-run.sh" "$sid" "$label" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
+    setsid nohup bash "$(dirname -- "${BASH_SOURCE[0]}")/lib/low-priority.sh" bash "$M/amend-run.sh" "$sid" "$label" "$attempt" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
   else
-    nohup bash "$M/amend-run.sh" "$sid" "$label" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
+    nohup bash "$M/amend-run.sh" "$sid" "$label" "$attempt" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
   fi
   epid=$!
   exec 9>&-
   printf '%s\n' "$epid" > "$M/launch.pid"
   # "RESUMED" IS A CLAIM ABOUT A TURN, NOT ABOUT A PID (23/11). The spawn above says only that a shell exists;
   # the measured failure is that amend said "resumed" for a runner that had already died. So the command WAITS
-  # for the turn itself - the node's run lease for this session active after the spawn, or the CLI's own first
-  # line of a turn in out.log - and calls it what it is when the runner is gone before that.
+  # for the turn itself - the node's run lease for this session active after the spawn, or its own exit
+  # receipt in done - and calls it what it is when the runner is gone before that.
   wait_limit=${AMEND_RESUME_WAIT_SECONDS:-60}; case $wait_limit in ''|*[!0-9]*|0) wait_limit=60 ;; esac
   # A TURN THAT DIED IN ITS FIRST SECOND IS NOT A TURN (measured 02/12, mission three-flakies-at-the-source: case 3
   # of scripts/test-mission-amend-resume.mjs - the mission whose provider is not there - was red in two proofs of
@@ -1554,13 +1539,12 @@ AMEND_RUNNER
   # rc is read (amend_done_rc) inside a short confirmation window - ended rc=0 inside it is RESUMED, ended badly is
   # resume_failed with the runner's own words, and still running when the window closes is RESUMED because it is.
   confirm_limit=${AMEND_RESUME_CONFIRM_SECONDS:-3}; case $confirm_limit in ''|*[!0-9]*|0) confirm_limit=3 ;; esac
-  started_stamp=$(date -u +%FT%TZ)
   waited=0; verdict=''; confirmed=0; confirm_until=0; turn_rc=''
   while [ "$waited" -lt "$wait_limit" ]; do
-    if [ "$confirmed" = 0 ] && amend_turn_started "$M" "$sid" "$started" "$out_from"; then
+    if [ "$confirmed" = 0 ] && amend_turn_started "$sid" "$started"; then
       confirmed=1; confirm_until=$((waited + confirm_limit))
     fi
-    turn_rc=$(amend_done_rc "$M" "$started_stamp")
+    turn_rc=$(amend_done_rc "$M" "$attempt")
     case $turn_rc in
       '') [ "$confirmed" = 1 ] && [ "$waited" -ge "$confirm_until" ] && { verdict=running; break; } ;;
       0) verdict=finished; break ;;

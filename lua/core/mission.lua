@@ -281,7 +281,7 @@ function M.prompt_text(marker, brief, fields, note)
       .. "); use absolute paths and cd there in shell commands.",
     "Build and test HERE on this node (" .. tostring(fields.node or "") .. "): CARGO_TARGET_DIR=" .. fields.target
       .. " is this mission's only build dir. Never build, test or sync code on another node.",
-    "Commit locally; never push.",
+    "Write REPORT.md next to brief.md in the mission directory, never in the worktree. Commit code locally; never push.",
     "",
     "## Amendments",
     "The brief above is what you were started with. A change can arrive WHILE you work: it reaches you as a"
@@ -758,11 +758,11 @@ for try in $(seq 1 25); do
     waited=$((waited + step))
     echo "deploy-wait the node is waiting for or installing a build: asking again (${waited}s of ${limit}s)" >> "$M/out.log"
   done
-  [ $rc -eq 0 ] && tail -c 3000 "$M/out.log" | grep -q "</turn>" && break
+  [ "$rc" -eq 0 ] && break
   tail -c 3000 "$M/out.log" | grep -qE "reasoning is not an answer|provider_stalled|returned no answer|first-response deadline|tool_call_markup_as_text|run_block_in_thinking|reasoning_only|compaction_answer|plan_only|stale_shutdown_notice" || break
   sleep 15
 done
-echo "rc=$rc $(date -u +%FT%TZ)" > "$M/done"
+echo "rc=$rc resume=$2 $(date -u +%FT%TZ)" > "$M/done"
 exit $rc
 ]==]
 
@@ -803,8 +803,12 @@ function M.resume(args, ctx)
   end
   local ok, why = M.write_file(dir .. "/resume-run.sh", M.RESUME_RUNNER)
   if not ok then return { error = "cannot_write_runner", detail = why } end
-  local pid, spawn_why = spawn_detached(string.format("exec env MSG=%q bash %q %q",
-    tostring(args.message or args.msg or ""), dir .. "/resume-run.sh", session), dir,
+  -- A fast, quiet run can finish before our first lease check. Bind the exit
+  -- receipt to this launch, not an old done file or model-authored text.
+  local receipt = host.uuid()
+  local start = #(M.read_file(dir .. "/out.log") or "")
+  local pid, spawn_why = spawn_detached(string.format("exec env MSG=%q bash %q %q %q",
+    tostring(args.message or args.msg or ""), dir .. "/resume-run.sh", session, receipt), dir,
     dir .. "/out.log", dir .. "/err.log")
   if not pid then return { error = spawn_why, effect = "unknown" } end
   M.write_file(dir .. "/launch.pid", tostring(pid) .. "\n")
@@ -812,18 +816,14 @@ function M.resume(args, ctx)
   -- a missing session fails here by name, and so does a runner that exited before the turn began - the CLI's
   -- own words are quoted back instead of a success line (measured: "No provider is configured and nothing in
   -- memory matched", with no model request at all).
-  local start = #(M.read_file(dir .. "/out.log") or "")
   local step = 0
   while step < 600 do
     local fresh = (M.read_file(dir .. "/out.log") or ""):sub(start + 1)
     if fresh:find("no such session", 1, true) then
       return { error = "session_not_found", session = session, detail = "the CLI did not find this session" }
     end
-    -- A COMPLETED ANSWER IS THE PROOF, NOT THE CLI'S "Thinking" LINE (23/11): "Thinking" is printed when the
-    -- model request STARTS (measured in scripts/test-mission-amend-resume.mjs), so a turn whose provider answers
-    -- nothing prints it and fails - the false "resumed" this file already records on 23/11. `</turn>` is the
-    -- answer itself, and the run lease is the node's own word.
-    if fresh:find("</turn>", 1, true) then
+    local done = M.read_file(dir .. "/done") or ""
+    if done:match("^rc=0 resume=(%S+) ") == receipt then
       return { ok = true, resumed = session, pid = pid }
     end
     if step % 5 == 0 then
@@ -831,11 +831,13 @@ function M.resume(args, ctx)
       if verdict == "active" then return { ok = true, resumed = session, pid = pid } end
     end
     if not M.alive(pid) then
+      -- It may have exited between the receipt and liveness reads.
+      done = M.read_file(dir .. "/done") or ""
+      if done:match("^rc=0 resume=(%S+) ") == receipt then return { ok = true, resumed = session, pid = pid } end
       local last_out, last_err = "", ""
       for line in fresh:gmatch("[^\r\n]+") do if line:match("%S") then last_out = line end end
       for line in (M.read_file(dir .. "/err.log") or ""):gmatch("[^\r\n]+") do if line:match("%S") then last_err = line end end
-      local done = ""
-      for line in (M.read_file(dir .. "/done") or ""):gmatch("[^\r\n]+") do if line:match("%S") then done = line end end
+      done = done:gsub("%s+$", "")
       return { error = "resume_failed", session = session, pid = pid, exit = done,
         detail = "the runner exited before any turn started (done: " .. done .. "); out.log: " .. last_out
           .. " | err.log: " .. last_err }

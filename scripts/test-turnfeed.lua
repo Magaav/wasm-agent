@@ -79,7 +79,16 @@ local function tool(sid, name, at, ok)
   return message(sid, "tool", "{}", at, { tool_name = name, ok = ok ~= false })
 end
 local function assistant(sid, text, at, trace)
-  return message(sid, "assistant", text, at, { trace = trace or "[]" })
+  local seq = message(sid, "assistant", text, at, { trace = trace or "[]" })
+  -- Seed the actual journal as well as the measured message span. Simulate
+  -- pre-model rows so the trace attribution fallback is exercised.
+  local journal = dofile("lua/core/turn_journal.lua")
+  local parsed = journal.split(text)
+  if parsed.note then
+    local id = assert(journal.record(parsed.note, {session_id=sid, message_id=sid .. "-" .. seq, block=parsed.block}))
+    exec("UPDATE turn_notes SET at=? WHERE id=?", {at, id})
+  end
+  return seq
 end
 
 -- Two sessions that hit the SAME problem (an empty connector schema), one older, one newer.
@@ -387,12 +396,13 @@ check(head ~= nil, "the row can read this checkout's HEAD (a runner without git 
 if head then
   local at = core.commit_time(head)
   check(at ~= nil, "HEAD has a committer time")
-  local marker = core.mark_fixed(connector_id, head, { note = "connector schema fixed" })
+  local marker = core.mark_fixed(connector_id, head, { note = "connector schema fixed", mission = "feedback" })
   check(marker ~= nil, "a cluster can be marked fixed with a real commit")
   eq(marker and marker.at_source, "commit", "and the time recorded is the commit's, not the mark time")
   eq(marker and marker.at, at, "the exact committer time")
   eq(marker and marker.sha, head, "the marker carries the commit")
   check(core.fixed()[connector_id] ~= nil, "the marker persists to the store")
+  eq(core.fixed()[connector_id].mission, "feedback", "the mission persists with the fix commit")
   eq(core.unmark_fixed(connector_id), true, "a marker can be taken back")
   eq(core.fixed()[connector_id], nil, "and is gone from the store")
 end
@@ -473,7 +483,7 @@ absent(notice, "deploy finished", "a sentinel notice body is stripped")
 -- a table of notes from another node, and a peer that does not answer named rather than skipped.
 local real_dofile = dofile
 local peer_notes = {
-  { schema = 1, node = "peer-one", session = "peer-session-1", message = "m", seq = 1, at = base + 4 * DAY,
+  { schema = 1, node = "peer-one", session = "peer-session-1", title = "private title", message = "m", seq = 1, at = base + 4 * DAY,
     hurt = "`mcp_whatsapp_read` served an empty schema and the call was refused",
     buys = "", focus = "refuse an empty connector schema by name", quote = "refuse an empty connector schema by name",
     quote_field = "focus", cost = 2, delta = 0, measured = {} },
@@ -498,6 +508,7 @@ dofile = function(path, ...)
   return real_dofile(path, ...)
 end
 local collected, failures = core.peer_notes({ since_text = "30d" })
+absent(json.encode(collected), "private title", "an older peer cannot export a raw session title")
 dofile = real_dofile
 eq(#asked, 2, "every ONLINE peer is asked, and the offline one is not")
 eq(asked[1].capability, "turns", "the capability asked for is `turns`")
@@ -747,8 +758,73 @@ check(decoded and type(last_json) == "table" and last_json.schema == 1,
   "and answers in machine form - the option is read wherever it stands")
 check(decoded and type(last_json) == "table" and type(last_json.quiet) == "number" and last_json.quiet >= 1,
   "the machine form counts the quiet notes too")
+-- Journal-only records survive compaction. The three tied times also prove
+-- that pagination needs both the timestamp and the id, even on the last page.
+do
+  local journal = dofile("lua/core/turn_journal.lua")
+  local stamp = math.floor(host.now()) + 60
+  local sid = MARK .. "-mission"
+  session(sid, "mission morning in /private/worktree", stamp)
+  local name = journal.mission_of(sid)
+  eq(name, "mission:morning", "keep the launcher id, not the worktree")
+  eq(journal.mission_of(A), "", "a plain chat title is not a mission")
+  eq(journal.build_label('{"commit":"abcd","label":"a different tree"}'), "abcd", "normalize old identity JSON")
+  for i=1,3 do
+    local id = assert(journal.record({tool="wake",cost="3 rounds",hurt="Missing receipt " .. i .. " private@example.com"},
+      {session_id=sid, message_id="compacted-"..i, mission=name, model="journal-model"}))
+    exec("UPDATE turn_notes SET at=? WHERE id=?", {stamp,id})
+  end
+  exec("UPDATE sessions SET title='unrelated new title' WHERE id=?",{sid})
+  eq(journal.mission_of(sid),name,"session rename does not change mission")
+  message(sid, "assistant", "<turn>must not reparse the transcript</turn>", stamp+1)
+  local first, page = core.notes({since=stamp, limit=2})
+  eq(#first, 2, "journal page limit")
+  eq(page.total, 3, "do not mix journal records with transcript candidates")
+  eq(first[1].mission, "morning", "safe mission label travels with evidence")
+  eq(first[1].reported_cost, "3 rounds", "lean cost visible separately")
+  eq(first[1].cost, 0, "no invented measurements after compaction")
+  eq(first[1].model, "journal-model", "journal model survives compaction")
+  absent(json.encode(first), "private", "no title, worktree or email in observations")
+  local rest, last = core.notes({cursor=page.next_cursor,limit=2})
+  eq(#rest, 1, "cursor retains lower bound")
+  eq(last, nil, "cursor chain ends")
+  check(first[1].message~=rest[1].message and first[2].message~=rest[1].message, "no overlapping rows at tied timestamps")
+  local bad, why = core.notes({cursor="not-a-token"})
+  check(not bad and why=="invalid_turn_cursor", "invalid cursor is not page one")
+  local mixed = core.notes({cursor=page.next_cursor,since_text="7d"})
+  check(not mixed, "reject another window's cursor")
+  local function json_page(cursor)
+    local cmd = {"turns", "--no-peers", "--json", "--observations", "--no-digest", "--limit", "2", "--top", "1"}
+    if cursor then cmd[#cmd+1]="--cursor";cmd[#cmd+1]=cursor end
+    local result
+    print = function(line) result=line end
+    local rc = cli.run(cmd)
+    print = real_print
+    eq(rc,0,"report page readable")
+    return json.decode(result)
+  end
+  local out=json_page()
+  eq(#out.observations,2,"--top limits clusters, not redacted observations")
+  check(out.next_cursor and #out.clusters==1, "ranked page exposes a continuation")
+  local second=json_page(out.next_cursor)
+  eq(second.observations[2].message,rest[1].message,"CLI resumes on exactly the next record")
+  local issue=first[1].issue
+  local again={session="other", tool="wake", hurt=first[1].hurt, at=stamp+1, focus="", buys="", cost=100}
+  eq(core.issue_id(again),issue,"same complaint across sessions and costs")
+  eq(core.clusters_of({again})[1].id,issue,"id does not need the original cluster vocabulary")
+  local marked={[issue]={cluster=issue, exact=true, sha=SHA, mission="morning", at=first[1].at}}
+  local partial=core.recurrence(first,marked,true)[issue]
+  eq(partial.status,"partial","incomplete evidence is never quiet")
+  eq(partial.after,0,"a note at the cutoff is not a recurrence")
+  local fixes=core.recurrence({again},marked,false)
+  eq(fixes[issue].after,1,"a new exact observation counts after fix")
+  eq(fixes[issue].mission,"morning","fix links to mission")
+  check(core.is_quiet({hurt="Nothing hurt; no harness improvement needed."}),"observed quiet wording")
+  check(core.is_quiet({hurt="No additional harness friction or improvement identified."}),"observed quiet variant")
+end
 -- --------------------------------------------------------------------------- cleanup
 for _, id in ipairs(session_ids) do
+  exec("DELETE FROM turn_notes WHERE session_id=?", {id})
   exec("DELETE FROM messages WHERE session_id=?", { id })
   exec("DELETE FROM sessions WHERE id=?", { id })
 end

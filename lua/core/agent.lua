@@ -32,7 +32,7 @@ local run_failure = dofile("lua/core/run_failure.lua")
 -- A tool result is a fact the harness produces (18/11, session 100c54ab): the detector that keeps a
 -- message imitating one from becoming the answer.
 local fake_answer = dofile("lua/core/fake_answer.lua")
--- The turn note (#33): kept on every turn, parsed into the run journal and LEFT IN THE ANSWER
+-- The optional turn note (#33): kept when supplied, parsed into the run journal and LEFT IN THE ANSWER
 -- (lua/core/turn_journal.lua, docs/TURNS.md).
 local turn_journal = dofile("lua/core/turn_journal.lua")
 -- WASM_AGENT_RAW_CODE (default off): a ```js run block in the reply becomes a codemode call.
@@ -304,16 +304,14 @@ local function generic_sections(role, declared, available)
     if history then lines[#lines + 1] = "- Earlier conversations: " .. history .. "." end
     s.memory = table.concat(lines, "\n")
   end
-  -- The turn's own retrospective (operator's request, 10/11): what hurt the reasoning, what removing it
-  -- would buy, and ONE harness optimisation to focus on - only when the turn exposed something. The
-  -- estimate is required because it is the difference between spending steps and spending context.
   s.turn = table.concat({
-    "End every answer with a `<turn>` block, after the work itself and never inside it:",
-    "- **what hurt** - only what wa did to your reasoning (its tools, instructions, results or missing facts it should have given) and what would have removed it; your own mistakes and the project's own problems (its tests, scripts, fixtures) are not wa friction - leave them out;",
-    "- **what it buys** - say which, with a number: fewer steps to the same result, or only better context (the same steps in fewer tokens, clearer state). Never claim one when it is the other;",
-    "- **focus** - exactly ONE point: the highest-value harness optimisation this turn exposed. One point per answer, only when there is something to increment; no list, no filler, no restating the task.",
-    "If nothing hurt your reasoning and nothing should be incremented, say so in one line and stop.",
-    "The block stays in your answer exactly where you write it - it is not removed from what the reader sees - and it is also stored in the run journal (session, mission, build, mode and the three fields) so the fleet can read the friction without parsing a transcript.",
+    "Only for actual wa friction (not your mistakes or project problems), append one block after the answer:",
+    "<turn>",
+    "tool: affected tool or part of wa",
+    "cost: extra rounds or minutes (unknown if unsure)",
+    "hurt: one sentence naming the obstacle and remedy",
+    "</turn>",
+    "Otherwise omit the block.",
   }, "\n")
   return s
 end

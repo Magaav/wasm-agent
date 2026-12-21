@@ -27,10 +27,11 @@ check(not prompt:find('Batching candidate 1:',1,true) and not prompt:find('solve
 -- are not harness reports. Principle 0, no classifier: the prompt asks for the right thing instead of a
 -- filter later guessing which complaint is which. Pinned as written, and the retired wording pinned as
 -- GONE, because a paraphrase here quietly changes what every session reports.
-local HURT=[[- **what hurt** - only what wa did to your reasoning (its tools, instructions, results or missing facts it should have given) and what would have removed it; your own mistakes and the project's own problems (its tests, scripts, fixtures) are not wa friction - leave them out;]]
-check(prompt:find(HURT,1,true),'the what-hurt bullet is the harness-only rule, verbatim')
-check(not prompt:find('what in this turn damaged your reasoning',1,true),'and the retired wording is gone')
-check(select(2,prompt:gsub('are not wa friction',''))==1,'and the rule is said once, not repeated')
+local HURT='Only for actual wa friction (not your mistakes or project problems)'
+check(prompt:find(HURT,1,true),'the turn is harness-only')
+check(prompt:find('Otherwise omit the block.',1,true) and not prompt:find('End every answer',1,true),'quiet answers omit feedback')
+check(select(2,prompt:gsub('Only for actual wa friction',''))==1,'the rule is said once')
+check(prompt:match('<turn>\ntool: [^\n]+\ncost: [^\n]+\nhurt: [^\n]+\n</turn>'),'three fields on separate lines')
 check(agent.system_prompt('master',nil,nil,tools.all_for({read=true},'master')):find(HURT,1,true)~=nil,'the rule survives a smaller tool surface')
 overrides.WASM_AGENT_BATCHING_GUIDANCE='1';overrides.WASM_AGENT_EDIT_SOURCE_FIRST='1'
 check(agent.system_prompt('master',nil,nil,list)==prompt,'retired switches no longer change the prompt')
