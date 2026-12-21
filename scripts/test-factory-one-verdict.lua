@@ -20,7 +20,7 @@ door.installed = function()
   return ("c"):rep(40), "/install", { same_commit = function(a, b) return a == b end, sentinel_name = function() return "wa-sentinel" end }
 end
 
-local function world(record)
+local function world(record, fetch_code)
   local F = {
     now = function() return 1000 end,
     repo = function() return "/repo" end,
@@ -33,6 +33,12 @@ local function world(record)
     if command:find("rev-parse origin/main", 1, true) then return { code = 0, stdout = MAIN } end
     if command:find("rev-list --count", 1, true) then return { code = 0, stdout = "0" } end
     if command:find("wa factory release --commit", 1, true) then return { code = 0, stdout = "release: queued in wa-release-cut-1" } end
+    -- This world is reachable and idle. A failed probe now means unknown,
+    -- not the absence of a release. Keep unrecognised commands failing.
+    if command:find("fetch -q origin", 1, true) then return { code = fetch_code or 0, stdout = "" } end
+    for _, probe in ipairs({ "list-units 'wa-release-cut-", "find land", "wa_release_latest_client_gap", ":releases/index-linux.json" }) do
+      if command:find(probe, 1, true) then return { code = 0, stdout = "" } end
+    end
     -- nothing is proven, nothing runs, nothing loads the same
     return { code = 1, stdout = "", stderr = "" }
   end
@@ -62,6 +68,10 @@ check(door.release(world(half), {}).state == "main is red" and door.next(world(h
 
 -- GREEN on all three.
 local green = { sha = MAIN, verdict = "green", ok = true, counts = { failed = 0 }, at = "2026-12-14T12:26:00Z" }
+-- Even a green verdict cannot establish the current tip after a failed fetch.
+for _, reply in ipairs({ door.release(world(green, 128), {}), door.next(world(green, 128)) }) do
+  check(reply.state == "main unknown" and reply.next == "wa factory status", "fetch failure permits only inspection")
+end
 rel, nxt, st = door.release(world(green), {}), door.next(world(green)), status_of(green)
 check(rel.state == "cut started", "release: a green record is cut: " .. rel.state)
 check(nxt.state == "main is not released" and nxt.next == "wa factory release", "next: a green unreleased main names release: " .. nxt.state)
