@@ -40,13 +40,18 @@ node --input-type=module -e "import {verifyAssets} from '$ROOT/scripts/codemode-
 
 IMAGE=wa-window-build
 docker build -q -t "$IMAGE" -f rust/wa-window/Dockerfile.windows rust/wa-window >/dev/null
-BUILD="target/windows-x64-release"
+# Private to this packaging attempt. The release checkout (and its evidence)
+# can live indefinitely; the cross-compiler intermediates should not.
+[ ! -L target ] || die 'symlinked target directory'
+mkdir -p target
+BUILD=$(mktemp -d target/windows-x64-release.XXXXXXXX)
+echo "release-windows: build scratch $ROOT/$BUILD" >&2
 build() { # <name> <manifest>
   docker run --rm -v "$ROOT:/source" -v "$ASSETS:/assets:ro" -w /source \
     -v wa-cargo-registry:/usr/local/cargo/registry \
     -e WA_CODEMODE_BUILD_ASSETS=/assets -e RUSTFLAGS='-C target-feature=+crt-static' \
     -e CARGO_TARGET_DIR="/source/$BUILD/$1" -e HOSTUID="$(id -u):$(id -g)" \
-    "$IMAGE" bash -c 'cargo build --release --locked --target '"$TARGET"' --manifest-path '"$2"'; rc=$?; chown -R $HOSTUID /source/target; exit $rc' \
+    "$IMAGE" bash -c 'cargo build --release --locked --target '"$TARGET"' --manifest-path '"$2"'; rc=$?; chown -R $HOSTUID "$CARGO_TARGET_DIR"; exit $rc' \
     || die "build_failed: $1"
 }
 build host rust/Cargo.toml
@@ -110,5 +115,7 @@ with zipfile.ZipFile(part, 'w', zipfile.ZIP_DEFLATED) as z:
 os.replace(part, archive)
 PY
 (cd "$OUT" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
+# Only after packaging and the checksum succeeded, never a sibling or a failed run.
+rm -rf -- "$BUILD"
 echo "built: $OUT/$NAME.zip"
 cat "$OUT/$NAME.zip.sha256"

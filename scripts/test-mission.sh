@@ -204,9 +204,30 @@ wait_done() { # <mission>
 }
 
 # ================================================================ stage
+# Keep the real sweep in an isolated home. Staging registers a nested live tree;
+# cleaning it makes the cache eligible, not the mission's evidence or another owner.
+(
+  export WASM_AGENT_HOME="$WORK/build-home" WA_BUILD_SWEEP=1
+  unset WA_BUILD_THIS_TREE
+  TARGET=''
+  run stage owned main "$WORK/brief.md" || exit 1
+  wt="$MISSIONS/owned/wt"
+  resolver="$ROOT/scripts/lib/build-target.sh"
+  island=$(bash "$resolver" target "$wt") || exit 1
+  [[ $island == "$WASM_AGENT_HOME"/.wasm-agent/build/target/wt-* ]] || exit 1
+  grep -Fxq "TARGET='$island'" "$MISSIONS/owned/env" || exit 1
+  mkdir -p "$wt/rust/wa-host-support"; touch "$wt/rust/wa-host-support/Cargo.toml" "$island/cached"
+  bash "$resolver" sweep || exit 1
+  [ -f "$island/cached" ] || exit 1
+  rm "$wt/rust/wa-host-support/Cargo.toml"
+  run clean owned || exit 1
+  bash "$resolver" sweep || exit 1
+  [ ! -e "$island" ] && [ -f "$MISSIONS/owned/prompt.md" ]
+) && ok || fail 'onebuild must keep a live mission and retire its build output after clean'
 out=$(run stage demo main "$WORK/brief.md"); rc=$?
 [ "$rc" = 0 ] || fail "stage exited $rc: $out"
 has "$out" 'staged demo' 'stage names the mission'
+has "$(cat "$MISSIONS/demo/env")" "TARGET='$TARGET/m-demo'" 'an explicit target root stays caller-owned'
 MARKER="mission demo in $MISSIONS/demo/wt"
 [ "$(head -1 "$MISSIONS/demo/prompt.md")" = "$MARKER" ] && ok \
   || fail "prompt.md must start with the marker the node shows as the session title, got: $(head -1 "$MISSIONS/demo/prompt.md")"
