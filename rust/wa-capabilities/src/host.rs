@@ -1674,6 +1674,8 @@ pub extern "C-unwind" fn rename_file(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.vault_mask` takes a JSON string array and returns one JSON string encoding
+/// the masked array in input order. Decode it before iterating. Invalid input returns `[]`.
 /// One vault snapshot per structured result. Never send decrypted entries to Lua.
 pub extern "C-unwind" fn vault_mask(l: *mut LuaState) -> c_int {
     let mut fields: Vec<String> = arg_string(l, 1)
