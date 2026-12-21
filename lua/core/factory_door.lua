@@ -277,9 +277,8 @@ end
 local function proven(F, repo, root, sha)
   local code = sh(F, "timeout 45 bash -c " .. q('. "$0/scripts/lib/deploy-target.sh" && wa_deploy_proven "$1" "$2"')
     .. " " .. q(root) .. " " .. q(repo) .. " " .. q(sha), repo)
-  if code == 0 then return true end
-  if code == 124 then return nil end
-  return false
+  if code == 124 then return nil, code end
+  return code == 0, code
 end
 
 -- ---------------------------------------------------------------------------------------------- wa factory land
@@ -927,11 +926,21 @@ end
 -- second later; installed did not move). The sentinel publishes that fact (`protocol retirement-status`), so the door
 -- reads it BEFORE it asks and never writes a request that can only fail.
 local function open_reservation(F, sentinel)
-  local code, out = sh(F, q(sentinel) .. " protocol retirement-status 2>/dev/null")
-  if code ~= 0 then return nil end
+  local code, out, err = sh(F, q(sentinel) .. " protocol retirement-status")
+  if code ~= 0 then
+    -- On a first install retirement-status has no protocol-effect.json to read. Distinguish that
+    -- from a missing receipt, an unreadable reservation or a sentinel that could not answer.
+    if code == 1 and err:find("(os error 2)", 1, true) then
+      local dir = F.data_dir() .. "/sentinel"
+      local effect = q(dir .. "/protocol-effect.json")
+      local rc, absent = sh(F, "test -x " .. q(dir) .. " && ! test -e " .. effect .. " && ! test -L " .. effect .. " && echo absent")
+      if rc == 0 and absent == "absent" then return nil end
+    end
+    return nil, "retirement-status failed (exit " .. code .. ")"
+  end
   local value = decode(out)
-  if type(value) ~= "table" or value.released == true then return nil end
-  return tostring(value.id or "an earlier install")
+  if type(value) ~= "table" or type(value.released) ~= "boolean" then return nil, "invalid retirement-status response" end
+  if not value.released then return tostring(value.id or "unknown id") end
 end
 
 local function installed_commit()
@@ -974,7 +983,6 @@ function M.deploy(F, opts)
   -- READING IS ITS OWN COMMAND (factory-steps-1-3 item A, measured 08/12): `wa factory deploy` with no flag ASKS when the
   -- target is not installed, so a "this only reads" follow-up of the same words wrote a second request and restarted
   -- the node (03:23Z). Every follow-up this door prints is `--status`, which never writes a request.
-  local read_again = again .. " --status"
   local repo = F.repo()
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
@@ -995,12 +1003,16 @@ function M.deploy(F, opts)
       sha = head
     end
   end
-  local tip = sha
   if opts.commit then
-    local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
-    if code ~= 0 then return answer(door, "unknown commit", { tostring(opts.commit) .. " is not a commit this checkout has" }, "wa factory deploy", nil, 1) end
+    local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q --end-of-options " .. q(opts.commit .. "^{commit}"))
+    if code ~= 0 or #named ~= 40 or not named:match("^%x+$") then
+      return answer(door, "unknown commit", { tostring(opts.commit) .. " did not resolve to a full commit in this checkout" },
+        "git -C " .. q(repo) .. " rev-parse --verify --end-of-options " .. q(opts.commit .. "^{commit}"), "check the target before deploying", 1)
+    end
     sha = named
+    again = "wa factory deploy --commit " .. sha
   end
+  local read_again = again .. " --status"
   if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
   local installed, install, update = M.installed()
   local facts = { "target " .. short(sha) .. (opts.commit and "" or (head_behind and " (the checkout's HEAD)" or " (origin/main)")) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
@@ -1009,7 +1021,7 @@ function M.deploy(F, opts)
   end
   local same = update.same_commit(installed, sha)
   local verified_commit = sha
-  if not same and M.loads_same(F, repo, root, installed, sha) then
+  if not opts.commit and not same and M.loads_same(F, repo, root, installed, sha) then
     same, verified_commit = true, installed
     facts[#facts + 1] = short(sha) .. " changes nothing this node loads since " .. short(installed) .. " (same binary inputs, Lua tree and scripts)"
   end
@@ -1044,12 +1056,19 @@ function M.deploy(F, opts)
     -- The sentinel's own line, up to its advice: what the caller does next is this door's last line, once.
     facts[#facts + 1] = "the sentinel holds a request for it: " .. trim((waiting:gsub(";? ?next:.*$", ""))):sub(1, 260)
     for holder in status:gmatch("\n%s+busy%s+([^\n]+)") do facts[#facts + 1] = "held by: " .. trim(holder):sub(1, 160) end
+    -- status prints the same target for a tree snapshot and an immutable expected_sha.
+    if opts.commit and not opts.status then
+      return answer(door, "deploy pending", facts, read_again, "a queued target does not prove a pin; check the install after it settles", 1)
+    end
     return answer(door, "queued", facts, read_again,
       "it runs when no turn the NODE runs is in flight (bound 180 s, then it comes back once when the node is quiet); this only reads")
   end
   local _, unit = sh(F, "systemctl --user list-units 'wa-deploy-*' --state=active,activating --plain --no-legend 2>/dev/null | awk '{print $1}' | tail -n 1")
   if unit ~= "" then
     facts[#facts + 1] = unit .. " is installing"
+    if opts.commit and not opts.status then
+      return answer(door, "deploy in progress", facts, read_again, "the unit does not prove its target; check the install after it settles", 1)
+    end
     return answer(door, "installing", facts, read_again, "no ledger times the sentinel's install yet, so no duration is quoted; this only reads")
   end
   -- What the last installer said about THIS commit (the sentinel's deploy.out, from its last unit header).
@@ -1063,80 +1082,76 @@ function M.deploy(F, opts)
       return answer(door, "refused", facts, again .. " --again", "only after what the refusal names is settled: asking again as it stands is refused again", 1)
     end
   end
-  -- TWO PATHS INSTALL A NODE, AND ONE OF THEM CAN BE SHUT BY A GUARD (measured 07/12): the protocol path
-  -- (`--expected-sha`, a published release, an immutable intent) is the one a release belongs to; the TREE path
-  -- (`request deploy`, no expected sha - what `wa update` asks for) builds or downloads the commit from its pin. Here
-  -- the protocol path was refused on every request by `prior_protocol_effect_unsettled`: an earlier installer
-  -- installed and then recorded `installed_with_problems`, so its reservation never settled, and neither reconcile
-  -- door could settle it (`reconcile` wants a record field the Lua fast path never writes, `reconcile-historical`
-  -- answers historical_effect_source_path_mismatch, `retire-preinstall` correctly refuses because the install DID
-  -- happen). A door that stops at the guard is a door that cannot do its one job, so it takes the other path and says
-  -- whose refusal sent it there - the caller decides nothing.
   if opts.status then
     facts[#facts + 1] = "not installed; --status asks nothing"
     return answer(door, "not installed", facts, again, "it asks the sentinel to install it")
   end
-  local is = proven(F, repo, root, sha)
+  local is, proof_code = proven(F, repo, root, sha)
   local who = whoami(F, repo, root, opts.session)
-  if not who.session then
+  if type(who.session) ~= "string" or who.session == "" then
     facts[#facts + 1] = "which session asks is unknown: " .. tostring(who.session_why)
     return answer(door, "session unknown", facts, again .. " --session <your session id>", "the sentinel reports the outcome to it", 1)
   end
   -- The owner is the node's own answer about that session (GET /session/owner), which the protocol proves it by.
   local port = status:match("port (%d+)") or "8799"
-  local _, owner_json = sh(F, "curl -s -m 4 -G --data-urlencode " .. q("id=" .. who.session) .. " http://127.0.0.1:" .. port .. "/session/owner")
-  local owner = ((decode(owner_json) or {}).session or {}).user_id
+  local owner_code, owner_json = sh(F, "curl -s -m 4 -G --data-urlencode " .. q("id=" .. who.session) .. " http://127.0.0.1:" .. port .. "/session/owner")
+  local binding = owner_code == 0 and decode(owner_json)
+  local owner = type(binding) == "table" and type(binding.session) == "table" and binding.session.user_id
   if type(owner) ~= "string" or owner == "" then
     facts[#facts + 1] = "the node did not say who owns session " .. who.session .. " (GET /session/owner on port " .. port .. ")"
     return answer(door, "owner unknown", facts, again, "when the node answers: wa-sentinel status says whether it is up", 1)
   end
   local reason = "wa factory deploy: install " .. short(sha) .. (opts.commit and "" or " (origin/main)")
   local function request(protocol)
-    -- THE TREE PATH INSTALLS ORIGIN/MAIN'S TIP, WHATEVER THE DOOR WAS ASKED (measured 08/12: `--commit fdc35eee6977`
-    -- was answered "requested", and the sentinel installed a8d9618ad, the tip - a compiled install of a commit health had
-    -- not judged yet). The request carries no commit, so a commit that is not the tip is refused HERE, by name, and
-    -- nothing is asked.
-    if not protocol and opts.commit and tip and sha ~= tip then
-      return 1, "", "tree_path_installs_main_tip: the tree path installs origin/main's tip " .. short(tip) ..
-        ", not " .. short(sha) .. " - deploy the tip, or publish a release of " .. short(sha) .. " (wa factory release --commit " .. short(sha) .. ")"
-    end
     local command = q(sentinel) .. " request deploy --if-no-pending"
     if protocol then command = command .. " --expected-sha " .. sha .. " --owner " .. q(owner) end
     return sh(F, command .. " --session " .. q(who.session)
-      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy --status")
+      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: " .. read_again)
       .. " --reason " .. q(reason .. (protocol and "" or " (tree path: the protocol path is shut)")), repo)
   end
-  local rcode, rout, rerr = 1, "", ""
-  local shut = open_reservation(F, sentinel)
-  if is == true and shut then
-    facts[#facts + 1] = "the protocol path is shut by a reservation from an earlier install (" .. shut .. ")"
-      .. ": that installer installed and then recorded installed_with_problems, and every reconcile door refuses it by name"
-    is = false
-  end
-  if is == true then
-    facts[#facts + 1] = "a release installs " .. short(sha) .. " by download: asking for it by its exact source"
-    rcode, rout, rerr = request(true)
-    local said = trim(rout .. " " .. rerr)
-    -- THE ONE REFUSAL A DOOR MAY ANSWER WITH ANOTHER PATH: a reservation from an earlier install that never
-    -- settled. It is not about this commit, and no reconcile door can settle it here (see the note above).
-    if rcode ~= 0 and said:find("prior_protocol_effect_unsettled", 1, true) then
-      local prior = said:match("prior_protocol_effect_unsettled:%s*\"([%w%-]+)\"")
-      facts[#facts + 1] = "the protocol path is shut by an earlier reservation" .. (prior and (" (" .. prior .. ")") or "")
-        .. ": that installer installed and then recorded installed_with_problems, and every reconcile door refuses it by name"
-      rcode, rout, rerr = request(false)
-      facts[#facts + 1] = rcode == 0 and "so it asked for the tree path instead: it builds from this commit's pin, as wa update does"
-        or "and the tree path was refused too"
+
+  local rcode, rout, rerr
+  local next_check, note
+  if is ~= true then
+    if proof_code == 1 then
+      facts[#facts + 1] = "target_not_proven: no release installs " .. short(sha) .. " by download"
+      next_check, note = "wa factory release --commit " .. sha, "an exact deploy needs a downloadable release"
+    else
+      facts[#facts + 1] = "download proof unknown: " .. (proof_code == 124 and "timed out after 45 s" or "check exited " .. proof_code)
+      next_check = "bash " .. q(root .. "/scripts/check-release-complete.sh") .. " --repo " .. q(repo) .. " " .. sha
     end
   else
-    facts[#facts + 1] = is == nil and "whether a release installs it by download did not answer in 45 s"
-      or ("no release installs " .. short(sha) .. " by download (the protocol path would refuse it: target_not_proven)")
-    facts[#facts + 1] = "asking for the tree path: it builds or downloads this commit from its pin, as wa update does"
+    facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
+    local prior, unknown = open_reservation(F, sentinel)
+    if not prior and not (opts.commit and unknown) then
+      facts[#facts + 1] = "asking for its exact source (--expected-sha " .. sha .. ")"
+      rcode, rout, rerr = request(true)
+      local said = rout .. "\n" .. rerr
+      if rcode ~= 0 and said:find("prior_protocol_effect_unsettled", 1, true) then
+        prior = said:match('prior_protocol_effect_unsettled:%s*"?([%w%-]+)') or "unknown id"
+      end
+    end
+    if prior then
+      facts[#facts + 1] = "prior_protocol_effect_unsettled: an earlier reservation (" .. prior .. ") blocks the protocol path"
+      next_check, note = q(sentinel) .. " protocol retirement-status", "inspect the earlier effect; do not replay it"
+    elseif opts.commit and unknown then
+      facts[#facts + 1] = "protocol reservation unknown: " .. unknown
+      next_check, note = q(sentinel) .. " protocol retirement-status", "check the reservation before requesting a deploy"
+    end
+  end
+  if next_check then
+    -- A tree request has no expected_sha. Even equality with main NOW cannot pin what runs later.
+    if opts.commit then
+      facts[#facts + 1] = "--commit requires --expected-sha; the tree path cannot pin " .. sha .. "; no tree request sent"
+      return answer(door, "request refused", facts, next_check, note, 1)
+    end
+    facts[#facts + 1] = "asking for the tree path: it builds or downloads from the checkout, as wa update does"
     rcode, rout, rerr = request(false)
   end
   local file = (rout .. "\n" .. rerr):match("requested deploy:%s*([^\r\n]+)")
   if rcode ~= 0 or not file then
     for _, line in ipairs(lines_of(rerr ~= "" and rerr or rout, 3)) do facts[#facts + 1] = line:sub(1, 300) end
-    return answer(door, "request refused", facts, q(sentinel) .. " status", "it names what holds the box; nothing was queued", 1)
+    return answer(door, "request refused", facts, q(sentinel) .. " status", "check for a pending request before retrying", 1)
   end
   facts[#facts + 1] = "asked the sentinel: " .. trim(file)
   return answer(door, "requested", facts, read_again,

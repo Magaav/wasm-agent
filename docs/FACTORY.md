@@ -56,7 +56,7 @@ shape whose last line is the one next command. None of them waits, and asking ag
 | `wa factory status [--json]` | read-only: the lanes on one screen, each number against its target | the queue's records, the release journals |
 | `wa factory next` | read-only: the one command that is due, and why | - |
 | `wa factory release [--commit <sha>]` | reads factory health's verdict and cuts a release of a commit it judged green; it IS the cut | `lua/core/land.lua` (the release machine) |
-| `wa factory deploy [--commit <sha>]` | installs the release on this node, through the protocol path when a release installs the commit and through the tree path when a guard shuts that one | the sentinel's `request deploy` |
+| `wa factory deploy [--commit <sha>]` | with `--commit`, verifies that commit or requests its downloadable release by full SHA; refuses rather than falling back to a moving target. Only without `--commit` can it use the unpinned tree path | the sentinel's `request deploy` |
 | `wa factory measure` | times a fresh install and an update from the public channel, in a scratch home | `measure/update-install.sh` |
 
 An answer is a state, the facts it read, and one `next:` line addressed to whoever ran the door - never an order about
