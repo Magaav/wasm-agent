@@ -57,6 +57,22 @@ run "$work/tree.log" WASM_AGENT_SHARED_BUILD_DIR=0 >/dev/null 2>&1
 [ "$(cut -d'|' -f1 "$work/tree.log" 2>/dev/null | sort -u)" = "$ROOT/rust/target" ] && ok "WASM_AGENT_SHARED_BUILD_DIR=0 still means the tree's rust/target" \
   || bad "WASM_AGENT_SHARED_BUILD_DIR=0 gave: $(cat "$work/tree.log" 2>/dev/null | tr '\n' ' ')"
 
+# The component gate must retire only its own successful build; reuse the stub above.
+(
+  cd "$work" || exit 1
+  export PATH="$work/bin:$PATH" STUB_LOG="$work/component.log"
+  unset CARGO_TARGET_DIR
+  mkdir target; touch target/keep
+  bash "$ROOT/scripts/gate-cargo-whatsapp.sh" || exit 1
+  tmp=$(cut -d'|' -f1 "$STUB_LOG")
+  [[ "$tmp" == "$PWD"/target/gate.???????? && ! -e "$tmp" && -f target/keep ]] || exit 1
+  CARGO_TARGET_DIR="$work/target" bash "$ROOT/scripts/gate-cargo-whatsapp.sh" || exit 1
+  [ -f target/keep ] && [ "$(tail -1 "$STUB_LOG" | cut -d'|' -f1)" = "$work/target" ] || exit 1
+  printf '#!/bin/sh\nexit 23\n' > "$work/bin/cargo"
+  bash "$ROOT/scripts/gate-cargo-whatsapp.sh" 2>failed.log; rc=$?
+  [ "$rc" = 23 ] && [ -d "$(sed -n 's/^cargo-wa-whatsapp: failed build kept at //p' failed.log)" ]
+) && ok 'component gate: private scratch retired; custom cache and failure preserved' || bad 'component gate build ownership'
+
 # WHERE THE TESTS LIVE, AND A RUN OF NOTHING IS RED (Fable 01/12: 0 tests, exit 0, three days unseen).
 grep -q -- "-p wa-kernel-runtime sandbox_host" <(grep -v -- "--no-run" "$work/named.log") \
   && ok "the tests run where code mode lives: -p wa-kernel-runtime sandbox_host" \

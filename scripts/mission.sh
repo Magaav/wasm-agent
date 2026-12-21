@@ -61,7 +61,7 @@ set -uo pipefail
 REPO=${MISSION_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}
 MISSIONS=${MISSIONS_DIR:-$HOME/Work/missions}
 TOOLCHAIN=${MISSIONS_TOOLCHAIN:-$HOME/wasm-agent/toolchain}
-TARGET_ROOT=${MISSIONS_TARGET_ROOT:-$HOME/wasm-agent/target}
+TARGET_ROOT=${MISSIONS_TARGET_ROOT:-}
 WA_BIN=${WA_BIN:-}
 WA_BIN0=$WA_BIN     # as given: use_host_wa sets WA_BIN to one mission's hosting wa, and starts from this each time
 # The node home every presence and claim read opens. mission_host owns it and sets it per mission (the hosting
@@ -790,9 +790,29 @@ cmd_stage() {
   git -C "$REPO" worktree add -q -b "$branch" "$wt" "$base_sha" \
     || die "git worktree add failed for $wt (a branch another worktree holds cannot be checked out twice)"
 
+  # Default builds belong to this worktree. Register the same canonical path the
+  # onebuild sweep uses, without running a sweep (or a seed) just to stage a mission.
+  # A caller-supplied root is outside that policy and remains caller-owned.
+  local mission_target="$TARGET_ROOT/m-$name"
+  if [ -z "$TARGET_ROOT" ]; then
+    local resolver canonical
+    resolver=$(dirname "${BASH_SOURCE[0]}")/lib/build-target.sh
+    canonical=$(cd "$wt" && pwd -P) || die "cannot resolve $wt"
+    mission_target=$(bash "$resolver" target "$canonical") || die "cannot resolve the build target for $wt"
+    [ -n "$mission_target" ] && [ ! -L "$mission_target" ] && mkdir -p "$mission_target" || die "cannot create $mission_target"
+    # Never overwrite an existing marker (including a symlink). The same tree may
+    # already have prepared its cache, e.g. on re-stage.
+    if [ -e "$mission_target/tree" ] || [ -L "$mission_target/tree" ]; then
+      [ -f "$mission_target/tree" ] && [ ! -L "$mission_target/tree" ] && [ "$(cat "$mission_target/tree")" = "$canonical" ] \
+        || die "build target owner mismatch: $mission_target"
+    else
+      (set -C; printf '%s' "$canonical" > "$mission_target/tree") || die "cannot register $mission_target"
+    fi
+  fi
+
   printf '%s\n' \
     "NAME='$name'" "BRANCH='$branch'" "BASE='$base'" "BASE_SHA='$base_sha'" \
-    "NODE='$NODE_NAME'" "WT='$wt'" "TOOLCHAIN='$TOOLCHAIN'" "TARGET='$TARGET_ROOT/m-$name'" \
+    "NODE='$NODE_NAME'" "WT='$wt'" "TOOLCHAIN='$TOOLCHAIN'" "TARGET='$mission_target'" \
     "WA='$wa'" > "$M/env" || die "cannot write $M/env"
 
   # The prompt: the marker first - it becomes the session's title, which is how the node's session is
@@ -803,7 +823,7 @@ cmd_stage() {
     printf '## Where you are\n'
     printf 'Your code is the git worktree %s (branch %s, base %s); use absolute paths and cd there in\n' "$wt" "$branch" "$base"
     printf 'shell commands; do not use session_worktree. Build and test HERE on this node (%s): cargo is on\n' "$NODE_NAME"
-    printf 'PATH from %s/cargo/bin, CARGO_TARGET_DIR=%s is this mission'"'"'s only build dir. Never build,\n' "$TOOLCHAIN" "$TARGET_ROOT/m-$name"
+    printf 'PATH from %s/cargo/bin, CARGO_TARGET_DIR=%s is this mission'"'"'s only build dir. Never build,\n' "$TOOLCHAIN" "$mission_target"
     printf 'test or sync code on another node. Run long commands once in the foreground with a long timeout;\n'
     printf 'never poll an operation in a loop (the progress guard ends a turn that repeats one). Before calling\n'
     printf 'a test failure yours, run it on the BASE IN A DETACHED WORKTREE, never by stashing your own tree - the\n'
@@ -910,7 +930,7 @@ exit "$rc"
 RUNNER
   chmod +x "$M/run.sh" || die "cannot chmod $M/run.sh"
   say "staged $name: $wt on $branch at $(git -C "$wt" log -1 --format=%h) (base $base_sha)"
-  say "target $TARGET_ROOT/m-$name; brief '$brief' -> $M/prompt.md"
+  say "target $mission_target; brief '$brief' -> $M/prompt.md"
   say "start it: scripts/mission.sh start $name"
 }
 

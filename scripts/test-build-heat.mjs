@@ -112,4 +112,6 @@ const free = () => spawnSync('flock', ['-n', LOCK, 'true'], {encoding: 'utf8'}).
   check('the lock is free after the nested build', free());
 }
 
+// Only after every check and child has finished. Failed runs keep their evidence.
+fs.rmSync(WORK, {recursive: true});
 console.log('build-heat ok (' + passed + ' checks)');
