@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use wa_operations_runner::node::{NodeFacts, TaskContext};
 
 pub struct SupervisorFacts;
@@ -40,14 +40,6 @@ fn now_ms() -> u64 {
 }
 
 impl NodeFacts for SupervisorFacts {
-    fn shell_config(&self) -> &'static (String, String) {
-        static SHELL: OnceLock<(String, String)> = OnceLock::new();
-        SHELL.get_or_init(|| match std::env::var("WASM_AGENT_SHELL") {
-            Ok(explicit) if !explicit.is_empty() => (explicit, "-c".to_string()),
-            _ if cfg!(windows) => ("bash".to_string(), "-c".to_string()),
-            _ => ("/bin/bash".to_string(), "-c".to_string()),
-        })
-    }
     fn node_thread_id(&self) -> usize { THREAD.load(Ordering::Acquire) }
     // The node's in-turn marker travels with the request; absent, this process is never "in a turn" itself.
     fn in_turn(&self) -> bool {

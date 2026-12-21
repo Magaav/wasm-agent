@@ -33,10 +33,13 @@ try {
   }
   $next = Join-Path $stage 'new'
   Expand-Archive -LiteralPath $zip -DestinationPath $next
-  foreach ($member in @('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe', 'WebView2Loader.dll', 'ui/index.html')) {
+  foreach ($member in @('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe', 'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1')) {
     $file = Get-Item -LiteralPath (Join-Path $next $member) -ErrorAction SilentlyContinue
     if (!$file -or $file.PSIsContainer -or !$file.Length) { throw "Missing or empty release member: $member" }
   }
+  # The paste-once client runs from memory. Load only the checksum-verified package helper.
+  . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $next 'scripts/lib/windows-bash.ps1'))))
+  Install-WaBash
   # Provision search before the swap, including for fresh or isolated WA homes.
   # Keep the archive pin in sync with rust/wa-capabilities/src/ripgrep.rs.
   $rgVersion = '15.2.0'

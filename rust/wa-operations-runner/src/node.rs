@@ -50,7 +50,14 @@ pub struct TaskContext {
 
 /// The facts the runner asks of the process that embeds it.
 pub trait NodeFacts: Send + Sync {
-    fn shell_config(&self) -> &'static (String, String);
+    fn shell_config(&self) -> &'static (String, String) {
+        static SHELL: OnceLock<(String, String)> = OnceLock::new();
+        SHELL.get_or_init(|| match std::env::var("WASM_AGENT_SHELL") {
+            Ok(explicit) if !explicit.is_empty() => (explicit, "-c".to_string()),
+            _ if cfg!(windows) => (wa_operation::shell_env::windows_bash().unwrap_or_else(|| "bash".into()), "-c".into()),
+            _ => ("/bin/bash".to_string(), "-c".to_string()),
+        })
+    }
     fn node_thread_id(&self) -> usize;
     fn in_turn(&self) -> bool;
     fn run_cancel_requested(&self) -> bool;
@@ -88,14 +95,6 @@ pub trait NodeFacts: Send + Sync {
 pub struct Defaults;
 
 impl NodeFacts for Defaults {
-    fn shell_config(&self) -> &'static (String, String) {
-        static SHELL: OnceLock<(String, String)> = OnceLock::new();
-        SHELL.get_or_init(|| match std::env::var("WASM_AGENT_SHELL") {
-            Ok(explicit) if !explicit.is_empty() => (explicit, "-c".to_string()),
-            _ if cfg!(windows) => ("bash".to_string(), "-c".to_string()),
-            _ => ("/bin/bash".to_string(), "-c".to_string()),
-        })
-    }
     fn node_thread_id(&self) -> usize { 0 }
     fn in_turn(&self) -> bool { std::env::var("WASM_AGENT_IN_TURN").ok().as_deref() == Some("1") }
     fn run_cancel_requested(&self) -> bool { false }

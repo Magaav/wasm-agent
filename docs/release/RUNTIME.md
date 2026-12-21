@@ -101,7 +101,10 @@ is needed for the native shell; its loader DLL is bundled, the runtime itself is
 not. `doctor` reports detection. Install Microsoft WebView2 Runtime or use
 `wa ui -Browser` with a trusted local browser. No SSH, Git or Rust is needed merely
 to launch the installed runtime. Some requested tasks/tools still need their own
-prerequisites, including Bash for POSIX shell commands.
+prerequisites. The installer reuses a working native Bash, or downloads a
+SHA-256-pinned MinGit x64 from Git for Windows into `%LOCALAPPDATA%\wa-tools`.
+The private Bash is shared with the normal client, not added to the Windows
+PATH. On a new machine without Bash, installation needs HTTPS access to GitHub.
 
 The launcher verifies the actual server PID owns its port. If another process
 owns it, it refuses rather than connecting to someone else's agent. Use

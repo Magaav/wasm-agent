@@ -236,6 +236,14 @@ This installs native x64 `wa.exe`, `wa-term.exe` and companion runtime files to
 The installer also puts ripgrep (`rg.exe`) there for search. It reuses a verified WA copy or
 fetches the pinned Windows x64 archive from the upstream GitHub release, verifying both the
 archive and executable before replacing the prior installation.
+
+Both this installer and the managed guest package check for native Bash (Git for Windows
+or `bash.exe` on PATH). If missing, they install a private copy using the SHA-256-pinned
+Git for Windows MinGit x64 archive from GitHub (about 50 MiB). WA checks the shell before
+publishing the installation and reuses it under `%LOCALAPPDATA%\wa-tools` on later runs.
+No admin, WSL, or system PATH change is required. The shell is private to WA, so
+`where.exe bash.exe` can still be empty. Test with a WA shell command instead.
+
 Open a new terminal and run `wa --version`. ARM64 and 32-bit Windows are not supported.
 Close running WA programs before reinstalling. The installer verifies the archive before swapping
 files, keeps the prior files as a backup (the installer prints the location), and never touches

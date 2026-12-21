@@ -1,5 +1,47 @@
 //! Direct Git Bash needs its bundled utilities on PATH; never source user/login profiles.
-use std::{ffi::{OsStr, OsString}, io, path::Path};
+use std::{ffi::{OsStr, OsString}, io, path::{Path, PathBuf}};
+
+/// The host and its separate operations supervisor must resolve the same Bash,
+/// even on reconnect from a new PowerShell with no Git directories on PATH.
+/// Mirror scripts/lib/windows-bash.ps1. Use the real interpreter, not the Git
+/// launcher, and don't mistake a WSL distribution launcher for native Bash.
+pub fn windows_bash() -> Option<String> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    find_windows_bash(local.as_deref(), std::env::split_paths(&path), |p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn find_windows_bash(
+    local: Option<&Path>,
+    path: impl Iterator<Item = PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let private = local.map(|p| p.join("wa-tools/MinGit-2.56.1.2/usr/bin/bash.exe"));
+    let git = [PathBuf::from("C:/Program Files/Git"), PathBuf::from("C:/Program Files (x86)/Git")]
+        .into_iter()
+        .chain(local.map(|p| p.join("Programs/Git")))
+        .flat_map(|p| [p.join("usr/bin/bash.exe"), p.join("bin/bash.exe")]);
+    let on_path = path.filter(|dir| {
+        let leaf = dir.file_name().unwrap_or_default().to_string_lossy();
+        dir.is_absolute() && !["System32", "SysWOW64", "WindowsApps"].iter().any(|d| leaf.eq_ignore_ascii_case(d))
+    }).map(|dir| dir.join("bash.exe"));
+    private.into_iter().chain(git).chain(on_path).find(|p| exists(p))
+}
+
+#[test]
+fn windows_bash_matches_installer_and_finds_git_outside_path() {
+    let local = std::env::temp_dir().join("L1 Estoque");
+    let private = local.join("wa-tools/MinGit-2.56.1.2/usr/bin/bash.exe");
+    let git = local.join("Programs/Git/usr/bin/bash.exe");
+    let path = local.join("other");
+    let resolve = |files: &[&Path]| find_windows_bash(Some(&local),
+        [local.join("System32"), path.clone()].into_iter(), |p| files.contains(&p));
+    assert_eq!(resolve(&[&private, &git]), Some(private.clone()));
+    assert_eq!(resolve(&[&git, &path.join("bash.exe")]), Some(git.clone()));
+    assert_eq!(resolve(&[&path.join("bash.exe")]), Some(path.join("bash.exe")));
+    assert_eq!(resolve(&[&local.join("System32/bash.exe")]), None);
+}
 
 /// Scope PATH repair to an absolute Git bash/sh layout. Other shells and non-Windows stay unchanged.
 pub fn git_shell_path(program: &OsStr, inherited: Option<&OsStr>) -> io::Result<Option<OsString>> {
@@ -22,7 +64,7 @@ pub fn git_shell_path(program: &OsStr, inherited: Option<&OsStr>) -> io::Result<
         }
     }
     let mut dirs=vec![utilities,root.join("cmd")];
-    for arch in ["mingw64/bin","mingw32/bin"] {let dir=root.join(arch);if dir.is_dir(){dirs.push(dir);}}
+    for arch in ["ucrt64/bin","mingw64/bin","mingw32/bin"] {let dir=root.join(arch);if dir.is_dir(){dirs.push(dir);}}
     dirs.extend(inherited.map(std::env::split_paths).into_iter().flatten());
     std::env::join_paths(dirs).map(Some).map_err(io::Error::other)
 }

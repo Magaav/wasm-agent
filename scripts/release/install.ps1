@@ -1,4 +1,4 @@
-# Fresh, per-user installation from an extracted candidate. No downloads or live updates.
+# Fresh, per-user installation from an extracted candidate. Provision private Bash if needed; no live updates.
 param([string]$InstallDir, [switch]$RegisterCommand)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -21,6 +21,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $asset) -Destination $to
   }
   Test-WaReleasePackage $stage | Out-Null
+  . (Join-Path $stage 'scripts/lib/windows-bash.ps1')
+  Install-WaBash
   # A same-volume rename publishes only the completely verified directory.
   [IO.Directory]::Move($stage, $destination)
   $stage = $null
