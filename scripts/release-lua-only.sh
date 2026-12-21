@@ -50,6 +50,27 @@ read -r _kind BINARY LUA <<<"$KEY"
 COMPILED="$(wa_compiled_inputs_digest "$REPO" "$COMMIT" 2>/dev/null)" || COMPILED=""
 [ -n "$COMPILED" ] || fail "compiled_inputs_unavailable: $SHORT has no readable compiled-inputs digest"
 
+# A cache hit is a planning hint, not install or signature proof. Bind the
+# recorded inputs to one source before letting the planner omit a build.
+# Old manifests without embedded keys can still identify a staged host.
+manifest_source() {
+  local file=$1 tag=$2 identity source tree
+  identity=$(awk -F= '
+    /^(schema|source_commit|source_tree|compiled_inputs|binary_inputs|lua_inputs)=/ {
+      if (NF != 2 || ++seen[$1] != 1 || $2 !~ /^[^[:space:]]+$/) bad = 1
+      row[$1] = $2
+    }
+    END {
+      if (bad || row["schema"] != "wasm-agent-node-binaries/1" ||
+          seen["binary_inputs"] != seen["lua_inputs"]) exit 1
+      print row["source_commit"], row["source_tree"]
+    }' "$file") || return 1
+  read -r source tree <<< "$identity"
+  [[ "$source" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ && "$tag" == "node-${source:0:12}" ]] || return 1
+  [ "$(git -C "$REPO" rev-parse -q --verify "$source^{tree}")" = "$tree" ] || return 1
+  printf '%s\n' "$source"
+}
+
 # One walk of the newest releases. Manifests are cached by tag (a release's manifest never changes), so a second
 # ask reads no network.
 CACHE="${WA_RELEASE_MANIFEST_CACHE:-${HOME}/.wasm-agent/cache/release-manifests}"
@@ -58,6 +79,7 @@ COVER_TAG="" COVER_SOURCE="" seen=0 budget="${WA_RELEASE_LUA_ONLY_SECONDS:-30}"
 for tag in $(wa_node_release_list "$REPO" "${WA_RELEASE_LUA_ONLY_SCAN:-20}"); do
   [ $(( $(date +%s) - STARTED )) -lt "$budget" ] || { say "scan stopped at the ${budget}s bound after $seen release(s)"; break; }
   seen=$((seen + 1))
+  [[ "$tag" =~ ^node-[0-9a-f]{12}$ ]] || continue
   manifest="$CACHE/$tag.manifest"
   if [ ! -s "$manifest" ]; then
     work="$CACHE/.fetch.$$"; rm -rf "$work"
@@ -66,16 +88,30 @@ for tag in $(wa_node_release_list "$REPO" "${WA_RELEASE_LUA_ONLY_SCAN:-20}"); do
     rm -rf "$work"
     [ -s "$manifest" ] || continue
   fi
-  if [ "$(wa_node_manifest_value "$manifest" binary_inputs)" = "$BINARY" ] && [ "$(wa_node_manifest_value "$manifest" lua_inputs)" = "$LUA" ]; then
+  wa_node_manifest_covers "$manifest" "staged-tree $COMPILED" || continue
+  # Only re-hash a source that could improve on our current match.
+  if [ -n "$COVER_TAG" ] && ! wa_node_manifest_covers "$manifest" "$KEY"; then continue; fi
+  source=$(manifest_source "$manifest" "$tag") || continue
+  if [ "$source" != "$COMMIT" ]; then
+    compiled=$(wa_compiled_inputs_digest "$REPO" "$source") || continue
+    [ "$compiled" = "$COMPILED" ] || continue
+  fi
+  source_key=""
+  if grep -q '^binary_inputs=' "$manifest"; then
+    source_key=$KEY
+    if [ "$source" != "$COMMIT" ]; then
+      source_key=$(wa_node_cover_key "$REPO" "$source") || continue
+    fi
+    wa_node_manifest_covers "$manifest" "$source_key" || continue
+  fi
+  if [ "$source_key" = "$KEY" ]; then
     say "covered: $tag already holds this binary and this Lua tree ($(( $(date +%s) - STARTED )) s)"
     exit 0
   fi
-  if [ -z "$COVER_TAG" ] && [ "$(wa_node_manifest_value "$manifest" compiled_inputs)" = "$COMPILED" ]; then
-    COVER_TAG="$tag"; COVER_SOURCE="$(wa_node_manifest_value "$manifest" source_commit)"
-  fi
+  COVER_TAG="$tag"; COVER_SOURCE="$source"
 done
 if [ -z "$COVER_TAG" ]; then
-  say "not_lua_only: none of the $seen newest release(s) holds compiled_inputs=${COMPILED:0:12}, so the host program is new and must be built"
+  say "not_lua_only: no verified host match among $seen release(s) for compiled_inputs=${COMPILED:0:12}; keep the compiled plan"
   exit 3
 fi
 blob() { git -C "$REPO" rev-parse -q --verify "$1:components.lock" 2>/dev/null || printf 'absent'; }

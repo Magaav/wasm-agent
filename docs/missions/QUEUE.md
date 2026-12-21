@@ -89,7 +89,9 @@ longer blocks `mission.sh start`).
 | Speed board fixture | landed #455 fbfd9039a | Pinned the test core count, not the production guard. Main health green, 845 checks. |
 | Release admission | landed #457 4f2153464 | Exclusive writer, dry-run isolation and lost-reply protection. Main health green, 845 checks, 2 skipped. |
 | Windows client reruns | landed #459 104f5b874 | 102 PowerShell fixtures on Linux, 82 channel checks. Not published or tested natively. |
-| Latest installer coverage | change/fh-latest-a6c613a5 | Compare the published Windows installer digest with the release target before reporting coverage. |
+| Latest installer coverage | landed #460 ed3f52ea8 | Compare GitHub's Windows installer digest with the target checkout bytes; unknown metadata is not a measured gap. Main health green, 845 checks, 2 skipped. Not published. |
+| Lua-only host reuse | landed #461 dac5cb40e | Recompute cached manifest inputs before skipping a build. 121 focused checks, not published. |
+| Deploy verification | change/fh-verify-a6c613a5 | Preserve the verifier exit status and name the same installed commit on a diagnostic retry. |
 | [fh-signed-client](fh-signed-client.md) | landed #452 d824a91d1 (5bbd0fac4) | 82 channel checks incl. signed publisher-to-installer fixture, 35 Latest and 24 end-to-end checks; not published |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |

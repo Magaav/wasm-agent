@@ -1211,9 +1211,17 @@ function M.deploy(F, opts)
     facts[#facts + 1] = short(sha) .. " changes nothing this node loads since " .. short(installed) .. " (same binary inputs, Lua tree and scripts)"
   end
   if same then
-    local vcode, vout = sh(F, "timeout 50 bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. verified_commit .. " 2>&1 | tail -n 1", repo)
-    if vout ~= "" then facts[#facts + 1] = vout:sub(1, 200) end
-    if vcode == 0 and vout:find("PASS", 1, true) then
+    -- For a byte-equivalent tip the record still names the installed commit.
+    -- Keep the diagnostic on that same commit, and never take tail's exit as proof.
+    local verify = "bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. q(verified_commit)
+    local vcode, vout = sh(F, "set -o pipefail && timeout 50 " .. verify .. " 2>&1 | tail -n 1", repo)
+    local passed = vcode == 0 and vout:match("^verify%-deployed: PASS %([1-9]%d* checks%)$")
+    if passed or vout:match("^verify%-deployed: FAILED ") then
+      facts[#facts + 1] = vout:sub(1, 200)
+    else
+      facts[#facts + 1] = "no valid verification result (exit " .. vcode .. ")"
+    end
+    if passed then
       -- THE SESSION READING THIS IS A PROCESS TOO (factory-steps-1-3 item A): the node verifies, but the process that
       -- asked may have started before the install, and then it runs the older tree (08/12). It names itself.
       local stale = M.session_stale()
@@ -1229,9 +1237,9 @@ function M.deploy(F, opts)
         local line = eout:match("engine%-deploy compare ([^\n]+)") or eout:match("engine_deploy_failed: ([^\n]+)")
         if line then facts[#facts + 1] = "engine (advisory): " .. line:sub(1, 240) end
       end
-      return answer(door, "installed", facts, "none - this node runs " .. short(sha) .. " and the install verifies")
+      return answer(door, "installed", facts, "none - this node runs " .. short(verified_commit) .. " and the install verifies")
     end
-    return answer(door, "installed, not verified", facts, "bash " .. root .. "/scripts/verify-deployed.sh --commit " .. sha, "it names each check that differs", 1)
+    return answer(door, "installed, not verified", facts, verify, "it names each check that differs", 1)
   end
 
   local sentinel = install .. "/" .. update.sentinel_name()
