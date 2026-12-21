@@ -32,7 +32,9 @@ mkdir -p "$CH/$TAG"
 printf '%s\n' "$TAG" > "$CH/releases.txt"
 key="$(wa_node_cover_key "$REPO" "$BASE")"; read -r _k BIN LUA <<<"$key"
 COMP="$(wa_compiled_inputs_digest "$REPO" "$BASE")"
-printf 'schema=wasm-agent-node-binaries/1\nsource_commit=%s\ncompiled_inputs=%s\nlua_inputs=%s\nbinary_inputs=%s\n' "$BASE" "$COMP" "$LUA" "$BIN" > "$CH/$TAG/$TAG.manifest"
+TREE=$(git -C "$REPO" rev-parse "$BASE^{tree}")
+ORIGINAL="$CH/$TAG/$TAG.manifest"
+printf 'schema=wasm-agent-node-binaries/1\nsource_commit=%s\nsource_tree=%s\ncompiled_inputs=%s\nlua_inputs=%s\nbinary_inputs=%s\n' "$BASE" "$TREE" "$COMP" "$LUA" "$BIN" > "$ORIGINAL"
 export WA_NODE_BINARIES_URL="$CH" WA_RELEASE_MANIFEST_CACHE="$WORK/cache"
 
 # Fixture for the public channel, independent of the node manifest above.
@@ -118,6 +120,54 @@ ok $([ $rc = 3 ] && has "$out" "not_lua_only" && echo 0 || echo 1) "a host chang
 LOCKC="$(commit_with components.lock '# probe')"
 out="$(run --commit "$LOCKC")"; rc=$?
 ok $([ $rc = 3 ] && has "$out" "not_lua_only" && echo 0 || echo 1) "a moved components.lock is not Lua-only (rc=$rc): $out"
+
+# Cache hits must identify a single source, not just assert the requested
+# digest. Mutate only the throwaway cache; keep the channel fixture intact.
+cached="$WORK/cache/$TAG.manifest"
+reject_cache() {
+  local label=$1 target=$2 output status
+  output=$(run --commit "$target"); status=$?
+  ok "$([ "$status" = 3 ] && has "$output" 'not_lua_only:' && echo 0 || echo 1)" "$label (rc=$status): $output"
+}
+sed "s/^source_commit=.*/source_commit=$LUAC/" "$ORIGINAL" > "$cached"
+reject_cache 'another source under this tag' "$LUAC"
+sed "s/^source_tree=.*/source_tree=$(git -C "$REPO" rev-parse "$LUAC^{tree}")/" "$ORIGINAL" > "$cached"
+reject_cache 'stale source tree on an otherwise exact hit' "$BASE"
+sed '/^source_tree=/d' "$ORIGINAL" > "$cached"
+reject_cache 'unknown source tree' "$LUAC"
+sed 's|^schema=.*|schema=other/1|' "$ORIGINAL" > "$cached"
+reject_cache 'unrecognized manifest' "$BASE"
+for field in source_commit compiled_inputs binary_inputs lua_inputs; do
+  cp "$ORIGINAL" "$cached"
+  printf '%s=conflict\n' "$field" >> "$cached"
+  reject_cache "ambiguous $field" "$LUAC"
+done
+# Correct source, wrong recorded inputs: these claims would otherwise skip
+# the host build or misreport the published Lua tree.
+changed_host=$(wa_compiled_inputs_digest "$REPO" "$RUSTC")
+sed "s/^compiled_inputs=.*/compiled_inputs=$changed_host/" "$ORIGINAL" > "$cached"
+reject_cache 'source does not build the requested host' "$RUSTC"
+read -r _ changed_bin changed_lua <<< "$(wa_node_cover_key "$REPO" "$LUAC")"
+sed "s/^binary_inputs=.*/binary_inputs=$changed_bin/;s/^lua_inputs=.*/lua_inputs=$changed_lua/" "$ORIGINAL" > "$cached"
+reject_cache 'source does not embed the requested Lua' "$LUAC"
+# Older manifests can prove the host without claiming embedded coverage.
+sed '/^binary_inputs=/d; /^lua_inputs=/d' "$ORIGINAL" > "$cached"
+out=$(run --commit "$LUAC"); rc=$?
+ok "$([ "$rc" = 0 ] && has "$out" "lua_only: $TAG" && echo 0 || echo 1)" "legacy compiled-only evidence still works: $out"
+sed '/^binary_inputs=/d' "$ORIGINAL" > "$cached"
+reject_cache 'partial embedded key' "$LUAC"
+sed 's/^binary_inputs=.*/binary_inputs=invalid=key/' "$ORIGINAL" > "$cached"
+reject_cache 'malformed embedded key' "$LUAC"
+sed "s/^binary_inputs=.*/binary_inputs=$changed_bin/" "$ORIGINAL" > "$cached"
+reject_cache 'contradictory embedded fields on a staged match' "$LUAC"
+# An unusable newest entry must not hide an older valid host.
+printf 'node-%s\n%s\n' "${LUAC:0:12}" "$TAG" > "$CH/releases.txt"
+cp "$cached" "$WORK/cache/node-${LUAC:0:12}.manifest"
+cp "$ORIGINAL" "$cached"
+out=$(run --commit "$LUAC"); rc=$?
+ok "$([ "$rc" = 0 ] && has "$out" "lua_only: $TAG" && echo 0 || echo 1)" "scan past a mismatched tag: $out"
+printf '%s\n' "$TAG" > "$CH/releases.txt"
+cp "$ORIGINAL" "$cached"
 
 after="$(cd "$REPO" && git status --porcelain | wc -l)"
 ok $([ "$before" = "$after" ] && [ ! -e "$REPO/.git/wa-factory/artifacts.tsv" ] && echo 0 || echo 1) "it is a question: nothing is written in the repository"
