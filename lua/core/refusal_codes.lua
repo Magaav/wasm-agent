@@ -731,6 +731,7 @@ return {
   ['whatsapp_component_absent']='whatsapp.lua',
   ['whatsapp_no_owner_on_this_node']='whatsapp.lua',
   ['whatsapp_owner_unreachable']='whatsapp.lua',
+  ['whatsapp_query_options_unsupported']='whatsapp.lua',
   ['whatsapp_send_bad_cancel']='whatsapp.lua',
   ['whatsapp_send_bad_id']='whatsapp.lua',
   ['whatsapp_send_bad_ids']='whatsapp.lua',

@@ -50,9 +50,10 @@ use wa_whatsapp_index as seam;
 pub const PREFIX: &str = "ix/";
 /// Most token keys one record writes. A long document's caption is not a thesaurus.
 pub const MAX_TOKENS: usize = seam::MAX_TOKENS;
-/// How many candidates one narrowing may collect before the answer is "narrow it down".
-const CANDIDATE_BUDGET: usize = 2_000;
-/// How many records a search may load to rank them.
+mod lists;
+use lists::{MessagePage, project};
+
+/// Bounded auxiliary scans (not a limit on which messages can match).
 const LOAD_BUDGET: usize = 400;
 /// Page size for a scan.
 const PAGE: usize = 200;
@@ -2125,7 +2126,13 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
     // the same ranking - the ranking is deterministic for one index, so two pages never overlap. A cursor
     // the index no longer ranks is not an empty answer: the page starts at the beginning and the counts
     // (`matched`, `next`) still say what the index holds.
-    let cursor = request.before.as_deref().map(str::trim).filter(|cursor| !cursor.is_empty());
+    if request.list.count_only() {
+        return Ok(seam::answer(seam::Op::Contacts, serde_json::json!({
+            "candidates": [], "count": 0, "returned": 0, "matched": total, "has_more": false,
+            "next_cursor": null, "next": null, "truncated": false, "index": {"chats": chats}
+        })));
+    }
+    let cursor = request.list.cursor.as_deref().or(request.before.as_deref()).map(str::trim).filter(|cursor| !cursor.is_empty());
     let after_cursor = match cursor {
         Some(cursor) => {
             // Starts at the beginning when the cursor names nothing this ranking holds: an index that
@@ -2136,6 +2143,9 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
                     skipped = at + 1;
                     break;
                 }
+            }
+            if skipped == 0 && request.list.cursor.is_some() {
+                return Ok(seam::refusal(request.op, "bad_cursor", "that contact is not in this result; restart without cursor"));
             }
             skipped
         }
@@ -2347,6 +2357,12 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
             "no chat in this index carries that name; the index holds no message yet, so it knows no name, and no address book has been synced to it yet".to_string()
         };
         answer["note"] = serde_json::Value::String(note);
+    }
+    answer["returned"] = candidates.len().into();
+    answer["has_more"] = (more > 0).into();
+    answer["next_cursor"] = answer["next"].clone();
+    if request.list.fields.is_some() || request.list.view.as_deref() == Some("compact") {
+        answer["candidates"] = serde_json::Value::Array(candidates.into_iter().map(|c| project(c, request)).collect());
     }
     Ok(seam::answer(seam::Op::Contacts, answer))
 }
@@ -2925,169 +2941,48 @@ pub async fn search_paced<S: Store>(store: &S, request: &seam::Verified, pace: &
             }
         }
     }
-    // A sender NAMED (`from: "Fernanda"`): every person chat whose name is the best match, with every address
-    // that person is known by - a group message carries the member's own JID as its sender - and, inside one
-    // chat, the name a member writes on their own messages for one who has no chat of their own.
-    let mut senders: Option<(Vec<String>, String)> = None;
-    let mut from_resolved: Vec<serde_json::Value> = Vec::new();
-    if let Some(name) = request.from_name.clone() {
-        let people: Vec<(u8, ChatCard, String, &'static str)> =
-            ranked(store, &name).await?.into_iter().filter(|(_, card, _, _)| !card.group).collect();
-        let top = people.first().map(|(score, _, _, _)| *score).unwrap_or(0);
-        let mut addresses: Vec<String> = Vec::new();
-        for (_, card, matched, _) in people.iter().filter(|(score, _, _, _)| *score == top).take(seam::CONTACTS_MAX as usize) {
-            for address in addresses_of(store, &card.chat).await? {
-                if !addresses.contains(&address) { addresses.push(address); }
-            }
-            from_resolved.push(serde_json::json!({"chat": card.chat, "name": matched}));
-        }
-        senders = Some((addresses, name));
-    }
+    let (senders, from_resolved) = lists::resolve_senders(store, request).await?;
     let tokens = request.q.as_deref().map(record::tokenize).unwrap_or_default();
-    let mut narrowed_list: Option<Vec<Candidate>> = None;
-    if !tokens.is_empty() {
-        // Every token must hit: `boleto vencimento` is an AND, which is what a person means by typing
-        // both. Filtering the posting lists against each other is the whole of the "search engine"
-        // here, and the survivors keep their `inv` so the newest are the ones ranked when a broad
-        // query matches more than one answer may consider.
-        for token in &tokens {
-            let list = collect(store, format!("{PREFIX}w/{token}/"), CANDIDATE_BUDGET).await?;
-            let survivors: Vec<Candidate> = match narrowed_list.take() {
-                None => list,
-                Some(previous) => {
-                    let set: HashSet<(String, String)> = list.into_iter().map(|candidate| (candidate.chat, candidate.id)).collect();
-                    previous.into_iter().filter(|candidate| set.contains(&(candidate.chat.clone(), candidate.id.clone()))).collect()
-                }
-            };
-            if survivors.is_empty() {
-                narrowed_list = Some(Vec::new());
-                break;
-            }
-            narrowed_list = Some(survivors);
+    let order = order_of(request);
+    let Some(mut page) = MessagePage::new(request, order) else {
+        return Ok(seam::refusal(request.op, "bad_cursor", "pass next_cursor from the previous page"));
+    };
+    let no_tokens = tokens.is_empty() && request.q.is_some();
+    if !no_tokens {
+        let sources = lists::sources(request, narrowed_to.as_deref(), &senders, &tokens);
+        for prefix in sources {
+            page.scan(store, &prefix, &senders, &tokens).await?;
         }
-    } else if request.q.is_some() {
-        // A query with no searchable token ("??", "a"): nothing to look for, and saying so is better
-        // than answering with the newest messages as though they matched.
-        return Ok(seam::answer(
-            seam::Op::Search,
-            serde_json::json!({
-                "hits": [], "count": 0, "note": "q has no searchable token",
-                "as_of": serde_json::Value::Null, "as_of_iso": serde_json::Value::Null,
-                "as_of_scope": "matches",
-                "order": search_order_block(order_of(request)),
-                "index": index_state(pace, 0),
-            }),
-        ));
     }
-
-    // No free-text: the filters are the narrowing, and the cheapest one that exists is the source.
-    let source = match (&narrowed_list, &request.kind, &request.from, &request.chat) {
-        (Some(_), _, _, _) => None,
-        (None, Some(kind), _, _) => Some(format!("{PREFIX}k/{kind}/")),
-        (None, None, Some(from), _) => Some(format!("{PREFIX}s/{}/", from)),
-        (None, None, None, Some(chat)) => Some(format!("{PREFIX}m/{}/", chat)),
-        (None, None, None, None) => None,
-    };
-    let mut list = match (narrowed_list, source, &senders) {
-        (Some(list), _, _) => list,
-        (None, Some(prefix), _) => collect(store, prefix, CANDIDATE_BUDGET).await?,
-        // A named sender and nothing else: their messages, through the by-sender keys of each address.
-        (None, None, Some((addresses, _))) => {
-            let mut out = Vec::new();
-            for address in addresses {
-                out.extend(collect(store, format!("{PREFIX}s/{address}/"), CANDIDATE_BUDGET).await?);
-            }
-            out
-        }
-        (None, None, None) => Vec::new(),
-    };
-    // Newest first, and never more than the load budget: an answer ranks at most that many records,
-    // and `candidates` says how many the narrowing offered before that cap.
-    list.sort_by(|a, b| b.inv.cmp(&a.inv));
-    let candidates = list.len();
-    list.truncate(LOAD_BUDGET);
-
-    let mut hits: Vec<(i64, serde_json::Value)> = Vec::new();
-    // One card read per chat, not per hit: a page of twenty messages is usually three chats.
-    // The chat's bad name AND how current its index is: `ChatCard.last` is read with the name, once per
-    // chat, so a hit can say `chat_newest_ts` without a second store read.
-    let mut names: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
-    for candidate in list {
-        let Some(record) = load(store, &candidate.chat, &candidate.id).await? else { continue };
-        if !matches(&record, request) {
-            continue;
-        }
-        if let Some(addresses) = &narrowed_to {
-            if !addresses.contains(&record.chat) {
-                continue;
-            }
-        }
-        if let Some((addresses, name)) = &senders {
-            let by_address = addresses.iter().any(|address| same_user(&record.sender, address) || same_user(&record.sender_alt, address));
-            let words = record::name_words(name).len();
-            let by_name = !record.own && words > 0 && record::words_found(name, &[record.push_name.as_str()]).0 == words;
-            if !by_address && !by_name {
-                continue;
-            }
-        }
-        let score = score(&record, &tokens, request.q.as_deref());
-        let (chat_name, chat_newest_ts) = match names.get(&record.chat) {
-            Some(cached) => cached.clone(),
-            None => {
+    let as_of = page.as_of;
+    let mut names = HashMap::new();
+    let mut hits = Vec::new();
+    for (rank_score, record) in page.rows.values() {
+        let (name, last) = if page.wants("chat_name") || page.wants("chat_newest_ts") {
+            if !names.contains_key(&record.chat) {
                 let card = card_of(store, &record.chat).await?;
                 let name = card.as_ref().map(|card| card.best_name().0.to_string()).unwrap_or_default();
                 let last = card.as_ref().map(|card| card.last).unwrap_or(0);
-                names.insert(record.chat.clone(), (name.clone(), last));
-                (name, last)
+                names.insert(record.chat.clone(), (name, last));
             }
-        };
-        hits.push((score, hit_json(&record, score, &chat_name, chat_newest_ts)));
+            let (name, last) = &names[&record.chat];
+            (name.as_str(), *last)
+        } else { ("", 0) };
+        let value = if order == seam::Order::Newest && page.wants("score") {
+            score(record, &tokens, request.q.as_deref())
+        } else { *rank_score };
+        let hit = hit_json(record, value, name, last, request.full);
+        hits.push(project(hit, request));
     }
-    // The order this answer is in, decided once: `newest` for a chat-scoped search or one with no query
-    // terms (what a person means by "what is new"), `relevance` otherwise (what a person means by
-    // searching). An explicit `order` always wins, and the answer says which one it used either way.
-    let order = order_of(request);
-    match order {
-        seam::Order::Newest => hits.sort_by(|a, b| {
-            let a_ts = a.1["ts"].as_i64().unwrap_or(0);
-            let b_ts = b.1["ts"].as_i64().unwrap_or(0);
-            b_ts.cmp(&a_ts).then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str()))
-        }),
-        // Best first; between equals, the newest first; between those, a stable id order so one query
-        // answered twice returns the same order.
-        seam::Order::Relevance => hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| {
-            let a_ts = a.1["ts"].as_i64().unwrap_or(0);
-            let b_ts = b.1["ts"].as_i64().unwrap_or(0);
-            b_ts.cmp(&a_ts).then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str()))
-        })),
-    }
-    let total = hits.len();
-    // How new the newest thing this search matched is. A search is not one chat, so the scope is said
-    // out loud rather than passing a match's time off as the index's own freshness.
-    let as_of = hits
-        .iter()
-        .map(|(_, hit)| hit["ts"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0)
-        .max(0);
-    let kept: Vec<serde_json::Value> = hits.into_iter().take(request.limit as usize).map(|(_, hit)| hit).collect();
-    let mut answer = seam::answer(
-        seam::Op::Search,
-        serde_json::json!({
-            "q": request.q.clone(),
-            "hits": kept,
-            "count": total.min(request.limit as usize),
-            "matched": total,
-            "candidates": candidates,
-            "limit": request.limit,
-            "truncated": total > kept.len() || candidates > LOAD_BUDGET,
-            "as_of": if as_of > 0 { serde_json::Value::from(as_of) } else { serde_json::Value::Null },
-            "as_of_iso": if as_of > 0 { serde_json::Value::String(crate::view::iso(as_of)) } else { serde_json::Value::Null },
-            "as_of_scope": "matches",
-            "order": search_order_block(order),
-            "index": index_state(pace, as_of),
-        }),
-    );
+    let mut answer = serde_json::json!({
+        "q": request.q, "candidates": page.candidates,
+        "as_of": if as_of > 0 { serde_json::Value::from(as_of) } else { serde_json::Value::Null },
+        "as_of_iso": if as_of > 0 { serde_json::Value::String(crate::view::iso(as_of)) } else { serde_json::Value::Null },
+        "as_of_scope": "matches",
+        "order": search_order_block(order),
+        "index": index_state(pace, as_of),
+    });
+    if no_tokens { answer["note"] = "q has no searchable token".into(); }
     if let Some((_, name)) = &senders {
         // Which people `from` was read as, so a hit list is never a silent guess about who "Fernanda" is.
         answer["from_resolved"] = serde_json::Value::Array(from_resolved.clone());
@@ -3097,8 +2992,7 @@ pub async fn search_paced<S: Store>(store: &S, request: &seam::Verified, pace: &
             ));
         }
     }
-    seam::say_limit(&mut answer, request);
-    Ok(answer)
+    Ok(page.finish(answer, hits))
 }
 
 /// How current the writer was when an answer was built.
@@ -3210,7 +3104,7 @@ fn order_of(request: &seam::Verified) -> seam::Order {
     })
 }
 
-/// The order a search answered in. A search is not one chat and has no cursor: it says which key it
+/// The order a search answered in. The cursor uses the same key the list is
 /// sorted by, so "newest" is never inferred from a relevance list (23/11: a search of old audios
 /// answered them by relevance and a reader took the list for the tail of the conversation).
 fn search_order_block(order: seam::Order) -> serde_json::Value {
@@ -3257,47 +3151,6 @@ async fn newest_of<S: Store>(store: &S, chat: &str) -> Result<i64, String> {
         }
     }
     Ok(0)
-}
-
-/// One address's newest records after the cursor, newest first, for a merged thread read.
-struct AddressPage {
-    records: Vec<(String, Record)>,
-    more: bool,
-}
-
-async fn address_page<S: Store>(store: &S, chat: &str, before: Option<&str>, want: usize) -> Result<AddressPage, String> {
-    let mut cursor = match before {
-        Some(before) => Some(before_cursor(store, chat, before).await?),
-        None => None,
-    };
-    let prefix = format!("{PREFIX}m/{chat}/");
-    let mut records: Vec<(String, Record)> = Vec::new();
-    let mut more = false;
-    loop {
-        let page = store.scan(prefix.as_bytes(), cursor.clone(), PAGE).await?;
-        if page.is_empty() {
-            break;
-        }
-        cursor = page.last().map(|(key, _)| key.clone());
-        let short = page.len() < PAGE;
-        for (key, value) in page {
-            let Some(candidate) = parse_candidate(&key) else { continue };
-            let Ok(record) = serde_json::from_slice::<Record>(&value) else { continue };
-            // A reaction is folded onto its target, never a bubble of its own in a thread read.
-            if record.kind == "reaction" {
-                continue;
-            }
-            if records.len() >= want {
-                more = true;
-                break;
-            }
-            records.push((candidate.inv, record));
-        }
-        if more || short {
-            break;
-        }
-    }
-    Ok(AddressPage { records, more })
 }
 
 async fn load_any<S: Store>(store: &S, addresses: &[String], id: &str) -> Result<Option<Record>, String> {
@@ -3392,36 +3245,32 @@ pub async fn read_paced<S: Store>(store: &S, request: &seam::Verified, pace: &Pa
     // One chat is one history under every address it is known by (the alias row), so a read by the
     // `@lid` and a read by the phone number answer with the same messages.
     let addresses = addresses_of(store, &chat).await?;
-    let limit = request.limit as usize;
-    let mut merged: Vec<(String, Record)> = Vec::new();
-    let mut has_more = false;
+    let (senders, _) = lists::resolve_senders(store, request).await?;
+    let Some(mut page) = MessagePage::new(request, seam::Order::Newest) else {
+        return Ok(seam::refusal(request.op, "bad_cursor", "pass next_cursor from the previous page"));
+    };
+    if let Some(before) = &request.before {
+        // Resolve once across both spellings. A timestamp alone loses siblings
+        // sent in the same millisecond; a message id carries the tie-break too.
+        page.before = match load_any(store, &addresses, before).await? {
+            Some(record) => Some((record.ts, Some(record.id))),
+            None => Some((before.parse::<i64>().map(record_of_epoch).unwrap_or(i64::MIN), None)),
+        };
+    }
+    page.merge_aliases = addresses.len() > 1;
     for address in &addresses {
-        let page = address_page(store, address, request.before.as_deref(), limit).await?;
-        has_more = has_more || page.more;
-        merged.extend(page.records);
+        page.scan(store, &format!("{PREFIX}m/{address}/"), &senders, &[]).await?;
     }
-    // Newest first by key (`inv` is inverted time), then by id, so one address's page and the other's
-    // interleave exactly as one ordered history.
-    merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    merged.retain(|(_, record)| seen_ids.insert(record.id.clone()));
-    if merged.len() > limit {
-        merged.truncate(limit);
-        has_more = true;
-    }
-    let mut messages: Vec<serde_json::Value> = Vec::with_capacity(merged.len());
-    for (_, record) in &merged {
-        let quote = quoted_snippet_any(store, &addresses, record).await?;
+    let mut messages = Vec::with_capacity(page.rows.len());
+    for (_, record) in page.rows.values() {
+        let quote = if page.wants("reply_to") { quoted_snippet_any(store, &addresses, record).await? } else { None };
         let mut message = crate::view::message(record, quote.as_deref(), request.full);
-        let folded = fold_reactions_any(store, &addresses, record).await?;
-        if !folded.is_empty() {
-            message["reactions"] = serde_json::Value::Array(folded);
+        if page.wants("reactions") {
+            let folded = fold_reactions_any(store, &addresses, record).await?;
+            if !folded.is_empty() { message["reactions"] = serde_json::Value::Array(folded); }
         }
-        messages.push(message);
+        messages.push(project(message, request));
     }
-    let next_before = messages.last().and_then(|message| message["id"].as_str()).map(str::to_string);
-    // `as_of` is the time of the newest message the index holds for this chat, from every address it is
-    // known by: the one number a caller can compare with the previous answer.
     let mut as_of = 0i64;
     for address in &addresses {
         as_of = as_of.max(newest_of(store, address).await?);
@@ -3456,7 +3305,7 @@ pub async fn read_paced<S: Store>(store: &S, request: &seam::Verified, pace: &Pa
         None => (String::new(), "jid", chat.ends_with("@g.us")),
     };
     let participants: Vec<serde_json::Value> = match &card {
-        Some(card) if group => card
+        Some(card) if group && !page.is_projected() => card
             .names
             .iter()
             .take(seam::MAX_LISTED)
@@ -3474,26 +3323,21 @@ pub async fn read_paced<S: Store>(store: &S, request: &seam::Verified, pace: &Pa
             "reason": "the index holds no message as new as the one this chat last answered with: a retention pass or a restored month took records out of it, and nothing newer is being hidden",
         })
     });
-    let mut answer = seam::answer(
-        seam::Op::Read,
-        serde_json::json!({
-            "chat": chat,
-            "header": header,
-            "resolved": resolved,
-            "messages": messages,
-            "count": messages.len(),
-            "has_more": has_more,
-            "next_before": next_before,
-            "limit": request.limit,
-            "as_of": if as_of > 0 { serde_json::Value::from(as_of) } else { serde_json::Value::Null },
-            "as_of_iso": if as_of > 0 { serde_json::Value::String(crate::view::iso(as_of)) } else { serde_json::Value::Null },
-            "as_of_local": if as_of > 0 { serde_json::Value::String(crate::view::local(as_of)) } else { serde_json::Value::Null },
-            "order": order_block(),
-            // The ids that turned out to be indexed already are not waiting any more: the count says
-            // what is still behind the wire, not what this answer happened to list.
-            "index": index_state(&counted, as_of),
-        }),
-    );
+    let mut answer = serde_json::json!({
+        "chat": chat,
+        "header": header,
+        "resolved": resolved,
+        "as_of": if as_of > 0 { serde_json::Value::from(as_of) } else { serde_json::Value::Null },
+        "as_of_iso": if as_of > 0 { serde_json::Value::String(crate::view::iso(as_of)) } else { serde_json::Value::Null },
+        "as_of_local": if as_of > 0 { serde_json::Value::String(crate::view::local(as_of)) } else { serde_json::Value::Null },
+        "order": order_block(),
+        // The ids that turned out to be indexed already are not waiting any more: the count says
+        // what is still behind the wire, not what this answer happened to list.
+        "index": index_state(&counted, as_of),
+    });
+    if page.is_projected() {
+        answer["header"] = serde_json::json!({"chat": chat, "name": name, "type": if group { "group" } else { "person" }});
+    }
     if addresses.len() > 1 {
         // The other address this chat is known by, said out loud: a caller that passes the phone number
         // and a caller that passes the `@lid` are reading the same messages.
@@ -3519,8 +3363,7 @@ pub async fn read_paced<S: Store>(store: &S, request: &seam::Verified, pace: &Pa
         answer["as_of_regressed"] = regressed;
     }
     // Over the cap is clamped and said, here as in search and contacts.
-    seam::say_limit(&mut answer, request);
-    Ok(answer)
+    Ok(page.finish(answer, messages))
 }
 
 /// `whatsapp_message`: one exact message by `(chat, id)`, with its full stored text.
@@ -3764,32 +3607,8 @@ fn emoji_tally(rows: &[ReactionRow]) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
-/// Where a `read` starts: `<before>` is a message id in that chat, or an epoch.
-async fn before_cursor<S: Store>(store: &S, chat: &str, before: &str) -> Result<Vec<u8>, String> {
-    let ts = match before.parse::<i64>() {
-        Ok(value) => record_of_epoch(value),
-        Err(_) => match load(store, chat, before).await? {
-            Some(record) => record_of_epoch(record.ts),
-            // An id this chat never had: the cursor is the newest message, which is an honest empty
-            // answer instead of "everything".
-            None => {
-                // An id this chat never had: start after everything, which is an honest empty answer
-                // instead of "everything".
-                let mut cursor = format!("{PREFIX}m/{chat}/").into_bytes();
-                cursor.push(0xff);
-                return Ok(cursor);
-            }
-        },
-    };
-    // A cursor is exclusive on the whole key, so it has to sort *after* `<inv>/<id>` and before
-    // `<inv+1>/…`: a raw 0xFF byte is greater than any byte an id can contain.
-    let mut cursor = format!("{PREFIX}m/{chat}/{}/", inv(ts)).into_bytes();
-    cursor.push(0xff);
-    Ok(cursor)
-}
-
 fn record_of_epoch(value: i64) -> i64 {
-    if value.abs() < 100_000_000_000 {
+    if value.unsigned_abs() < 100_000_000_000 {
         value.saturating_mul(1000)
     } else {
         value
@@ -3798,10 +3617,12 @@ fn record_of_epoch(value: i64) -> i64 {
 
 /// Does this record pass the filters that are not the free text?
 fn matches(record: &Record, request: &seam::Verified) -> bool {
-    if let Some(chat) = &request.chat {
-        if record.chat != *chat {
-            return false;
-        }
+    if request.list.has.is_some() && record.media.is_none() { return false; }
+    if request.list.kinds.as_ref().is_some_and(|kinds| !kinds.contains(&record.kind)) { return false; }
+    match request.list.direction.as_deref() {
+        Some("outgoing") if !record.own => return false,
+        Some("incoming") if record.own => return false,
+        _ => {}
     }
     if let Some(kind) = &request.kind {
         if &record.kind != kind {
@@ -3882,8 +3703,8 @@ fn score(record: &Record, tokens: &[String], q: Option<&str>) -> i64 {
 /// It is [`crate::view::message`] - the same object a thread read carries, so a hit and a bubble cannot
 /// describe one message two ways - plus the two things only a search knows: the score, and the name of
 /// the chat it was found in (a hit that says `5519…@s.whatsapp.net` makes a reader ask who that is).
-fn hit_json(record: &Record, score: i64, chat_name: &str, chat_newest_ts: i64) -> serde_json::Value {
-    let mut hit = crate::view::message(record, None, false);
+fn hit_json(record: &Record, score: i64, chat_name: &str, chat_newest_ts: i64, full: bool) -> serde_json::Value {
+    let mut hit = crate::view::message(record, None, full);
     hit["own"] = serde_json::Value::Bool(record.own);
     if !chat_name.is_empty() {
         hit["chat_name"] = serde_json::Value::String(chat_name.to_string());

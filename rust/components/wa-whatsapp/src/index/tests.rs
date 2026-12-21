@@ -3554,3 +3554,147 @@ fn media_intake_is_opt_in_bounded_and_purged() {
         assert!(store.scan(MEDIA_INTAKE_PREFIX.as_bytes(), None, 100).await.unwrap().is_empty());
     });
 }
+
+fn list_request(args: serde_json::Value) -> seam::Verified {
+    seam::Request::decode(args.to_string().as_bytes()).unwrap().validate().unwrap()
+}
+
+#[test]
+fn outgoing_media_filters_before_paging_1332_messages_to_61_records() {
+    use serde_json::json;
+    let store = Memory::new();
+    let ts = seam::parse_time("2026-12-01").unwrap();
+    // Even the newest match is beyond the former 400-record search cutoff.
+    // Equal timestamps force the cursor to distinguish messages within a tick.
+    for i in 0..1332 {
+        let id = format!("F{i:04}");
+        let mut r = if i < 61 || i % 5 == 0 { image(&id, ts + i / 10, "private caption") }
+                    else { text(&id, ts + i / 10, "unrelated body") };
+        r.own = i < 61 || i % 5 != 0;
+        if (42..61).contains(&i) {
+            r.kind = if i < 54 { "video" } else { "document" }.into();
+            r.media.as_mut().unwrap().kind = r.kind.clone();
+        }
+        if let Some(m) = &mut r.media { m.filename = format!("{id}.bin"); }
+        block_on(put(&store, &r)).unwrap();
+    }
+    let mut args = json!({"op":"read", "chat":CHAT, "direction":"outgoing", "has":["media"],
+        "kinds":["image", "video", "document"], "since":"2026-12-01", "until":"2026-12-02",
+        "limit":100, "fields":["id", "at", "kind", "filename", "size"]});
+    let page = block_on(read(&store, &list_request(args.clone()))).unwrap();
+    assert_eq!(page["matched"], 61);
+    assert_eq!(page["returned"], 61);
+    assert_eq!(page["has_more"], false);
+    assert!(page["next_cursor"].is_null());
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 61);
+    assert_eq!(rows[0], json!({"id":"F0060", "at":ts + 6, "kind":"document", "filename":"F0060.bin", "size":48213}));
+    assert!(rows.iter().all(|r| r.as_object().unwrap().len() == 5));
+    assert!(!page.to_string().contains("private caption") && !page.to_string().contains("unrelated body"));
+    let expected = rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>();
+    for op in ["read", "search"] {
+        args["op"] = json!(op);
+        args["limit"] = json!(13);
+        args["cursor"] = json!(null);
+        args["fields"] = json!(["id"]);
+        let mut actual = Vec::new();
+        for _ in 0..6 {
+            let request = list_request(args.clone());
+            let (page, key) = if op == "read" { (block_on(read(&store, &request)).unwrap(), "messages") }
+                              else { (block_on(search(&store, &request)).unwrap(), "hits") };
+            assert_eq!(page["matched"], 61);
+            for row in page[key].as_array().unwrap() { actual.push(row["id"].clone()); }
+            if page["has_more"] == false { break; }
+            args["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(actual, expected);
+    }
+    let grouped = block_on(search(&store, &list_request(json!({"op":"search", "from":"me", "has":["media"], "group_by":"kind", "limit":1})))).unwrap();
+    assert_eq!(grouped["groups"], json!({"image":42, "video":12, "document":7}));
+    assert_eq!(grouped["matched"], 61);
+    assert_eq!(grouped["hits"], json!([]));
+    assert_eq!(grouped["returned"], 0);
+    let count = block_on(read(&store, &list_request(json!({"op":"read", "chat":CHAT, "direction":"incoming", "view":"count", "has":["media"]})))).unwrap();
+    assert_eq!(count["matched"], 254);
+    assert_eq!(count["messages"], json!([]));
+    assert_eq!(count["has_more"], false);
+    let window = block_on(search(&store, &list_request(json!({"op":"search", "direction":"outgoing", "since":ts+1, "until":ts+1, "view":"compact"})))).unwrap();
+    assert_eq!(window["matched"], 10);
+    assert_eq!(window["hits"][0]["direction"], "outgoing");
+    assert!(window["hits"][0].get("text").is_none());
+}
+
+#[test]
+fn byte_limited_pages_continue_after_the_last_delivered_message() {
+    use serde_json::json;
+    let store = Memory::new();
+    for n in 0..100 {
+        block_on(put(&store, &image(&format!("P{n:02}"), base(), &"long ".repeat(120)))).unwrap();
+    }
+    let first = block_on(read(&store, &read_request(100))).unwrap();
+    let delivered = first["messages"].as_array().unwrap().len();
+    assert!(delivered > 0 && delivered < 100);
+    assert_eq!(first["returned"], delivered);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["next_before"], first["messages"][delivered-1]["id"]);
+    for arg in [json!({"cursor":first["next_cursor"]}), json!({"before":first["next_before"]})] {
+        let mut query = json!({"op":"read", "chat":CHAT, "limit":100, "fields":["id"]});
+        query.as_object_mut().unwrap().extend(arg.as_object().unwrap().clone());
+        let second = block_on(read(&store, &list_request(query))).unwrap();
+        assert_eq!(second["messages"][0]["id"], format!("P{delivered:02}"));
+        assert_eq!(second["returned"], 100 - delivered);
+    }
+}
+
+#[test]
+fn contacts_support_the_same_views_and_cursor() {
+    use serde_json::json;
+    let store = Memory::new();
+    block_on(put(&store, &direct(FERNANDA, "Fernanda", "F1", base(), "oi"))).unwrap();
+    block_on(put(&store, &direct(SENDER, "Ana", "A1", base()+10, "oi"))).unwrap();
+    let first = block_on(contacts(&store, &list_request(json!({"op":"contacts", "view":"compact", "limit":1})))).unwrap();
+    assert_eq!(first["matched"], 2);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["next_cursor"], first["next"]);
+    let second = block_on(contacts(&store, &list_request(json!({"op":"contacts", "cursor":first["next_cursor"], "fields":["chat"]})))).unwrap();
+    assert_eq!(second["candidates"], json!([{"chat":FERNANDA}]));
+    let count = block_on(contacts(&store, &list_request(json!({"op":"contacts", "view":"count"})))).unwrap();
+    assert_eq!(count["matched"], 2);
+    assert_eq!(count["returned"], 0);
+}
+
+#[test]
+fn search_cursor_does_not_depend_on_visible_sort_fields_and_full_is_opt_in() {
+    use serde_json::json;
+    let store = Memory::new();
+    let body = format!("invoice {}", "words ".repeat(100));
+    block_on(put(&store, &text("P1", base(), &body))).unwrap();
+    block_on(put(&store, &text("P2", base(), "invoice later"))).unwrap();
+    let mut args = json!({"op":"search", "q":"invoice", "limit":1, "fields":["text"], "view":"full"});
+    let first = block_on(search(&store, &list_request(args.clone()))).unwrap();
+    assert!(first["hits"][0]["text"].as_str().unwrap().len() > seam::MAX_TEXT_CHARS);
+    assert!(first["hits"][0].get("id").is_none());
+    args["cursor"] = first["next_cursor"].clone();
+    let second = block_on(search(&store, &list_request(args))).unwrap();
+    assert_eq!(second["hits"], json!([{"text":"invoice later"}]));
+    assert_eq!(second["has_more"], false);
+    let malformed = block_on(search(&store, &list_request(json!({"op":"search", "q":"invoice", "cursor":"no"})))).unwrap();
+    assert_eq!(malformed["error"], "whatsapp_search_bad_cursor");
+}
+
+#[test]
+fn projections_merge_linked_addresses_before_counting_and_paging() {
+    use serde_json::json;
+    let store = Memory::new();
+    block_on(put(&store, &direct(AB_PN, "Laura", "A", base(), "first"))).unwrap();
+    block_on(put(&store, &lid_direct(AB_LID, "Laura", "B", base(), AB_PN))).unwrap();
+    block_on(put(&store, &lid_direct(AB_LID, "Laura", "A", base(), AB_PN))).unwrap();
+    let mut args = json!({"op":"read", "chat":AB_LID, "limit":1, "fields":["id"]});
+    let first = block_on(read(&store, &list_request(args.clone()))).unwrap();
+    assert_eq!(first["matched"], 2);
+    assert_eq!(first["messages"], json!([{"id":"A"}]));
+    args["cursor"] = first["next_cursor"].clone();
+    let second = block_on(read(&store, &list_request(args))).unwrap();
+    assert_eq!(second["messages"], json!([{"id":"B"}]));
+    assert_eq!(second["has_more"], false);
+}

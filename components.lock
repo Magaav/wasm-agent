@@ -346,7 +346,7 @@ wa-email 44c73d1b1df0f3d62362b5f99d56b183f5793f7f6ec2343aac5180d7e9890db8 565827
 # (64 MB) and not by the queue (1 MiB). Built at the pinned root with the tree's OWN toolchain.
 # 15/12 repin of wa-whatsapp (change/whatsapp-finds-the-person): a person is found by a word of the name, from takes a name,
 # media is quotable. Built by scripts/build-components.sh wa-whatsapp from this branch: 9,004,375 -> 9,011,969 bytes.
-wa-whatsapp c8ded530a889292aeb0670e456161265e055f37a6a9ab82ddd2010631f8ce767 9043302
+wa-whatsapp 69934f2b9c5b9784c6c85b69fc5c6123dd2576b6f2c6bc7d0207bd5a5d44db49 9055807
 # 27/11 first pin of vision (change/vision-is-a-component): the reading of an image becomes a component
 # (wit/vision: async read -> words, boxes and confidence; models.lock carries the model pins). The engine is
 # rten 0.28 on the PP-OCRv3 det+rec pair the node already ships, and the model bytes are HOST-SUPPLIED - they
@@ -405,5 +405,5 @@ browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES tz 17fd8338658791a7a8f7f6ba30b36bdb42bc41bdb6b0bfce17cb447fffa2e338
 # SOURCES vision 0c48d53fb519eb5a26700f4fff10caa2336a7c2c3b693f1b7c4dbd40a669fd2b
 # SOURCES wa-email f2349dcd08e052fed3ef037235a1a061effbb4245056f053a25164a8e5ea081d
-# SOURCES wa-whatsapp a23743da86adc0bbb9866f40aec3056b9623ae9658ae1b40170317b1772cfb1a
+# SOURCES wa-whatsapp 0b3f31b3481def6616586b9f6d5f024fe1c4eb74a4233246b0bc6574f02b484d
 # SOURCES whatsapp-archive add9204be1fe4b0f7be6dfbbdfcd1bd59796695883c391cd6d4b4fd62e7b56a8

@@ -378,6 +378,34 @@ names and no namespace hash or peer prefix:
 in one file, so they cannot drift apart. They are called from code mode like every other
 connector (`await tools.mcp_whatsapp_read({chat: "Laura"})`).
 
+**List conventions.** Use `limit` and `cursor` for pages, `view` for the default row shape and
+`fields` to select individual public keys. The native WhatsApp `read`, `search` and `contacts`
+implement these together. Only send options advertised by a connector's schema; external MCP servers
+own their own contracts.
+
+```js
+// One chat: omit captions, replies, reactions and unrelated messages.
+const filters = {chat: "Laura", direction: "outgoing", has: ["media"],
+  kinds: ["image", "video", "document"], since: "2026-12-01",
+  fields: ["id", "at", "kind", "filename", "size"], limit: 100};
+const page = await tools.mcp_whatsapp_read(filters);
+// All chats: count sent attachments by kind instead of collecting pages.
+const summary = await tools.mcp_whatsapp_search({from: "me", has: ["media"], group_by: "kind"});
+```
+
+- Filters combine before pagination. `kinds` is an OR list instead of `kind`. `has:["media"]`
+  requires indexed attachment metadata, not a link or a promise of downloadability. `from` accepts
+  a sender JID, a person's name or `me` (the account's outgoing flag). `direction` can be `incoming`,
+  `outgoing` or `any`. `since` and `until` are inclusive epoch seconds/ms or UTC midnight `YYYY-MM-DD`.
+- `view:"compact"` omits bodies. `fields` replaces the row selection; optional keys can be absent.
+  `view:"full"` opts into bounded full text; omitting `view` preserves the original snippet response.
+  `view:"count"` returns `matched` with no rows. `group_by:"kind"` implies a count and adds e.g.
+  `groups:{image:42,video:12,document:7}`. Omit `fields` and cursors when counting.
+- `matched` is the total before paging, `returned` the rows delivered, including after byte limits.
+  When `has_more`, repeat with the same filters and `cursor:page.next_cursor`. `before`/`next_before`
+  are still accepted for reads. Cursors assume the same ordering, not a frozen snapshot. Contacts
+  count matching chats; two addresses for one person may fold into a single candidate.
+
 The account lives on exactly one node, so a call on a node that runs no `wa-whatsapp`
 component does not queue a job nothing can settle (#99). It is **routed to the node that
 holds the account**, reads and effects alike (operator decision, 11/11: a master uses every

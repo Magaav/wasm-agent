@@ -110,7 +110,7 @@ local function signature(f)
  for k in pairs(props)do if required[k] then req[#req+1]=k else opt[#opt+1]=k..'?' end end
  -- The arguments a first call needs come first (14/11: alphabetical order hid send's chat and text behind
  -- cancel/draft/id), then the rest alphabetically; at most eight.
- local FIRST={chat=1,text=2,q=3,query=4,account_id=5,mailbox=6,message_id=7,path=8,command=9,limit=10,id=11}
+ local FIRST={chat=1,text=2,q=3,query=4,account_id=5,mailbox=6,message_id=7,path=8,command=9,limit=10,id=11,direction=12,has=13,kinds=14,view=15,fields=16,cursor=17}
  local function rank(a,b) local x,y=FIRST[a:gsub('%?$','')] or 99,FIRST[b:gsub('%?$','')] or 99; if x~=y then return x<y end return a<b end
  table.sort(req,rank);table.sort(opt,rank)
  local all={};for _,k in ipairs(req)do all[#all+1]=k end;for _,k in ipairs(opt)do all[#all+1]=k end

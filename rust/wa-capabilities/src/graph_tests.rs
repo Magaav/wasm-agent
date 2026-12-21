@@ -485,16 +485,6 @@ fn guest_shaped_store(dir: &Path) -> PathBuf {
     db
 }
 
-/// The read the pre-update backup made before this branch: SQLite's `VACUUM INTO` on a plain
-/// connection, with no knowledge of the store's lock. Used only to reproduce the failure.
-fn unlocked_copy(source: &Path, copy: &Path) -> Result<String, String> {
-    let connection = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| error.to_string())?;
-    connection.busy_timeout(Duration::from_millis(0)).map_err(|error| error.to_string())?;
-    connection.execute("VACUUM INTO ?1", [copy.to_string_lossy().as_ref()]).map_err(|error| error.to_string())?;
-    copy_verdict(copy)
-}
-
 fn rows(db: &Path) -> i64 {
     let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     conn.query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0)).unwrap()
@@ -541,92 +531,47 @@ fn a_store_held_by_a_running_index_is_reported_busy_and_creates_nothing() {
 
 #[test]
 fn the_lockless_writer_a_wasi_guest_is_can_only_be_copied_under_the_store_lock() {
-    // THE REPRODUCTION. Two SQLite implementations on one rollback-journal store:
-    //
-    //  * the writer below uses the `unix-none` VFS, which takes no locks at all - which is what the
-    //    WASI guest's SQLite does, so its commits are page overwrites that exclude nobody;
-    //  * the reader below is the pre-update backup's, first as it was (no shared lock), then through
-    //    `snapshot_store` (the store's own lock).
-    //
-    // Measured on `wa-desktop` 13/11 against the real component: 3,653 `database disk image is
-    // malformed` reads and torn copies in 70 s, on a store that passed `PRAGMA integrity_check`
-    // immediately afterwards. That false verdict is what quarantined 77 copies and refused
-    // `wa update`.
+    // The old backup ran VACUUM INTO without the guest's store lock. Reproduce its table
+    // copy (SQLite's vacuum.c: INSERT ... SELECT) with an explicit transaction so we can
+    // stop between reading the header and reading the table, not race a six-second clock.
     let fixture = Fixture::new();
     let dir = db_dir(&fixture.0.join("graph.db"));
     let db = guest_shaped_store(&dir);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = {
-        let (db, stop) = (db.clone(), stop.clone());
-        std::thread::spawn(move || {
-            let conn = rusqlite::Connection::open_with_flags_and_vfs(
-                &db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-                "unix-none",
-            )
-            .expect("the lock-free VFS is what a WASI guest's SQLite has");
-            let mut round = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                round += 1;
-                let _ = conn.execute("BEGIN IMMEDIATE", []);
-                for row in 0..2000 {
-                    let _ = conn.execute("INSERT INTO t VALUES (?)", [format!("{round}-{row}")]);
-                }
-                let _ = conn.execute("COMMIT", []);
-            }
-        })
-    };
-    // 1. The read the backup used to make: a native `VACUUM INTO` with no shared lock, which is
-    //    exactly `lua/core/backup.lua` before this branch, so it meets the writer mid-commit.
-    let mut torn = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let mut copy_index = 0;
-    while Instant::now() < deadline && torn.is_empty() {
-        copy_index += 1;
-        let copy = fixture.0.join(format!("unlocked-{copy_index}.db"));
-        let _ = std::fs::remove_file(&copy);
-        match unlocked_copy(&db, &copy) {
-            Ok(verdict) if verdict == "ok" => {let _ = std::fs::remove_file(&copy);}
-            Ok(verdict) => torn.push(format!("the copy did not pass integrity_check: {verdict}")),
-            Err(error) => torn.push(error),
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    writer.join().expect("the writer thread did not panic");
-    assert!(!torn.is_empty(), "an unlocked copy of a store a lockless writer is writing must tear or refuse; the reproduction did not reproduce");
-    // 2. A fresh store of the same shape, the same kind of writer, and the read this branch makes: the
-    //    store's lock. The writer holds it for 500 ms - as `call` holds it for a whole guest run - and
-    //    the copy can only start once it lets go, so it never meets a page mid-commit.
-    let safe_dir = db_dir(&fixture.0.join("second-graph.db"));
-    let db = guest_shaped_store(&safe_dir);
-    let dir = safe_dir;
-    let lock_holder = {
-        let (dir, db) = (dir.clone(), db.clone());
-        std::thread::spawn(move || {
-            let _guard = lock_store(&dir, DB_FILE, Some(Instant::now() + Duration::from_secs(20)))
-                .unwrap().expect("the writer takes the store's lock, as `call` does");
-            let conn = rusqlite::Connection::open_with_flags_and_vfs(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE, "unix-none").unwrap();
-            let until = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < until {
-                let _ = conn.execute("BEGIN IMMEDIATE", []);
-                for row in 0..200 {
-                    let _ = conn.execute("INSERT INTO t VALUES (?)", [format!("locked-{row}")]);
-                }
-                let _ = conn.execute("COMMIT", []);
-            }
-        })
-    };
-    std::thread::sleep(Duration::from_millis(150));
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    let unlocked = fixture.0.join("unlocked.db");
+    reader.execute("ATTACH DATABASE ?1 AS backup", [unlocked.to_str().unwrap()]).unwrap();
+    reader.execute_batch("CREATE TABLE backup.t(x TEXT); BEGIN").unwrap();
+    let pages: i64 = reader.query_row("PRAGMA main.page_count", [], |r| r.get(0)).unwrap();
+
+    // A WASI writer takes no SQLite locks. It can grow the table even though the reader
+    // holds a shared SQLite lock. The new row needs overflow pages beyond the old header.
+    let guard = lock_store(&dir, DB_FILE, Some(Instant::now())).unwrap().unwrap();
+    let writer = rusqlite::Connection::open_with_flags_and_vfs(
+        &db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE, "unix-none",
+    ).unwrap();
+    let size: i64 = writer.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    writer.execute("INSERT INTO t VALUES (zeroblob(?1))", [3 * size]).unwrap();
+    let grown: i64 = writer.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    assert!(grown > pages, "the guest actually committed new pages");
+    drop(writer);
+    let error = reader.execute("INSERT INTO backup.t SELECT * FROM main.t", []).unwrap_err();
+    assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt), "{error}");
+    drop(reader);
+
+    // Same store, real snapshot path: refuse a busy writer before touching the destination,
+    // then copy the complete committed row when the writer releases the store lock.
     let copy = fixture.0.join("locked.db");
-    let started = Instant::now();
-    let snapshot = snapshot_store(&db, &copy, Duration::from_secs(20)).expect("a store whose lock can be had copies cleanly");
-    let waited = started.elapsed();
-    lock_holder.join().expect("the lock holder did not panic");
+    let busy = snapshot_store(&db, &copy, Duration::ZERO).unwrap_err();
+    assert!(busy.starts_with("graph_store_busy"), "{busy}");
+    assert!(!copy.exists());
+    drop(guard);
+    let snapshot = snapshot_store(&db, &copy, Duration::from_secs(20)).unwrap();
     assert_eq!(snapshot.check, "ok");
-    assert!(waited >= Duration::from_millis(250), "the copy waited for the writer to finish ({waited:?}), so it never read a page mid-commit");
-    assert_eq!(copy_verdict(&copy).unwrap(), "ok");
-    assert_eq!(copy_verdict(&db).unwrap(), "ok", "and the store it read is still sound: no page was written while it was read");
+    assert_eq!(copy_verdict(&db).unwrap(), "ok", "the reader saw a torn view, not a damaged store");
+    assert_eq!(rows(&copy), 2);
+    let copied = rusqlite::Connection::open(&copy).unwrap();
+    let bytes: i64 = copied.query_row("SELECT length(x) FROM t WHERE rowid=2", [], |r| r.get(0)).unwrap();
+    assert_eq!(bytes, 3 * size);
 }
 
 #[test]

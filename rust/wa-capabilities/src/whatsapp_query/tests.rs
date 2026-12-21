@@ -1001,3 +1001,20 @@ fn a_download_poll_collects_the_same_terminal_job_and_never_enqueues() {
     let mismatched = ask_download_in(&q, &json!({"__job":other["id"]}), 1, BUILD);
     assert_eq!(mismatched["error"], "whatsapp_download_job_mismatch");
 }
+
+#[test]
+fn list_options_reach_the_index_and_have_distinct_queue_keys() {
+    let mut args = json!({"chat":"Laura", "direction":"outgoing", "has":["media"], "kinds":["image", "video"],
+        "view":"compact", "fields":["id", "size"], "since":"2026-12-01", "cursor":"page-2"});
+    let job = request_of(seam::Op::Read, &args, BUILD).unwrap();
+    let payload: Value = serde_json::from_slice(&job.request).unwrap();
+    for (key, value) in args.as_object().unwrap() {
+        assert_eq!(&payload[key], value, "{key}");
+    }
+    args["cursor"] = Value::Null;
+    assert_ne!(request_of(seam::Op::Read, &args, BUILD).unwrap().dedupe, job.dedupe);
+    let job = request_of(seam::Op::Search, &json!({"from":"me", "group_by":"kind"}), BUILD).unwrap();
+    let checked = wa_whatsapp_index::Request::decode(&job.request).unwrap().validate().unwrap();
+    assert!(checked.list.count_only());
+    assert_eq!(checked.list.direction.as_deref(), Some("outgoing"));
+}
