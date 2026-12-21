@@ -71,7 +71,7 @@ while [ "$#" -gt 0 ]; do
     --verify-components-only|--ensure-components-only)
       [ "$components_only" = 0 ] || { echo 'linux-channel: modes_conflict: choose one component mode' >&2; exit 1; }
       components_only=$1; shift ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "linux-channel: unknown_option: $1" >&2; exit 1 ;;
   esac
 done
@@ -107,7 +107,15 @@ verify_components() {
 ensure_components() (
   command -v gh >/dev/null 2>&1 || fail 'gh_missing: cannot verify public components'
   . "$ROOT/scripts/lib/release-completeness.sh" || fail 'release_completeness_lib_missing'
-  if wa_release_verify_components "$tree" "$commit" "$REPO"; then exit 0; fi
+  OUT=$(mktemp -d "${TMPDIR:-/tmp}/wa-cut-components.XXXXXXXX") || fail 'components_stage_failed'
+  trap 'rm -rf -- "$OUT"' EXIT
+  local rc=0
+  wa_release_verify_components "$tree" "$commit" "$REPO" "$OUT/repair" || rc=$?
+  case "$rc" in
+    0) exit 0 ;;
+    3) ;; # only verified gaps may proceed to the independent publisher probes
+    *) fail 'component_release_incomplete: corrupt or unverified assets; no repair attempted' ;;
+  esac
   [ "${WA_PUBLISH_COMPONENTS:-1}" = 1 ] || fail 'component_release_incomplete: component publication disabled'
   . "$ROOT/scripts/lib/deploy-components.sh" || fail 'deploy_components_lib_missing'
   . "$ROOT/scripts/lib/landing-components-publish.sh" || fail 'component_publisher_missing'
@@ -117,9 +125,7 @@ ensure_components() (
     WA_COMPONENTS_BUNDLE="$out/components"
   fi
   ROOT=$tree COMMIT=$commit REPO_SLUG=$REPO
-  OUT=$(mktemp -d "${TMPDIR:-/tmp}/wa-cut-components.XXXXXXXX") || fail 'components_stage_failed'
-  trap 'rm -rf -- "$OUT"' EXIT
-  components_step || fail 'component_release_incomplete: could not safely resolve pinned components'
+  components_step "$OUT/repair" || fail 'component_release_incomplete: could not safely resolve pinned components'
   verify_components
 )
 

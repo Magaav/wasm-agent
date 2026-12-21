@@ -81,6 +81,24 @@ components_step() { # needs ROOT, COMMIT, REPO_SLUG, OUT
          return 2 ;;
     esac
   done
+  # An exact cut expects the tag and asset probes to agree with the download.
+  # Never extend a partial release whose present bytes we could not verify.
+  if [ -n "${1:-}" ]; then
+    local gaps
+    IFS= read -r gaps < "$1" || return 2
+    if [ "$gaps" = new-tag ]; then
+      [ "$rc" = 1 ] && [ "$present" = 0 ] || fail 'components_publish_conflict: tag no longer absent' 2
+    else
+      [ "$rc" = 0 ] || fail 'components_publish_conflict: partial tag disappeared' 2
+      for asset in $expected; do
+        if [[ " $missing " == *" $asset "* ]]; then
+          [[ " $gaps " == *" $asset "* ]] || fail "components_publish_conflict: $asset was present" 2
+        else
+          [[ " $gaps " != *" $asset "* ]] || fail "components_publish_conflict: $asset was absent" 2
+        fi
+      done
+    fi
+  fi
   local owed=0
   owed=$(printf '%s\n' $expected | grep -c .)
   if [ -z "$missing" ] && [ "$rc" = 0 ]; then
@@ -106,6 +124,9 @@ components_step() { # needs ROOT, COMMIT, REPO_SLUG, OUT
   for asset in $expected; do
     [ -f "$dir/$asset" ] || fail "components_publish_failed: $asset is not in the verified bundle; nothing was uploaded" 2
   done
+  if [ -n "${1:-}" ]; then
+    wa_release_check_descriptors "$dir" || fail 'components_publish_failed: invalid staged descriptor' 2
+  fi
   command -v gh >/dev/null 2>&1 || fail 'publish_tool_missing: --publish needs gh on PATH and an authenticated account (gh auth status)' 2
   lock_sha="$(wa_component_lock_sha "$ROOT" 2>/dev/null)"
   notes="Pinned WASI components for components.lock $lock_sha (source $COMMIT)"

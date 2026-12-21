@@ -345,10 +345,29 @@ wa_release_completeness() { # <repo> <commit> <workdir>
   return "$rc"
 }
 
+# A descriptor is not hash-pinned. Reject malformed or mislabelled objects both
+# before adding immutable assets and when verifying what was actually served.
+wa_release_check_descriptors() {
+  python3 - "$1" <<'PY'
+import json, pathlib, sys
+for path in pathlib.Path(sys.argv[1]).glob('*.json'):
+    try:
+        obj = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(obj, dict) or obj.get('name', path.stem) != path.stem:
+            raise ValueError('expected a component object with matching name')
+    except (OSError, ValueError) as error:
+        sys.exit(f'component_descriptor_invalid: {path.name}: {error}')
+PY
+}
+
 # Publication gate, intentionally stronger than the cheap HEAD-based status
 # check. Use a fresh download and the released commit's lock, never a cache or
 # the working tree. The component format pins WASM bytes, not JSON descriptors.
-wa_release_verify_components() ( # <repo> <commit> <github-slug>
+# Only the cut supplies a repair file. Return 3 ONLY for a confirmed absent
+# tag or a successful download in which every existing asset verified. The
+# publisher must corroborate that exact set with its own public URL checks.
+wa_release_verify_components() ( # <repo> <commit> <github-slug> [repair-file]
+  local repair=${4:-} absent='' rc=0
   local repo="$1" commit="$2" slug="$3" work lock sha tag line name hash bytes seen=0
   local -a patterns=(--pattern components.lock)
   local row='^([a-z0-9][a-z0-9_-]*)[[:blank:]]+([0-9a-f]{64})[[:blank:]]+([1-9][0-9]*)[[:blank:]]*$'
@@ -375,24 +394,36 @@ wa_release_verify_components() ( # <repo> <commit> <github-slug>
   done < "$lock"
   [ "$seen" -gt 0 ] || { printf 'component_lock_invalid: no pins at %s\n' "$commit" >&2; return 2; }
   mkdir "$work/assets" || return 2
-  gh release download "$tag" --repo "$slug" --dir "$work/assets" "${patterns[@]}" || {
+  if ! gh release download "$tag" --repo "$slug" --dir "$work/assets" "${patterns[@]}"; then
     printf 'component_release_unavailable: %s could not be downloaded\n' "$tag" >&2
-    return 2
-  }
-  cmp -s "$lock" "$work/assets/components.lock" || {
-    printf 'component_release_lock_mismatch: %s/components.lock missing or different\n' "$tag" >&2
+    [ -n "$repair" ] || return 2
+    # A failed transfer of an existing tag, even a partial one, is not a gap.
+    local partial
+    partial=$(ls -A "$work/assets") || return 2
+    [ -z "$partial" ] || return 2
+    wa_release_tag_state "$slug" "$tag" >/dev/null || rc=$?
+    [ "$rc" = 1 ] || return 2
+    printf 'new-tag\n' > "$repair" || return 2
+    return 3
+  fi
+  if [ ! -e "$work/assets/components.lock" ]; then
+    printf 'component_release_missing: %s/components.lock\n' "$tag" >&2
+    absent=' components.lock'
+  elif ! cmp -s "$lock" "$work/assets/components.lock"; then
+    printf 'component_release_lock_mismatch: %s/components.lock differs\n' "$tag" >&2
     return 1
-  }
+  fi
   local pin actual asset
   for pin in "$work"/*.pin; do
     name=${pin##*/}; name=${name%.pin}
     read -r hash bytes < "$pin" || return 2
     for asset in "$name.wasm" "$name.json"; do
-      if [ ! -s "$work/assets/$asset" ]; then
-        printf 'component_release_missing: %s/%s missing or empty\n' "$tag" "$asset" >&2
-        return 1
+      if [ ! -e "$work/assets/$asset" ]; then
+        printf 'component_release_missing: %s/%s\n' "$tag" "$asset" >&2
+        absent+=" $asset"
       fi
     done
+    [ -e "$work/assets/$name.wasm" ] || continue
     actual=$(wc -c < "$work/assets/$name.wasm" | tr -d '[:space:]') || return 2
     if [ "$actual" != "$bytes" ]; then
       printf 'component_size_mismatch: %s/%s.wasm has %s bytes, expected %s\n' "$tag" "$name" "$actual" "$bytes" >&2
@@ -404,5 +435,11 @@ wa_release_verify_components() ( # <repo> <commit> <github-slug>
       return 1
     fi
   done
+  wa_release_check_descriptors "$work/assets" || return 1
+  if [ -n "$absent" ]; then
+    [ -n "$repair" ] || return 1
+    printf '%s\n' "$absent" > "$repair" || return 2
+    return 3
+  fi
   printf 'verified %s: released lock and %s component asset pairs\n' "$tag" "$seen"
 )

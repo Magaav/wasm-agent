@@ -197,10 +197,16 @@ eq(land.build_plan({ id = "case31c", journal = { repo = tree_root } }, lua_paths
 -- The fake runner refuses every unknown effect, including a real shell or a network call.
 do
   local original, attempts, views, ready = land.exec, 0, 0, false
+  local verify_only = 0
   local sha = string.rep("a", 40)
   local run = { id = "release-dependency", tree = repo, journal = { release = true, tree_commit = sha,
     artifacts = { ref = "fake", signed = true, dir = journal_root .. "/release-dependency/release" } } }
   land.exec = function(command, cwd)
+    if command:find("--verify-components-only", 1, true) then
+      verify_only = verify_only + 1
+      contains(command, sha, "routed publication checks the same pin")
+      return { code = 1, stdout = "", stderr = "component_release_incomplete" }
+    end
     if command:find("--ensure-components-only", 1, true) then
       attempts = attempts + 1
       contains(command, sha, "component check pinned to release commit")
@@ -217,6 +223,10 @@ do
   eq(result.error, "publish_components_unverified", "named component refusal")
   eq(views, 0, "no node publication before component verification")
   eq(run.journal.publish, nil, "no published receipt on refusal")
+  passed = land.impl.publish(run, { release = true, account = "other" })
+  eq(passed, false, "routed publication refuses missing dependencies")
+  eq(verify_only, 1, "routed publication uses read-only verification")
+  eq(attempts, 1, "routed publication does not ask this account to repair")
   ready = true
   passed = land.impl.publish(run, { release = true })
   land.exec = original

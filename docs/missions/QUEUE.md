@@ -80,9 +80,9 @@ longer blocks `mission.sh start`).
 | Work | State | Scope |
 |---|---|---|
 | Windows Bash prerequisite | landed bafe658e9 | #448, release and native proof outstanding |
-| [fh-exact-target](fh-exact-target.md) | submitted eea6ab2af (1,003 checks) | P0: never drop an exact deploy target |
+| [fh-exact-target](fh-exact-target.md) | landed #449 d0cb4719e (1,003 focused checks) | P0: never drop an exact deploy target |
 | [fh-windows-guest](fh-windows-guest.md) | running | Windows guest bootstrap, focused contracts |
-| Factory dependency closure | 75aabdb79, testing failure cases | require verified components before node publication |
-| Retry reporting | 474 focused checks | preserve prior stops; report step sum and elapsed separately |
+| Factory dependency closure | 75aabdb79 + fail-closed repair checks | require verified components before node publication |
+| Retry reporting | 8ea3871c0, 474 focused checks | preserve prior stops; report step sum and elapsed separately |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Native test loop | pending | clean Windows guests, legacy migration, benchmarks, iteration |
