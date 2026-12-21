@@ -225,6 +225,15 @@ impl Notice {
 /// row. A whole screen jumped past what the reader was following; a third keeps two thirds in view.
 pub fn page_step(area: usize) -> isize { (area / 3).max(1) as isize }
 
+impl Block {
+    // A disclosure topic is just a heading and one expandable detail line. Its
+    // own disclosure replaces the usual three-row preview, not the code/card folds.
+    fn disclosure(&self) -> bool {
+        self.topic && !self.code && self.cards.is_empty() && self.lines.len() == 2
+            && self.expands.len() == 1 && self.expands.contains_key(&1)
+    }
+}
+
 impl Transcript {
     /// Start a new block (`topic` = collapsible). An empty current block is reused.
     pub fn block(&mut self, topic: bool) {
@@ -308,7 +317,8 @@ impl Transcript {
         // The newest block that can answer, whether it is a code-mode block or a CARD: after a run the
         // card is the newer one, and this key on it means "show me all of it" (Victor 23/11).
         let index = self.focus.or_else(|| (0..self.blocks.len()).rev().find(|&i|
-            (self.blocks[i].code && !self.blocks[i].lines.is_empty()) || !self.blocks[i].cards.is_empty()))?;
+            (self.blocks[i].code && !self.blocks[i].lines.is_empty()) || !self.blocks[i].cards.is_empty()
+                || self.blocks[i].disclosure()))?;
         let block = &mut self.blocks[index];
         // A folded RESULT line (`⎿ script output · 2,549 chars`, lua/core/codemode_block.lua)
         // opens with this key too, and the same key folds it back: the row's own press does exactly
@@ -636,7 +646,12 @@ impl Transcript {
     }
     pub fn set_expanded(&mut self, expanded: bool) {
         if let Some(f) = self.focus {
-            self.blocks[f].expanded = expanded;
+            let block = &mut self.blocks[f];
+            if block.disclosure() {
+                if expanded { block.opened.insert(1); } else { block.opened.remove(&1); }
+            } else {
+                block.expanded = expanded;
+            }
             if let Some(count) = self.counts.get_mut(f) { *count = None; }
             self.dirty = true;
         }
@@ -978,7 +993,9 @@ impl Transcript {
                     rows.extend(cards.rows(line, inner));
                 }
                 // Every row it now covers answers the click, so a reader can fold it from anywhere.
-                for at in start..rows.len() { copies.push((at, format!("{EXPAND_TAG}{index}:{line_index}"))); }
+                // Both the title and the count open a disclosure, even on a narrow terminal.
+                let first = if block.disclosure() { 0 } else { start };
+                for at in first..rows.len() { copies.push((at, format!("{EXPAND_TAG}{index}:{line_index}"))); }
                 continue;
             }
             if content.is_some() && block.code && line_index == 0 {
@@ -1078,7 +1095,7 @@ impl Transcript {
         // Folded: the topic's title row, then its first FOLDED_ROWS rows of content - blank rows
         // skipped, so three rows are three lines of text - then how much is hidden.
         // A card is never folded by this rule: its own bound (`CARD_ROWS`) is the one it answers to.
-        if block.cards.is_empty() && block.topic && !block.expanded && rows.len() > 1 + FOLDED_ROWS {
+        if block.cards.is_empty() && block.topic && !block.disclosure() && !block.expanded && rows.len() > 1 + FOLDED_ROWS {
             let title = rows[0].clone();
             let kept: Vec<usize> = (1..rows.len()).filter(|&i| visible(&rows[i]) > 0).collect();
             if kept.len() > FOLDED_ROWS {
@@ -2301,6 +2318,30 @@ mod tests {
         let folded = t.view(60, 120).join("\n");
         assert!(folded.contains("ctrl+o to expand") && !folded.contains("value_60"),
             "back to the counting row: {folded}");
+    }
+
+    #[test]
+    fn context_topic_opens_in_full_from_either_row_or_the_keyboard() {
+        let mut t = plain(Transcript::default());
+        t.block(true);
+        t.expandable(&[(1, "details\nfirst\nsecond\nthird\nfourth\nlast".to_string())]);
+        t.write("[session_update] policy\nappended to context\n");
+        t.block(false);
+        t.write("answer\n");
+        let folded = t.view(60, 20).join("\n");
+        assert!(folded.contains("appended") && !folded.contains("last"));
+        assert_eq!(t.expand_rows.len(), 2);
+        let title = *t.expand_rows.keys().min().unwrap();
+        assert!(t.expand_at(title));
+        assert!(t.view(60, 20).join("\n").contains("last"));
+        assert!(t.expand_at(*t.expand_rows.keys().max().unwrap()));
+        assert_eq!(t.view(60, 20).join("\n"), folded);
+        assert_eq!(t.pin_toggle(), Some(true));
+        assert!(t.focus_prev());
+        t.set_expanded(false);
+        assert!(!t.view(60, 20).join("\n").contains("last"));
+        t.set_expanded(true);
+        assert!(t.view(60, 20).join("\n").contains("last"));
     }
 
     #[test]

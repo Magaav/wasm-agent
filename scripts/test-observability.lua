@@ -189,7 +189,16 @@ provider.complete_with=function(_,messages)
   return {content='checkpoint',finish_reason='stop',tool_calls={}}
 end
 local backlog_bot=agentlib.new(backlog,function() end,'master','master','')
+-- No explicit messages: the topic must measure the original input, not an
+-- empty list or two copies of the already compacted context.
+local topics=dofile('lua/core/context_topics.lua')
+local function backlog_chars() return topics.measure(backlog_bot:build_context(),backlog_bot.tool_list).total end
+local initial_chars, compact_topic=backlog_chars(), nil
+backlog_bot.show_context=function(event) compact_topic=event end
 check(backlog_bot:maybe_compact(),'oversized backlog compacted in a bounded prefix')
+check(compact_topic and compact_topic.name=='compaction' and compact_topic.before==initial_chars
+  and compact_topic.after==backlog_chars() and compact_topic.after<initial_chars,
+  'implicit compaction reports the measured context on both sides of the rewrite')
 check(memory.session(backlog).summary:find('read: source-one.lua',1,true) and memory.session(backlog).summary:find('read: source-two.lua',1,true),
   'compaction records every batched read path')
 check(#memory.session_messages(backlog,{all=true,after_seq=memory.session(backlog).summarized_until})>20,'uncovered backlog is not falsely marked summarized')
