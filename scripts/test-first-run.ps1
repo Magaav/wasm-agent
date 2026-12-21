@@ -1,5 +1,5 @@
 # Hermetic configuration tests. No provider calls, live user state or installations.
-param([switch]$ClientOnly)
+param([switch]$ClientOnly, [string]$VerifierPackage, [string]$SignedCut, [string]$CutTag, [string]$CutCommit)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'lib/first-run.ps1')
@@ -17,6 +17,61 @@ function Refuse([scriptblock]$Action, [string]$Reason) {
   try { & $Action } catch { $message = $_.Exception.Message }
   Check ($message -like "*$Reason*") "refuses $Reason"
 }
+# Invoked by test-linux-channel.sh against the real stager and test-key signer.
+# Work on copies only. Never dot-source, launch or install fixture contents.
+function Test-PublishedClient([byte[]]$Installer) {
+  $stage = Join-Path $work 'signed release'
+  $out = Join-Path $work 'extracted'
+  [void][IO.Directory]::CreateDirectory($stage)
+  $items = foreach ($f in Get-ChildItem -LiteralPath $SignedCut -File) {
+    [IO.File]::Copy($f.FullName, (Join-Path $stage $f.Name))
+    [pscustomobject]@{name=$f.Name;state='uploaded';size=$f.Length;digest=('sha256:' + (Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant())}
+  }
+  $latest = [pscustomobject]@{tag_name=$CutTag;draft=$false;prerelease=$false;assets=$items}
+  function Invoke-RestMethod([string]$Uri, [switch]$UseBasicParsing, [int]$TimeoutSec) {
+    if ($Uri -ceq 'https://api.github.com/repos/Magaav/wasm-agent/releases/latest') { return $latest }
+    if ($Uri -ceq "https://api.github.com/repos/Magaav/wasm-agent/commits/refs/tags/$CutTag") { return @{sha=$CutCommit} }
+    throw "unexpected_request: $Uri"
+  }
+  $latest.prerelease = $true
+  Refuse { Get-WaLatest } 'invalid_latest_release'
+  $latest.prerelease = $false; $latest.assets = @($items + $items[0])
+  Refuse { Get-WaLatest } 'invalid_latest_inventory'
+  $latest.assets = $items
+  $release = Get-WaLatest
+  $zip = Join-Path $stage 'wa-windows-x64.zip'
+  $sum = Join-Path $stage 'SHA256SUMS'
+  $sig = [IO.File]::ReadAllText("$sum.sig")
+  [IO.File]::Delete("$sum.sig")
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'missing_or_oversized_release_metadata'
+  [IO.File]::WriteAllText("$sum.sig",$sig)
+  $release.Tag = 'v1.1.1'
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'client_release_mismatch'
+  $release.Tag = $CutTag; $release.Commit = $CutCommit.Substring(0,12) + ('0'*28)
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'client_release_mismatch'
+  $release.Commit = $CutCommit
+  Refuse { Expand-WaClient $stage ([byte[]](1,2,3)) $out $release } 'signed_installer_mismatch'
+  $release.Assets['extra'] = '0' * 64
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'invalid_release_manifest'
+  $release.Assets.Remove('extra')
+  $zipBytes = [IO.File]::ReadAllBytes($zip)
+  $sidecar = [IO.File]::ReadAllBytes("$zip.sha256")
+  [IO.File]::AppendAllText($zip,'changed')
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'signed_zip_mismatch'
+  [IO.File]::WriteAllText("$zip.sha256", ((Get-FileHash $zip).Hash.ToLowerInvariant() + "  wa-windows-x64.zip`n"))
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'signed_checksum_mismatch'
+  [IO.File]::WriteAllBytes($zip,$zipBytes); [IO.File]::WriteAllBytes("$zip.sha256",$sidecar)
+  $original = [IO.File]::ReadAllBytes($sum)
+  [IO.File]::AppendAllText($sum,"extra`n")
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'release_metadata_changed'
+  $release.Assets.SHA256SUMS = (Get-FileHash $sum).Hash.ToLowerInvariant()
+  Refuse { Expand-WaClient $stage $Installer $out $release } 'release_manifest_digest_mismatch'
+  Check (!(Test-Path -LiteralPath $out)) 'all mismatches refused before extraction'
+  [IO.File]::WriteAllBytes($sum,$original)
+  Expand-WaClient $stage $Installer $out (Get-WaLatest)
+  Check (Test-Path -LiteralPath (Join-Path $out 'wa-term.exe')) 'exact signed publisher output extracted without executing any member'
+}
+
 # Parse just the functions; never run the installer, download, execute a ZIP
 # member or change PATH. Also runs under pwsh on non-Windows (-ClientOnly).
 function Test-Client {
@@ -41,6 +96,36 @@ function Test-Client {
   Check (!(& $mismatch)) 'paste condition accepts reviewed script'
   $waBytes[0] = $waBytes[0] -bxor 1
   Check (& $mismatch) 'paste condition rejects changed script'
+  $waBytes[0] = $waBytes[0] -bxor 1
+  $block = [scriptblock]::Create([Text.Encoding]::UTF8.GetString($waBytes))
+  Check ((Get-WaDigest ([Text.Encoding]::UTF8.GetBytes($block.ToString()))) -eq $pin) 'paste preserves installer bytes for signed manifest check'
+  $anchors = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot '../config/release-keys.txt') | Where-Object { $_ -cmatch '^key ' })
+  $anchor = $anchors[0].Substring(4)
+  $verifier = (Get-Item Function:Assert-WaReleaseSignature).ScriptBlock.ToString()
+  Check ($anchors.Count -eq 1 -and $verifier.Contains($anchor)) 'reviewed verifier key matches repository trust anchor'
+  Refuse { Import-WaEd25519 ([byte[]](1,2,3)) } 'release_verifier_package_mismatch'
+  $fixtures = Join-Path $PSScriptRoot '../tests/fixtures/release-sign'
+  $fixtureSums = [IO.File]::ReadAllBytes((Join-Path $fixtures 'good/SHA256SUMS'))
+  $envelope = [IO.File]::ReadAllText((Join-Path $fixtures 'good/SHA256SUMS.sig'))
+  # Never touch the network. Only the test's local function scope uses the fixture anchor.
+  function Get-WaEd25519 { if (!$VerifierPackage) { throw 'verifier_unavailable' }; return $fixtureEd }
+  Refuse { Assert-WaReleaseSignature $fixtureSums $envelope } 'untrusted_release_key'
+  $fixtureAnchor = ([IO.File]::ReadAllLines((Join-Path $fixtures 'keys.txt'))[1]).Substring(4)
+  Set-Item Function:Assert-WaReleaseSignature ([scriptblock]::Create($verifier.Replace($anchor, $fixtureAnchor)))
+  Refuse { Assert-WaReleaseSignature $fixtureSums ($envelope + "alg ed25519`n") } 'invalid_release_signature_envelope'
+  Refuse { Assert-WaReleaseSignature $fixtureSums ($envelope.Replace('ed25519','other')) } 'invalid_release_signature_envelope'
+  Refuse { Assert-WaReleaseSignature ([byte[]](1,2)) $envelope } 'release_manifest_digest_mismatch'
+  if ($VerifierPackage) {
+    $fixtureEd = Import-WaEd25519 ([IO.File]::ReadAllBytes($VerifierPackage))
+    Assert-WaReleaseSignature $fixtureSums $envelope
+    Check ($true) 'pinned Ed25519 verifies existing vault fixture'
+    $badEnvelope = $envelope.Substring(0, $envelope.Length - 3) + "ff`n"
+    Refuse { Assert-WaReleaseSignature $fixtureSums $badEnvelope } 'invalid_release_signature'
+  } else {
+    Refuse { Assert-WaReleaseSignature $fixtureSums $envelope } 'verifier_unavailable'
+    Write-Output 'SKIP Ed25519 positive: supply pinned local -VerifierPackage to exercise the actual library'
+  }
+  if ($SignedCut) { Test-PublishedClient $waBytes }
   $bootDocs = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../docs/ONBOARDING.md'))
   Check ($bootDocs -match (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'bootstrap-windows.ps1')).Hash) 'managed script pin matches reviewed bytes'
   $local = Join-Path $work 'local with spaces'
@@ -146,21 +231,31 @@ function Test-Client {
   $out = Join-Path $work 'out'
   $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
   try {
-    foreach ($member in 'wa.exe','wa-term.exe','wa-window.exe','wa-operations-supervisor.exe','WebView2Loader.dll','ui/index.html','scripts/lib/windows-bash.ps1') {
+    foreach ($member in 'wa.exe','wa-term.exe','wa-window.exe','wa-operations-supervisor.exe','WebView2Loader.dll','LICENSE','ui/index.html','scripts/lib/windows-bash.ps1') {
       $stream = $archive.CreateEntry($member).Open()
       try { $stream.WriteByte(1) } finally { $stream.Dispose() }
     }
   } finally { $archive.Dispose() }
-  [IO.File]::WriteAllText("$zip.sha256", (('0' * 64) + '  wa-windows-x64.zip'))
-  Refuse { Expand-WaClient $zip "$zip.sha256" $out } 'Invalid SHA-256'
-  Check (!(Test-Path -LiteralPath $out)) 'bad checksum fails before extraction'
-  [IO.File]::WriteAllText("$zip.sha256", ((Get-FileHash $zip).Hash + '  wa-windows-x64.zip'))
-  Expand-WaClient $zip "$zip.sha256" $out
+  $release = [pscustomobject]@{Tag='v0.2.10'; Commit=('a'*40); Assets=@{SHA256SUMS=('b'*64)}}
+  [IO.File]::WriteAllText("$zip.sha256", ((Get-FileHash $zip).Hash + "  wa-windows-x64.zip`n"))
+  Refuse { Expand-WaClient $work $waBytes $out $release } 'missing_or_oversized_release_metadata'
+  Check (!(Test-Path -LiteralPath $out)) 'matching checksum alone does not permit extraction'
+  [IO.File]::WriteAllText($marker,('guest-v2 v0.2.10 ' + ('b' * 64)))
+  Assert-WaClientUpdate $bin $release
+  Check ((Get-WaClientMarker $bin).Guest) 'same signed cut may repair guest files'
+  $release.Tag = 'v0.2.9'
+  Refuse { Assert-WaClientUpdate $bin $release } 'client_downgrade_refused'
+  $release.Tag = 'v0.2.10'; $release.Assets.SHA256SUMS = 'a' * 64
+  Refuse { Assert-WaClientUpdate $bin $release } 'client_version_conflict'
+  $release.Tag = 'v0.3.0'; Assert-WaClientUpdate $bin $release
+  Check ([IO.File]::ReadAllText($marker) -ceq ('guest-v2 v0.2.10 ' + ('b' * 64))) 'newer release check does not change installed metadata'
+  [IO.File]::WriteAllText($marker,'guest-v2 incomplete')
+  Refuse { Assert-WaClientUpdate $bin $release } 'invalid_client_marker'
+  Expand-WaVerifiedArchive $zip $out
   Check (Test-Path -LiteralPath (Join-Path $out 'wa-term.exe')) 'valid fixture includes native terminal'
   $bad = [IO.Compression.ZipFile]::Open($zip, 'Update')
   try { [void]$bad.CreateEntry('ui/../other') } finally { $bad.Dispose() }
-  [IO.File]::WriteAllText("$zip.sha256", ((Get-FileHash $zip).Hash + '  wa-windows-x64.zip'))
-  Refuse { Expand-WaClient $zip "$zip.sha256" "$out-bad" } 'unexpected_client_member'
+  Refuse { Expand-WaVerifiedArchive $zip "$out-bad" } 'unexpected_client_member'
   Remove-Item Env:WASM_AGENT_HOME,Env:WASM_AGENT_NODE_ROLE,Env:WASM_AGENT_RENDEZVOUS,Env:WASM_AGENT_NODE_KEY
 }
 try {

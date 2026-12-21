@@ -226,12 +226,12 @@ That client behaviour is **gone from this file**, on purpose, and nothing else i
 ## Windows x64: GitHub Latest client
 
 **New Windows x64 guest, without remote access.** Once Latest ships this reviewed installer,
-paste the whole line into an interactive CMD or PowerShell window (Windows PowerShell 5.1, no admin).
+paste the whole line into an interactive CMD or PowerShell window (Windows PowerShell 5.1, .NET Framework 4.6.1 or later, no admin).
 It checks the installer **before** running it. An older or changed installer fails closed; get the
 matching instructions from a trusted release, not a replacement hash from the download.
 
 ```text
-powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne '21a454423ec9f683834d0ec6d588c672a91e61647e9266ec7e4733e9aa3b52e9') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
+powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'ff226395474ca572344f9cd6f11310faa33eed47948fc4909f84ede3b6d61411') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
 ```
 
 Enter a name (blank cancels). This selects **local guest**, not personal/master or managed enrollment.
@@ -264,11 +264,23 @@ verified copy). With no usable native Bash, it installs a pinned Git for Windows
 under `%LOCALAPPDATA%\wa-tools` and checks the shell before use. No WSL or system PATH change;
 `where.exe bash.exe` can still be empty. ARM64 and 32-bit Windows are unsupported.
 
-**Trust boundary:** the line pins the exact bytes of the staged CRLF `install-windows.ps1`.
-Refresh that pin when changing the installer. The ZIP checksum detects corruption and mismatched
-Latest downloads, not replacement of both assets. Windows assets are staged **after** the Linux
-`SHA256SUMS` is signed. This channel still trusts GitHub release access and HTTPS; it is not
-independent publisher signature verification. `-Guest` uses native local role/name files and the
+**Trust boundary:** get the command from trusted instructions. It pins the exact CRLF bytes of
+`install-windows.ps1` before execution. For both modes the script downloads the pinned
+[BouncyCastle.Cryptography 2.7.0](https://www.nuget.org/packages/BouncyCastle.Cryptography/2.7.0)
+package (8,730,569 bytes, MIT) from NuGet, checks its SHA-256 before opening it, and checks the
+.NET Framework assembly before loading it in memory. No NuGet installation or `wa` is needed.
+It verifies the Ed25519 signature in `SHA256SUMS.sig` over the SHA-256 digest of `SHA256SUMS`
+with the reviewed public key from `config/release-keys.txt` embedded in the installer. The running
+installer, ZIP and checksum must each match exactly one signed entry before client extraction.
+Missing signatures, unavailable verifier, mixed cuts and older unsigned Windows assets stop installation.
+After the initial script pin, the installer resolves one published tag and commit through the GitHub
+API. It checks the signed manifest against the whole asset list and the signed ZIP comment against
+that tag and commit. If the release changed, retry with current trusted instructions. A signed install
+records its version and manifest digest in `bin\.wa-client` with the files being swapped. Older versions
+or different manifests for that same version are refused. Fresh or legacy installs have no prior
+version floor and still rely on GitHub to select Latest. For key rotation,
+review the embedded key and refresh the command pin, as for any change to the script. Never take
+a replacement key or pin from the failed download. `-Guest` uses local role/name files and the
 existing binding flow, not a second download of the separately published managed package.
 
 ### How the factory publishes GitHub Latest

@@ -438,6 +438,17 @@ for fault in candidate wrong_target bad_member duplicate_record duplicate_member
   fi
 done
 
+# Optional offline cross-platform check. Supply the pinned local .nupkg; no
+# package download or installed Windows programs are needed by the fixture.
+if [ -n "${WA_TEST_WINDOWS_VERIFIER:-}" ]; then
+  if "${PWSH:-pwsh}" -NoProfile -NonInteractive -File "$ROOT/scripts/test-first-run.ps1" -ClientOnly \
+    -VerifierPackage "$WA_TEST_WINDOWS_VERIFIER" -SignedCut "$release" -CutTag "$EXPECTED_TAG" -CutCommit "$NEW"; then
+    ok 'Windows installer verifies signed assets read back from the fake release'
+  else
+    bad 'Windows installer and publisher disagree'
+  fi
+fi
+
 rm -f "$mutations"
 before=$(index_now)
 out=$(bash "$repo/scripts/publish-linux-channel.sh" --tree "$repo" --tag "$EXPECTED_TAG" --out "$cut" --upload-only 2>&1); rc=$?

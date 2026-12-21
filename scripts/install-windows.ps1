@@ -3,6 +3,55 @@
 param([switch]$Guest)
 $ErrorActionPreference = 'Stop'
 
+function Get-WaLatest {
+  # Never follow four independent moving Latest links. Only use GitHub for
+  # release selection. Trust comes from the pinned key and signed bytes below.
+  $api = 'https://api.github.com/repos/Magaav/wasm-agent'
+  $release = Invoke-RestMethod -UseBasicParsing "$api/releases/latest" -TimeoutSec 30
+  $tag = $release.tag_name
+  if ($release -is [array] -or $tag -isnot [string] -or $tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z' -or
+      $release.draft -ne $false -or $release.prerelease -ne $false) { throw 'invalid_latest_release' }
+  $target = Invoke-RestMethod -UseBasicParsing "$api/commits/refs/tags/$tag" -TimeoutSec 30
+  if ($target -is [array] -or $target.sha -isnot [string] -or $target.sha -cnotmatch '\A[0-9a-f]{40}\z') {
+    throw 'invalid_latest_commit'
+  }
+  $assets = @{}
+  foreach ($item in $release.assets) {
+    if ($item.name -isnot [string] -or !$item.name -or $assets.ContainsKey($item.name) -or
+        $item.state -cne 'uploaded' -or $item.size -le 0 -or $item.digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+      throw 'invalid_latest_inventory'
+    }
+    $assets[$item.name] = $item.digest.Substring(7)
+  }
+  foreach ($name in 'install-windows.ps1','wa-windows-x64.zip','wa-windows-x64.zip.sha256','SHA256SUMS','SHA256SUMS.sig') {
+    if ($assets.Keys -cnotcontains $name) { throw "missing_latest_asset: $name" }
+  }
+  return [pscustomobject]@{ Tag = $tag; Commit = $target.sha; Assets = $assets }
+}
+
+function Get-WaClientMarker([string]$Bin) {
+  $text = [IO.File]::ReadAllText((Join-Path $Bin '.wa-client'))
+  # Legacy standalone marker is empty. Only the signed format has a floor.
+  if ($text -ceq '' -or $text -ceq 'guest-v1') {
+    return [pscustomobject]@{ Guest = ($text -ceq 'guest-v1'); Version = $null; Sums = $null }
+  }
+  if ($text -cnotmatch '\A(guest|standalone)-v2 v([0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64})\z') {
+    throw 'invalid_client_marker: restore the original client from backup'
+  }
+  return [pscustomobject]@{ Guest = ($Matches[1] -ceq 'guest'); Version = [version]$Matches[2]; Sums = $Matches[3] }
+}
+
+function Assert-WaClientUpdate([string]$Bin, $Release) {
+  if (!(Test-Path -LiteralPath $Bin)) { return }
+  $prior = Get-WaClientMarker $Bin
+  if ($null -eq $prior.Version) { return }
+  $version = [version]$Release.Tag.Substring(1)
+  if ($version -lt $prior.Version) { throw 'client_downgrade_refused' }
+  if ($version -eq $prior.Version -and $Release.Assets['SHA256SUMS'] -cne $prior.Sums) {
+    throw 'client_version_conflict'
+  }
+}
+
 function Get-WaClientPlan([string]$Local, [string]$Profile, [bool]$Guest) {
   $root = Join-Path $Local 'WA-Client'
   $bin = Join-Path $root 'bin'
@@ -40,8 +89,7 @@ function Get-WaClientPlan([string]$Local, [string]$Profile, [bool]$Guest) {
         throw "client_in_use: finish work and close this client's terminals before updating $bin"
       }
     }
-    $mode = [IO.File]::ReadAllText($marker)
-    if ($mode -ceq 'guest-v1') {
+    if ((Get-WaClientMarker $bin).Guest) {
       if (!$Guest) { throw 'guest_client_exists: use the same -Guest installer to update; no switch to standalone' }
       if (Test-Path -LiteralPath (Join-Path $guestHome '.wasm-agent/enrollment.json')) { throw 'managed_state_conflict: preserve the enrollment; see docs/ONBOARDING.md (Recovery)' }
       foreach ($part in 'node.role','node.name','node.key') {
@@ -52,7 +100,7 @@ function Get-WaClientPlan([string]$Local, [string]$Profile, [bool]$Guest) {
       if ([IO.File]::ReadAllText((Join-Path $guestHome '.wasm-agent/node.role')).Trim() -cne 'guest') {
         throw 'guest_role_conflict: preserve the existing role and state; inspect the guest home'
       }
-    } elseif ($mode -or $Guest) { throw 'existing_client: refusing to change modes; use the original standalone installer and wa bind for optional pairing' }
+    } elseif ($Guest) { throw 'existing_client: refusing to change modes; use the original standalone installer and wa bind for optional pairing' }
   }
   if ((!$Guest -or !$exists) -and (Test-Path -LiteralPath $guestHome)) {
     throw "guest_state_exists: restore the matching client from backup; refusing to adopt $guestHome"
@@ -72,12 +120,130 @@ function Get-WaClientPlan([string]$Local, [string]$Profile, [bool]$Guest) {
   return 'standalone'
 }
 
-function Expand-WaClient([string]$Zip, [string]$Checksum, [string]$Destination) {
-  $sum = [IO.File]::ReadAllText($Checksum).Trim()
-  if ($sum -cnotmatch '^([a-fA-F0-9]{64})  wa-windows-x64\.zip$' -or
-      (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -ne $Matches[1]) {
-    throw 'Invalid SHA-256 for wa-windows-x64.zip. If Latest changed, retry.'
+# Windows PowerShell 5.1 has no Ed25519 API. Pin the NuGet package before
+# parsing it, and load just the dependency-free .NET Framework assembly from
+# verified memory. Never resolve a verifier via PATH or the untrusted client.
+function Get-WaEd25519 {
+  $url = 'https://api.nuget.org/v3-flatcontainer/bouncycastle.cryptography/2.7.0/bouncycastle.cryptography.2.7.0.nupkg'
+  $web = New-Object Net.WebClient
+  try { $bytes = $web.DownloadData($url) } finally { $web.Dispose() }
+  return Import-WaEd25519 $bytes
+}
+
+function Get-WaDigest([byte[]]$Bytes) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-','').ToLowerInvariant() }
+  finally { $sha.Dispose() }
+}
+
+function Import-WaEd25519([byte[]]$Package) {
+  if ((Get-WaDigest $Package) -cne 'f091ffccab4d03993e660bace277659a79dee0972f54d7f1f4bd46d680966241') {
+    throw 'release_verifier_package_mismatch'
   }
+  Add-Type -AssemblyName System.IO.Compression
+  $stream = [IO.MemoryStream]::new($Package, $false)
+  $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+  try {
+    $entry = $archive.GetEntry('lib/net461/BouncyCastle.Cryptography.dll').Open()
+    $buffer = [IO.MemoryStream]::new()
+    try { $entry.CopyTo($buffer); $dll = $buffer.ToArray() }
+    finally { $entry.Dispose(); $buffer.Dispose() }
+  } finally { $archive.Dispose(); $stream.Dispose() }
+  if ((Get-WaDigest $dll) -cne '4f96977e9c67334742c683410b3a361258219f0d3084a5e0bc10fba96cf23a0d') {
+    throw 'release_verifier_assembly_mismatch'
+  }
+  return [Reflection.Assembly]::Load($dll).GetType('Org.BouncyCastle.Math.EC.Rfc8032.Ed25519', $true)
+}
+
+function ConvertFrom-WaHex([string]$Hex) {
+  # Only called with fixed-length, validated hex. FromHexString needs .NET 5.
+  for ($i = 0; $i -lt $Hex.Length; $i += 2) { [Convert]::ToByte($Hex.Substring($i, 2), 16) }
+}
+
+function Assert-WaReleaseSignature([byte[]]$Sums, [string]$Envelope) {
+  # Reviewed public anchor from config/release-keys.txt, not from Latest.
+  $anchor = 'release-signing-9356608c52260ed9 ba764ea07822bf540b63305705d7771c8dde8eaa536b110e8b586a462e7424dc'
+  $keyId, $keyHex = $anchor.Split(' ')
+  if ($Envelope -cnotmatch '\Awa-release-signature v1\nkey (release-signing-[0-9a-f]{16})\nalg ed25519\nsha256 ([0-9a-f]{64})\nsig ([0-9a-f]{128})\n\z') {
+    throw 'invalid_release_signature_envelope'
+  }
+  if ($Matches[1] -cne $keyId) { throw 'untrusted_release_key' }
+  $digest = Get-WaDigest $Sums
+  if ($Matches[2] -cne $digest) { throw 'release_manifest_digest_mismatch' }
+  # scripts/lib/release-signing.sh signs the 32 digest bytes, not the hex.
+  [byte[]]$signature = ConvertFrom-WaHex $Matches[3]
+  [byte[]]$key = ConvertFrom-WaHex $keyHex
+  [byte[]]$message = ConvertFrom-WaHex $digest
+  $ed = Get-WaEd25519
+  if (!$ed::Verify($signature, 0, $key, 0, $message, 0, $message.Length)) { throw 'invalid_release_signature' }
+}
+
+function Get-WaVerifiedSums([string]$Stage, $Release) {
+  $file = Join-Path $Stage 'SHA256SUMS'
+  $sig = "$file.sig"
+  foreach ($path in $file, $sig) {
+    if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -gt 65536) {
+      throw 'missing_or_oversized_release_metadata'
+    }
+  }
+  $sums = [IO.File]::ReadAllBytes($file)
+  $envelope = [IO.File]::ReadAllBytes($sig)
+  if ((Get-WaDigest $sums) -cne $Release.Assets['SHA256SUMS'] -or
+      (Get-WaDigest $envelope) -cne $Release.Assets['SHA256SUMS.sig']) { throw 'release_metadata_changed' }
+  Assert-WaReleaseSignature $sums ([Text.Encoding]::ASCII.GetString($envelope))
+  $text = [Text.Encoding]::ASCII.GetString($sums)
+  if (!$text.EndsWith("`n")) { throw 'invalid_release_manifest' }
+  $short = $Release.Commit.Substring(0,12)
+  $expected = @('install-windows.ps1')
+  foreach ($arch in 'arm64','x64') {
+    $linux = "wa-linux-$arch-musl-$short.tar.gz"
+    if ($Release.Assets.Keys -ccontains $linux) { $expected += $linux }
+  }
+  if ($expected.Count -eq 1) { throw 'missing_release_bundle' }
+  $expected += 'wa-windows-x64.zip','wa-windows-x64.zip.sha256'
+  # Reconstruct the publisher's entire canonical, C-sorted manifest. No
+  # aliases, duplicate rows, other targets, hidden entries or extra assets.
+  $canonical = foreach ($name in $expected) { $Release.Assets[$name] + '  ' + $name + "`n" }
+  if ($Release.Assets.Count -ne $expected.Count + 2 -or $text -cne ($canonical -join '')) {
+    throw 'invalid_release_manifest'
+  }
+  return $Release.Assets
+}
+
+function Assert-WaZipBinding([IO.Stream]$Stream, $Release) {
+  # .NET Framework ZipArchive lacks Comment. The publisher writes this exact
+  # ASCII comment on the end-of-central-directory record, with no trailer.
+  $expected = 'wa-windows-x64 ' + $Release.Commit + ' ' + $Release.Tag.Substring(1) + '-' + $Release.Commit.Substring(0,12)
+  $length = 22 + $expected.Length
+  if ($Stream.Length -lt $length) { throw 'client_release_mismatch' }
+  $Stream.Position = $Stream.Length - $length
+  $reader = [IO.BinaryReader]::new($Stream, [Text.Encoding]::ASCII, $true)
+  try {
+    $end = $reader.ReadBytes($length)
+    if ([BitConverter]::ToUInt32($end, 0) -ne 0x06054b50 -or
+        [BitConverter]::ToUInt16($end, 20) -ne $expected.Length -or
+        [Text.Encoding]::ASCII.GetString($end, 22, $expected.Length) -cne $expected) { throw 'client_release_mismatch' }
+  } finally { $reader.Dispose() }
+}
+
+function Expand-WaClient([string]$Stage, [byte[]]$Installer, [string]$Destination, $Release) {
+  $hashes = Get-WaVerifiedSums $Stage $Release
+  $asset = 'wa-windows-x64.zip'
+  $zip = Join-Path $Stage $asset
+  $checksum = [IO.File]::ReadAllBytes("$zip.sha256")
+  if ((Get-WaDigest $Installer) -cne $hashes['install-windows.ps1']) { throw 'signed_installer_mismatch' }
+  if ((Get-WaDigest $checksum) -cne $hashes["$asset.sha256"]) { throw 'signed_checksum_mismatch' }
+  if ([Text.Encoding]::ASCII.GetString($checksum) -cne ($hashes[$asset] + "  $asset`n")) { throw 'invalid_client_checksum' }
+  # Deny replacement between hashing, member inspection and extraction on Windows.
+  $lock = [IO.File]::Open($zip, 'Open', 'Read', 'Read')
+  try {
+    if ((Get-FileHash -InputStream $lock -Algorithm SHA256).Hash -ne $hashes[$asset]) { throw 'signed_zip_mismatch' }
+    Assert-WaZipBinding $lock $Release
+    Expand-WaVerifiedArchive $zip $Destination
+  } finally { $lock.Dispose() }
+}
+
+function Expand-WaVerifiedArchive([string]$Zip, [string]$Destination) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
   try {
@@ -90,7 +256,7 @@ function Expand-WaClient([string]$Zip, [string]$Checksum, [string]$Destination) 
     }
   } finally { $archive.Dispose() }
   [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Destination)
-  foreach ($member in @('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe', 'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1')) {
+  foreach ($member in @('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe', 'WebView2Loader.dll', 'LICENSE', 'ui/index.html', 'scripts/lib/windows-bash.ps1')) {
     $file = Get-Item -LiteralPath (Join-Path $Destination $member) -ErrorAction SilentlyContinue
     if (!$file -or $file.PSIsContainer -or !$file.Length) { throw "Missing or empty release member: $member" }
   }
@@ -179,7 +345,6 @@ try {
   }
   if (!$env:LOCALAPPDATA -or $env:LOCALAPPDATA -match ';' -or !$env:USERPROFILE) { throw 'USERPROFILE or LOCALAPPDATA missing or unsafe for PATH.' }
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  $base = 'https://github.com/Magaav/wasm-agent/releases/latest/download'
   $asset = 'wa-windows-x64.zip'
   $root = Join-Path $env:LOCALAPPDATA 'WA-Client'
   $bin = Join-Path $root 'bin'
@@ -195,18 +360,25 @@ try {
   }
   New-Item -ItemType Directory -Path $root -Force | Out-Null
   $lock = [IO.File]::Open((Join-Path $root 'install.lock'), 'OpenOrCreate', 'Write', 'None')
+  $release = Get-WaLatest
+  $base = "https://github.com/Magaav/wasm-agent/releases/download/$($release.Tag)"
+  Assert-WaClientUpdate $bin $release
   $stage = Join-Path $root ([guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $stage | Out-Null
   $zip = Join-Path $stage $asset
   $checksum = "$zip.sha256"
-  foreach ($file in @($zip, $checksum)) {
+  $manifest = Join-Path $stage 'SHA256SUMS'
+  foreach ($file in @($manifest, "$manifest.sig", $checksum, $zip)) {
     $name = Split-Path -Leaf $file
     try { Invoke-WebRequest -UseBasicParsing "$base/$name" -OutFile $file -TimeoutSec 180 }
     catch { throw "Cannot download $name from GitHub Latest: $_" }
   }
   $next = Join-Path $stage 'new'
-  Expand-WaClient $zip $checksum $next
-  # The paste-once client runs from memory. Load only the checksum-verified package helper.
+  # The pinned paste line creates a script block from the exact UTF-8 script.
+  # Bind the running copy to the release, not a second download of the script.
+  $installer = [Text.Encoding]::UTF8.GetBytes($MyInvocation.MyCommand.ScriptBlock.ToString())
+  Expand-WaClient $stage $installer $next $release
+  # Only signed, validated package members may run from here on.
   . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $next 'scripts/lib/windows-bash.ps1'))))
   Install-WaBash
   # Provision search before the swap, including for fresh or isolated WA homes.
@@ -235,16 +407,17 @@ try {
   if ((Get-FileHash -LiteralPath $rgTarget -Algorithm SHA256).Hash -ne $rgExeHash) {
     throw 'Invalid SHA-256 for rg.exe'
   }
-  if ($Guest) {
-    Write-WaClientShim $next
-    [IO.File]::WriteAllText((Join-Path $next '.wa-client'), 'guest-v1')
-  } else { New-Item -ItemType File -Path (Join-Path $next '.wa-client') | Out-Null }
+  if ($Guest) { Write-WaClientShim $next }
+  $mode = if ($Guest) { 'guest' } else { 'standalone' }
+  $marker = "$mode-v2 $($release.Tag) $($release.Assets['SHA256SUMS'])"
+  [IO.File]::WriteAllText((Join-Path $next '.wa-client'), $marker)
   if ($freshGuest) {
     $guestStage = Join-Path $stage 'guest'
     $probe = New-WaLocalGuest $guestStage $nameInput (Join-Path $next 'wa.exe')
     $id = Invoke-WaGuestIdentity $probe (Join-Path $guestStage '.wasm-agent')
   }
   if ((Get-WaClientPlan $env:LOCALAPPDATA $env:USERPROFILE $Guest) -ne $plan) { throw 'installation_changed: retry' }
+  Assert-WaClientUpdate $bin $release
   $old = Join-Path $stage 'previous'
   if (Test-Path -LiteralPath $bin) {
     try { [IO.Directory]::Move($bin, $old) }
