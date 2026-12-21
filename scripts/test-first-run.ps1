@@ -70,6 +70,24 @@ function Test-PublishedClient([byte[]]$Installer) {
   [IO.File]::WriteAllBytes($sum,$original)
   Expand-WaClient $stage $Installer $out (Get-WaLatest)
   Check (Test-Path -LiteralPath (Join-Path $out 'wa-term.exe')) 'exact signed publisher output extracted without executing any member'
+  $requests = [Collections.Generic.List[string]]::new()
+  function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec) {
+    if ($Uri -cne 'https://example.invalid/wa-windows-x64.zip') { throw 'unexpected_download' }
+    $requests.Add($Uri)
+    [IO.File]::WriteAllBytes($OutFile,$zipBytes)
+  }
+  $base = 'https://example.invalid'
+  $release = Get-WaLatest
+  [IO.File]::Delete($zip)
+  Refuse { Expand-WaClient $stage ([byte[]](0)) $out $release $base } 'signed_installer_mismatch'
+  Check ($requests.Count -eq 0) 'reject mismatched installer before downloading ZIP'
+  Expand-WaClient $stage $Installer "$out-cold" $release $base
+  [IO.File]::Delete($zip)
+  Expand-WaClient $stage $Installer "$out-warm" $release $base
+  Check ($requests.Count -eq 1 -and (Test-WaClientFiles $out "$out-cold") -and (Test-WaClientFiles $out "$out-warm")) 'one ZIP request across two identical signed installs'
+  [IO.File]::Delete("$sum.sig")
+  Refuse { Expand-WaClient $stage $Installer "$out-missing-signature" $release $base } 'missing_or_oversized_release_metadata'
+  Check ($requests.Count -eq 1 -and !(Test-Path -LiteralPath "$out-missing-signature")) 'cached ZIP cannot authorize unsigned installation'
 }
 
 # Parse just the functions; never run the installer, download, execute a ZIP
@@ -107,6 +125,17 @@ function Test-Client {
   $fixtures = Join-Path $PSScriptRoot '../tests/fixtures/release-sign'
   $fixtureSums = [IO.File]::ReadAllBytes((Join-Path $fixtures 'good/SHA256SUMS'))
   $envelope = [IO.File]::ReadAllText((Join-Path $fixtures 'good/SHA256SUMS.sig'))
+  if ($VerifierPackage) {
+    # Exercise the real cached import with downloading forbidden. The signature
+    # tests below replace only the fixture trust anchor and the verifier getter.
+    $probeDir = Join-Path $work 'verifier cache'
+    $probeStage = Join-Path $probeDir 'staging'
+    [void][IO.Directory]::CreateDirectory($probeStage)
+    [IO.File]::Copy($VerifierPackage,(Join-Path $probeDir '.wa-cache-verifier.nupkg'))
+    function Invoke-WebRequest { throw 'unexpected_network_call' }
+    $cachedEd = Get-WaEd25519 $probeStage
+    Check ($cachedEd.FullName -eq 'Org.BouncyCastle.Math.EC.Rfc8032.Ed25519') 'verified import reuses pinned package without network'
+  }
   # Never touch the network. Only the test's local function scope uses the fixture anchor.
   function Get-WaEd25519 { if (!$VerifierPackage) { throw 'verifier_unavailable' }; return $fixtureEd }
   Refuse { Assert-WaReleaseSignature $fixtureSums $envelope } 'untrusted_release_key'
@@ -253,6 +282,91 @@ function Test-Client {
   Refuse { Assert-WaClientUpdate $bin $release } 'invalid_client_marker'
   Expand-WaVerifiedArchive $zip $out
   Check (Test-Path -LiteralPath (Join-Path $out 'wa-term.exe')) 'valid fixture includes native terminal'
+  # An on-disk download is an optimization, never a trust anchor.
+  $cacheRoot = Join-Path $work 'cache test'
+  $tmp = Join-Path $cacheRoot 'staging'
+  [void][IO.Directory]::CreateDirectory($tmp)
+  $cache = Join-Path $cacheRoot '.wa-cache-client.zip'
+  $file = Join-Path $tmp 'client.zip'
+  $requests = [Collections.Generic.List[string]]::new()
+  $response = [byte[]](1,2,3,4)
+  $digest = Get-WaDigest $response
+  function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec) {
+    if ($Uri -cne 'https://example.invalid/client.zip') { throw 'unexpected_download' }
+    $requests.Add($Uri)
+    [IO.File]::WriteAllBytes($OutFile,$response)
+  }
+  $uri = 'https://example.invalid/client.zip'
+  $got = Get-WaClientAsset $file $uri $digest
+  Check ($requests.Count -eq 1 -and $got -eq $file -and [IO.File]::Exists($cache)) 'cold asset fetched and cached'
+  [IO.File]::Delete($file)
+  $got = Get-WaClientAsset $file $uri $digest
+  Check ($requests.Count -eq 1 -and $got -eq $cache) 'verified hit skips asset download'
+  [IO.File]::WriteAllBytes($cache,[byte[]](4,3,2,1))
+  $got = Get-WaClientAsset $file $uri $digest
+  Check ($requests.Count -eq 2 -and $got -eq $file -and (Get-WaDigest ([IO.File]::ReadAllBytes($cache))) -eq $digest) 'corrupt cache refetched and replaced'
+  $response = [byte[]](9,9,9,9)
+  Refuse { Get-WaClientAsset $file $uri ('0'*64) } 'download_digest_mismatch'
+  Check ($requests.Count -eq 3 -and (Get-WaDigest ([IO.File]::ReadAllBytes($cache))) -eq $digest) 'bad download cannot displace valid cache'
+  $new = Get-WaDigest $response
+  $got = Get-WaClientAsset $file $uri $new
+  Check ($requests.Count -eq 4 -and $got -eq $file -and (Get-WaDigest ([IO.File]::ReadAllBytes($cache))) -eq $new) 'new digest replaces only that asset'
+  [IO.File]::Delete($cache)
+  [void][IO.Directory]::CreateDirectory($cache)
+  $got = Get-WaClientAsset $file $uri $new
+  Check ($requests.Count -eq 5 -and $got -eq $file -and [IO.Directory]::Exists($cache)) 'unusable cache slot does not prevent verified download'
+  # The marker cannot attest to the files currently on disk. Include files
+  # generated by the installer as well as all signed archive members.
+  $live = Join-Path $work 'live client with spaces'
+  Check (!(Test-WaClientFiles $out $live)) 'absent installation needs a swap'
+  Write-WaClientShim $out
+  [IO.File]::WriteAllText((Join-Path $out '.wa-client'),'guest-v2 fixture')
+  Copy-Item -LiteralPath $out -Destination $live -Recurse -Force
+  Check (Test-WaClientFiles $out $live) 'identical client and generated files need no swap'
+  foreach ($part in 'wa-term.exe','ui/index.html','cli/wa.cmd','.wa-client') {
+    $path = Join-Path $live $part
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $bytes[0] = $bytes[0] -bxor 1
+    [IO.File]::WriteAllBytes($path,$bytes)
+    Check (!(Test-WaClientFiles $out $live)) "same-length damage to $part requires repair"
+    [IO.File]::Copy((Join-Path $out $part),$path,$true)
+  }
+  [IO.File]::WriteAllText((Join-Path $live 'extra.dll'),'unexpected')
+  Check (!(Test-WaClientFiles $out $live)) 'unexpected file prevents no-op'
+  [IO.File]::Delete((Join-Path $live 'extra.dll'))
+  [IO.File]::Delete((Join-Path $live 'ui/index.html'))
+  Check (!(Test-WaClientFiles $out $live)) 'missing nested file requires repair'
+  # Exercise the actual directory transaction, not just the equality test.
+  # Only the user PATH write is simulated. Never install or start a program.
+  $root = Join-Path $work 'swap fixture'
+  $scratch = Join-Path $root 'attempt'
+  $candidate = Join-Path $scratch 'new'
+  $current = Join-Path $root 'bin'
+  $previous = Join-Path $scratch 'previous'
+  $guest = Join-Path $root 'guest'
+  $identity = Join-Path $guest 'keep'
+  [void][IO.Directory]::CreateDirectory((Join-Path $scratch 'guest'))
+  [IO.File]::WriteAllText((Join-Path $scratch 'guest/keep'),'same identity')
+  Copy-Item -LiteralPath $out -Destination $candidate -Recurse -Force
+  $writes = [Collections.Generic.List[string]]::new()
+  $failPath = $false
+  function Set-WaClientPath([string]$Directory) {
+    $writes.Add($Directory)
+    if ($failPath) { throw 'fixture_path_failure' }
+  }
+  $commandDir = Join-Path $current 'cli'
+  Check (!(Install-WaClientFiles $scratch $current $commandDir $true)) 'fresh client is installed'
+  Check ([IO.File]::Exists($identity) -and [IO.Directory]::Exists($current)) 'first install publishes guest once'
+  Copy-Item -LiteralPath $out -Destination $candidate -Recurse -Force
+  Check (Install-WaClientFiles $scratch $current $commandDir $false) 'repeat skips directory moves'
+  Check ($writes.Count -eq 2 -and $writes[1] -eq $commandDir -and [IO.Directory]::Exists($candidate) -and ![IO.Directory]::Exists($previous)) 'no-op still checks PATH without adding a backup'
+  [IO.File]::WriteAllText((Join-Path $current 'wa.exe'),'damaged')
+  $failPath = $true
+  Refuse { Install-WaClientFiles $scratch $current $commandDir $false } 'fixture_path_failure'
+  Check ([IO.File]::ReadAllText((Join-Path $current 'wa.exe')) -eq 'damaged' -and [IO.Directory]::Exists($candidate)) 'failed repair rolls client swap back'
+  $failPath = $false
+  Check (!(Install-WaClientFiles $scratch $current $commandDir $false)) 'repair swaps in verified client'
+  Check ((Test-WaClientFiles $out $current) -and [IO.File]::ReadAllText((Join-Path $previous 'wa.exe')) -eq 'damaged' -and [IO.File]::ReadAllText($identity) -eq 'same identity') 'repair keeps backup and original guest'
   $bad = [IO.Compression.ZipFile]::Open($zip, 'Update')
   try { [void]$bad.CreateEntry('ui/../other') } finally { $bad.Dispose() }
   Refuse { Expand-WaVerifiedArchive $zip "$out-bad" } 'unexpected_client_member'

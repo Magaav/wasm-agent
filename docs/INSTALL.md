@@ -231,7 +231,7 @@ It checks the installer **before** running it. An older or changed installer fai
 matching instructions from a trusted release, not a replacement hash from the download.
 
 ```text
-powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'ff226395474ca572344f9cd6f11310faa33eed47948fc4909f84ede3b6d61411') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
+powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'a93072f8f342db0a13c7f48333b3c6188a44be3c19e1fb42bb8d915637d296c6') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
 ```
 
 Enter a name (blank cancels). This selects **local guest**, not personal/master or managed enrollment.
@@ -248,8 +248,15 @@ Local tools have your Windows account's authority. A guest role is not a sandbox
 - **Optional and separate:** in `wa`, use `/bind https://your-fabric` only if you want assistance.
   Check operator keys, authority and expiry before typing `BIND`. The administrator must separately
   accept the pairing. `wa bind status` inspects it; `wa unbind` revokes it. See [Binding](BINDING.md).
-- Close this client's WA programs before rerunning the same line to update. A rerun backs up the old
-  client files, preserves the guest home and does not open a second terminal, renew or re-pair.
+- Close this client's WA programs before rerunning the same line. It preserves the guest home and
+  does not open a second terminal, renew access or re-pair. Updates and repairs keep a backup of the
+  previous client. If every file already matches the verified copy, the installer skips the swap and
+  backup but still checks user PATH.
+- Both modes keep at most one installer cache file per large download in `%LOCALAPPDATA%\WA-Client`:
+  `.wa-cache-verifier.nupkg` and `.wa-cache-wa-windows-x64.zip`. Removing these two files while the
+  installer is closed just means downloading them again. Reruns still fetch release metadata, the
+  signature and checksum. Cached bytes must match the pinned verifier or signed client digest;
+  the cache does not enable offline installation.
 - **Standalone client:** omit the final `-Guest` inside the quotes. This installs/updates the normal
   `%LOCALAPPDATA%\WA-Client\bin\wa.exe` on user PATH without provisioning an identity or launching WA.
   Keep using the original mode. The installer refuses conflicting `wa` commands, managed install
@@ -265,7 +272,7 @@ under `%LOCALAPPDATA%\wa-tools` and checks the shell before use. No WSL or syste
 `where.exe bash.exe` can still be empty. ARM64 and 32-bit Windows are unsupported.
 
 **Trust boundary:** get the command from trusted instructions. It pins the exact CRLF bytes of
-`install-windows.ps1` before execution. For both modes the script downloads the pinned
+`install-windows.ps1` before execution. In both modes the script uses the pinned
 [BouncyCastle.Cryptography 2.7.0](https://www.nuget.org/packages/BouncyCastle.Cryptography/2.7.0)
 package (8,730,569 bytes, MIT) from NuGet, checks its SHA-256 before opening it, and checks the
 .NET Framework assembly before loading it in memory. No NuGet installation or `wa` is needed.
