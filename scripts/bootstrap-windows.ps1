@@ -97,6 +97,7 @@ try {
   . (Join-Path $InstallDir 'scripts/lib/managed-guest.ps1')
   . (Join-Path $InstallDir 'scripts/lib/release-package.ps1')
   Test-WaReleasePackage $InstallDir | Out-Null
+  try { Install-WaFonts -Install $InstallDir -Config (Join-Path $NodeHome '.wasm-agent') } catch { Write-Warning "wa setup fonts failed: $($_.Exception.Message)" }
   Assert-WaService $release.service $release.operators
   # Never inherit a developer/operator provider key or Lua override into a customer.
   $environmentIsolated = $true

@@ -45,6 +45,19 @@ function Write-WaGuestShim([string]$Path, [string]$Install, [string]$NodeHome) {
     'exit /b %ERRORLEVEL%')
   Write-WaPrivateText $Path (($lines -join "`r`n") + "`r`n")
 }
+function Install-WaFonts([string]$Install, [string]$Config) {
+  # The faces ship in the package (ui/fonts); install and register them for this user so the terminal
+  # can draw the icons. Never fails the caller: fonts are a comfort, the node is the contract.
+  $program = Join-Path $Install 'wa.exe'
+  if (!(Test-Path -LiteralPath $program -PathType Leaf)) { return }
+  $previous = $env:WASM_AGENT_HOME
+  $env:WASM_AGENT_HOME = Split-Path $Config -Parent
+  try { & $program setup fonts 2>&1 | ForEach-Object { Write-Output $_ } }
+  finally {
+    if ($null -eq $previous) { Remove-Item Env:WASM_AGENT_HOME -ErrorAction SilentlyContinue }
+    else { $env:WASM_AGENT_HOME = $previous }
+  }
+}
 function Read-WaEnrollment([string]$Config) {
   $settings = Read-WaConfiguration $Config
   if ($settings['WASM_AGENT_MANAGED'] -ne '1') { throw 'managed_guest_required' }

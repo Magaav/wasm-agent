@@ -138,6 +138,20 @@ function M.forget()
   OBSERVATION = nil
 end
 
+-- Windows has no /proc. Which terminal draws this process is still answerable: Windows Terminal
+-- exports WT_SESSION into every process it starts, and anything else on Windows is the classic
+-- console (conhost). No start time is readable there, so loaded_by_this_window answers "cannot
+-- tell" and the caller reports it rather than claiming the window loaded a config edit.
+function M.windows_observation()
+  local ok, platform = pcall(dofile, "lua/core/platform.lua")
+  if not ok or type(platform) ~= "table" or type(platform.os) ~= "function" then return nil end
+  local read_ok, value = pcall(platform.os)
+  local os_name = read_ok and type(value) == "string" and value:lower() or ""
+  if not os_name:find("windows", 1, true) then return nil end
+  local name = (host.getenv("WT_SESSION") or "") ~= "" and "windows-terminal" or "windows-console"
+  return { terminal = { name = name }, seen = {}, stats = {} }
+end
+
 function M.observe(opts)
   opts = opts or {}
   if OBSERVATION and not opts.fresh then return OBSERVATION end
@@ -145,6 +159,8 @@ function M.observe(opts)
   if not out then return nil, "the walk could not run (" .. tostring(why) .. ")" end
   local observation = M.parse(out)
   if observation.unavailable then
+    local windows = M.windows_observation()
+    if windows then OBSERVATION = windows; return windows end
     return nil, "this host has no readable /proc, so a process's start time cannot be read here"
   end
   OBSERVATION = observation
@@ -329,6 +345,31 @@ function M.face(opts)
   local name = process.name
   if name == "footclient" then
     return unknown("this is a footclient window: the foot server draws it, and it read its config when the SERVER started, which this window does not date")
+  end
+  if name == "windows-console" then
+    -- The classic Windows console draws ONE face and has no fallback: wa Icons can never draw its
+    -- code points there. A Nerd font as the console face draws them itself (the spaced set); any
+    -- other face leaves the unicode glyphs a stock font carries.
+    return { glued = false, set = "unicode", why = "this is the classic Windows console, which draws one face with no fallback font; run wa in Windows Terminal (wt) so wa Icons can draw the icons, or set the console face to a Nerd font" }
+  end
+  if name == "windows-terminal" then
+    -- Windows Terminal's settings.json names its face, the same fact a Linux terminal's config names.
+    -- DirectWrite falls back over the fonts installed for this user, so the pair (JetBrains Mono as
+    -- the face, wa Icons installed and registered) is what makes the icon code points wa Icons'.
+    local terminal = M.terminal("windows-terminal")
+    local text = terminal and read(terminal.path) or nil
+    if type(text) ~= "string" then
+      return unknown("the Windows Terminal settings this window loads could not be read (" .. tostring(terminal and terminal.path or "no settings path") .. ")")
+    end
+    local face_name = font_setup.wt_font(text)
+    local lower = tostring(face_name or ""):lower()
+    if lower:find("nerd", 1, true) then
+      return { glued = false, set = "nerd", why = "Windows Terminal names '" .. tostring(face_name) .. "', a Nerd font whose own glyphs are wider than their cell" }
+    end
+    if lower:find("jetbrains mono", 1, true) and font_setup.installed_by_setup(record) then
+      return { glued = true, set = "wa", why = "Windows Terminal names 'JetBrains Mono' and wa Icons is installed for this user: the icon code points fall back to wa Icons" }
+    end
+    return { glued = false, set = "unicode", why = "Windows Terminal names '" .. tostring(face_name or "its default face") .. "', which does not draw wa's icons (wa setup fonts sets the pair)" }
   end
   local terminal = M.terminal(name)
   if not terminal or not terminal.path then

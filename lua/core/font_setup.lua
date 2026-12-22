@@ -800,6 +800,51 @@ local function shell_quote(path)
   return "'" .. tostring(path):gsub("'", "'\\''") .. "'"
 end
 
+-- Windows paths in their native form: reg.exe and cmd's own mkdir/copy take backslashes, and a user
+-- name with a space ("L1 Estoque") stays one argument only while it is quoted.
+function M.win_path(path)
+  return (tostring(path or ""):gsub("/", "\\"))
+end
+
+-- The key Windows lists per-user installed faces under, and the value name each face gets there:
+-- "<Family> <Style> (TrueType)". A file copied into %LOCALAPPDATA%\Microsoft\Windows\Fonts is not
+-- offered to an application until the value is written (measured: a managed Windows guest, no Bash).
+function M.windows_font_key()
+  return [[HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts]]
+end
+
+M.WINDOWS_FACES = {
+  ["waIcons-Regular.ttf"] = "wa Icons Regular (TrueType)",
+  ["JetBrainsMono-Regular.ttf"] = "JetBrains Mono Regular (TrueType)",
+  ["JetBrainsMono-Bold.ttf"] = "JetBrains Mono Bold (TrueType)",
+}
+
+-- The cmd commands a Windows install needs. A Windows node without Bash runs host.exec through
+-- cmd /C (rust/wa-capabilities/src/host.rs shell_config), where POSIX mkdir -p and cp do not exist -
+-- and a managed guest has no Git Bash. Each command ends in 'echo ok' so the caller's own check of
+-- the runner's answer is the same on both platforms.
+function M.windows_dir_command(dir)
+  return 'if not exist "' .. M.win_path(dir) .. '" mkdir "' .. M.win_path(dir) .. '" & if exist "'
+    .. M.win_path(dir) .. '" echo ok'
+end
+
+function M.windows_copy_command(source, target)
+  return 'copy /Y "' .. M.win_path(source) .. '" "' .. M.win_path(target) .. '" >nul && echo ok'
+end
+
+function M.windows_register_command(dir, name)
+  local value = M.WINDOWS_FACES[name]
+  if not value then return nil, "windows_face_unknown: " .. tostring(name) end
+  return 'reg add "' .. M.windows_font_key() .. '" /v "' .. value .. '" /t REG_SZ /d "'
+    .. M.win_path(dir .. "/" .. name) .. '" /f >nul && echo ok'
+end
+
+function M.windows_unregister_command(name)
+  local value = M.WINDOWS_FACES[name]
+  if not value then return nil, "windows_face_unknown: " .. tostring(name) end
+  return 'reg delete "' .. M.windows_font_key() .. '" /v "' .. value .. '" /f >nul && echo ok'
+end
+
 -- Copy the three faces into the user font directory. Refuses when a face is missing from the bundle
 -- (a setup that installs two of three faces is a terminal with half an icon set) and when the
 -- destination cannot be created.
@@ -852,17 +897,34 @@ function M.install_fonts(opts)
   if #done.missing > 0 then
     return nil, "fonts_missing_from_bundle: " .. table.concat(done.missing, ", ") .. " (looked at: " .. looked_at() .. ")", done
   end
-  local made = run("mkdir -p " .. shell_quote(target) .. " && echo ok 2>/dev/null")
+  local windows = tostring(os_name):find("windows", 1, true) ~= nil
+  local made
+  if windows then made = run(M.windows_dir_command(target))
+  else made = run("mkdir -p " .. shell_quote(target) .. " && echo ok 2>/dev/null") end
   if not (type(made) == "string" and made:find("ok", 1, true)) then
     return nil, "fonts_dir_unwritable: " .. target, done
   end
   for _, name in ipairs(M.FONTS) do
-    local out = run("cp -f " .. shell_quote(source .. "/" .. name) .. " " .. shell_quote(target .. "/" .. name)
-      .. " && echo ok")
+    local out
+    if windows then out = run(M.windows_copy_command(source .. "/" .. name, target .. "/" .. name))
+    else out = run("cp -f " .. shell_quote(source .. "/" .. name) .. " " .. shell_quote(target .. "/" .. name) .. " && echo ok") end
     if not (type(out) == "string" and out:find("ok", 1, true)) then
       return nil, "fonts_copy_failed: " .. name, done
     end
     done.copied[#done.copied + 1] = name
+  end
+  done.registered = "none"
+  if windows then
+    -- Register each face for this user; a copy alone is not in Windows' font enumeration.
+    for _, name in ipairs(M.FONTS) do
+      local command = M.windows_register_command(target, name)
+      local out = run(command)
+      if not (type(out) == "string" and out:find("ok", 1, true)) then
+        done.registered = "failed"
+        return nil, "fonts_register_failed: " .. name, done
+      end
+    end
+    done.registered = "registered"
   end
   -- The font cache: Linux has one and a new file is invisible without it; macOS and Windows find a font
   -- in a user directory on their own, so the command is only run where it exists.
@@ -1047,7 +1109,8 @@ function M.write_record(record)
   if not path then return nil, "record_path_unknown" end
   local dir = path:gsub("/[^/]+$", "")
   if host.path_kind and host.path_kind(dir) ~= "dir" then
-    pcall(host.exec, "mkdir -p " .. shell_quote(dir), "", 20)
+    local command = M.os():find("windows", 1, true) and M.windows_dir_command(dir) or ("mkdir -p " .. shell_quote(dir))
+    pcall(host.exec, command, "", 20)
   end
   if not host.write_file(path, json.encode(record)) then return nil, "record_write_failed: " .. path end
   return path
@@ -1067,12 +1130,18 @@ function M.run(opts)
       say(result.error)
       return result
     end
+    local windows = tostring(record.os or M.os()):find("windows", 1, true) ~= nil
+    local function remove_file(path)
+      local command = windows and ('del /F /Q "' .. M.win_path(path) .. '" >nul 2>nul')
+        or ("rm -f " .. shell_quote(path))
+      pcall(host.exec, command, "", 20)
+    end
     local restored = 0
     for _, row in ipairs(record.terminals or {}) do
       -- A FILE edit is undone from its backup.
       if row.backup and row.path and host.read_file(row.backup) then
         if host.write_file(row.path, host.read_file(row.backup)) then
-          pcall(host.exec, "rm -f " .. shell_quote(row.backup), "", 20)
+          remove_file(row.backup)
           restored = restored + 1
         end
       end
@@ -1086,12 +1155,18 @@ function M.run(opts)
     -- The installed fonts go too: --undo puts the machine back, not half of it.
     local dir = record.font_dir
     if dir and dir ~= "" and not opts.dry_run then
-      for _, name in ipairs(record.fonts or {}) do pcall(host.exec, "rm -f " .. shell_quote(dir .. "/" .. name), "", 20) end
-      pcall(host.exec, "fc-cache -f " .. shell_quote(dir) .. " 2>/dev/null", "", 20)
+      for _, name in ipairs(record.fonts or {}) do
+        if windows then
+          local command = M.windows_unregister_command(name)
+          if command then pcall(host.exec, command, "", 20) end
+        end
+        remove_file(dir .. "/" .. name)
+      end
+      if not windows then pcall(host.exec, "fc-cache -f " .. shell_quote(dir) .. " 2>/dev/null", "", 20) end
     end
     if not opts.dry_run then
       local path = M.record_path()
-      if path then pcall(host.exec, "rm -f " .. shell_quote(path), "", 20) end
+      if path then remove_file(path) end
     end
     say(string.format("wa setup fonts --undo: %d terminal config(s) restored, %d font file(s) removed",
       restored, #(record.fonts or {})))
@@ -1219,6 +1294,7 @@ function M.run(opts)
   if not opts.dry_run then
     local record = {
       schema = 1,
+      os = M.os(),
       at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
       ["wa Icons"] = true,
       family = M.ICON_FAMILY,

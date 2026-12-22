@@ -812,6 +812,85 @@ do
   ok(not font_setup.ICON_RANGES:find("F0000", 1, true), "the map never claims the whole of plane 15")
 end
 
+-- ---- Windows: cmd-native copy, per-user registration, and the two terminals (22/12) -------------
+-- A managed Windows guest has no Bash: host.exec runs through cmd /C, so POSIX mkdir -p/cp are not
+-- there, and a font copied into %LOCALAPPDATA%\Microsoft\Windows\Fonts is not offered to an
+-- application until it is registered under HKCU\...\Fonts.
+do
+  local win_commands = {}
+  local function win_run(command)
+    win_commands[#win_commands + 1] = command
+    if command:find("fc-list", 1, true) then return "" end
+    return "ok"
+  end
+  local win_dir = scratch_root .. "/win-fonts/L1 Estoque/Fonts"
+  local win_detail, win_why = font_setup.install_fonts({
+    os = "windows", home = scratch_root, source_dir = bundle, font_dir = win_dir, run = win_run,
+  })
+  ok(win_detail ~= nil, "the Windows install succeeds on a complete bundle: " .. tostring(win_why))
+  eq(win_detail and win_detail.registered, "registered", "and registers all faces for the user")
+  local saw_mkdir, saw_copy, saw_reg, saw_posix = false, false, false, false
+  for _, command in ipairs(win_commands) do
+    if command:find("^if not exist", 1) then saw_mkdir = true end
+    if command:find("^copy /Y ", 1) then saw_copy = true end
+    if command:find('^reg add "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"', 1) then saw_reg = true end
+    if command:find("cp -f", 1, true) or command:find("mkdir -p", 1, true) then saw_posix = true end
+  end
+  ok(saw_mkdir, "the directory is made with cmd's own mkdir")
+  ok(saw_copy, "the faces are copied with cmd's own copy")
+  ok(saw_reg, "each face is registered under HKCU\\...\\Fonts")
+  ok(not saw_posix, "no POSIX command is used on a Windows node")
+  ok(win_commands[1] and win_commands[1]:find("L1 Estoque", 1, true) ~= nil, "a user name with a space stays quoted")
+  local reg_count = 0
+  for _, command in ipairs(win_commands) do if command:find("^reg add ", 1) then reg_count = reg_count + 1 end end
+  eq(reg_count, 3, "one registry value per face")
+
+  -- Undo on Windows removes the registry values and the files with cmd's commands, not rm -f.
+  local undo_commands = {}
+  local real_exec = host.exec
+  host.exec = function(command, cwd, timeout)
+    -- Record only: running cmd's 'del ... >nul' on this Linux row would create a file named nul.
+    undo_commands[#undo_commands + 1] = command
+    return ""
+  end
+  local win_undo = font_setup.run({
+    undo = true,
+    record = { schema = 1, os = "windows", ["wa Icons"] = true, font_dir = win_dir,
+      fonts = font_setup.FONTS, terminals = {} },
+  })
+  host.exec = real_exec
+  ok(win_undo.ok, "the Windows undo completes: " .. tostring(win_undo.error))
+  local saw_del_reg, saw_del_file = false, false
+  for _, command in ipairs(undo_commands) do
+    if command:find("^reg delete ", 1) then saw_del_reg = true end
+    if command:find("^del /F /Q ", 1) then saw_del_file = true end
+  end
+  ok(saw_del_reg, "undo removes the per-user registry values")
+  ok(saw_del_file, "and deletes the copied faces with cmd's del")
+end
+
+-- The Windows terminals: Windows Terminal's settings name the face; the classic console has no
+-- fallback, so it never claims wa Icons draws there.
+do
+  local faces = dofile("lua/core/icon_face.lua")
+  local console = faces.face({ observation = { terminal = { name = "windows-console" }, seen = {}, stats = {} } })
+  eq(console.set, "unicode", "the classic Windows console keeps the unicode set")
+  ok(console.glued == false, "and never claims wa Icons draws there")
+  local wt_text = '{"defaults":{"font":{"face":"JetBrains Mono"}}}'
+  local wt = faces.face({ observation = { terminal = { name = "windows-terminal" }, seen = {}, stats = {} },
+    read = function() return wt_text end, record = { ["wa Icons"] = true } })
+  eq(wt.set, "wa", "Windows Terminal with JetBrains Mono and wa Icons installed gets the wa set")
+  ok(wt.glued == true, "and says wa Icons draws the icon code points")
+  local wt_missing = faces.face({ observation = { terminal = { name = "windows-terminal" }, seen = {}, stats = {} },
+    read = function() return wt_text end, record = {} })
+  eq(wt_missing.set, "unicode", "without the fonts installed Windows Terminal keeps the unicode set")
+  local wt_nerd = faces.face({ observation = { terminal = { name = "windows-terminal" }, seen = {}, stats = {} },
+    read = function() return '{"defaults":{"font":{"face":"JetBrainsMono Nerd Font"}}}' end,
+    record = { ["wa Icons"] = true } })
+  eq(wt_nerd.set, "nerd", "a Nerd font face gets the spaced nerd set")
+  ok(faces.windows_observation() == nil, "the Windows observation is not claimed on this OS")
+end
+
 print(string.format("font setup: %s (%d checks, %d failed, 0 skipped)",
   failed == 0 and "ok" or "FAILED", checks, failed))
 os.exit(failed == 0 and 0 or 1)
