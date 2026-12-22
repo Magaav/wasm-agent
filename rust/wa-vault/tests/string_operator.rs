@@ -45,6 +45,35 @@ fn string_operator() {
     let mut fields = [planted.into(), exact.trim_end_matches('\n').into(), "test FOO-123".into()];
     wa_vault::masking::mask_batch(&dir, &mut fields);
     assert_eq!(fields, ["[...masked]", "[...masked]", "test [...masked]"]);
+    let files = dir.join("keys");
+    std::fs::create_dir(&files).unwrap();
+    let file = files.join("provider.key");
+    let legacy = "synthetic-bridge-only-with-suffix";
+    std::fs::write(&file, format!("{legacy}\n")).unwrap();
+    let batch = |value: &str| {
+        let mut fields = [value.to_owned()];
+        wa_vault::masking::mask_node_batch(&dir, &files, &mut fields);
+        fields.into_iter().next().unwrap()
+    };
+    assert_eq!(batch(legacy), "[...masked]");
+    assert_eq!(batch("safe"), "safe");
+    std::fs::write(&file, "old-file-credential\n").unwrap();
+    assert_eq!(batch("token old-file-credential"), "token [...masked]");
+    {
+        let mut vault = open_vault(&Flags::parse(&[]).unwrap()).unwrap();
+        let report = wa_vault::migrate::import_keys(&mut vault, &files, &wa_vault::Actor::Kernel).unwrap();
+        assert_eq!(report.imported, ["provider"]);
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(batch("token old-file-credential"), "token [...masked]");
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(batch("all text hidden on invalid file"), "[...masked]");
+    std::fs::remove_dir(&file).unwrap();
+    #[cfg(unix)] {
+        std::os::unix::fs::symlink(&src, &file).unwrap();
+        assert_eq!(batch("must not follow links"), "[...masked]");
+        std::fs::remove_file(&file).unwrap();
+    }
     control_string(&json!({"action":"mask_remove","name":"test","confirm":"test"})).unwrap();
     assert_eq!(wa_vault::masking::masked(&dir, "FOO-123"), "FOO-123");
     control_string(&json!({"action":"delete","name":"mail","confirm":"mail"})).unwrap();

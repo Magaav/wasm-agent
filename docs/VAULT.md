@@ -190,6 +190,13 @@ private-key blocks. The native host applies the sealed string and rule set to te
 model dispatch, as well as to submitted chat and tool results. `[...masked]` indicates
 hidden content, not a handle; an authorized reference must be supplied separately.
 
+The native matcher also scans regular `*.key` files in `WASM_AGENT_KEYS_DIR` (default
+`<home>/.wasm-agent/keys`) and plain-name text secrets imported into the vault. It refreshes
+at each batch, so rotation takes effect without restarting the UI. A legacy file is limited to
+1 MiB, the directory to 8 MiB of key data. An unreadable, invalid or linked key masks the
+whole batch rather than skipping a possible credential. Lua hosts without this native coverage
+retain the older file redactor. This does not migrate or remove files or restrict OS file access.
+
 This is text filtering, not containment. Do not assume coverage of transformed, split or
 encoded copies, images, interactive terminal passthrough or earlier disclosures. Old hosts
 without the native matcher cannot enforce sealed masks. Existing provider, signing and MCP
