@@ -23,6 +23,7 @@ not a new incremental provider protocol.
 - `<generic>`: `identity`, `law`, `work`, `habits`, `style`, `language`, `time`, `memory`, `turn`
 - `<stack>`: `safety`, `tools`, `guidelines`, `skills`
 - `<workflow>`: `workflow`
+- `<pipeline>`: `pipeline`
 - `<project>`: `project_instructions`
 - `<session>`: `environment`, `role`, `workdir`, `keys`, `interface`
 <!-- /generated -->
@@ -42,6 +43,7 @@ not a new incremental provider protocol.
   only the active one is injected. A file without those headings is injected whole. Authority (this
   session lands and deploys, a child's report does not) lives in `<law>`, not here, so it is stated
   once for every mode.
+- `<pipeline>`: deployment guidance shared across modes and roles, including guests.
 - `<project>`: pi-style project instructions, one `<project_instructions path="...">` frame per
   file: `<config>/AGENTS.md`, then the environment note, then every `AGENTS.md` from the filesystem
   root down to the session's workdir (its worktree when it has one), nearest last.

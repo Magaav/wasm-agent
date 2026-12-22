@@ -73,6 +73,20 @@ local generic_open = system:find('<generic>', 1, true)
 ok(habits_at and generic_open and habits_at > generic_open, 'the habits live in the generic layer')
 ok(habits_at and stack_at and habits_at < stack_at, 'before the stack, i.e. in the cache-stable prefix')
 local guest_system = agent.system_prompt('guest', nil, nil, nil, 'full')
+local pipeline = [[<pipeline>
+Deploy according to the target, not the host.
+wa and its managed runtime: use Sentinel, yield and verify once.
+Independent applications: follow their own documented build, deployment and rollback procedures.
+Verify the live target before deployment and functionality afterward.
+</pipeline>]]
+local coordinated = agent.system_prompt('master', 'PROJECT INSTRUCTIONS', nil, nil, 'full', {orchestration_enabled=true})
+for _, prompt in ipairs({system, coordinated, guest_system}) do
+  ok(count(prompt, '<pipeline>') == 1 and prompt:find(pipeline, 1, true), 'one shared deployment policy')
+  ok(not (prompt:match('<workflow.-</workflow>') or ''):find('Sentinel', 1, true), 'deployment is outside workflow')
+end
+for _, prompt in ipairs({system, coordinated}) do
+  ok(prompt:match('</workflow>%s*<pipeline>.-</pipeline>%s*<project'), 'pipeline follows workflow before project')
+end
 ok(count(guest_system, '<habits>') == 1, 'a guest gets the same habits, once')
 ok(agent.system_prompt('master', 'PROJECT INSTRUCTIONS', nil, nil, 'full') == system,
   'two renders of the same session are byte-identical')

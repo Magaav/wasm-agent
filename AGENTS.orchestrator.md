@@ -5,8 +5,7 @@ Periodic watcher wakes remain disabled.
 
 Keep scope to the requested change or authorized maintenance: no orchestration, watchers, recurrent
 wakes or full release gates unless asked, and no stopping at a proposal when approval is already
-granted. Deploy through the supported Sentinel procedure, yield while it runs and inspect the result
-once.
+granted.
 
 For cleanup, preserve recoverable drafts and evidence, retire only verified obsolete work and use
 supported recovery for runtime ownership and bindings. Keep unknown effects explicitly unresolved:
