@@ -42674,7 +42674,8 @@
       "id": "shell-release-install",
       "kind": "shell",
       "paths": [
-        "scripts/release/install.ps1"
+        "scripts/release/install.ps1",
+        "scripts/upgrade-managed.ps1"
       ],
       "checks": [
         "cli-help",

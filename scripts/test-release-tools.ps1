@@ -155,6 +155,9 @@ try {
   $digest = (Get-FileHash -LiteralPath $zip).Hash
   $options = @{LocalRoot=$root; ArchivePath=$zip; ExpectedSha256=$digest}
   $response = 'UPGRADE'
+  # Never depend on other WA processes (or their visibility) on the build machine.
+  $processPath = Join-Path $work 'unrelated/wa.exe'
+  function Get-Process { [pscustomobject]@{ ProcessName='wa'; Id=123; Path=$processPath } }
   function Read-Host {
     if ($response -eq 'manifest') {
       $pending = Get-ChildItem -LiteralPath $root -Directory -Filter '*.stage-*'
@@ -202,9 +205,11 @@ try {
     $response = 'damage'
     Refuse-Upgrade 'asset_size_mismatch'
     $response = 'UPGRADE'
-    function Get-Process { [pscustomobject]@{ ProcessName='wa'; Id=123; Path=(Join-Path $installed 'wa.exe') } }
+    $processPath = Join-Path $installed 'wa.exe'
     Refuse-Upgrade 'managed_program_in_use'
-    Remove-Item Function:Get-Process
+    $processPath = $null
+    Refuse-Upgrade 'managed_program_in_use'
+    $processPath = Join-Path $work 'unrelated/wa.exe'
     $busy = [IO.File]::OpenRead((Join-Path $installed 'wa.exe'))
     try { Refuse-Upgrade 'managed_program_in_use' } finally { $busy.Dispose() }
     & $upgrade @options
