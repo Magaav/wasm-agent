@@ -97,7 +97,7 @@ try {
   $env:WASM_AGENT_LUA_ROOT = ''
   $env:WA_EMBEDDED_SOURCE_ROOT = $root
   $env:WA_SCRIPT = (Join-Path $root 'scripts/check-embedded-runtime.lua')
-  & (Join-Path $build 'wa.exe') --db (Join-Path $checkHome 'embedded.db') 2>&1 |
+  & (Join-Path $stage 'wa.exe') --db (Join-Path $checkHome 'embedded.db') 2>&1 |
     Tee-Object -FilePath (Join-Path $build 'codemode-check.log') | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'codemode_check_failed: the packaged host cannot run embedded native code mode' }
   foreach ($name in @('WASM_AGENT_HOME', 'WASM_AGENT_LUA_ROOT', 'WA_EMBEDDED_SOURCE_ROOT', 'WA_SCRIPT', 'WA_CODEMODE_BUILD_ASSETS')) {
@@ -110,7 +110,7 @@ try {
                        'ui/fonts/waIcons-Regular.ttf', 'ui/fonts/JetBrainsMono-Regular.ttf',
                        'ui/fonts/JetBrainsMono-Bold.ttf', 'ui/fonts/OFL-JetBrainsMono.txt',
                        'ui/fonts/LICENSE-SymbolsNerdFont-MIT.txt',
-                       'scripts/upgrade.sh', 'LICENSE')) {
+                       'scripts/upgrade-managed.ps1', 'LICENSE')) {
     Copy-Asset (Join-Path $root $asset) $asset
   }
   Copy-Asset (Join-Path $root 'docs/release/RUNTIME.md') 'README.md'
@@ -147,7 +147,7 @@ try {
   # failed partial archive from masquerading as the output of a successful build.
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive
   $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-  [IO.File]::WriteAllText("$archive.sha256", "$hash  $name.zip`n", $utf8)
+  [IO.File]::WriteAllText("$archive.sha256", "$hash  $([IO.Path]::GetFileName($archive))`n", $utf8)
   Move-Item -LiteralPath $stage -Destination $destination
   $stage = $null
   $published = $true
