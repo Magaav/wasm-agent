@@ -249,7 +249,12 @@ function M.begin(preview,consent,renew,lifetime)
   if lifetime=='permanent' then
     if consent~='PERMANENT' then return failure('binding_permanent_consent_required') end
   elseif consent~='BIND' then return failure('binding_consent_required') end
-  if host.getenv('WASM_AGENT_MANAGED')=='1' and not M.present() then return failure('binding_existing_managed_enrollment_preserved') end
+  -- A managed guest's expiring enrollment.json is a separate consent record. An explicit `/bind`
+  -- (the human typed BIND or PERMANENT after the preview) converts it into a two-sided binding:
+  -- the request goes out under the same identity and pins and the registry still needs an
+  -- administrator's acceptance. From the moment binding.json exists the binding - pending, accepted
+  -- or revoked - is this node's consent record, not the enrollment; nothing here is silent, because
+  -- without the word above `begin` refuses before this line.
   if not preview or not preview.ok then return failure('binding_preview_required') end
   local fresh=M.inspect(preview.service);if not fresh.ok then return fresh end
   if not same_pins(fresh.operators,preview.operators) then return failure('binding_operator_pins_changed') end

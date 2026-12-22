@@ -145,7 +145,7 @@ try {
   Write-Host "Files: $InstallDir | Private state: $NodeHome"
 } catch {
   if ($enrolled -and -not $connected) {
-    try { Revoke-WaEnrollment (Join-Path $NodeHome '.wasm-agent') } catch { Write-Warning 'Could not verify local revocation; inspect enrollment.json before using this installation.' }
+    try { Revoke-WaEnrollment (Join-Path $NodeHome '.wasm-agent') $InstallDir } catch { Write-Warning 'Could not verify local revocation; inspect enrollment.json before using this installation.' }
   }
   Write-Error $_.Exception.Message -ErrorAction Continue
   throw

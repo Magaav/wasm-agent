@@ -148,7 +148,13 @@ New binding recipients authorize only approved pinned service administrators whi
 local consent is active and a fresh registry lookup confirms the exact request,
 key, digest and accepted state. Service revocation/demotion/expiry also fences
 relay delivery and future role grants. Previously deployed managed onboarding
-remains compatible; it is not silently migrated into two-sided binding.
+remains compatible; it is not silently migrated into two-sided binding. An explicit
+`/bind` (or `wa bind`) by the local owner - the word `BIND` or `PERMANENT` typed after
+the preview - converts a managed enrollment into a binding under the same identity and
+operator pins. From that submission `binding.json` is the node's consent record: while
+the request is pending the node is detached (no active consent), after an administrator's
+acceptance it attaches as a bound node, and the owner's `disconnect` revokes the binding
+through `wa unbind` (and refuses `connect`, which only renews an enrollment).
 Personal local role and network role are separate: `/bind` must not demote the
 current local CLI merely because registration defaults to guest. Guest chat/sync
 forwarding remain disabled on the bound surface; no transcript replication or

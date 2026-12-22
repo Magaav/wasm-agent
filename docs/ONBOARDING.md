@@ -43,6 +43,9 @@ The consent prompt must say this before enabling remote execution. Do not market
 a deny list as protection against an authorized operator running arbitrary code.
 The owner can revoke with `wa disconnect`; `wa access log` shows recent local
 operator/capability/completion records (not a tamper-proof account of shell effects).
+If the owner explicitly converts the guest with `/bind` (BIND or PERMANENT), the binding is
+the consent record from then on: `wa disconnect` revokes it (`wa unbind`), `wa connect`
+refuses, and `/bind status` reports it.
 Revocation refuses queued/future calls and survives restart. It cannot undo already completed effects or reliably cancel every native
 operation already executing. Initial consent expires after 24 hours by default (`-Hours` may be selected by the
 owner); `wa connect` renews it with consent. No automatic login task is installed.
