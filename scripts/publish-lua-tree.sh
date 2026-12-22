@@ -68,16 +68,23 @@ if [ -n "$VERIFY" ]; then
   [ -n "$OUT" ] || fail 'verify_needs_record: pass --out <the record directory>'
   RECORD="$OUT/$MANIFEST_NAME"
   [ -f "$RECORD" ] || fail "record_missing: $RECORD" 2
+  # The Git digest in the header identifies the source, not the rows below it.
+  # Bind this exact file to the publisher's one-entry sums even when unsigned.
+  [ -f "$OUT/SHA256SUMS" ] || fail "record_missing: $OUT/SHA256SUMS" 2
+  actual=$(wa_node_sha256 "$RECORD") || fail "record_unreadable: cannot hash $RECORD" 2
+  [[ $actual =~ ^[0-9a-f]{64}$ ]] && printf '%s  %s\n' "$actual" "$MANIFEST_NAME" | cmp -s - "$OUT/SHA256SUMS" \
+    || fail "record_checksum_mismatch: $RECORD does not match $OUT/SHA256SUMS" 5
   COMMIT="$(wa_lua_tree_manifest_value "$RECORD" source_commit)"
   [ -n "$COMMIT" ] || fail "record_unreadable: $RECORD names no source_commit" 2
   [ -d "$VERIFY" ] || fail "verify_not_a_directory: $VERIFY" 2
   # The file rows, as the record wrote them: `<sha>  <path>`.
   rows_ok=0; rows_bad=""; rows=0
   while IFS= read -r row; do
-    case "$row" in ''|*=*|'#'*) continue ;; esac
-    want="$(printf '%s' "$row" | awk '{print $1}')"
-    path="$(printf '%s' "$row" | sed 's/^[^ ]*  //')"
-    [ -n "$path" ] && [ -n "$want" ] || continue
+    case "$row" in ''|'#'*) continue ;; esac
+    [[ $row =~ ^[a-z_]+= ]] && continue
+    [[ $row =~ ^([0-9a-f]{64})'  '(.+)$ ]] || fail "record_unreadable: malformed row in $RECORD" 2
+    want=${BASH_REMATCH[1]}
+    path=${BASH_REMATCH[2]}
     rows=$((rows + 1))
     # A staged install keeps the same relative paths inside `lua-core/`; a checkout keeps them at the root.
     file="$VERIFY/$path"
@@ -113,13 +120,17 @@ if [ -n "$VERIFY" ]; then
 fi
 
 [ -n "$COMMIT" ] || fail 'commit_required: --commit <sha> (the landed commit this record is about)'
-COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q "${COMMIT}^{commit}")" || fail "commit_unknown: $COMMIT"
+COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q --end-of-options "${COMMIT}^{commit}")" || fail "commit_unknown: $COMMIT"
 SHORT="${COMMIT:0:12}"
 [ -n "$OUT" ] || OUT="$REPO_ROOT/build/lua-tree/$SHORT"
-DIGEST="$(wa_lua_tree_digest "$REPO_ROOT" "$COMMIT")" || fail "lua_inputs_unavailable: cannot digest the Lua tree of $COMMIT" 2
-[ -n "$DIGEST" ] || fail "lua_inputs_unavailable: no sha256 tool for the Lua-tree digest" 7
-TREE="$(git -C "$REPO_ROOT" rev-parse "$COMMIT^{tree}" 2>/dev/null || printf 'unknown')"
-COUNT="$(wa_lua_tree_files "$REPO_ROOT" | grep -c . || true)"
+BLOBS=$(wa_lua_tree_blobs "$REPO_ROOT" "$COMMIT") || fail "lua_inputs_unavailable: cannot list $COMMIT" 2
+for doc in "${WA_LUA_TREE_DOCS[@]}"; do
+  [[ $'\n'$BLOBS == *$'\n'"$doc"$'\t'* ]] || fail "file_missing: $doc is not in $COMMIT" 5
+done
+DIGEST=$(wa_lua_tree_blob_digest <<< "$BLOBS") || fail "lua_inputs_unavailable: cannot digest the Lua tree of $COMMIT" 2
+[[ $DIGEST =~ ^[0-9a-f]{64}$ ]] || fail "lua_inputs_unavailable: invalid Lua-tree digest" 7
+TREE=$(git -C "$REPO_ROOT" rev-parse --verify "$COMMIT^{tree}") || fail "tree_unknown: $COMMIT" 2
+COUNT=$(wc -l <<< "$BLOBS" | tr -d ' ') || fail "lua_inputs_unavailable: cannot count files" 2
 
 if [ "$CHECK" = 1 ]; then
   say "would write $OUT/$MANIFEST_NAME and $OUT/SHA256SUMS over $COUNT file(s) of $COMMIT"
@@ -149,6 +160,7 @@ else
 fi
 
 TMP="$OUT/.$MANIFEST_NAME.$$"
+trap 'rm -f -- "$TMP"' EXIT
 {
   printf 'schema=wasm-agent-lua-tree/1\n'
   printf 'source_commit=%s\n' "$COMMIT"
@@ -156,14 +168,13 @@ TMP="$OUT/.$MANIFEST_NAME.$$"
   printf 'lua_inputs=%s\n' "$DIGEST"
   printf 'built_utc=%s\n' "$BUILT_UTC"
   printf '# sha256  path   (the files scripts/deploy.sh stages into <install>/lua-core)\n'
-  # From the COMMIT's blobs, never from a working tree: a record is about a landed commit, and a checkout that
-  # moved while it was read would otherwise describe a tree nothing installs.
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    blob="$(git -C "$REPO_ROOT" ls-tree -r --full-tree "$COMMIT" -- "$path" 2>/dev/null | awk '{print $3}' | head -1)"
-    [ -n "$blob" ] || fail "file_missing: $path is not in $COMMIT" 5
-    printf '%s  %s\n' "$(git -C "$REPO_ROOT" cat-file blob "$blob" | wa_node_sha256_stdin)" "$path"
-  done < <(wa_lua_tree_files "$REPO_ROOT")
+  # Use the same snapshot as the key and count. Never hash the empty output
+  # of a failed blob read, even if the hash tool itself succeeded.
+  while IFS=$'\t' read -r path blob; do
+    hash=$(git -C "$REPO_ROOT" cat-file blob "$blob" | wa_node_sha256_stdin) || fail "blob_unreadable: $path" 5
+    [[ $hash =~ ^[0-9a-f]{64}$ ]] || fail "blob_digest_invalid: $path" 5
+    printf '%s  %s\n' "$hash" "$path" || fail "record_unwritable: $TMP" 2
+  done <<< "$BLOBS"
 } > "$TMP" || fail "record_unwritable: $TMP" 2
 # Written ONCE per round: an identical rewrite is still a different file to a concurrent reader and to
 # anything that noted its mtime, and the sums below must name exactly the bytes that were signed.
