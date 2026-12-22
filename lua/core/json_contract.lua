@@ -123,15 +123,19 @@ local annotations={description=true,title=true,default=true,examples=true,
 -- and still answers. A keyword that changes the SHAPE of an accepted value (patternProperties,
 -- allOf, propertyNames, ...) is still refused: the guard is a guard, not a rubber stamp.
 -- `nullable` is NOT an annotation: it is handled in validate(), because it changes what is accepted.
-local supported={type=true,properties=true,required=true,enum=true,minimum=true,maximum=true,minLength=true,maxLength=true,minItems=true,maxItems=true,additionalProperties=true,items=true,anyOf=true,
+local supported={type=true,properties=true,required=true,enum=true,minimum=true,maximum=true,minLength=true,maxLength=true,minItems=true,maxItems=true,uniqueItems=true,pattern=true,additionalProperties=true,items=true,anyOf=true,
  nullable=true,
  -- `const` (29/11, mcp-write-tools-are-callable): exactly one allowed value. MEASURED in the brief's session on work: a
  -- connector's write tool declared `const` on one argument, this allowlist did not know it, and supported_schema refused
  -- the WHOLE tool before the server was contacted - the session then hand-built a stdio JSON-RPC call to reach it. It is
  -- the one-element `enum`, so it is honoured exactly like one (validate below), never ignored.
  const=true}
+-- Only audited ECMA-to-Lua translations; never interpret arbitrary regex as Lua.
+local patterns={['^[0-9]{4}-[0-9]{2}-[0-9]{2}$']='^[0-9][0-9][0-9][0-9]%-[0-9][0-9]%-[0-9][0-9]$'}
 local function supported_schema(schema,path)
+ if type(schema)=='table' and schema.pattern~=nil and not patterns[schema.pattern] then return 'schema_unsupported:'..path..':pattern' end
  if type(schema)~='table' then return 'schema_unsupported:'..path end
+ if schema.uniqueItems~=nil and type(schema.uniqueItems)~='boolean' then return 'schema_unsupported:'..path..':uniqueItems' end
  for key in pairs(schema)do if not supported[key] and not annotations[key] then return 'schema_unsupported:'..path..':'..key end end
  for key,sub in pairs(schema.properties or {})do local e=supported_schema(sub,path..'.'..key);if e then return e end end
  for _,sub in ipairs(schema.anyOf or {})do local e=supported_schema(sub,path..'.anyOf');if e then return e end end
@@ -211,6 +215,23 @@ local function accepted_note(schema)
  if #names > ACCEPTED_SHOWN then text = text .. ', ...' end
  return ' (accepted: ' .. text .. ')'
 end
+-- Canonical JSON for uniqueItems: ignore object member order, preserve array order.
+local function unique_key(node)
+ if node.kind=='number' then
+  if node.value==0 then return '0' end
+  local integer=math.tointeger and math.tointeger(node.value)
+  return integer and tostring(integer) or string.format('%.17g',node.value)
+ end
+ if not node.children then return M.compact(node) end
+ local parts={}
+ if node.kind=='object' then
+  for key,value in pairs(node.children)do parts[#parts+1]=json.encode(key)..':'..unique_key(value) end
+  table.sort(parts)
+  return '{'..table.concat(parts,',')..'}'
+ end
+ for i,value in ipairs(node.children)do parts[i]=unique_key(value) end
+ return '['..table.concat(parts,',')..']'
+end
 local function validate(schema,node,path,extra)
  -- OpenAPI/pydantic `nullable: true`: a null is accepted where the schema says it may be, otherwise
  -- the `type` check below would refuse an argument the connector's own contract allows.
@@ -239,10 +260,19 @@ local function validate(schema,node,path,extra)
   if node.value~=node.value or math.abs(node.value)==math.huge then return 'schema_number:'..path end
   if schema.minimum and node.value<schema.minimum or schema.maximum and node.value>schema.maximum then return 'schema_range:'..path end
  elseif node.kind=='string' then
+  if schema.pattern and not node.value:match(patterns[schema.pattern]) then return 'schema_pattern:'..path end
   local length=utf8 and utf8.len(node.value) or #node.value
   if schema.minLength and length<schema.minLength or schema.maxLength and length>schema.maxLength then return 'schema_length:'..path end
  elseif node.kind=='array' then
   if schema.minItems and #node.children<schema.minItems or schema.maxItems and #node.children>schema.maxItems then return 'schema_items:'..path end
+  if schema.uniqueItems then
+   local seen={}
+   for _,item in ipairs(node.children)do
+    local key=unique_key(item)
+    if seen[key] then return 'schema_unique_items:'..path end
+    seen[key]=true
+   end
+  end
   if schema.items then for i,item in ipairs(node.children)do local e=validate(schema.items,item,path..'['..i..']',extra);if e then return e end end end
  elseif node.kind=='object' then
   for _,key in ipairs(schema.required or {})do if not node.children[key] then return 'schema_required:'..path..'.'..key end end

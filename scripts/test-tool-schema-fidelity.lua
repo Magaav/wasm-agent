@@ -258,5 +258,21 @@ check(valid ~= nil, 'an open schema accepts what it does not name')
 
 host.plugins = real_plugins
 
+-- Published filter schemas must accept real calls, not just expose their fields.
+do
+  assert(contract.validate(whatsapp.by_verb.read.parameters,'{"chat":"Example","has":["media"]}'))
+  assert(contract.validate(whatsapp.by_verb.contacts.parameters,'{"q":"Example"}'))
+  local _,err=contract.validate(whatsapp.by_verb.read.parameters,'{"chat":"Example","fields":["id","id"]}')
+  assert(err=='schema_unique_items:arguments.fields',err)
+  assert(contract.validate(whatsapp.by_verb.search.parameters,'{"since":"2026-12-01"}'))
+  assert(not contract.validate(whatsapp.by_verb.search.parameters,'{"since":"2026-1-1"}'))
+  assert(not contract.validate({pattern='.*'},'"test"'))
+  local s={type='array',uniqueItems=true}
+  assert(contract.validate(s,'[1,"1",true,false,null,[],{},[1,2],[2,1]]'))
+  assert(not contract.validate(s,'[{"a":1,"b":[]},{"b":[],"a":1.0}]'))
+  assert(contract.validate({uniqueItems=false},'[1,1]'))
+  assert(not contract.validate({uniqueItems=1},'[]'))
+end
+
 print(('tool schema fidelity: %d check(s), %d failed'):format(checks, failed))
 if failed > 0 then error(('tool schema fidelity: %d check(s) failed'):format(failed)) end
