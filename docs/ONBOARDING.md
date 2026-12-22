@@ -140,6 +140,9 @@ An older ZIP with only `upgrade.sh` cannot perform this procedure. Do not use a 
    Another upgrade refuses until that backup has been archived elsewhere. A successful check proves
    file integrity, not runtime health. Before resuming, use the **original shim** to compare `node`,
    `doctor` and `access` with the recorded identity, role and consent. Never reconnect as a test.
+   The upgrade also runs `wa setup fonts`: the bundled faces are copied to the user font directory,
+   registered under `HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts`, and Windows Terminal's
+   default face is set to JetBrains Mono (the classic console has no fallback face; run `wt` for the icons).
 4. If interrupted, keep WA stopped. On a failed swap the tool attempts to restore the original.
    If `.previous` remains and rollback is needed, first verify it against the backup, move any new
    program directory aside, then rename `.previous` back to `wasm-agent-service`. Do not replace

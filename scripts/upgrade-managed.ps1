@@ -134,6 +134,7 @@ try {
     throw $failure
   }
   Write-Output "Verified program files: $($after.version) $($after.source_commit). WA remains stopped. Rollback: $backup"
+  try { Install-WaFonts -Install $install -Config $config } catch { Write-Warning "wa setup fonts failed: $($_.Exception.Message)" }
 } finally {
   if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 }
