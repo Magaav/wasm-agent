@@ -158,6 +158,17 @@ async function waitFor(predicate, label, timeout = 90000) {
     await sleep(60);
   }
 }
+// The last text chunk may sit unchanged for several frames before [DONE]. The
+// running row has a spinner, and its footer still counts the previous turn.
+// Capture the completed run and its updated totals in the SAME pane snapshot.
+function completedTurn(turn, timeout) {
+  return waitFor(() => {
+    const frame = rows();
+    const finished = frame.some(row => row.trimStart().startsWith('›1·') && row.includes('Δ↑'));
+    const counted = frame[ROWS - 1]?.includes(`${turn} Σ↑`);
+    return finished && counted && frame.some(row => row.includes(`answer ${LINES - 1} to`)) ? frame : null;
+  }, `completed turn ${turn} and its session totals`, timeout);
+}
 const launch = (extra = []) => {
   const command = ['env', '-i', ...Object.entries(ENV).map(([key, value]) => key + '=' + value),
     BIN, '--db', path.join(WORK, 'ledger.db'), 'chat', ...extra].join(' ');
@@ -257,17 +268,8 @@ try {
 
   // ---- NOTHING MOVES: the same question on a screen that has stopped changing -------------------
   //
-  // The byte comparison cannot be made while the answer is still streaming (every new line pushes
-  // the chat up, and that is the chat, not the message). So it is made here: the run has finished,
-  // the request is pinned on the top row, a copy is what changes.
-  await waitFor(() => (screen().includes('answer 69 to') ? true : null), 'the last line of the stream', 30000);
-  let settled = null;
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const now = rows();
-    if (settled && settled.join('\n') === now.join('\n')) break;
-    settled = now;
-    await sleep(250);
-  }
+  // Compare against the finished chat, not a pause in the stream.
+  const settled = await completedTurn(1, 30000);
   key(['C-c']);   // the same 11 characters again: the message floats, nothing else may move
   await waitFor(() => (rows().some(row => row.includes('Copied 11 characters')) ? true : null), 'the second copy notice', 6000);
   const floated = rows();
@@ -366,13 +368,9 @@ try {
   // verified: the layout keeps one row of region for the chat (height.saturating_sub(1)), and nothing drove a
   // window that short. Three rows is the extreme the arithmetic has to survive, and the ONE invariant that
   // must hold there is the brief's own: the session status row is always on screen.
-  // THE TURN SETTLES FIRST (29/11): under the full suite's load the second answer was still streaming when the window
-  // shrank, and below EDITOR_MIN_ROWS (10) the node lays nothing out again - so the frame was the running turn's
-  // status line ('✧ ›1·5s ...') over a footer still laid out for 100 columns. Alone the turn always ended first; this
-  // waits for that instead of racing it. The 3-row invariant is unchanged.
-  // 60 s, not 20 (29/11): the full suite's pool once kept the turn running past 20 s, the timeout was swallowed and
-  // the shrink raced the turn again ('✧ ›1·5s' in the 3-row frame). Still bounded; still only a wait.
-  try { await waitFor(() => (!screen().includes('\u2727 \u203a') ? true : null), 'the second turn to settle', 60000); } catch {}
+  // Below the editor's minimum height it cannot finish laying out a running
+  // turn. Wait for completion before shrinking, not the absence of one spinner glyph.
+  await completedTurn(2, 60000);
   tmux(['resize-window', '-t', SESSION, '-x', '60', '-y', '3']);
   // A BOUNDED WAIT, not a fixed 900 ms (29/11): the status bar is re-laid out for the new width on the node's next
   // frame, and a fixed sleep caught the bar still laid out for 100 columns (only the "d" of the model survived the
