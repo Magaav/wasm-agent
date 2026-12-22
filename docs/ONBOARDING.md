@@ -110,6 +110,39 @@ command directory, **do not install another default, delete the home, run setup 
    identity and consent again before resuming. There is no in-place managed updater in this bootstrap.
    For custom installations use the recorded paths instead of these defaults.
 
+### Offline replacement of an intact default managed guest
+
+Only for an approved **managed** ZIP containing `scripts/upgrade-managed.ps1`.
+The owner runs this locally, as the installing user. No Bash, checkout, Sentinel or network
+is needed for replacement. This does not install Bash, renew consent or reconnect WA.
+An older ZIP with only `upgrade.sh` cannot perform this procedure. Do not use a Latest client ZIP.
+
+1. Record the current identity and access status via the original launcher. Arrange downtime,
+   close WA and stop its runtime and any supervisor by verified path/PID. If uncertain, sign out
+   and back in without starting WA. Back up all three `wasm-agent-service*` directories securely.
+   Do not proceed with a custom layout, missing key or shim, or other incomplete installation.
+2. Obtain the approved ZIP and its exact SHA-256 independently from the operator. From a fresh
+   PowerShell outside the installation, set `$zip` to the absolute ZIP path and `$expected` to the
+   approved 64 hex digits. Check the digest **before executing anything from the archive**:
+
+   ```powershell
+   if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Unapproved ZIP' }
+   $tools = Join-Path $env:TEMP ('wa-maintenance-' + [guid]::NewGuid())
+   Expand-Archive -LiteralPath $zip -DestinationPath $tools
+   & (Join-Path $tools 'scripts/upgrade-managed.ps1') -ArchivePath $zip -ExpectedSha256 $expected
+   ```
+
+3. Check the displayed destination, version and source revision before typing `UPGRADE`.
+   Only the program folder moves; the previous one stays at `%LOCALAPPDATA%\wasm-agent-service.previous`.
+   Another upgrade refuses until that backup has been archived elsewhere. A successful check proves
+   file integrity, not runtime health. Before resuming, use the **original shim** to compare `node`,
+   `doctor` and `access` with the recorded identity, role and consent. Never reconnect as a test.
+4. If interrupted, keep WA stopped. On a failed swap the tool attempts to restore the original.
+   If `.previous` remains and rollback is needed, first verify it against the backup, move any new
+   program directory aside, then rename `.previous` back to `wasm-agent-service`. Do not replace
+   the home or shim. If the new runtime has already used the database, consult the operator about
+   data compatibility before rollback. Never restore an older grant to regain access.
+
 ## Operator preparation (not performed by the bootstrap)
 
 1. Build and verify a versioned Windows package. Publish that exact ZIP to a public

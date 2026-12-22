@@ -116,8 +116,10 @@ live under the configuration directory, not inside the immutable package.
 If a launch fails, inspect the reported log and PID. Never stop all processes
 named `wa`. Existing installations must be upgraded by the external upgrade
 procedure; this fresh installer intentionally refuses them. The bundled sentinel
-and upgrade script are not automatically installed as a service; the current
-upgrade script still needs its shell prerequisites.
+is not installed as a service. For a stopped default managed guest only, an owner can
+run `scripts/upgrade-managed.ps1` from a separately verified new managed ZIP.
+See `docs/ONBOARDING.md` (Recovery) in the source repository for digest verification,
+backup, confirmation and rollback. This operation does not provision Bash or change access.
 
 ## Data and authority
 

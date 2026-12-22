@@ -9,7 +9,7 @@ function Get-WaReleaseFiles {
     'ui/fonts.css', 'ui/fonts/waIcons-Regular.ttf', 'ui/fonts/JetBrainsMono-Regular.ttf',
     'ui/fonts/JetBrainsMono-Bold.ttf', 'ui/fonts/OFL-JetBrainsMono.txt',
     'ui/fonts/LICENSE-SymbolsNerdFont-MIT.txt',
-    'scripts/upgrade.sh', 'LICENSE', 'README.md', 'AGENTS.runtime.md',
+    'scripts/upgrade-managed.ps1', 'LICENSE', 'README.md', 'AGENTS.runtime.md',
     'bin/wa.cmd', 'scripts/first-run.ps1', 'scripts/lib/first-run.ps1',
     'scripts/lib/release-package.ps1', 'scripts/lib/managed-guest.ps1',
     'scripts/lib/windows-bash.ps1', 'install.ps1'
@@ -27,7 +27,11 @@ function Get-WaPackageFiles([string]$Directory) {
 }
 
 function Test-WaReleasePackage([string]$PackagePath) {
-  $root = (Get-Item -LiteralPath $PackagePath -ErrorAction Stop)
+  Test-WaPackageInventory $PackagePath @(Get-WaReleaseFiles)
+}
+
+function Test-WaPackageInventory([string]$PackagePath, [string[]]$Expected) {
+  $root = (Get-Item -Force -LiteralPath $PackagePath -ErrorAction Stop)
   if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'package_directory_required'
   }
@@ -45,7 +49,6 @@ function Test-WaReleasePackage([string]$PackagePath) {
       $manifest.target -cnotin @('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')) {
     throw 'invalid_candidate_identity'
   }
-  $expected = @(Get-WaReleaseFiles)
   if (@($manifest.files).Count -ne $expected.Count) { throw 'manifest_file_count' }
   $seen = @{}
   foreach ($record in $manifest.files) {
