@@ -184,12 +184,16 @@ keys_image() {
   wait_log "$log" "Type a message" 400 || return 1
   printf '\026'
   wait_log "$log" "Image #1" 200 || return 1
+  printf '\033v' # Alt+V when the terminal took Ctrl+V
+  wait_log "$log" "Image #2" 200 || return 1
   leave
 }
 console image image
 drive image image keys_image
 has "$work/image.log" 'Image #1' && ok "an image on the clipboard is attached as [Image #1]" || bad "the image paste regressed: no [Image #1] in the draft"
 has "$work/image.log" 'attached' && ok "and its size is said in the notice" || bad "no attachment notice for the image"
+
+has "$work/image.log" 'Image #2' && ok "Alt+V attaches the next image" || bad "Alt+V did not reach the clipboard reader"
 
 # 4. EMPTY: nothing on the clipboard has its own notice.
 keys_empty() {

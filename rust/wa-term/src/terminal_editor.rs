@@ -2187,6 +2187,8 @@ mod tests {
         type_bytes(&mut e, b"look at ");
         assert_eq!(e.feed(22), Action::Paste, "Ctrl+V asks the host for the clipboard, once");
         assert_eq!(type_bytes(&mut e, b"\x1b[118;5u"), Action::Paste, "and so does kitty's Ctrl+V");
+        assert_eq!(type_bytes(&mut e, b"\x1bv"), Action::Paste, "Alt+V bypasses a terminal's Ctrl+V binding");
+        assert_eq!(type_bytes(&mut e, b"\x1b[118;3u"), Action::Paste, "and so does kitty's Alt+V");
         e.insert_text("[Image #1]");
         assert_eq!(e.text(), "look at [Image #1]");
         e.feed(26);

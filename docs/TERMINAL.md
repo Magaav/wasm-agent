@@ -262,6 +262,12 @@ synchronized update where supported).
   command shim. `wa ui` opens the graphical client. A legacy managed guest needs its original home and a
   verified matching `wa.exe` and `wa-term.exe` pair; do not install a second default or copy a renderer into
   an old installation. See [managed recovery](ONBOARDING.md#recovery).
+- **Windows paste.** In a draft, use Ctrl+V, or **Alt+V** if the terminal intercepts Ctrl+V.
+  No terminal settings change is needed. Try Win+Shift+S, capture a region, then Alt+V:
+  expect one `[Image #1]` and the capture dimensions. Undo it with Ctrl+Z. Paste two lines
+  of Unicode text; both should stay in the draft until you submit. WA reads the local
+  clipboard only on request. `WA_CLIPBOARD=off` disables WA's reads, not the terminal's
+  own text paste. A clipboard image takes precedence over text.
 - **Idle frames and keys.** A Windows console input event can be a key release or resize with no bytes to
   read. In raw mode one worker reads stdin on demand while the editor waits for bytes or its next frame,
   just as on Unix. A timeout does not queue another read. Stop cancels only that worker's pending I/O;
