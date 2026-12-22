@@ -32,6 +32,7 @@ M.ACTING = {
   { verb = "update", lines = {
     "usage: wa update [--check] [--detach|--follow]   update THIS node (tree: the Sentinel deploy; release: the verified bundle)",
     "       wa update <node> [--commit <sha>] [--binary|--tree|--release] [--reason <text>] [--json] [--detach|--follow]",
+    "       wa update <node> --check [--json]   read target role, installed commit and update prerequisites",
     "       wa update <node> --status | --rollback | --to <sha> | --pin | --unpin",
     "  --check is read-only: it says whether this node is behind what an update would install",
     "  --follow follows the install to its end, and is the default; --detach asks and returns at once" } },

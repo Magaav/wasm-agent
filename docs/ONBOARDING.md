@@ -49,6 +49,18 @@ owner); `wa connect` renews it with consent. No automatic login task is installe
 Renewal is a local owner action, not a model decision. Disconnecting assistance
 does not remove an already promoted owner's local master role.
 
+## What an authorized master controls
+
+An approved master can operate the guest's files and run programs with the connected
+Windows account's authority, subject to the guest's grants. The guest need not become a
+master. This does not grant Windows administrator rights, access to unrelated machines,
+or permission to extend or replace the owner's consent.
+
+Use `wa update <node> --check` on the master to inspect a supported peer without
+requesting installation. [Remote update](REMOTE-UPDATE.md) requires its own grant and
+working update machinery. Registration and an active connection alone prove neither.
+For an existing managed installation follow [Recovery](#recovery), not a fresh install.
+
 ## Promotion
 
 `wa network role <node-id> master` is an administrator operation, independent of
