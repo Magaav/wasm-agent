@@ -100,12 +100,15 @@ try {
     }
     'disconnect' {
       . (Join-Path $PSScriptRoot 'lib/managed-guest.ps1')
-      Revoke-WaEnrollment $config
+      Revoke-WaEnrollment $config $install
     }
     'connect' {
       . (Join-Path $PSScriptRoot 'lib/managed-guest.ps1')
       . (Join-Path $PSScriptRoot 'lib/release-package.ps1')
       Test-WaReleasePackage $install | Out-Null
+      if (Test-Path -LiteralPath (Join-Path $config 'binding.json') -PathType Leaf) {
+        throw 'bound_guest_uses_binding: this node is bound; use wa bind status, wa bind renew or wa unbind'
+      }
       $profile = Read-WaEnrollment $config
       if ($profile.service -isnot [string]) { throw 'invalid_enrollment' }
       if ($profile.service -cnotmatch '^http://127\.0\.0\.1:[0-9]+$' -and ($AcceptAccess -or [Console]::IsInputRedirected)) {
@@ -114,7 +117,7 @@ try {
       if (-not $AcceptAccess -and -not (Confirm-WaAccess $profile.service $profile.operators $Hours)) { throw 'access_not_approved' }
       Renew-WaEnrollment -Config $config -Hours $Hours -Consent
       try { Start-WaLocalUi -Install $install -Config $config -Port $profile.port -NoOpen }
-      catch { Revoke-WaEnrollment $config; throw }
+      catch { Revoke-WaEnrollment $config $install; throw }
       Write-Output 'Remote access authorized. Run wa access to verify registration; wa disconnect revokes it.'
     }
     'ui' {

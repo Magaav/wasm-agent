@@ -4361,6 +4361,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-binding-managed-conversion",
+      "kind": "test",
+      "paths": [
+        "scripts/test-binding-managed-conversion.lua"
+      ],
+      "checks": [
+        "scripts/test-binding-managed-conversion.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-binding-mesh",
       "kind": "test",
       "paths": [

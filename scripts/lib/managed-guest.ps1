@@ -52,7 +52,22 @@ function Read-WaEnrollment([string]$Config) {
   if ($profile.schema -ne 1) { throw 'invalid_enrollment' }
   return $profile
 }
-function Revoke-WaEnrollment([string]$Config) {
+function Revoke-WaEnrollment([string]$Config, [string]$Install) {
+  if (Test-Path -LiteralPath (Join-Path $Config 'binding.json') -PathType Leaf) {
+    # An explicit /bind converted this guest: binding.json, not enrollment.json, is its consent record.
+    if (-not $Install) { throw 'install_path_required' }
+    $program = Join-Path $Install 'wa.exe'
+    if (!(Test-Path -LiteralPath $program -PathType Leaf)) { throw 'wa_program_missing' }
+    & $program unbind | Out-Null
+    $status = $LASTEXITCODE
+    $revoked = $false
+    try { $revoked = ((Get-Content -LiteralPath (Join-Path $Config 'binding.json') -Raw) | ConvertFrom-Json).phase -ceq 'revoked' } catch { $revoked = $false }
+    if (-not $revoked) { throw 'binding_unbind_failed' }
+    Write-Output 'Remote access REVOKED (binding). Queued/future calls are refused; outbound polling pauses.'
+    if ($status -ne 0) { Write-Output 'Registry revocation unconfirmed; the local binding is revoked and future calls are refused.' }
+    Write-Output 'Already running native operations may finish. Registry presence can remain briefly until its heartbeat expires.'
+    return
+  }
   $profile = Read-WaEnrollment $Config
   $profile.active = $false
   Write-WaPrivateText (Join-Path $Config 'enrollment.json') ($profile | ConvertTo-Json -Depth 8)
