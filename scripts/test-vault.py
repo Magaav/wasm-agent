@@ -28,6 +28,14 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Explicit Linux mode: use exactly the CLI and library from the caller's Cargo build.
+if __name__ == '__main__' and sys.argv[1:2] == ['--owner-build']:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--owner-build', required=True)
+    build = parser.parse_args().owner_build
+    test = os.path.join(ROOT, 'scripts', 'test-vault-owner.py')
+    sys.exit(subprocess.call([sys.executable, '-I', '-B', test, build]))
+
 ADMIN_TOKEN = "t" * 40
 OPENCODE_KEY = "sk-opencode-SECRET-0123456789"
 REPLACEMENT_KEY = "sk-opencode-SECRET-replacement-5555"
