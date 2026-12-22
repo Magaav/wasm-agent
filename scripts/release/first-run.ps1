@@ -1,7 +1,7 @@
 # Windows first-run shell. Native CLI, configuration and UI remain the runtime.
 # Managed connection requires an existing explicitly approved, pinned guest profile.
 param(
-  [Parameter(Position = 0)][ValidateSet('setup', 'doctor', 'ui', 'connect', 'disconnect')][string]$Command = 'doctor',
+  [Parameter(Position = 0)][ValidateSet('setup', 'doctor', 'ui', 'tui', 'connect', 'disconnect')][string]$Command = 'doctor',
   [ValidateSet('personal', 'guest')][string]$Mode,
   [string]$Name,
   [string]$Workspace,
@@ -119,6 +119,21 @@ try {
       try { Start-WaLocalUi -Install $install -Config $config -Port $profile.port -NoOpen }
       catch { Revoke-WaEnrollment $config $install; throw }
       Write-Output 'Remote access authorized. Run wa access to verify registration; wa disconnect revokes it.'
+    }
+    'tui' {
+      # The terminal TUI. A Linux node is served all the time; here the outbound runtime (serve) starts
+      # with `ui`, so the TUI starts it too (no window) before handing this console to the chat - else
+      # `wa` alone leaves the node offline on the fabric (measured on Enio, 22/12).
+      $current = Read-WaConfiguration $config
+      if ($current['WASM_AGENT_MANAGED'] -eq '1' -and -not $PSBoundParameters.ContainsKey('Port')) {
+        . (Join-Path $PSScriptRoot 'lib/managed-guest.ps1')
+        $Port = (Read-WaEnrollment $config).port
+      }
+      . (Join-Path $PSScriptRoot 'lib/release-package.ps1')
+      Test-WaReleasePackage $install | Out-Null
+      Start-WaLocalUi -Install $install -Config $config -Port $Port -NoOpen | Out-Null
+      & (Join-Path $install 'wa.exe')
+      exit $LASTEXITCODE
     }
     'ui' {
       $current = Read-WaConfiguration $config
