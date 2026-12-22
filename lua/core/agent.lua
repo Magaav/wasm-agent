@@ -211,11 +211,15 @@ end
 
 local GENERIC_ORDER = { "identity", "law", "work", "habits", "style", "language", "time", "memory", "turn" }
 local STACK_ORDER = { "safety", "tools", "guidelines", "skills" }
-local LAYER_ORDER = { "generic", "stack", "workflow", "project", "session" }
+local PIPELINE = [[Deploy according to the target, not the host.
+wa and its managed runtime: use Sentinel, yield and verify once.
+Independent applications: follow their own documented build, deployment and rollback procedures.
+Verify the live target before deployment and functionality afterward.]]
+local LAYER_ORDER = { "generic", "stack", "workflow", "pipeline", "project", "session" }
 -- The prompt's shape, exported for scripts/sync-prompt-docs.lua: the docs render it, never restate it.
 M.PROMPT_LAYERS = {
   order = LAYER_ORDER,
-  sections = { generic = GENERIC_ORDER, stack = STACK_ORDER, workflow = { "workflow" },
+  sections = { generic = GENERIC_ORDER, stack = STACK_ORDER, workflow = { "workflow" }, pipeline = { "pipeline" },
     project = { "project_instructions" }, session = { "environment", "role", "workdir", "keys", "interface" } },
 }
 
@@ -1028,6 +1032,7 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
     generic=sections.section('generic',generic),
     stack=sections.section('stack',stack,{name='wasm-agent'}),
     workflow=workflow,
+    pipeline=sections.section('pipeline',PIPELINE),
     project=sections.section('project',project,{source=agents_path or 'AGENTS.md'}),
     session=sections.section('session',session),
   }
@@ -1036,7 +1041,7 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
   local digest={
     generic=host.sha256(generic),safety=host.sha256(SENTINEL_NOTICE),
     tools=host.sha256(tools_text or ''),guidelines=host.sha256(table.concat(rules,'\n')),
-    skills=host.sha256(skills_block or ''),workflow=host.sha256(workflow or ''),
+    skills=host.sha256(skills_block or ''),workflow=host.sha256(workflow or ''),pipeline=host.sha256(PIPELINE),
     project=host.sha256(project or ''),environment=host.sha256(environment_line),
     workdir=host.sha256(workdir),keys=host.sha256(keys_line or ''),role=host.sha256(tostring(role or 'master')),
   }
