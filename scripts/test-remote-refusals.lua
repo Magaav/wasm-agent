@@ -24,6 +24,8 @@ host.mesh_call=function(raw)
   return '{"enabled":false}'
 end
 local nodes=dofile('lua/core/nodes.lua')
+-- A master defaults to its worktree name, which can also be a fixture peer (e.g. legacy).
+nodes.node_name=function() return 'fixture-local' end
 -- One module instance for this script and tools.lua, so the stubs below are the ones it sees.
 local original_dofile=dofile
 dofile=function(p) if p=='lua/core/nodes.lua' then return nodes end return original_dofile(p) end
