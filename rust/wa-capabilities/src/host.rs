@@ -6424,27 +6424,33 @@ enum Clipboard {
 /// bytes are the tool's stderr, because the notice says what IT said: on 22/11 the console answered "no
 /// clipboard here" over an image on the clipboard and threw the reason away.
 #[derive(Debug, PartialEq)]
+#[cfg(any(not(windows), test))]
 enum ClipAnswer { Bytes(Vec<u8>), Refused(Vec<u8>), Missing }
 
 /// The image types asked of a clipboard, in preference order, and the size a paste may be. Both are
 /// data rather than literals inside the reader so the rules can be tested without a clipboard.
+#[cfg(any(not(windows), test))]
 const CLIPBOARD_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /// The text types, UTF-8 first. These are the types `wl-paste --list-types` listed on this laptop for
 /// text copied in a browser or an editor (measured 22/11): `text/plain;charset=utf-8`, `text/plain`,
 /// `TEXT`, `STRING`, `UTF8_STRING`.
+#[cfg(any(not(windows), test))]
 const CLIPBOARD_TEXT_TYPES: [&str; 5] =
     ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 const CLIPBOARD_MAX: usize = 20 * 1024 * 1024;
 /// The directories a clipboard tool is looked for in when PATH does not name it: a console started by a
 /// window manager or a keybinding can carry a short PATH, and the tool then looked absent while it worked
 /// in a shell beside it - one of the two ways 22/11's "no clipboard here" could be said over an image.
+#[cfg(any(not(windows), test))]
 const CLIPBOARD_TOOL_DIRS: [&str; 3] = ["/usr/bin", "/bin", "/usr/local/bin"];
 /// What `wl-paste` says when there is nothing on the clipboard (measured 22/11: exit 1, that line on
 /// stderr). It is the ONE refusal that means an empty clipboard rather than a broken environment; every
 /// other refusal is the tool's own words in the notice.
+#[cfg(any(not(windows), test))]
 const CLIPBOARD_EMPTY_SAYS: &str = "nothing is copied";
 
 /// The first type this node understands from a clipboard's own type list.
+#[cfg(any(not(windows), test))]
 fn pick_clipboard_type(listed: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(listed);
     CLIPBOARD_TYPES.iter().copied().find(|kind| text.lines().any(|line| line.trim() == *kind))
@@ -6452,6 +6458,7 @@ fn pick_clipboard_type(listed: &[u8]) -> Option<&'static str> {
 
 /// The first TEXT type in the same list. It is asked second: an image wins when a clipboard offers
 /// both, which is what a reader means by a screenshot on the clipboard.
+#[cfg(any(not(windows), test))]
 fn pick_clipboard_text_type(listed: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(listed);
     CLIPBOARD_TEXT_TYPES.iter().copied().find(|kind| text.lines().any(|line| line.trim() == *kind))
@@ -6459,6 +6466,7 @@ fn pick_clipboard_text_type(listed: &[u8]) -> Option<&'static str> {
 
 /// The types a list names, deduplicated, in the clipboard's own spelling: what the notice names when
 /// the list holds nothing this node can paste.
+#[cfg(any(not(windows), test))]
 fn listed_types(listed: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(listed);
     let mut types: Vec<String> = Vec::new();
@@ -6473,6 +6481,7 @@ fn listed_types(listed: &[u8]) -> Vec<String> {
 /// What a tool that ran and failed is reported as: its own first line of stderr, which is the one thing
 /// the reader can act on (`error: XDG_RUNTIME_DIR is invalid or not set in the environment.`), and
 /// "the clipboard is empty" for the single refusal that means that and nothing else.
+#[cfg(any(not(windows), test))]
 fn clipboard_failure(program: &str, stderr: &[u8]) -> String {
     let said = String::from_utf8_lossy(stderr);
     let line = said.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
@@ -6483,6 +6492,7 @@ fn clipboard_failure(program: &str, stderr: &[u8]) -> String {
 
 /// One type list, turned into what the paste answers: the image type it names, else the text type it
 /// names. None means the list names neither, and the caller names the types in the notice instead.
+#[cfg(any(not(windows), test))]
 fn from_type_list(listed: &[u8], program: &str, read: impl Fn(&str) -> ClipAnswer)
     -> Option<Result<Clipboard, String>> {
     let image = pick_clipboard_type(listed);
@@ -6517,6 +6527,7 @@ fn from_type_list(listed: &[u8], program: &str, read: impl Fn(&str) -> ClipAnswe
 /// Every notice names the fact it is: no display variable in this process, no tool to run, the tool's own
 /// words when it refused, an empty clipboard, or the types this node cannot paste. The one line the
 /// footer shows is the error.
+#[cfg(any(not(windows), test))]
 fn read_clipboard_with(host: ClipboardHost, run: impl Fn(&str, &[&str]) -> ClipAnswer)
     -> Result<Clipboard, String> {
     if host.off {
@@ -6588,6 +6599,7 @@ fn clipboard_text(bytes: Vec<u8>) -> Result<Clipboard, String> {
 }
 
 /// Whether `path` is a file this process may run.
+#[cfg(any(not(windows), test))]
 fn is_executable(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else { return false };
     if !meta.is_file() { return false; }
@@ -6599,6 +6611,7 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// used as it is, a bare name is looked for on PATH first - the caller's own environment is the more
 /// specific answer, and it is what the reader always did - and in [`CLIPBOARD_TOOL_DIRS`] after it, for a
 /// console whose PATH is too short to name the tool.
+#[cfg(any(not(windows), test))]
 fn clipboard_tool(program: &str) -> Option<std::path::PathBuf> {
     if program.contains('/') {
         let path = std::path::Path::new(program);
@@ -6611,6 +6624,7 @@ fn clipboard_tool(program: &str) -> Option<std::path::PathBuf> {
 }
 
 /// The closed directory list on its own: what a console with no PATH to speak of still finds.
+#[cfg(any(not(windows), test))]
 fn tool_in_dirs(program: &str) -> Option<std::path::PathBuf> {
     CLIPBOARD_TOOL_DIRS.iter().map(|dir| std::path::Path::new(dir).join(program))
         .find(|candidate| is_executable(candidate))
@@ -6619,6 +6633,7 @@ fn tool_in_dirs(program: &str) -> Option<std::path::PathBuf> {
 /// The real clipboard tool call, and the three answers it can give: its bytes; a refusal, meaning the
 /// tool ran and declined, with its own stderr (`wl-paste` exits 1 for an empty clipboard AND for a
 /// display it cannot reach, and the two are not the same fact); or no such program here.
+#[cfg(any(not(windows), test))]
 fn run_clipboard(program: &str, args: &[&str]) -> ClipAnswer {
     let Some(tool) = clipboard_tool(program) else { return ClipAnswer::Missing };
     match std::process::Command::new(tool).args(args)
@@ -6632,8 +6647,15 @@ fn run_clipboard(program: &str, args: &[&str]) -> ClipAnswer {
 /// The system clipboard, read where this process runs - the way pi and Claude Code do it: one read,
 /// and the text or the image. Err is the one-line notice the footer shows.
 fn read_clipboard() -> Result<Clipboard, String> {
-    read_clipboard_with(ClipboardHost::from_env(), run_clipboard)
+    let host = ClipboardHost::from_env();
+    #[cfg(windows)]
+    return windows_clipboard::read(host.off);
+    #[cfg(not(windows))]
+    read_clipboard_with(host, run_clipboard)
 }
+
+#[cfg(any(windows, test))]
+mod windows_clipboard;
 
 /// The image types this node attaches, decided by the payload's own first bytes and never by a file
 /// name: a path is text a terminal, a file manager or a page hands us, while the bytes are the image.
