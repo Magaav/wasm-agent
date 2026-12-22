@@ -59708,7 +59708,8 @@
       "id": "shell-test-vault",
       "kind": "shell",
       "paths": [
-        "scripts/test-vault.py"
+        "scripts/test-vault.py",
+        "scripts/test-vault-owner.py"
       ],
       "checks": [
         "cli-help",
