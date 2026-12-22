@@ -256,7 +256,20 @@ override) and speaks `wa-term-proto` to it: one JSON line per call on the progra
 stdout (`rust/wa-capabilities/src/screen.rs`). The program owns the transcript, the input box, the panels, the
 keymap, the selection and the opening; the node keeps the terminal itself - raw mode, the key reader thread
 (`console_reader` in `rust/wa-capabilities/src/host.rs`) and the write of every frame (`tty::write_now`, one
-synchronized update on a terminal).
+synchronized update where supported).
+
+- **Windows terminal, not the window.** Run plain `wa` in an interactive terminal using the installation's
+  command shim. `wa ui` opens the graphical client. A legacy managed guest needs its original home and a
+  verified matching `wa.exe` and `wa-term.exe` pair; do not install a second default or copy a renderer into
+  an old installation. See [managed recovery](ONBOARDING.md#recovery).
+- **Idle frames and keys.** A Windows console input event can be a key release or resize with no bytes to
+  read. In raw mode one worker reads stdin on demand while the editor waits for bytes or its next frame,
+  just as on Unix. A timeout does not queue another read. Stop cancels only that worker's pending I/O;
+  restart refuses `terminal_reader_still_active` rather than passing a busy console to the next process.
+  To validate on Windows, open a fresh guest terminal (at least 60×14, colour and opening enabled). Without
+  typing, watch the opening finish and resize the window. Check that `/hel` offers `/help`, a single Esc
+  dismisses the menu, arrow keys and multiline paste work, and exiting restores the shell's echo. A
+  cross-build alone cannot establish any of these observations.
 
 - **One program per console session.** The console's `Screen` starts it on its first call and keeps it for the
   session; nothing else in the binary starts one. `wa:terminal` built a second client (`screen::document`) and so a

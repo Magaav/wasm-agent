@@ -4313,6 +4313,8 @@ struct ConsoleInput {
     stop: bool,
     running: bool,
     raw: Option<crate::tty::RawMode>,
+    #[cfg(windows)]
+    windows_reader: Option<windows_input::Worker>,
     /// The input box, as the program's editor last answered it: the node holds no editor and lays
     /// out from these numbers (`Some` exactly while the box is open). Refreshed by `sync_editor`.
     editor: Option<crate::screen::EditorState>,
@@ -5239,50 +5241,72 @@ mod repaint_tests {
     }
 }
 
-/// One read of what the terminal sent - a keystroke, or a whole escape sequence or paste at once.
-/// Unbuffered on Unix, so "nothing follows this Esc" can be asked of the terminal itself.
-#[cfg(unix)]
-fn read_chunk(_handle: &mut std::io::StdinLock<'_>, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let n = unsafe { libc::read(0, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
-    if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+#[cfg(any(windows, test))]
+mod windows_input;
+#[cfg(windows)]
+use windows_input::RawInput;
+
+// Hold stdin for the lifetime of this reader. On Unix the read itself stays
+// unbuffered, so poll can distinguish a lone Esc from the start of a sequence.
+#[cfg(not(windows))]
+struct RawInput(std::io::StdinLock<'static>);
+#[cfg(not(windows))]
+impl RawInput {
+    fn new() -> Self { Self(std::io::stdin().lock()) }
+
+    #[cfg(unix)]
+    fn ready(&mut self, ms: i32) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut fd, 1, ms) > 0 }
+    }
+    #[cfg(unix)]
+    fn read_chunk(&mut self, buffer: &mut [u8; 512]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let n = unsafe { libc::read(self.0.as_raw_fd(), buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
+        if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+    }
+    #[cfg(not(unix))]
+    fn ready(&mut self, _ms: i32) -> bool { true }
+    #[cfg(not(unix))]
+    fn read_chunk(&mut self, buffer: &mut [u8; 512]) -> std::io::Result<usize> {
+        use std::io::Read;
+        self.0.read(&mut buffer[..1])
+    }
 }
-#[cfg(not(unix))]
-fn read_chunk(handle: &mut std::io::StdinLock<'_>, buffer: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::Read;
-    handle.read(&mut buffer[..1])
-}
-/// Whether another byte arrives within `ms`: an Esc with nothing after it is the Esc key. Where this
-/// cannot be asked (Windows), Esc pressed twice does the same.
-#[cfg(unix)]
-fn byte_ready(ms: i32) -> bool {
-    let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut fd, 1, ms) > 0 }
-}
-#[cfg(not(unix))]
-fn byte_ready(_ms: i32) -> bool { true }
 
 /// Read lines forever, waking anyone waiting each time one lands.
 ///
-/// One reader per process: a second would split the reader's typing between two queues and
-/// neither caller would see the whole of it. The stdin lock is taken once, for the same reason.
+/// One stdin owner per process. Only a raw Windows editor needs a blocking
+/// input worker; cooked consoles and redirected lines never start one.
 fn console_reader() {
     use std::io::BufRead;
-    let stdin = std::io::stdin();
-    let mut handle = stdin.lock();
+    let mut lines = None;
     let mut line = String::new();
-    let editor = console_input().0.lock().unwrap_or_else(|e| e.into_inner()).editor.is_some();
+    let mut raw = {
+        let (lock, wake) = console_input();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop { state.running = false; wake.notify_all(); return; }
+        state.editor.is_some().then(|| {
+            #[cfg(windows)] {
+                let (input, worker) = RawInput::new();
+                state.windows_reader = Some(worker);
+                input
+            }
+            #[cfg(not(windows))] { RawInput::new() }
+        })
+    };
     loop {
-        if editor {
+        if let Some(input) = &mut raw {
             // No key yet: a resize (a maximised window, a split) still redraws now, not at the next
             // key. While a run is live the ticker does the same; this covers an idle chat.
             //
             // While the OPENING owns the screen (host.opening_start) this loop is also its clock: one
             // frame per wait, and a resize ends it. The chat's own rows are not drawn then - every
             // write is held (crate::tty::write) and goes out when it ends.
-            #[cfg(unix)]
             loop {
                 park_while_asked();
-                if byte_ready(opening_wait()) { break; }
+                if input.ready(opening_wait()) { break; }
                 let (lock, wake) = console_input();
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if state.stop { state.running = false; finish_opening(&mut state); wake.notify_all(); return; }
@@ -5298,14 +5322,14 @@ fn console_reader() {
             // While a panel waits on the door, the read is BOUNDED: the tick above only runs between
             // keystrokes otherwise, and a `/status` panel that turned from loading to bars because the
             // reader happened to press a key is not the panel this feature promised.
-            while limits_waiting() && !byte_ready(150) {
+            while limits_waiting() && !input.ready(150) {
                 limit_tick();
             }
             // A hand-over asked after the wait saw a byte: the byte is the command's, so it is not read here.
             #[cfg(unix)]
             if console_input().0.lock().unwrap_or_else(|e| e.into_inner()).park { continue; }
             let mut chunk = [0u8; 512];
-            let read = read_chunk(&mut handle, &mut chunk);
+            let read = input.read_chunk(&mut chunk);
             let (lock, wake) = console_input();
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.stop { state.running = false; finish_opening(&mut state); wake.notify_all(); return; }
@@ -5546,7 +5570,7 @@ state.panel = None;
                     // Esc interrupts the run, as Ctrl+C does, and it does so as ONE act (see
                     // raise_cli_interrupt): the flag, the stamp and the socket shutdown.
                     let mut escape_interrupt = false;
-                    if !state.eof && escape.is_some() && keys.last().copied() == escape && !pasting && !byte_ready(120) {
+                    if !state.eof && escape.is_some() && keys.last().copied() == escape && !pasting && !input.ready(120) {
                         if state.panel.is_some() { let after = state.transcript.panel_escape(); state.panel = Some(after); }
                         else if state.nav {
                             // The chat's own decoder decides whether this Esc closes it: the program holds it.
@@ -5614,7 +5638,7 @@ state.panel = None;
             continue;
         }
         line.clear();
-        let read = handle.read_line(&mut line);
+        let read = lines.get_or_insert_with(|| std::io::stdin().lock()).read_line(&mut line);
         let (lock, wake) = console_input();
         let mut state = match lock.lock() {
             Ok(state) => state,
@@ -5661,6 +5685,11 @@ pub extern "C-unwind" fn input_start(l: *mut LuaState) -> c_int {
     let (lock, _) = console_input();
     match lock.lock() {
         Ok(mut state) => {
+            #[cfg(windows)]
+            if state.stop && state.windows_reader.is_some() {
+                unsafe { wa_host_support::lua::lua_pushnil(l) };
+                return 1;
+            }
             if state.running {
                 push_json(l, &json!({"started": true, "editor": state.editor.is_some()}));
                 return 1;
@@ -7202,6 +7231,16 @@ pub fn restore_input() {
     let (lock, wake) = console_input();
     if let Ok(mut state) = lock.lock() {
         state.stop = true;
+        #[cfg(windows)]
+        if let Some(worker) = &state.windows_reader {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::IO::CancelSynchronousIo;
+            if worker.stop(std::time::Duration::from_millis(250), |thread| {
+                // SAFETY: this is the dedicated stdin worker, whose JoinHandle
+                // stays alive for the call. Never cancel another console's I/O.
+                unsafe { CancelSynchronousIo(thread.as_raw_handle()); }
+            }) { state.windows_reader = None; }
+        }
         // A process leaving mid-opening still gives the reader's screen back, and lets the held writes
         // flow: a blank alternate screen with no cursor is the one failure a terminal program must not
         // have (docs/TERMINAL.md, "Giving the terminal back").
@@ -7309,6 +7348,11 @@ pub extern "C-unwind" fn cli_reexec(l: *mut LuaState) -> c_int {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        if console_input().0.lock().unwrap_or_else(|e| e.into_inner()).windows_reader.is_some() {
+            push_json(l, &json!({"error": "terminal_reader_still_active"}));
+            return 1;
+        }
         // No exec on Windows: run the new process in this console and leave with its status.
         match command.status() {
             Ok(status) => std::process::exit(status.code().unwrap_or(0)),
