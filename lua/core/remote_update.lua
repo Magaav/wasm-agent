@@ -16,7 +16,7 @@
 -- This module has two halves and they run on different nodes:
 --
 --   peer half   `serve(args, caller)` - called from `lua/core/server.lua`'s `node_capability` for
---               capability `update`. It refuses a guest, writes one audit record naming the
+--               capability `update`. It refuses a guest caller, writes one audit record naming the
 --               requesting master and the target commit, moves the peer's runtime tree to the
 --               requested commit (a fast-forward of a landed commit, never a reset), and then hands
 --               the install to the peer's own machinery (`lua/core/update.lua`): the same
@@ -1331,7 +1331,7 @@ function M.check(args, caller)
   local record = update.installed_record(facts.install)
   return {
     ok = true, node = nodes.node_name(), node_id = (nodes.identity() or {}).node_id,
-    install = facts.install, tree = facts.tree, tree_commit = facts.tree_commit,
+    target_role = nodes.role(), install = facts.install, tree = facts.tree, tree_commit = facts.tree_commit,
     installed_commit = record.commit, installed_binary = { source = record.binary_source, release = record.binary_release },
     watcher = facts.sentinel_running == true, stopped = facts.sentinel_stopped == true,
     pending_deploys = facts.pending_deploys or {},
@@ -1848,7 +1848,7 @@ end
 -- `wa update <node> [--commit <sha>] [--rendezvous]` asks another node to update itself;
 -- `wa update <node> --status [--id <record>]` reads back what it installed. With no node named,
 -- `wa update` is exactly what it was: this node updating itself (lua/core/update.lua). The CLI is
--- the same two calls the `node_update` tool makes, so a human and a model see one answer.
+-- the same request, status and read-only check paths as the `node_update` tool.
 --
 -- Returns nil when the arguments do not name a node, so the caller keeps its local path, and an exit
 -- code otherwise (0 settled/queued, 1 refused) - a script can tell a refusal from a result.
@@ -1856,7 +1856,35 @@ function M.cli(argv)
   argv = type(argv) == 'table' and argv or {}
   local selector = argv[2]
   if type(selector) ~= 'string' or selector == '' or selector:sub(1, 2) == '--' then return nil end
-  local options, as_json = {}, false
+  -- Handle a check before any pin, install or follow path. Never silently turn
+  -- a mixed command into an install, regardless of the order of the flags.
+  local check, as_json, other = false, false, false
+  for i = 3, #argv do
+    if argv[i] == '--check' then check = true
+    elseif argv[i] == '--json' then as_json = true
+    else other = true end
+  end
+  if check then
+    if other then
+      print(as_json and json.encode({ok=false, error='check_conflict', effect='none'})
+        or 'wa update: --check accepts only --json; nothing was asked')
+      return 1
+    end
+    local report = M.inspect(nodes.remote_call, selector)
+    local success = report.ok == true and not report.error
+    if as_json then
+      print(json.encode(report))
+    elseif not success then
+      print(selector .. ': check failed: ' .. tostring(report.error or 'remote_answer_unreadable'))
+    else
+      local reason = type(report.preconditions) == 'table' and report.preconditions.error
+      print(string.format('%s: role %s; installed %s; watcher %s; %s (read only)', selector,
+        report.target_role or 'unknown', report.installed_commit or 'unknown',
+        report.watcher == true and 'verified' or 'unverified', reason or 'no blocker reported'))
+    end
+    return success and 0 or 1
+  end
+  local options = {}
   local index = 3
   while argv[index] do
     local flag = tostring(argv[index])
@@ -1897,6 +1925,7 @@ function M.cli(argv)
       index = index + 2
     elseif flag == '--help' or flag == '-h' then
       print('wa update <node> [--commit <sha>] [--binary|--tree|--release] [--rendezvous] [--reason <text>] [--session <id>] [--json]')
+      print('wa update <node> --check [--json]   read target role, installed commit and update prerequisites; no install')
       print('wa update <node> --status [--id <record>] [--json]')
       print('wa update <node> [--follow|--detach]  asks, then follows the node\'s own answer until it settles')
       print('  --follow   attach to the newest record without asking again; --detach asks and returns')

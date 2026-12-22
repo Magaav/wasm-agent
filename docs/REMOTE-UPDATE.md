@@ -5,6 +5,7 @@ own rules; the master only asks, reads back and is told once. What is admitted i
 request, never a child shell.
 
 ```
+wa update openclaw --check --json           # inspect this peer without requesting an install
 wa update openclaw                          # origin/main, on openclaw, by openclaw's Sentinel
 wa update openclaw --commit <40-hex>        # one exact landed commit
 wa update openclaw --rendezvous             # the registry that node runs (scripts/deploy-rendezvous.sh)
@@ -63,7 +64,7 @@ capability call from a node the roster/binding already trust (`lua/core/server.l
 ### Peer half: `serve(args, caller)` (capability `update`)
 
 1. **Authority.** `nodes.author_of(caller)` — the binding's author check, or the roster's master
-   role. A guest is refused `forbidden_role`; nothing is executed and no tree is touched.
+   role. A guest **caller** is refused `forbidden_role`; a guest **target** needs no promotion.
 2. **Audit.** One record per request, `<config>/remote-update/<record>.json`, naming the requesting
    node's id, name, key prefix, the basis it was admitted on (`roster`/`binding`), the level, the
    requesting session, the target commit, the door and the request file. Plus one line in the peer's
@@ -113,8 +114,16 @@ session reported back.
 The capability is not classified in `server.lua`'s `MESH_VERBS`, so a mesh attestation grades it
 `call` — the strongest grant — rather than inheriting `control`'s price for a shell. On a bound node the
 managed allow-list must also name it (`update=true`), and the handler still refuses anyone
-`author_of` does not name as a master. So a guest is refused twice, and a master without the grant is
-refused by the mesh before the handler runs.
+`author_of` does not name as a master. A **guest target** may accept an authorized master's
+request without changing its own role. A **guest caller** cannot initiate peer updates. Being
+listed as a master does not replace the target's grant or override revocation.
+
+`wa update <node> --check` uses the same signed, read-only check as `node_update` with
+`action="check"`. Only `--json` may accompany this check. Success means the peer returned
+its report, **not** that an install is possible or took place. Check `preconditions.error`
+(e.g. `no_watcher`), `watcher` and `installed_commit`. Older peers may omit `target_role`.
+For managed Windows packages, see [Recovery](ONBOARDING.md#recovery): a missing supervisor
+or an unsupported upgrade path is not a reason to promote or re-enroll the guest.
 
 ## The prebuilt binary a remote update needs
 
@@ -140,7 +149,7 @@ row says `release failed (...): <reason>` and keeps its log beside the queue.
 
 ## Proof
 
-- `scripts/test-remote-update.lua` — guest refused; master admitted; the tree fast-forwards; exactly
+- `scripts/test-remote-update.lua` — guest caller refused; authorized master admitted on a guest; the tree fast-forwards; exactly
   one `request deploy --if-no-pending`; the audit record and line name the requester and the commit;
   `commit_not_on_main`, `commit_not_reachable` and `tree_dirty` refused by name; the outcome read from
   `installed.txt` + `deploy-result.json` reports `prebuilt-release`; one notice to the requesting

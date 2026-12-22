@@ -1,4 +1,4 @@
--- Remote update: admit a master, refuse a guest, record who asked and for what commit, and hand the
+-- Remote update: admit an authorized master, refuse a guest caller, record who asked, and hand the
 -- outcome back to the requesting session exactly once.
 --
 -- The shape this exists for was measured on 2026-11-10, from `wasm_the_first`: no install could cross
@@ -266,11 +266,56 @@ ok(refused_guest and refused_guest.error == "forbidden_role", "a guest is refuse
 ok(#(listing(accepted_dir) or "") == before_accepts, "and no accept record exists for it",
   listing(accepted_dir))
 
+-- Simulate a managed guest in memory. A master label alone isn't an operator grant.
+do
+  local enrollment = dofile('lua/core/enrollment.lua')
+  local path, getenv, read_file = enrollment.path(), host.getenv, host.read_file
+  local profile = {schema=1, service='https://example.invalid', local_role='guest',
+    active=true, expires_at=host.now()+3600, operators={{node_id=MASTER.node_id, public_key=MASTER.public_key}}}
+  host.getenv = function(name)
+    if name == 'WASM_AGENT_MANAGED' then return '1' end
+    return getenv(name)
+  end
+  host.read_file = function(file)
+    if file == path then return json.encode(profile) end
+    return read_file(file)
+  end
+  local peer = remote.serve({action='check'}, MASTER)
+  ok(peer.ok and peer.target_role == 'guest', 'the pinned operator can inspect a managed guest')
+  local other = {role='master', name=MASTER.name, node_id=MASTER.node_id, public_key=GUEST.public_key}
+  local function refused(caller, why)
+    local reply = remote.serve({action='check'}, caller)
+    ok(reply.error == 'forbidden_role' and reply.effect == 'none', why)
+  end
+  refused(other, 'a different operator key cannot inspect the guest')
+  profile.active = false
+  refused(MASTER, 'revocation blocks the pinned operator')
+  profile.active, profile.expires_at = true, host.now()-1
+  refused(MASTER, 'expiry blocks the pinned operator')
+  host.getenv, host.read_file = getenv, read_file
+end
+
+-- The peer may itself be a guest. Authority comes from the verified caller,
+-- not from promoting the target. Checking prerequisites must not queue work.
+local saved_getenv = host.getenv
+host.getenv = function(name)
+  if name == 'WASM_AGENT_NODE_ROLE' then return 'guest' end
+  return saved_getenv(name)
+end
+ok(dofile('lua/core/nodes.lua').role() == 'guest', 'the receiving node is a guest')
+local denied_check = remote.serve({ action = 'check' }, GUEST)
+ok(denied_check.error == 'forbidden_role', 'a guest caller cannot inspect another peer through update')
+local checked_guest = remote.serve({ action = 'check' }, MASTER)
+ok(checked_guest.ok and checked_guest.target_role == 'guest' and checked_guest.installed_commit == BASE,
+  'the authorized master can inspect the guest and see its installed commit', json.encode(checked_guest))
+ok(#started_operations == 0 and #issued_matching('request deploy') == 0 and head == BASE,
+  'checks neither change the tree nor start an operation or install')
 
 -- ---- 2. a master is admitted, and the peer's own installer door is used -------------------------
 issued, log_lines = {}, {}
 local admitted = remote.serve({ action = "request", commit = TARGET, reason = "the fabric update test",
   session = "session-1" }, MASTER)
+host.getenv = saved_getenv
 -- ACCEPTED, NOT QUEUED (mission fleet-update-survives-a-slow-relay, item 2): the pre-update backup and
 -- the sentinel request are 108 s on `work` against a 42 s relay deadline, so they are handed to a child
 -- of this node's own operation manager and the peer answers at once. The child runs the SAME update.run()
@@ -770,6 +815,35 @@ remote.facts = real_facts
 put(install .. "/runtime-worktree.txt", real_tree .. "\n")
 remote.facts_options = { install = install, sentinel_dir = sentinel_dir }
 ok(saved_runtime ~= nil, "the fixture tree record was restored after the treeless case")
+
+-- A remote check has its own read-only path. Stub the transport, not the CLI parser.
+do
+  local inspect, request, status, output = remote.inspect, remote.request, remote.status, print
+  local calls, lines = 0, {}
+  print = function(line) lines[#lines+1] = line end
+  remote.request = function() error('check reached install') end
+  remote.status = function() error('check followed an update') end
+  remote.inspect = function(_, selector)
+    return inspect(function(peer, capability, args)
+      assert(peer == 'peer' and capability == 'update' and args.action == 'check')
+      calls = calls + 1
+      return {ok=true, target_role='guest', watcher=false, preconditions={error='no_watcher'}}
+    end, selector)
+  end
+  local code = remote.cli({'update','peer','--check','--json'})
+  assert(code == 0 and calls == 1 and #lines == 1 and json.decode(lines[1]).preconditions.error == 'no_watcher',
+    'the check succeeded, the watcher did not: preserve both facts')
+  assert(remote.cli({'update','peer','--check'}) == 0 and lines[#lines]:find('no_watcher',1,true))
+  for _, flag in ipairs({'--pin','--unpin','--rollback','--release','--detach','--follow','--status','--force'}) do
+    assert(remote.cli({'update','peer',flag,'--check'}) == 1)
+    assert(remote.cli({'update','peer','--check',flag}) == 1)
+  end
+  assert(calls == 2, 'mixed modes must not contact the peer')
+  remote.inspect = function() return {error='forbidden_role'} end
+  assert(remote.cli({'update','peer','--check'}) == 1 and lines[#lines]:find('forbidden_role',1,true))
+  remote.inspect, remote.request, remote.status, print = inspect, request, status, output
+  ok(true, 'remote --check is read-only, reports missing prerequisites and propagates refusals')
+end
 
 -- ---- 8. `wa update` with no node still means this node -----------------------------------------
 ok(remote.cli({ "update", "--check" }) == nil, "`wa update --check` is not the remote form")

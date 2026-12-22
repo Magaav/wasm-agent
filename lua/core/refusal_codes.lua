@@ -78,6 +78,7 @@ return {
   ['capture_snapshot_required']='capture_view.lua',
   ['capture_unreadable']='capture_view.lua',
   ['capture_view_invalid']='capture_view.lua',
+  ['check_conflict']='remote_update.lua',
   ['checked_boolean_required']='routed_calls.lua',
   ['child_running']='agent_control.lua',
   ['codemode_close_failed']='codemode.lua',
