@@ -37,6 +37,34 @@ mod journal;
 /// so from outside it looks idle rather than stuck. If this stops moving, the
 /// interpreter is not running anything, and that is a fact worth reporting.
 static BEAT_MS: AtomicU64 = AtomicU64::new(0);
+// Boot snapshot, never a side effect of polling /health. The supervisor must
+// keep the recovery channel open even on a node with no durable protection.
+static VAULT_BOOT: OnceLock<wa_vault::ensure::Report> = OnceLock::new();
+
+fn start_vault_check() {
+    use wa_vault::ensure::Report;
+    let dir = crate::vault_cli::vault_dir();
+    // Candidate proofs and fast rows run with temporary homes, but share the
+    // caller's uid, kernel keyring and sometimes even its vault override.
+    if std::env::var("WASM_AGENT_MANAGED").as_deref() == Ok("0") || std::env::var_os("WA_TEST_VAULT_ROOT").is_some() {
+        let _ = VAULT_BOOT.set(Report::pending("skipped", "run wa vault ensure as the node owner"));
+        return;
+    }
+    if !dir.is_absolute() {
+        let _ = VAULT_BOOT.set(Report::pending("vault_invalid", "check the node home"));
+        return;
+    }
+    let options = wa_keystore::Options::from_env(dir);
+    let started = std::thread::Builder::new().name("vault-ensure".into()).spawn(move || {
+        let report = wa_vault::ensure::ensure(&options, true);
+        eprintln!("[serve] vault: {} action={} next={}", report.state, report.action, report.next);
+        let _ = VAULT_BOOT.set(report);
+    });
+    if started.is_err() {
+        let _ = VAULT_BOOT.set(Report::pending("check_failed", "run wa vault ensure"));
+    }
+}
+
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// Rate-limits the "the node-thread is stalled" line so a wedged node cannot fill a log.
 static STALL_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
@@ -2123,6 +2151,8 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
         // runtime-worktree.txt naming a path that no longer exists, and a supervisor whose record names another home -
         // the 24/11 shape - said nothing before this field.
         "install": install_health(),
+        "vault": node_wide.then(|| VAULT_BOOT.get().copied().unwrap_or_else(||
+            wa_vault::ensure::Report::pending("checking", "retry /health"))),
         // THE NODE'S OWN WAKE STATE (Fable 24/11, from the live stall): the last placement tick's outcome by name
         // (`ok` / `selfloop_tick_failed`), the due and dispatchable counts, the age of the oldest dispatchable
         // due row and the last dispatch time. Additive: nothing above moved. `known: false` is a named answer,
@@ -2770,6 +2800,7 @@ pub fn run(first: Core, factory: Box<dyn Fn() -> Lua + Send + Sync>, port: u16, 
             std::process::exit(3);
         }
     };
+    start_vault_check();
     // THE LOCAL TOKEN (crate::local_token): written once the port is ours and before any service or child
     // starts, so nothing started after this point is handed it in an environment. The log names the path only.
     match crate::local_token::install(port) {

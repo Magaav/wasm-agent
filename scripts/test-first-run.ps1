@@ -109,6 +109,16 @@ function Test-Client {
           $Start.EnvironmentVariables['WASM_AGENT_VAULT_DIR'] -ne (Join-Path $fixture.home '.wasm-agent/vault') -or
           $Start.EnvironmentVariables.ContainsKey('WASM_AGENT_VAULT_PASSPHRASE')) { throw 'ambient_vault_leaked' }
       $fixture.calls += $Start.Arguments
+      if ($Start.Arguments -eq 'vault --help') {
+        $usage = "usage: wa vault <command>`n  status read`n  init create"
+        if ($fixture.mode -like 'native*') { return "$usage`n  ensure [--check]" }
+        return $usage
+      }
+      if ($Start.Arguments -eq 'vault ensure --json') {
+        if ($fixture.mode -eq 'native-broken') { throw 'vault_command_failed' }
+        if ($fixture.mode -eq 'native-unknown') { return '{"state":"unknown","provisioned":true}' }
+        return '{"state":"ready","provisioned":true,"verified":true}'
+      }
       if ($Start.Arguments -eq 'vault init --no-recovery') {
         if ($fixture.mode -ne 'new') { throw 'unexpected_init' }
         $fixture.mode = 'present'
@@ -130,12 +140,16 @@ function Test-Client {
       $fixture.home = $dir; $fixture.exe = $exe
       $fixture.mode = 'new'; $fixture.calls = @()
       $answer = @(Initialize-WaClientVault $dir $exe; Initialize-WaClientVault $dir $exe)
-      Check ($answer.Count -eq 2 -and ($fixture.calls -join ',') -eq 'vault status,vault init --no-recovery,vault status,vault status') "vault: isolated $part init once, verify and rerun without output leak"
+      Check ($answer.Count -eq 2 -and ($fixture.calls -join ',') -eq 'vault --help,vault status,vault init --no-recovery,vault status,vault --help,vault status') "vault: isolated $part init once, verify and rerun without output leak"
     }
-    foreach ($mode in 'unknown','broken','volatile','damaged') {
+    $fixture.mode = 'native'; $fixture.calls = @()
+    $answer = Initialize-WaClientVault $dir $exe
+    Check ($answer -match 'verified' -and ($fixture.calls -join ',') -eq 'vault --help,vault ensure --json') 'verified client uses native ensure'
+    foreach ($mode in 'native-broken','native-unknown','unknown','broken','volatile','damaged') {
       $fixture.mode = $mode; $fixture.calls = @()
       Refuse { Initialize-WaClientVault $dir $exe } 'vault_'
-      Check (($fixture.calls -join ',') -eq 'vault status') "vault: never initializes over $mode state"
+      $expected = if ($mode -like 'native*') { 'vault --help,vault ensure --json' } else { 'vault --help,vault status' }
+      Check (($fixture.calls -join ',') -eq $expected) "vault: never initializes over $mode state"
     }
   }
   Test-ClientVault

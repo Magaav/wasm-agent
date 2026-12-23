@@ -112,6 +112,9 @@ fi
 
 # No automatic slot now: a reboot locks it, by name, and the recovery code opens it.
 wa lock lock || fail "lock"
+wa check-owner ensure --check --json || fail "owner slot not recognized"
+out check-owner | grep -q '"state":"owner_required"' || fail "locked human slot reported ready"
+out check-owner | grep -q '"verified":false' || fail "unattended check claimed a human proof"
 if wa list list; then fail "opened with no slot that could"; fi
 out list | grep -q 'vault_locked_after_reboot: the keyring slot was lost (reboot) and no automatic slot is enrolled; run wa vault unlock' || fail "locked reason not named"
 out list | grep -q sealed_blob_refused && fail "a bare sealed_blob_refused"
@@ -169,12 +172,17 @@ wa old-reveal reveal k || fail "legacy root did not open"
 [ "$(head -1 "$OUT/$n-old-reveal.out")" = "$CANARY" ] || fail "wrong legacy value"
 wa old-status status || fail "status"
 out old-status | grep -q '^WARNING: only the volatile keyring slot' || fail "no loud warning for a keyring-only vault"
+if WASM_AGENT_VAULT_AUTO_TPM2=off wa volatile-check ensure --json; then fail "volatile reported ready"; fi
+out volatile-check | grep -q '"state":"keyring_only"' || fail "volatile state not named"
+[ ! -e "$V/root-key.slots" ] || fail "TPM opt-out ignored"
 if wa old-lock lock; then fail "lock dropped the only slot"; fi
 out old-lock | grep -q lock_refused_no_durable_slot || fail "lock refusal not named"
 # Restore the scratch durable slot just long enough for a safe per-vault lock.
 restore_slots
 wa simulate-reboot lock || fail "scratch lock"
 rm -- "$V/root-key.slots" "$V"/slot-recovery-*.wrap
+if wa locked-check ensure --json; then fail "lost key reported ready"; fi
+out locked-check | grep -q '"state":"locked"' || fail "lost key not preserved"
 if wa old-list list; then fail "a lost keyring-only vault opened"; fi
 out old-list | grep -q 'vault_keyring_lost_no_durable_slot' || fail "lost keyring-only not named"
 if wa reinit-noflag reinit; then fail "reinit without the flag"; fi

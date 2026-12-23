@@ -490,7 +490,31 @@ ensure_node_vault() (
   for dir in "$node_home/.wasm-agent" "$WASM_AGENT_VAULT_DIR"; do
     [ ! -L "$dir" ] || die 'vault_symlink_refused: check the node home'
   done
-  # A missing, unsupported or broken status is not permission to initialize.
+  # Only a positive capability answer selects a protocol. Never retry a
+  # refused ensure using the older, weaker presence check.
+  usage=$("$@" vault --help </dev/null) || die 'vault_help_failed'
+  printf '%s\n' "$usage" | grep -q '^usage: wa vault <command>' || die 'vault_help_failed'
+  if printf '%s\n' "$usage" | grep -q '^  ensure '; then
+    # The one-time recovery code belongs only on an owner's private terminal.
+    if [ -t 1 ] && [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
+      check=$("$@" vault ensure --check </dev/null 2>/dev/null) || {
+        case "$check" in
+          'vault_ensure: missing '*)
+            say 'Initializing the node vault. Save the recovery code offline.'
+            "$@" vault init </dev/tty >/dev/tty 2>&1 || die 'vault_init_failed: run wa vault status before retrying' ;;
+        esac
+      }
+    fi
+    result=$("$@" vault ensure </dev/null) || die 'vault_not_ready: preserve existing state; run wa vault ensure --check'
+    case "$result" in
+      'vault_ensure: ready '*) say 'node vault: present, durable slot verified' ;;
+      'vault_ensure: owner_required '*) say 'node vault: owner_required; verify saved recovery or passphrase privately' ;;
+      *) die 'vault_not_ready: unsupported vault ensure result' ;;
+    esac
+    exit 0
+  fi
+  # Compatibility only: an explicitly older release advertising status and init.
+  printf '%s\n' "$usage" | grep -q '^  status ' && printf '%s\n' "$usage" | grep -q '^  init ' || die 'vault_help_failed'
   state=$("$@" vault status </dev/null) || die 'vault_status_failed: check the installed wa vault status'
   if [ "$(printf '%s\n' "$state" | sed -n '/^root:/p')" = 'root: missing' ]; then
     if [ -t 1 ] && [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
@@ -515,7 +539,7 @@ ensure_node_vault() (
     END { exit !(summaries == 1 && positive && usable) }
   ' ||
     die 'vault_durable_slot_required: preserve this vault; inspect wa vault status before adding a recovery slot'
-  say 'node vault: present, durable slot verified'
+  say 'node vault: legacy release, durable slot present; unlock not verified'
 )
 
 if [ "$ACTION" != check ] && [ "$ROLLBACK" != 1 ]; then

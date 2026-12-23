@@ -9,7 +9,7 @@
     # Allow the exact published predecessor during the signed release transition.
     if ($hash -eq 'db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9') {
         Write-Warning 'Published installer predates vault setup. Run wa vault status and, only if missing, wa vault init.'
-    } elseif ($hash -ne '2efaf67d07d87a4217f633b9efc6e730ff7d2dcfe5fb4e988f219ad0726eb2a4') {
+    } elseif ($hash -ne 'd96c458376a84c293815636e1837a0eb0a6f856fea5a0d42cfea8e05602478cf') {
         throw 'installer_hash_mismatch: GitHub Latest is not the reviewed Windows installer'
     }
     & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))) -Guest

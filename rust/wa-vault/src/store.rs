@@ -16,6 +16,7 @@ use std::sync::Mutex;
 pub const DOC_FILE: &str = "vault.json";
 /// The audit log file, under the store directory.
 pub const AUDIT_FILE: &str = "audit.log";
+pub(crate) const LOCK_FILE: &str = ".vault.lock";
 
 pub trait Store: Send + Sync {
     fn begin_commit(&self, _head: &str) -> Result<Option<std::fs::File>, String> {
@@ -55,7 +56,7 @@ impl FileStore {
         std::fs::create_dir_all(&self.dir).map_err(|_| "vault_dir")?;
         // Stable inode: vault.json itself is replaced on every commit.
         let file = std::fs::OpenOptions::new().create(true).append(true)
-            .open(self.dir.join(".vault.lock")).map_err(|_| "vault_lock_unavailable")?;
+            .open(self.dir.join(LOCK_FILE)).map_err(|_| "vault_lock_unavailable")?;
         file.try_lock().map_err(|_| "vault_busy")?;
         Ok(file)
     }

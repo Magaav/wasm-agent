@@ -130,6 +130,16 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof(path), "%s/.wasm-agent/vault", home);
     if (strcmp(path, getenv("WASM_AGENT_VAULT_DIR"))) return 3;
     snprintf(path, sizeof(path), "%s/.wasm-agent/fixture-root", home);
+    if (!strcmp(argv[2], "ensure")) {
+      if (argc != 3 || isatty(0)) return 7;
+      if (!strcmp(mode, "native-broken")) { puts("fixture-private-output"); return 1; }
+      if (!strcmp(mode, "native-unknown")) { puts("fixture-private-output"); return 0; }
+      if (access(path, F_OK)) {
+        FILE *f = fopen(path, "a"); if (!f) return 5;
+        fputs("init\n", f); fclose(f);
+      }
+      puts("vault_ensure: ready action=none"); return 0;
+    }
     if (!strcmp(argv[2], "status")) {
       if (!strcmp(mode, "broken")) { puts("root: missing"); return 1; }
       if (!strcmp(mode, "unknown")) { puts("root: unknown"); return 0; }
@@ -152,7 +162,10 @@ int main(int argc, char **argv) {
     return 6;
   }
   if (argc == 3 && !strcmp(argv[1], "vault") && !strcmp(argv[2], "--help")) {
-    puts("usage: wa vault <command>"); return 0;
+    const char *mode = getenv("WA_STUB_VAULT");
+    puts("usage: wa vault <command>\n  status read\n  init create");
+    if (!mode || !strncmp(mode, "native-", 7)) puts("  ensure [--check]");
+    return 0;
   }
   if (argc > 1 && strcmp(argv[1], "--build-info") == 0) {
     printf("version=%s\ncommit=%s\ntree=unknown\ndirty=false\nsource=git\nbuilt_epoch=1\nancestors=3\nancestors_complete=true\n",
@@ -763,13 +776,13 @@ case "$out" in *'previous bytes'*) ok 'it says that process is running the bytes
 kill "$OLD_PID" 2>/dev/null; wait "$OLD_PID" 2>/dev/null
 
 # A refusal or unknown status must never lead to a fresh vault or a success line.
-for mode in broken unknown volatile refuse incomplete symlink damaged; do
+for mode in native-broken native-unknown broken unknown volatile refuse incomplete symlink damaged; do
   hv="$T/vault-$mode"; pv="$hv/.local/bin"; mkdir -p "$hv/.wasm-agent"
   if [ "$mode" = symlink ]; then ln -s "$T/elsewhere" "$hv/.wasm-agent/vault"; fi
   home_run "$hv" "$pv" "$(freeport)" WA_STUB_VAULT="$mode" -- --no-service >/dev/null 2>&1
   case "$mode" in
     broken) why=vault_status_failed ;;
-    unknown) why=vault_not_ready ;;
+    native-broken|native-unknown|unknown) why=vault_not_ready ;;
     volatile|incomplete|damaged) why=vault_durable_slot_required ;;
     refuse) why=vault_init_required ;;
     symlink) why=vault_symlink_refused ;;

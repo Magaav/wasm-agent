@@ -564,10 +564,38 @@ the terminal with echo off, or from stdin - never an argument; a recovery code i
 **A new vault** (no forced `WASM_AGENT_VAULT_KEYSTORE`) gets keyring + `tpm2` where `systemd-creds` round-trips
 (+ `passphrase` when `WASM_AGENT_VAULT_PASSPHRASE` is set); `wa vault init` also enrolls `recovery` and prints the
 code once. An implicit creation (first `wa vault set`, the kernel runtime) prints no code - it cannot know a person
-is reading - and says `vault_created_without_durable_slot` when nothing durable was enrolled.
+is reading - and refuses with `vault_creation_refused_no_durable_slot` rather than publishing a volatile-only root.
 `WASM_AGENT_VAULT_AUTO_TPM2=off` skips the automatic tpm2 enrollment. A forced protection keeps the old
 single-file layout. `root-key.wrap` stays the keyring slot, so a build from before slots still opens the vault
 while the keyring key is present.
+
+### Vault readiness
+
+`wa vault ensure [--check] [--json]` never prompts or emits credentials. `--check` does not
+write, create, or reseed a keyring. Without it, the CLI holds the vault lease and creates a
+new, independent root only in an empty vault. It uses the usual durable methods above or
+Windows user-scope DPAPI. There is no automatic downgrade to a host-only key. Android/Termux
+uses a private passphrase and recovery, not an assumed Android Keystore integration.
+
+| `state` | Meaning and action |
+| --- | --- |
+| `ready` | A durable wrap actually opened, independently of the volatile cache. `automatic: true` means no human secret was needed. A verified supplied passphrase is not a promise of unattended unlock. |
+| `owner_required` | Human protection is structurally present but unverified. Check the saved secret privately; presence cannot prove an offline recovery code works. |
+| `keyring_only` | The volatile key still opens the root. **Before reboot** run `wa vault slot add recovery` in a private terminal and save the code offline. |
+| `missing` | No vault. If unattended enrollment cannot run, use `wa vault init` privately and save the code offline. |
+| `locked`, `vault_incomplete`, `vault_invalid`, `vault_durable_unverified` | Preserve existing files. Inspect `wa vault status` and the configured machine or owner unlock path; never reinitialize to make health green. |
+| `vault_busy` | Another writer or an unavailable lease. Retry after the transaction. |
+
+Exit zero means provisioned (`ready` or `owner_required`), **not** necessarily verified.
+Other outcomes are nonzero. `action` is `created`, `enrolled`, or `none`. An accessible
+legacy keyring-only vault can gain an enabled TPM2 slot or an explicitly provided passphrase
+slot. The new wrap must return the original key before its manifest is committed. An existing
+durable layout is never rewritten by this check, even if damaged. No entry is re-encrypted.
+
+`wa serve` checks once after binding, outside the request path. The node-wide `/health.vault`
+boot snapshot may initially say `checking`; scratch runs (`WASM_AGENT_MANAGED=0` or
+`WA_TEST_VAULT_ROOT`) report `skipped`. Polls never open or create a vault. A failed check
+leaves recovery reachable. Use the CLI for current state after a repair.
 
 **Migration.** A keyring-only vault whose key is still present: `wa vault slot add tpm2` (no human) and
 `wa vault slot add recovery` (store the printed code offline), optionally `wa vault slot add passphrase`. A vault

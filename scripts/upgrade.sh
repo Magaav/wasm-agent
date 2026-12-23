@@ -1684,6 +1684,24 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
       say "$(env -u WASM_AGENT_LUA_ROOT -u WA_LUA_TREE WA_SCRIPT="$vault_tmp/run.lua" timeout 180 "$INSTALLED" --db "$vault_tmp/vi.db" 2>&1 | grep '^vault: ' | tail -n 1 || true)"
       rm -rf "$vault_tmp"
     }
+    # The signed node does its own `vault ensure` after binding the live port.
+    # Read that answer, never the updater's HOME or a scratch candidate's.
+    # A vault warning is NOT a reason to roll back the recovery channel.
+    vault_state=''
+    if [ -n "$SHIPPED_NODE" ]; then
+      vault_state=$(health | "$SHIPPED_NODE" -e '
+        const v = JSON.parse(require("fs").readFileSync(0, "utf8")).vault;
+        if (!v || typeof v.state !== "string" || !/^[a-z_]+$/.test(v.state)) process.exit(1);
+        if (v.state === "ready" && (v.provisioned !== true || v.verified !== true)) process.exit(1);
+        console.log(v.state);
+      ' 2>/dev/null) || vault_state=''
+    fi
+    case "$vault_state" in
+      ready) say 'node vault: durable unlock verified' ;;
+      keyring_only) say 'WARNING node vault: keyring_only; before reboot run wa vault slot add recovery privately as the node owner' ;;
+      missing) say 'WARNING node vault: missing; run wa vault init privately as the node owner' ;;
+      *) say "WARNING node vault: ${vault_state:-unknown}; check wa vault ensure --check as the node owner" ;;
+    esac
     # The node's own loop, named: GREEN, or every RED it can name (scripts/lib/health-wakes.sh).
     if [ "$HAVE_WAKE_RULE" = "1" ]; then
       say "self-wake loop: $(health | wa_health_wakes_verdict 2>&1 | tr '\n' ' ' | sed 's/ *$//')"

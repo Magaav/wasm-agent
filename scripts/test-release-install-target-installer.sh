@@ -235,12 +235,27 @@ rm -f "$W/incomplete/scripts/upgrade.sh"
 git -C "$W/incomplete" add -f . || fail_hard 'fixture add failed'
 tree="$(git -C "$W/incomplete" write-tree)" || fail_hard 'fixture tree failed'
 ok "$(! wa_node_parts_pack "$W/incomplete" "$tree" "$W/bad.tar" > "$W/missing" 2>&1 && grep -q 'missing part: scripts/upgrade.sh' "$W/missing" && echo 1 || echo 0)" 'publisher refuses incomplete parts' "$(cat "$W/missing" 2>/dev/null)"
-git -C "$ROOT" show "$REV:scripts/upgrade.sh" > "$W/expected"
+# The target now runs its OWN upgrade.sh, not the stale install's recorder.
+# Above we staged the unmodified committed bytes. For the actual handoff, sign
+# a fixture tree with the recorder prepended to the target (retaining its UI
+# declarations). The stale recorder must not be able to satisfy this assertion.
+make_install "$W/recorder" stale
+mkdir "$W/fixture" && git -C "$W/fixture" init -q || fail_hard fixture
+cp -R "$W/wrong-stamp/." "$W/fixture/" || fail_hard copy
+rm -f "$W/fixture/parts-commit.txt"
+cat "$W/recorder/scripts/upgrade.sh" "$W/wrong-stamp/scripts/upgrade.sh" > "$W/expected" || fail_hard recorder
+cp "$W/expected" "$W/fixture/scripts/upgrade.sh" || fail_hard recorder
+git -C "$W/fixture" add -f . || fail_hard 'fixture add failed'
+REV="$(git -C "$W/fixture" write-tree)" || fail_hard 'fixture tree failed'
+SHORT="${REV:0:12}"; ASSET="release-parts-$SHORT.tar"; REL="$W/recording-release"
+mkdir "$REL"
+wa_node_parts_pack "$W/fixture" "$REV" "$REL/$ASSET" || fail_hard 'recorder packaging failed'
 for f in $WA_NODE_INSTALLER_FILES; do mkdir -p "$W/noisy/$(dirname "$f")"; cp "$ROOT/$f" "$W/noisy/$f"; done
 sed -i '/^wa_node_binary_download() {/a\  echo transfer-progress >&2' "$W/noisy/scripts/lib/node-binaries.sh"
 wa_node_installer_pack "$W/noisy" "$REL/$(wa_node_installer_asset "$REV")" || fail_hard pack
 make_release "$REL" "$REV" "$MUSL" "$HOST_MACHINE" 0
 make_install "$INST" stale
+printf 'exit 99\n' > "$INST/scripts/upgrade.sh"
 for state in cold warm; do
   code="$(run_install "$INST" "$REL" "$REV" WA_UPGRADE_PARTS_KEPT=0)"
   ok "$(has transfer-progress && has upgrade_refused && [ "$(recorded stamp)" = "$REV" ] && cmp -s "$W/expected" "$W/upgrade.rec.parts" && echo 1 || echo 0)" \
@@ -252,6 +267,7 @@ code="$(run_install "$INST" "$REL" "$REV" WA_UPGRADE_PARTS_KEPT=0)"
 ok "$(has release_parts_mismatch && [ ! -f "$W/upgrade.rec" ] && echo 1 || echo 0)" 'warm cache tampering refused' "$(show)"
 mv "$W/offline" "$REL/$ASSET"
 make_install "$W/cover" gnu
+printf 'exit 99\n' > "$W/cover/scripts/upgrade.sh"
 cp "$W/noisy/scripts/lib/node-binaries.sh" "$W/cover/scripts/lib/"
 code="$(TEST_COVER="$REV" run_install "$W/cover" "$REL" "$C1" WA_UPGRADE_PARTS_KEPT=0)"
 ok "$(has transfer-progress && has upgrade_refused && [ "$(recorded stamp)" = "$REV" ] && echo 1 || echo 0)" 'noisy cover uses source parts' "$(show)"

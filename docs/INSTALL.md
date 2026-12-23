@@ -148,19 +148,24 @@ download, and answers it in the operator's words.
 
 ## One vault per node
 
-The omni installer checks `wa vault status` on each install or update, including a rerun.
-It runs `wa vault init` only for an explicitly missing root, then checks for a root and a
-present durable slot. A locked vault need not be unlocked for this check. It does not prove
-that a saved recovery code works. No existing root is replaced, no secrets are copied between
-nodes and no guest permissions change. The installer uses the node's own `.wasm-agent/vault`;
-`--check`, rollback and a files-only Linux install outside the node home do not initialize it.
+The installer runs `wa vault ensure` on installation and update, including reruns. On older
+releases advertising only `status` and `init`, it checks presence, not verified unlock. A
+failed native check never selects this fallback. No existing root is replaced, no secrets are
+copied between nodes and no guest permissions change. The installer uses the node's own
+`.wasm-agent/vault`; `--check`, rollback and files-only installs do not initialize it.
+
+A fleet update restarts the installed node. **That node** runs the same check on startup,
+not the updater or a temporary candidate. Its node-wide `/health` response includes a
+`vault` boot snapshot. A working recovery channel (`ok: true`) does not imply a usable
+vault. Read `vault.state` and `vault.automatic`, or run `wa vault ensure --check --json`
+locally for a fresh result. See [vault readiness](VAULT.md#vault-readiness).
 
 - **Linux or Termux:** install in a private terminal. Save the one-time recovery code offline.
   On Termux, use a strong, unique passphrase when prompted. If the terminal is redirected,
-  setup uses `wa vault init --no-recovery`: provision a durable method such as a working TPM2
+  setup cannot print a recovery code: provision a durable method such as a working TPM2
   or an operator-supplied `WASM_AGENT_VAULT_PASSPHRASE` through a secure environment, not a
   command-line argument, shell history or a shared env file. Otherwise setup refuses.
-- **Windows:** the updated installer uses `--no-recovery` with user-scoped DPAPI in the guest
+- **Windows:** the installer uses user-scoped DPAPI in the guest
   home or standalone user's profile, before opening a guest. Run the standalone installer
   without home or vault overrides. A guest does not import the caller's vault.
 - **If setup stops:** client files may already be installed. Inspect `wa vault status` as
@@ -275,7 +280,7 @@ run `wa vault status`, then `wa vault init` privately if missing. Other bytes fa
 matching instructions from a trusted release, not a replacement hash from the download.
 
 ```text
-powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -notin '2efaf67d07d87a4217f633b9efc6e730ff7d2dcfe5fb4e988f219ad0726eb2a4','db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
+powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -notin 'd96c458376a84c293815636e1837a0eb0a6f856fea5a0d42cfea8e05602478cf','db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
 ```
 
 Enter a name (blank cancels). This selects **local guest**, not personal/master or managed enrollment.

@@ -29,6 +29,7 @@ pub mod audit;
 mod broker;
 pub mod cli;
 pub mod delegation;
+pub mod ensure;
 pub mod fleet;
 pub mod fleet_proof;
 pub mod fleet_sync;
