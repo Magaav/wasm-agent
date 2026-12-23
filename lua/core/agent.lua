@@ -1584,7 +1584,11 @@ function M:build_context()
     -- choose and no profile to consult - the provider door was checked at start - so no "no profile
     -- yet" line is owed to the operator either.
     self.codeact_transport='tool_call'
-    local block=dofile('lua/core/codemode_policy.lua').prompt(code_catalog)
+    -- The child declares run, not its nested tools. Use its actual ceiling for
+    -- the local helper hint without adding those tools to the connector index.
+    local grants=self.subagent and tools.all_for(self.subagent.allowed or {},self.role,code_ctx,memory) or code_catalog
+    local block=dofile('lua/core/codemode_policy.lua').prompt(code_catalog,{
+      grants=grants,execution=tools.discovery_execution(memory,code_ctx)})
     first=first..'\n\n'..block
     parts=parts or {};parts.codemode=host.sha256(block)
   end

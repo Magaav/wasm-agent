@@ -1,18 +1,87 @@
 ---
 name: codemode-compose
-description: Compose JS, Bash, Python, Node and existing scripts in one run. Use for tools.program, tools.pipeline, JSON stdin, large output, peer execution, independent probes and pending operations.
+description: Compose JS, Python python3, Node, shell and Bash. Chain commands in a mixed language stream; tools.program, tools.pipeline, JSON stdin, large output, failed stage, stderr, recorded stdout, peer execution, independent probes and pending operations.
 ---
 
-# One run per decision
+# Choose the output first
 
-Keep predictable work together. Stop on a new choice, changed identity, missing
-permission or uncertain effect. One run is **not** a transaction: earlier calls
-may have finished even if the script throws. Inspect `done` and existing handles;
-never replay a write to recover its output.
+**In `run`, with local Bash:** plain command or raw text → `tools.bash`. One small JSON result → `tools.program(stage, options)`. Connected programs → `tools.pipeline(stages, options)`; 1–6 stages share one supervised Bash operation. No extra grant or peer transport. `programResult` decodes that operation's receipt; it does not start anything. For peer work use the explicit authorized peer path, not these local helpers.
+
+A stage is `[runtime, source, ...stringArgs]`, **not argv**. Use `['bash','cat']`, not `['bash','-c','cat']`; Python is `python3`, Node is `node`. For an existing file use `{argv:['python3','report.py']}`. Single-program object form takes options in the object. Put data in `input` (strings are raw text, objects become JSON). Never interpolate data into source. Source and arguments are visible in command records. The `raw` argument can carry source verbatim: with `raw` containing key `py`, use `['python3',raw.py]`. Raw source is not stdin data.
+
+## One Python program, object on stdin
+
+```js
+const input = {label:"O'Reilly $HOME 🍇", nums:[3,4]};
+const h = await tools.program(['python3', `import json,sys
+x=json.load(sys.stdin)
+print(json.dumps([x['label'],sum(n*n for n in x['nums'])]))`], {input});
+const r = h.state === 'pending'
+  ? tools.programResult(await wait(h.op,{nothrow:true})) : h;
+if (!r.ok || r.value?.[0] !== input.label || r.value?.[1] !== 25)
+  throw Error(JSON.stringify([r.op,r.error,r.codes]));
+return r.value;
+```
+
+Expected `["O'Reilly $HOME 🍇",25]`. Check `ok` first, even if a legitimate value might be `false` or `null`.
+
+## Failed middle stage: the last exit is insufficient
+
+```js
+const h = await tools.pipeline([
+  ['bash','echo 42'], ['bash','cat; echo warn >&2; exit 7'], ['bash','cat']
+], {wait_s:0});
+const r = h.state === 'pending'
+  ? tools.programResult(await wait(h.op,{nothrow:true})) : h;
+return {op:r.op,ok:r.ok,error:r.error,codes:r.codes,stderr:r.stderr,hasValue:'value' in r};
+```
+
+Observed shape: `{op:"…",ok:false,error:"stage",codes:[0,7,0],stderr:"warn\n",hasValue:false}`. No value is safe. Codes are ordered when available; stderr is combined. An incomplete receipt may omit codes. A raw wait sees the trailer; only pass the matching receipt to `programResult`.
+
+## Pipe between runtimes, not through chat
+
+```js
+const h = await tools.pipeline([
+  ['python3', 'for n in range(1, 101): print(n)'],
+  ['node', `require('readline').createInterface({input:process.stdin})
+    .on('line', s => console.log(Number(s) ** 2))`],
+  ['python3', 'import sys; print(sum(map(int, sys.stdin)))']
+], {wait_s:0});
+const r = h.state === 'pending'
+  ? tools.programResult(await wait(h.op,{nothrow:true})) : h;
+if (!r.ok || r.value !== 338350) throw Error(JSON.stringify([r.op,r.error,r.codes]));
+return r.value;
+```
+
+Final stdout: one JSON value, at most 8,192 bytes including whitespace. Intermediate pipes can carry more. `wait_s:0` can return either a pending or a finished receipt. Do not relaunch a pending or uncertain operation. Preserve its ID if admission or settlement fails.
+
+## Recover the supervisor's recorded stdout
+
+```js
+const h = await tools.bash({command:`python3 -c 'print("A"*40000+"END-7531",end="")'`,nothrow:true});
+const op = h.op ?? h.operation_id;
+if (!op) throw Error('missing operation');
+const r = h.state === 'pending' ? await wait(op,{nothrow:true}) : h;
+if (r.code !== 0 || !r.output_complete) throw Error(op);
+let offset=0, pages=0;
+const expected='A'.repeat(40000)+'END-7531'; // small, known ASCII fixture only
+while (offset < expected.length) {
+  const p = await read(op,{offset,limit:24576});
+  if (p.offset !== offset || p.text_lossy || p.available_bytes !== expected.length ||
+      p.next_offset <= offset || p.next_offset > expected.length ||
+      p.content !== expected.slice(offset,p.next_offset)) throw Error(op);
+  offset=p.next_offset; pages++;
+}
+return {op,bytes:offset,pages,verified:true};
+```
+
+Observed 40,008 bytes, two pages, verified. `read(op,{offset,limit,stream})` or `tools.read_op` returns `{op,operation_id,stream,offset,next_offset,available_bytes,content,text_lossy}`. `stream` is stdout (default) or stderr, limit at most 24576 bytes. Here the expected fixture is ASCII so byte offsets and string slice indices coincide. For general output check contiguous offsets, actual `available_bytes`, `next_offset` progress, and `text_lossy`. On lossy pages, use `content_base64` as bytes or stop. Do not use JS string length for byte cursors. For large producers you control, prefer an in-pipe reducer and validate its small result. Never rerun a producer just to inspect its output.
+
+**Different problem:** presenting a native read/edit receipt or a cached batch? See `codemode-output` for `showCall`, `tool_result` and continuation cursors. They are not the command's stdout paging interface.
 
 ## One local chain, one operation
 
-With Bash available, use `tools.program(['python3', raw.source], {input})` for
+For existing files and imports, use `tools.program(['python3', raw.source], {input})` for
 one program or `tools.pipeline` for up to six stages. Choose existing files for
 imports. Keep untrusted data in stdin, not source or command text.
 

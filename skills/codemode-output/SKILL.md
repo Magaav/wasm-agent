@@ -5,6 +5,10 @@ description: Present native code-mode reads or edit receipts without double JSON
 
 # Native output and fresh receipts
 
+For a command's **recorded stdout or stderr**, use the codemode-compose skill:
+`const op = h.op ?? h.operation_id` and `await read(op,{offset})`. Do not replay
+the command. The native receipt and cached batch cursors below are different.
+
 Load `docs/CODEMODE.md` (Structured native presentation) for the versioned contract.
 This is opt-in presentation, not a smaller global output budget or a new cache.
 

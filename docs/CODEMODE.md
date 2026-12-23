@@ -1,10 +1,14 @@
 # Native code-mode implementation contract
 
-Native Rust/Wasmtime code mode is the default/preferred programmatic coding path for eligible runs. Eligibility is derived only from trusted native context: a MASTER (including legacy admin) operator with a nonempty session workspace binding, allocated when required; or the reserved, explicitly authorized `orchestration-worker` in such a workspace with codemode/read/write/edit/bash in its original approved tool set. No task classifier is used. Guest, read-only, specialized and unbound ordinary sessions are not automatically promoted. A worker wrapper never grants a missing primitive or delegation authority.
+Native Rust/Wasmtime code mode is on by default for MASTER (including legacy admin),
+including unbound sessions. Children also need `run` (or legacy `codemode`), read,
+write, edit and bash in their approved set; profile name alone grants nothing.
+`WASM_AGENT_CODEMODE` unset, empty or `native` selects this policy. `off` disables
+it; other settings, including `default`, are refused. Configuration and assets are
+pinned per run. Current role, profile, catalogue, schema, workspace and effect
+checks still apply to nested calls. No task classifier is used.
 
-The setting and asset selection are pinned for each run, not each inference round. `WASM_AGENT_CODEMODE=off` disables declaration/admission for a new run; ordinary direct read/edit/write/Bash remain available even when native mode is enabled. Keep trivial calls and control-plane operations ordinary; prefer code mode for appropriate multi-step/programmatic coding workflows, not every call. `WASM_AGENT_CODEMODE=native` retains explicit MASTER opt-in compatibility (including unbound operator sessions); children still require the reserved coding-worker profile and its original tool ceiling. Unset/empty selects the scoped default; other settings refuse visibly. Pinning configuration never freezes authority: current role/profile/catalog/schema/workspace/effect checks still apply to nested calls.
-
-One `codemode` declaration is added while retaining ordinary direct tools. JavaScript uses Pi1.2's unchanged prelude and QuickJS-WASI3.6.2's actual wasm artifact. Native Rust/Wasmtime provides VM/ABI/resource capabilities; all target policy remains Lua/native dispatch. V1 `benchmarks/codemode/node-reference.mjs` hosts Pi's actual VM driver for comparison only, never production fallback.
+The declared entry is `run(code)`. JavaScript uses Pi1.2's unchanged prelude and QuickJS-WASI3.6.2's actual wasm artifact. Native Rust/Wasmtime provides VM/ABI/resource capabilities; all target policy remains Lua/native dispatch. V1 `benchmarks/codemode/node-reference.mjs` hosts Pi's actual VM driver for comparison only, never production fallback.
 
 Pins: Pi-codemode1.2.0 npm integrity `sha512-UZF7IN0IIrf3bop2wTxrwoAakGctH6d3zdPwhPN+QHMECfoI5E6B6l6I17YGFZPj8cmGex6xX7mLCNJXRf7wsw==`; guest wasm SHA256 `d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9`; rendered Pi prelude SHA256 `57c8dc8c0e812117d82167fa751bc368f249d5aaee56d321066fc5280c785281`. MIT notices: licenses/pi-MIT.txt (Mario Zechner2025) and licenses/quickjs-wasi-MIT.txt (Vercel2026). The wasm uses12 imports: timezone, interrupt, promise rejection, module hooks, host bridge and six minimal WASI functions. No ambient filesystem, socket, environment or process access is imported (the fd stubs only discard diagnostic output). The `node_required:false` field describes the native implementation, not a process-counter measurement. Module loading is denied.
 
@@ -235,7 +239,10 @@ a peer that predates this shape and answers fat.
 
 ## Local programs and pipes
 
-When the session has `bash`, the JS harness also offers `tools.program(stage, options)` and
+`searchTools("select:program,tools.pipeline,programResult")` describes these JS
+builtins under canonical names. The `tools.` prefix is optional in discovery only.
+The `codemode-compose` skill has runnable examples and command paging guidance.
+When the session has callable local `bash`, the JS harness also offers `tools.program(stage, options)` and
 `tools.pipeline(stages, options)`. These are conveniences over **one ordinary local Bash call**,
 not extra catalogue tools, grants, a sandbox or a peer route. They require Bash with `pipefail`
 and `PIPESTATUS` and the selected interpreters on PATH. Use `tools.at(id).bash` explicitly for
@@ -270,7 +277,11 @@ gives the ordered stage exits when available, `stderr` is combined diagnostic te
 appends the exit vector and limit to stderr; raw `read` and `wait` see that trailer. Use
 `tools.programResult` only with the corresponding Bash receipt. As for `tools.bash`, command
 admission can throw and an interrupted operation may have no final receipt. Keep the original
-handle and never assume a failed pipeline undid earlier effects.
+handle and never assume a failed pipeline undid earlier effects. A failure hint identifies
+failed stages (1-based), clipped streams, byte limits or invalid JSON when known. An inline
+Bash stage takes source, not `-c`. In a script, settled Bash also exposes a non-enumerable
+`op` alias. Use `const op = h.op ?? h.operation_id` across serialization, then
+`read(op,{offset,limit:24576})` and advance by `next_offset`, never JS text length.
 
 ## Large read bundles
 

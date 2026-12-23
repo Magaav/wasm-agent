@@ -1872,8 +1872,16 @@ function wa_subagent_run(receipt_json)
   if type(from_row) == 'table' then
     local merged = {}
     for key, value in pairs(from_row) do merged[key] = value end
-    -- The ROW's identity is authoritative: the child id it was admitted under, and its session.
-    merged.subagent_id = tostring((row.child_id ~= '' and row.child_id) or from_row.subagent_id or from_row.id or '')
+    -- child_spec is the original grant, not a mailbox. continue_session sends
+    -- each message in the runtime spec with after_id and a fresh task id. It
+    -- does not rewrite child_spec (doing so could clobber a queued turn).
+    merged.subagent_id = tostring(receipt.subagent_id or receipt.id or row.child_id or from_row.id or '')
+    if type(receipt.after_id) == 'string' and receipt.after_id ~= '' then
+      if type(receipt.prompt) ~= 'string' or receipt.prompt == '' then
+        return json.encode({state='failed',error='missing_followup_prompt'})
+      end
+      merged.prompt, merged.context = receipt.prompt, ''
+    end
     merged.session_id = tostring(row.id)
     merged.profile = tostring(row.profile ~= '' and row.profile or from_row.profile or 'explore')
     -- What the row does not carry yet: the runtime's continuation prompt for a child it is giving back (step 5's
@@ -1881,7 +1889,10 @@ function wa_subagent_run(receipt_json)
     if type(receipt.resume) == 'table' then merged.resume = receipt.resume end
     receipt = merged
   end
-  local row_id = row and tostring(row.id) or nil
+  -- A later queued message can already own the lifecycle row. The runner still
+  -- owes this turn, but only its runtime record should receive its settlement.
+  local turn_id = tostring(receipt.subagent_id or receipt.id or '')
+  local row_id = row and row.child_id == turn_id and tostring(row.id) or nil
   -- A SETTLED ROW IS FINAL. A turn asked to run a child whose row already carries a settlement does not run: it
   -- answers what the row says, so a duplicate or a late dispatch cannot spend a model turn or overwrite a result
   -- the parent may already have collected.
@@ -1896,9 +1907,11 @@ function wa_subagent_run(receipt_json)
   -- buys is that the row says who runs the turn even when the thing that runs it is not the runtime that
   -- admitted it - and that a dispatcher which only knows the child id can take the row and run.
   if row_id then
-    local claimed_ok, claimed_row, claimed = pcall(cs.claim, row_id)
+    local claimed_ok, claimed_row, claimed, why = pcall(cs.claim, row_id, nil, turn_id)
     if not claimed_ok then
       pcall(host.log, 'child turn could not claim its session row: ' .. tostring(claimed_row))
+    elseif why == 'superseded' then
+      row_id = nil
     elseif claimed ~= true then
       -- Settled in the instant since the read above: the row is final, so this turn must not run.
       local view = cs.view(claimed_row or row, true)
@@ -1930,7 +1943,7 @@ function wa_subagent_run(receipt_json)
         local self_state = self_ok and json.decode(raw_self) or nil
         if type(self_state) == 'table' and self_state.cancel_requested == true then label = 'cancelled' end
       end
-      local settled_ok, settled = pcall(cs.settle, row_id, label, body.result, body.error)
+      local settled_ok, settled = pcall(cs.settle, row_id, label, body.result, body.error, nil, turn_id)
       if settled_ok and settled then
         body.settled_by = 'child_turn'
       else

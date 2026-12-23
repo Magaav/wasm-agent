@@ -165,7 +165,13 @@ function makeTool(name,raw){
   var label=callLabel('tools',name,args);
   var reuse=options&&options.reuse;
   if(reuse!==undefined&&reuse!==null&&reuse!==false){ return track(label,withReuse(label,raw,args,reuse,name)); }
-  return track(label,commandFields(raw(args)));
+  var answer=commandFields(raw(args));
+  /* In-script compatibility only. Preserve the serialized Bash contract and byte budget. */
+  if(name==='bash'){ answer=thenFn.call(answer,function(r){
+   if(r&&r.operation_id&&!('op' in r)){ Object.defineProperty(r,'op',{value:r.operation_id,configurable:true,writable:true}); }
+   return r;
+  }); }
+  return track(label,answer);
  };
  return name==='mcp'?mcpVerbs(fn,raw):fn;
 }
@@ -361,7 +367,20 @@ return {
     return Object.freeze({name:name,ref:'vault:'+name,value:'[...masked]'});
   }});
   /* Local conveniences, never catalogue tools or peer routes. One visible command, one ordinary bash operation. */
-  if(Object.prototype.hasOwnProperty.call(G.tools,'bash')){
+  if(LOCAL_PROGRAMS&&Object.prototype.hasOwnProperty.call(G.tools,'bash')){
+   /* Resolve JS aliases before either loop parses discovery; keep listings unique. */
+   function unqualify(s){
+    return typeof s==='string'?s.replace(/(^|[:,])([ \t]*)tools\.(programResult|program|pipeline)(?=\s*(?:,|$))/g,'$1$2$3'):s;
+   }
+   function request(q){
+    if(!q||typeof q!=='object'||arrayIsArray(q)){ return unqualify(q); }
+    const out={...q};
+    if('query' in q){ out.query=unqualify(q.query); }
+    if('names' in q){ out.names=arrayIsArray(q.names)?q.names.map(unqualify):unqualify(q.names); }
+    return out;
+   }
+   helpers.searchTools=makeGlobal('searchTools',function(...args){ return G.searchTools(...args.map(request)); });
+   helpers.describeTool=makeGlobal('describeTool',function(...args){ return G.describeTool(...args.map(unqualify)); });
    function fields(q,names){
     if(!q||typeof q!=='object'||arrayIsArray(q)){ throw new TypeError('expected program options'); }
     for(const k of objectKeys(q)){ if(!names.includes(k)){ throw new TypeError('unsupported program field: '+k); } }
@@ -374,6 +393,7 @@ return {
     let argv,source;
     if(arrayIsArray(s)){
      if(s.length<2||objectKeys(s).some(k=>! /^(0|[1-9][0-9]*)$/.test(k)||Number(k)>=s.length)){ throw new TypeError('expected [runtime,source,...args]'); }
+     if(s[0]==='bash'&&s[1]==='-c'){ throw new TypeError("Bash stages take source, not flags: use ['bash',source], not ['bash','-c',source]"); }
      source=word(s[1]); argv=s;
     }else{
      fields(s,['argv','files']); argv=s.argv;
@@ -399,17 +419,25 @@ return {
    function programResult(r){
     if(r.state==='pending'){ return {state:'pending',op:r.op}; }
     const out={ok:false,op:r.op||r.operation_id,node:r.node,code:r.code,stderr:r.stderr};
-    const fail=error=>({...out,error});
-    if(!r.output_complete||r.stderr_truncated||r.stderr_elided_bytes){ return fail('incomplete'); }
+    const fail=(error,hint)=>({...out,error,hint});
+    const incomplete=[];
+    if(r.stdout_truncated||r.stdout_elided_bytes){ incomplete.push('stdout'); }
+    if(r.stderr_truncated||r.stderr_elided_bytes){ incomplete.push('stderr'); }
+    if(incomplete.includes('stderr')){ return fail('incomplete',incomplete.join(' and ')+' clipped; read the original op, not a replay.'); }
     const frame=/\nwa-pipe:(\d+):(\d+):([0-9 ]+)\n$/.exec(r.stderr||'');
-    if(!frame){ return fail(r.error||'missing_receipt'); }
+    if(!frame){ return fail(!r.output_complete?'incomplete':r.error||'missing_receipt','Inspect the recorded operation; no complete status frame. Do not replay.'); }
     const limit=Number(frame[1]); out.codes=frame[3].split(' ').map(Number);
     out.stderr=r.stderr.slice(0,frame.index);
     if(limit<1||limit>8192||out.codes.length>6||out.codes.length!==Number(frame[2])||out.codes.some(c=>!Number.isInteger(c)||c<0||c>255)){ return fail('invalid_receipt'); }
-    if(r.code!==0||r.ok===false||r.success===false||out.codes.some(c=>c!==0)){ return fail('stage'); }
-    if(r.stdout_truncated||r.stdout_elided_bytes||typeof r.stdout!=='string'||utf8Bytes(r.stdout)!==r.stdout_bytes){ return fail('incomplete'); }
-    if(r.stdout_bytes>limit){ return fail('limit'); }
-    try{ return {...out,ok:true,value:JSON.parse(r.stdout)}; }catch(e){ return fail('json'); }
+    if(incomplete.length||!r.output_complete||typeof r.stdout!=='string'||utf8Bytes(r.stdout)!==r.stdout_bytes){
+     return fail('incomplete',(incomplete.length?'stdout clipped':'output incomplete or lossy')+'; read the original op, not a replay.');
+    }
+    if(r.code!==0||r.ok===false||r.success===false||out.codes.some(c=>c!==0)){
+     const failed=out.codes.map((c,i)=>c?i+1:0).filter(Boolean);
+     return fail('stage',(failed.length?'Failed stage(s) (1-based): '+failed.join(', '):'Bash failed')+'. Inspect codes and combined stderr; do not replay.');
+    }
+    if(r.stdout_bytes>limit){ return fail('limit','stdout '+r.stdout_bytes+' bytes exceeds '+limit+'; read the original op or reduce upstream.'); }
+    try{ return {...out,ok:true,value:JSON.parse(r.stdout)}; }catch(e){ return fail('json','Expected one final JSON value on stdout. Inspect read(op); put logs on stderr.'); }
    }
    function pipeline(steps,options={}){
     fields(options,['input','maxBytes','wait_s','timeout_seconds']);
@@ -509,11 +537,11 @@ local json_lib = dofile("lua/vendor/json.lua")
 -- lua/core/retired.lua).
 local RETIRED = "var RETIRED_TOOLS=" .. json_lib.encode(retired_lib.TOOLS) .. ";var RETIRED_PEER="
   .. json_lib.encode(retired_lib.PEER_TEMPLATE) .. ";"
-function M.decorate(code, vars, pause_ms, budget_ms)
+function M.decorate(code, vars, pause_ms, budget_ms, compose)
   if type(code) ~= "string" then return code end
   local limits = string.format("var TIMER_PAUSE_MS=%d;var TIMER_BUDGET_MS=%d;",
     math.max(1, math.floor(tonumber(pause_ms) or 5000)), math.max(0, math.floor(tonumber(budget_ms) or 300000))) .. RETIRED
-  return limits .. OPEN .. index_json(vars) .. BODY .. "\n" .. code .. M.epilogue
+  return limits .. 'var LOCAL_PROGRAMS=' .. tostring(compose == true) .. ';' .. OPEN .. index_json(vars) .. BODY .. "\n" .. code .. M.epilogue
 end
 
 return M

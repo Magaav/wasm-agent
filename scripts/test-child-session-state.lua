@@ -321,4 +321,26 @@ local ran_again=json.decode(wa_subagent_run(json.encode({subagent_id=turn_id,ses
 check(ran_again.not_run==true and #q("SELECT 1 FROM messages WHERE session_id=?",{turn_sid})==2,
   'a second dispatch of a settled child runs no turn: '..tostring(ran_again.state))
 
+-- A message has a new task id, but shares the original session and grant. A
+-- second message can already own the session row while the first one runs.
+local mid,tail=host.uuid(),host.uuid()
+x("UPDATE sessions SET child_id=?, state='queued', settled_at=NULL, result=NULL, error='' WHERE id=?",{tail,turn_sid})
+local function follow(id,after,text)
+  return json.decode(wa_subagent_run(json.encode({subagent_id=id,id=id,session_id=turn_sid,
+    state='running',after_id=after,prompt=text,context='',allowed_tools={'bash'}})))
+end
+local function last_user()
+  return q("SELECT content FROM messages WHERE session_id=? AND role='user' ORDER BY seq DESC LIMIT 1",{turn_sid})[1].content
+end
+local _,owned,why=cs.claim(turn_sid,nil,mid)
+check(not owned and why=='superseded','a late claim cannot take a successor row')
+check(not cs.settle(turn_sid,'failed',nil,'late',nil,mid),'a late settlement cannot overwrite a successor')
+follow(mid,turn_id,'FIRST-FOLLOWUP')
+check(last_user()=='FIRST-FOLLOWUP','queued follow-up uses its own text, not the initial prompt')
+check(row(tail).state=='queued','a predecessor must not claim or settle the tail')
+follow(tail,mid,'SECOND-FOLLOWUP')
+check(last_user()=='SECOND-FOLLOWUP','latest follow-up uses exactly the message text')
+check(cs.SETTLED[row(tail).state],'the last turn settled its own row')
+check(#cs.spec(row(tail)).allowed_tools==0,'message does not replace admitted grants')
+
 print('test-child-session-state: '..checks..' checks')

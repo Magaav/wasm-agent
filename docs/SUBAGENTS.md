@@ -388,7 +388,9 @@ No transcript is summarized, deleted or rewritten by inspection.
   returns a deferred receipt at its bound; a parent run cancellation interrupts it
   as `await_interrupted` without cancelling the independently supervised child.
 - **A child session has one writer, durably.** A `message` continues *its* child's
-  session: the new task chains to the tail (`after_id`) and waits for that task to
+  session, with the new message as its prompt, not a replay of the original
+  prompt or context. Grants still come from the admitted session. Only the task
+  owning the current row may update its lease or settlement. The new task chains to the tail (`after_id`) and waits for that task to
   settle before it takes an execution slot, so a queued follow-up inherits the
   session's transcript by design and never runs beside its predecessor. The chain
   is additionally checked against the durable records, not only against this
