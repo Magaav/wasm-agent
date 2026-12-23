@@ -21,6 +21,7 @@
 //! the row SKIPS by name.
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -60,7 +61,7 @@ fn lua_root() -> String {
 struct Pty { master: i32, child: Child, bytes: Vec<u8> }
 
 impl Pty {
-    /// One `wa chat` on a 100x30 pty. `path` is the CHILD's PATH: an empty scratch directory here, which is
+    /// One `wa chat` on a 100x30 pty. `path` is the CHILD's PATH: a scratch directory with only rg, which is
     /// what makes the font unmeasurable - no shell, so no /proc walk and no fontconfig.
     fn spawn(bin: &Path, dir: &Path, home: &Path, path: &Path) -> Pty {
         let mut winsize = libc::winsize { ws_row: ROWS, ws_col: COLUMNS, ws_xpixel: 0, ws_ypixel: 0 };
@@ -231,6 +232,11 @@ fn the_unknown_font_line_is_said_once_and_icons_wa_survives_a_restart() {
     let path = dir.join("path");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&path).unwrap();
+    // With no rg, startup tries a network install before drawing the first frame. Answer only
+    // the version probe, keeping the shell and font tools off the child's PATH for both starts.
+    let rg = path.join("rg");
+    std::fs::write(&rg, b"#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho ripgrep fixture\n").unwrap();
+    std::fs::set_permissions(&rg, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     // ---- start 1: the line, once ----
     let mut pty = Pty::spawn(&bin, &dir, &home, &path);
