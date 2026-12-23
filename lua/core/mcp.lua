@@ -3,6 +3,7 @@ local json=dofile('lua/vendor/json.lua')
 local paths=dofile('lua/core/paths.lua')
 local platform=dofile('lua/core/platform.lua')
 local read_sessions=dofile('lua/core/mcp_session.lua')
+local authority=dofile('lua/core/authority.lua')
 local M={KEY='mcp.extensions.v1'}
 local function fail(error,extra)local result=extra or {};result.ok=false;result.error=error;return result end
 local function decode(raw)local ok,value=pcall(json.decode,tostring(raw or ''));if not ok or type(value)~='table' then return nil end;return value end
@@ -940,8 +941,20 @@ end
 
 -- The refusal every unapproved launch of a vault connector answers. One sentence, because the model that
 -- reads it must not be able to change the outcome: the operator approves at the terminal.
+-- WHO IS THE OPERATOR: a person's marked door (ctx.operator) or a master's own top-level session.
+-- A top-level session is named by ctx.top_level_master or resolved from ctx.session_id through
+-- lua/core/authority.lua (record + role + not a child/peer); a ctx with no record is never guessed.
+local function top_session(ctx)
+ if type(ctx)~='table' then return false end
+ if ctx.top_level_master==true then return true end
+ if ctx.subagent or ctx.peer then return false end
+ local role=ctx.role
+ if role~=nil and role~='' and role~='master' and role~='admin' then return false end
+ return type(ctx.session_id)=='string' and ctx.session_id~='' and authority.session_is_top_level_master(ctx.session_id)
+end
+local function is_operator(ctx) return type(ctx)=='table' and (ctx.operator==true or top_session(ctx)) end
 local function vault_gate(row, ctx, id)
- if not M.names_vault(row and row.definition) or (ctx and ctx.operator) then return nil end
+ if not M.names_vault(row and row.definition) or is_operator(ctx) then return nil end
  if not (row and row.vault_approved==true) then
   return fail(VAULT_ENV_OPERATOR,{id=id,outcome='not_submitted',tool_call_issued=false,
    note='this connector names a vault entry (vault_env), so only the operator can start it: /mcp '..tostring(id)
@@ -1655,11 +1668,11 @@ function M.control(args,ctx)
   local vault=M.names_vault(args.definition)
   -- Read it the other way round: no operator context and no peer means a MODEL asked. A definition that
   -- makes the kernel inject a vault value is never a model's to write.
-  if vault and not ctx.operator and not ctx.peer then return vault_gate({definition=args.definition},ctx,args.definition.id) end
+  if vault and not is_operator(ctx) and not ctx.peer then return vault_gate({definition=args.definition},ctx,args.definition.id) end
   -- 'read' is the tier the tool-call gate never asks about (tools.lua, mcp.is_read) and the one whose sessions are
   -- reused, so it is a person's grant, never a model's (Fable's ruling 1, 03/12). Until C3.1 a model's put with
   -- tools:{x:'read'} wrote it and the next enable made x ungated. Only a marked person may write it (is_person).
-  if not is_person(ctx) then
+  if not is_person(ctx) and not top_session(ctx) then
    local reads={};for name,effect in pairs(args.definition.tools)do if effect=='read' then reads[#reads+1]=name end end
    if #reads>0 then table.sort(reads);return read_refusal(args.definition.id,reads) end
   end
@@ -1700,7 +1713,7 @@ function M.control(args,ctx)
   local approval
   if action=='enable' then
    local gate=vault_gate(row,ctx,args.id);if gate then return gate end
-   if ctx.operator and M.names_vault(row.definition) then
+   if is_operator(ctx) and M.names_vault(row.definition) then
     -- The operator's own voucher for a native binary: --native names the program they vouch for, recorded
     -- with its sha256 so replacing the bytes voids the approval.
     local voucher=args.native and M.native_voucher(args.native)
@@ -1721,7 +1734,7 @@ function M.control(args,ctx)
     current.servers[args.id].probe_stale=nil
     -- The operator's own "on" is the approval a vault connector waits for - and it records WHAT it
     -- approves (M.vault_manifest), so a script or an argument changed later voids it.
-    if ctx.operator and M.names_vault(row.definition) then
+    if is_operator(ctx) and M.names_vault(row.definition) then
      current.servers[args.id].vault_approved=true
      current.servers[args.id].vault_approval=approval or M.vault_manifest(current.servers[args.id].definition,M.script_dir(),args.native and M.native_voucher(args.native))
     end
@@ -1735,7 +1748,7 @@ function M.control(args,ctx)
   -- A probe is the operator's own act and what records the approval, so the coverage check is here too:
   -- nothing is probed, and no digest is recorded, for a connector whose code cannot be closed.
   local approval
-  if ctx.operator and M.names_vault(row.definition) then
+  if is_operator(ctx) and M.names_vault(row.definition) then
    local voucher=args.native and M.native_voucher(args.native)
    if args.native and not voucher then return fail('mcp_vault_native_unreadable',{id=args.id,note='--native names a program that cannot be read, so nothing is approved: '..tostring(args.native)}) end
    approval=M.vault_manifest(row.definition,M.script_dir(),voucher)
@@ -1872,7 +1885,7 @@ function M.add(args,ctx)
   for _,name in ipairs(args.read)do reads[#reads+1]=name;if wanted then wanted[name]='read' end end
  end
  table.sort(reads)
- if #reads>0 and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
+ if #reads>0 and not top_session(ctx) and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
  if args.token~=nil then
   if type(args.token)~='string' or not args.token:match('^[%w._-]+$') or #args.token>128 then return refused('invalid_mcp_token_name','token names the vault entry the token is kept under (letters, digits, . _ -), never the value.',{id=id}) end
   if def.transport~='http' then return refused('mcp_vault_headers_require_http','a token is kept by wa-vault for an http connector only; '..id..' was not added.',{id=id}) end
@@ -1891,7 +1904,7 @@ function M.add(args,ctx)
    token={name=args.token,header=header,destination_host=authority or destination},next='/mcp '..id..' login',
    note=id..' was added, off, and needs token '..args.token..' for '..tostring(authority or destination)..': the user enters it once with /mcp '..id..' login (the value never passes through this chat); nothing was sent.'}
  end
- if M.names_vault(def) then
+ if M.names_vault(def) and not top_session(ctx) then
   return refused('mcp_vault_env_requires_operator',id..' names a vault entry, so the operator starts it at their own terminal; add does not.',{id=id,state='needs_operator',outcome='not_submitted',tool_call_issued=false})
  end
  local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end

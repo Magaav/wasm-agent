@@ -184,12 +184,17 @@ ok(redact.user(sealed_value) == mask, 'broken native reply fails closed')
 host.vault_string_control=function(body)
   local r=json.decode(body)
   if r.action=='mask_list' then return json.encode({ok=true,names={'demo'}}) end
-  assert(r.action=='mask_add' and r.name=='demo' and r.value=='demo-[0-9]+')
+  if r.action=='mask_add' then
+    assert((r.name=='demo' and r.value=='demo-[0-9]+') or (r.name=='inline' and r.value=='inline-[0-9]+'))
+    return json.encode({ok=true})
+  end
+  assert(r.action=='mask_remove' and r.name=='demo' and r.confirm=='demo')
   return json.encode({ok=true})
 end
 ok(keys.manage_mask('/mask add demo',function(page) assert(page.input=='secret');return 'demo-[0-9]+' end)=='added demo','private mask prompt')
 ok(keys.manage_mask('/mask list',error)=='demo','names only')
-ok(keys.manage_mask('/mask add demo inline',error):match('usage'), 'no inline regex')
+ok(keys.manage_mask('/mask add inline inline-[0-9]+',nil)=='added inline','inline mask creation needs no prompt')
 ok(keys.manage_mask('/mask remove demo',function()return 'wrong' end)=='cancelled','confirm removal')
+ok(keys.manage_mask('/mask remove demo',function(page) assert(page.input=='secret'); return 'demo' end)=='removed demo','removal still asks the human to confirm')
 host=original_host
 print("vault keys ok (" .. checks .. " checks)")

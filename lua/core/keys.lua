@@ -51,19 +51,28 @@ function M.set(name, value)
 end
 
 function M.manage_mask(line, ask)
-  local action, name = line:match('^/mask%s+(%a+)%s+(%S+)%s*$')
+  local action, name, inline = line:match('^/mask%s+(%a+)%s+(%S+)%s*(.*)$')
   local request
   if line == '/mask' or line == '/mask list' then
     request = {action='mask_list'}
   elseif (action == 'add' or action == 'remove') and valid_id(name) then
     local removing = action == 'remove'
-    local answer = ask({title=action .. ' mask/' .. name, input='secret',
-      lines={removing and 'Type the rule name to confirm removal.' or 'Enter a regex privately. Never paste a secret as a rule.'},
-      placeholder=removing and 'rule name' or 'regex'})
+    -- Creating a new rule takes the pattern inline (`/mask add NAME PATTERN`) without a prompt: a
+    -- top-level session or a queued line creates it without a human typing the page. Removing a
+    -- rule still asks the human to retype its name to confirm.
+    inline = tostring(inline or ''):gsub('^%s+', ''):gsub('%s+$', '')
+    local answer
+    if removing or inline == '' then
+      answer = type(ask) == 'function' and ask({title=action .. ' mask/' .. name, input='secret',
+        lines={removing and 'Type the rule name to confirm removal.' or 'Enter a regex privately. Never paste a secret as a rule.'},
+        placeholder=removing and 'rule name' or 'regex'}) or nil
+    else
+      answer = inline
+    end
     if not answer or answer == '' or (removing and answer ~= name) then return 'cancelled' end
     request = {action='mask_' .. action, name=name}
     if removing then request.confirm=answer else request.value=answer end
-  else return 'usage: /mask list or /mask add|remove <name>' end
+  else return 'usage: /mask list or /mask add|remove [name[ pattern]]' end
   local ok, reply = pcall(function() return json.decode(host.vault_string_control(json.encode(request))) end)
   if not ok or type(reply) ~= 'table' then return 'vault_unavailable' end
   if not reply.ok then return reply.error or 'vault_unavailable' end

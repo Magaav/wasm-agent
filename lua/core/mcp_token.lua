@@ -38,7 +38,11 @@ function M.ask(ctx, io, id, opts)
   end
   local login = '/mcp ' .. id .. ' login'
   -- Ruling 7: an ask needs a person at this chat. Anywhere else the answer is the state and the step.
-  if ctx.role ~= 'master' or ctx.subagent or type(io) ~= 'table' or type(io.ask) ~= 'function' or io.interactive ~= true then
+  -- A master's own top-level session is the operator's surface (ctx.top_level_master): the interactive
+  -- flag is not required of it, only the ask page itself.
+  local top = ctx.top_level_master == true
+  if ctx.role ~= 'master' or ctx.subagent or type(io) ~= 'table' or type(io.ask) ~= 'function'
+      or (io.interactive ~= true and not top) then
     return { ok = false, error = 'mcp_needs_token', id = id, state = 'needs_token', asked = 'nobody',
       token = { name = entry, header = header }, next = login .. ' in an interactive chat',
       note = id .. ' needs token ' .. entry .. ': it is entered at an interactive chat (' .. login .. '); nothing was asked here' }

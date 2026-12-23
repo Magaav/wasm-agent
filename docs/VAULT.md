@@ -182,8 +182,10 @@ or paste it. It preserves final newlines, refuses duplicates and non-regular fil
 and accepts nonempty UTF-8 without NUL up to 1 MiB. It does not delete the source.
 The receipt `vault:NAME [...masked]` is not a generic permission to inject credentials.
 
-In a top-level TUI use `/mask add NAME` and enter the Rust regex privately. `/mask list`
-shows names, `/mask remove NAME` requires confirmation. At most 32 custom rules,
+In a top-level TUI use `/mask add NAME` and enter the Rust regex privately, or
+`/mask add NAME PATTERN` to create the rule with no prompt (a top-level session or a queued line may
+create one). `/mask list` shows names; `/mask remove NAME` still asks the human to retype the rule
+name to confirm. At most 32 custom rules,
 512 bytes per expression. Empty, invalid, and marker-matching patterns are refused.
 Use patterns, not literal secrets. Built-ins cover recognizable token shapes and PEM/OpenSSH
 private-key blocks. The native host applies the sealed string and rule set to text before
@@ -876,8 +878,9 @@ node's vault and puts each value in the child's environment at launch, by refere
 (`rust/wa-capabilities/src/operations.rs`, `docs/MCP.md`). The entry NAME travels through Lua, the
 definition and the request file; the value never does.
 
-**The approval is a digest, not a flag (18/11; form v3, 20/11).** Only the operator may start such a
-connector (`/mcp <id> probe`, then `/mcp <id> on` at their own terminal), and that act records a SHA-256
+**The approval is a digest, not a flag (18/11; form v3, 20/11).** Only the operator - or a master's own
+top-level session (`lua/core/authority.lua`) - may start such a connector (`/mcp <id> probe`, then
+`/mcp <id> on` at their own terminal), and that act records a SHA-256
 over what the launch IS: the program, the directory it runs in, the plain (non-vault) environment it asks
 for, its arguments in order, **every file the launch can run or load**, and the vault names it asks for.
 

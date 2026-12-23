@@ -11,6 +11,7 @@
 local M = {}
 
 local balloon = dofile('lua/core/balloon.lua')
+local authority = dofile('lua/core/authority.lua')
 
 -- `add <name> <url | program [args...]> [--tools a,b] [--read a,b]`: the words of `/mcp add` and `wa mcp add`,
 -- read into the one owner's arguments (`mcp.add`). --tools narrows the approved set (each 'write'); --read marks
@@ -69,11 +70,13 @@ end
 -- asking the person in front of it - the terminal's stdin when it IS a terminal, the chat's own input page - and the
 -- answer must be exactly "<name> read <tools>". No confirm (a pipe, a script, a call with no chat input), or any other
 -- answer, is the owner's refusal, word for word: mcp_read_needs_user_door, and nothing is written.
-local function confirmed_read(args, confirm)
+local function confirmed_read(args, confirm, ctx)
   local reads = {}
   for _, name in ipairs(args.read or {}) do reads[#reads + 1] = name end
   for name, effect in pairs(args.tools or {}) do if effect == 'read' then reads[#reads + 1] = name end end
   if #reads == 0 then return 'none' end
+  -- A master's own top-level session is the operator's surface: no typed line is asked of it.
+  if type(ctx) == 'table' and ctx.top_level_master == true then return 'typed' end
   table.sort(reads)
   local seen, unique = {}, {}
   for _, name in ipairs(reads) do if not seen[name] then seen[name] = true; unique[#unique + 1] = name end end
@@ -91,7 +94,7 @@ function M.add(words, ctx, emit, confirm)
     emit('  ' .. problem)
     return { ok = false, error = 'mcp_add_usage', note = problem }
   end
-  local granted, refusal = confirmed_read(args, confirm)
+  local granted, refusal = confirmed_read(args, confirm, ctx)
   if not granted then
     emit('  ' .. tostring(refusal.note))
     return refusal
@@ -407,7 +410,9 @@ function M.run_cli(argv, opts)
       emit('  ' .. prompt)
       return read_line()
     end or nil
-    local ctx = opts.ctx or { role = 'master', user_id = 'cli', person = tty or nil }
+    local top = authority.asking_master_session() ~= nil
+    local ctx = opts.ctx or { role = 'master', user_id = 'cli', person = tty or nil,
+      top_level_master = top or nil }
     local answer = M.add(words, ctx, emit, confirm)
     if answer.ok ~= true then answer.exit = answer.error == 'mcp_add_usage' and 2 or 1 end
     return answer

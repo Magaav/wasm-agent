@@ -1554,11 +1554,14 @@ function M.run(argv)
       if not rows then ui.say(redact.text(tostring(problem)))
       else ui.show(keys.view(rows)) end
     elseif line == "/fleet" or line:sub(1, 7) == "/fleet " then
-      reload.require('lua/core/binding_cli.lua').run('fleet',line:sub(8),read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('fleet',line:sub(8),read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/bind" or line:sub(1, 6) == "/bind " then
-      reload.require('lua/core/binding_cli.lua').run('bind',line:sub(7),read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('bind',line:sub(7),read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/unbind" then
-      reload.require('lua/core/binding_cli.lua').run('unbind','',read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('unbind','',read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/nodes" then
       -- The cluster as pages to move through (lua/core/nodes_cli.lua builds them; the walk is the
       -- balloon's). `/nodes pending` stays a binding command.
@@ -1570,13 +1573,17 @@ function M.run(argv)
     elseif line:sub(1, 7) == "/nodes " then
       reload.require('lua/core/binding_cli.lua').run('nodes',line:sub(8),read_line,ui.print)
     elseif line == "/accept" or line:sub(1, 8) == "/accept " then
-      reload.require('lua/core/binding_cli.lua').run('accept',line:sub(9),read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('accept',line:sub(9),read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/promote" or line:sub(1, 9) == "/promote " then
-      reload.require('lua/core/binding_cli.lua').run('promote',line:sub(10),read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('promote',line:sub(10),read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/demote" or line:sub(1, 8) == "/demote " then
-      reload.require('lua/core/binding_cli.lua').run('demote',line:sub(9),read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('demote',line:sub(9),read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/revoke" or line:sub(1, 8) == "/revoke " then
-      reload.require('lua/core/binding_cli.lua').run('revoke',line:sub(9),read_line,ui.print)
+      reload.require('lua/core/binding_cli.lua').run('revoke',line:sub(9),read_line,ui.print,
+        { role = "master", user_id = USER, session_id = agent.session_id })
     elseif line == "/turns" or line:sub(1, 7) == "/turns " then
       -- #33: this session's own friction notes, newest last, from the run journal. One line per note
       -- (the focus, or what hurt when no focus was named) and the three fields on request. A reader who
@@ -2002,7 +2009,8 @@ function M.run(argv)
         -- operator = true: this is the human at this terminal typing /mcp, and one thing the registry
         -- lets only them do is start a connector that makes the kernel inject a vault value
         -- (lua/core/mcp.lua, vault_gate). A model's own mcp tool never carries this flag.
-        ctx = { user_id = USER, role = "master", session_id = agent.session_id, operator = true },
+        ctx = { user_id = USER, role = "master", session_id = agent.session_id, operator = true,
+          top_level_master = dofile('lua/core/authority.lua').session_is_top_level_master(agent.session_id, memory) },
         -- From the caches, like /status (operator 17/11 "/mcp should be instant"): a full read refreshed
         -- the federation catalogue when it was older than ten minutes, and offline peers made that 35 s
         -- on work. The catalogue keeps its own refresh rule; the pages say how old the peers' rows are.
