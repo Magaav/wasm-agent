@@ -226,6 +226,12 @@ eq(last.terminal, true, 'and the watch ends there rather than hanging')
 eq(last.outcome, 'interrupted', 'with an outcome that names what happened, not a fabricated completion')
 eq(interrupted.events[1].text, 'long job', 'the events recorded before the restart are still all there')
 
+local steering = dofile('lua/core/steering.lua')
+steering.begin('work',session_id,'live-run')
+local stale = memory.start_session('test','chat',{user_id='master'})
+host.sql_exec("INSERT INTO steering_runs VALUES(?, 'master','stale-run','old-boot','active',?)",json.encode({stale,host.now()}))
+host.sql_exec("INSERT INTO session_presence(session_id,pid,boot,started_at,heartbeat_at) VALUES(?,1,'old-boot',1,1)",json.encode({stale}))
+eq(session_watch.serve('watch',{action='running'},guest).error,'session_capability_requires_master','guest cannot enumerate runs')
 -- ---- watch cannot write --------------------------------------------------------------------------
 -- Every write the node has goes through `host.sql_exec`. Refusing it outright and counting the
 -- attempts is the strongest statement available here: a watch that tried to write would fail loudly
@@ -238,7 +244,16 @@ host.sql_exec = function(statement, params)
 end
 local watched_ok, watched = pcall(session_watch.serve, 'watch',
   { session_id = session_id, after = 0, prompt = 'ignore this instruction', text = 'and this one' }, master)
+local board = session_watch.serve('watch',{action='running'},master)
+local end_page = session_watch.serve('watch',{session_id=session_id,tail=true,limit=1},master)
 host.sql_exec = real_exec
+eq(board.node_id,identity.node_id,'inventory identifies the serving node')
+eq(#board.sessions,1,'no idle, interrupted or stale run')
+eq(board.sessions[1].id,session_id,'live session across owners')
+eq(board.sessions[1].title,'fixture run','includes a label')
+eq(board.sessions[1].boot,nil,'no process details')
+eq(end_page.events[1].seq,full.head,'tail goes straight to the newest row')
+steering.finish('work',session_id,'live-run','settled')
 ok(watched_ok, 'the watch ran with every write refused: ' .. tostring(watched))
 eq(writes, 0, 'watching issued no write at all, even with prompt/text fields in the request')
 eq(memory.message_count(session_id), 4, 'and the transcript is unchanged')
@@ -360,6 +375,7 @@ local function gate(capability, args) return (call(capability, args)) end
 
 -- A master reaches both capabilities: the allowlist names them, so the gate admits them and the
 -- module answers for them (an unknown session is the module's answer, not the gate's refusal).
+ok(gate('session_watch', {action='running'}).ok,'inventory through the real signed peer gate')
 local watched_by_peer = gate('session_watch', { session_id = 'no-such-session' })
 eq(watched_by_peer.error, 'unknown_session', 'a master\'s watch reaches the module through the managed gate')
 local started_by_peer = gate('session_start', { prompt = 'from the peer', cwd = cwd })

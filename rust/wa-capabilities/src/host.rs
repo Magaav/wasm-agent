@@ -4317,8 +4317,12 @@ impl TypedLine {
     fn now(text: String) -> Self { Self { text, kind: LineKind::Now, at: epoch_seconds() } }
 }
 
+mod fleet;
+
 #[derive(Default)]
 struct ConsoleInput {
+    displayed_session: String,
+    fleet: Option<fleet::Reader>,
     journal_wake: bool,
     lines: Vec<TypedLine>,
     /// Lines Lua took from `lines` but holds for later (`input_held`): still queued on screen.
@@ -4795,6 +4799,7 @@ fn write_at_editor(text: &str) -> std::io::Result<()> {
     let state = console_input().0.lock().unwrap_or_else(|e| e.into_inner());
     match state.editor.as_ref().filter(|editor| editor.row > 0) {
         Some(editor) => {
+            if state.fleet.is_some() { return Ok(()); }
             if (state.panel.is_some() || !editor.status) && text.contains("{S}") { return Ok(()); }
             let text = if text.contains("\x1b[{") {
                 text.replace("{O}", &current_region(&state, editor).to_string())
@@ -5430,6 +5435,7 @@ fn console_reader() {
                         let action = state.transcript.editor_key(byte);
                         sync_editor(&mut state);
                         match action {
+                            crate::screen::EditorAction::Fleet => fleet::open(&mut state, Value::Null),
                             crate::screen::EditorAction::Nav => {
                                 // Navigating freezes the view where it is; output keeps arriving below.
                                 if state.transcript.topics().is_empty() { continue; }
@@ -5616,7 +5622,9 @@ state.panel = None;
                         let answer = state.transcript.panel_take();
                         let dims = state.editor.as_ref().map(|e| (e.width, e.row + 1));
                         let mut closed = true;
-                        if state.balloon {
+                        if state.fleet.is_some() {
+                            closed = fleet::answer(&mut state, answer.as_ref().unwrap_or(&Value::Null));
+                        } else if state.balloon {
                             match answer {
                                 Some(answer) => match wa_cli_views::answer(&answer, wa_cli_views::now_seconds()) {
                                     wa_cli_views::Answer::Draw(spec) => {
@@ -5639,8 +5647,9 @@ state.panel = None;
                             }
                         }
                         if closed {
+                            state.fleet = None;
                             state.transcript.panel_close();
-state.panel = None;
+                            state.panel = None;
                             state.host_panel = false;
                             state.balloon = false;
                             state.transcript.mark_dirty();
@@ -5998,6 +6007,10 @@ pub extern "C-unwind" fn panel(l: *mut LuaState) -> c_int {
         push_json(l, &json!({"action": "unsupported"}));
         return 1;
     };
+    if state.fleet.is_some() {
+        push_json(l, &json!({"action":"cancel"}));
+        return 1;
+    }
     let Some(spec) = spec else {
         state.host_panel = false;
         if state.panel.take().is_some() {
@@ -7127,7 +7140,7 @@ pub extern "C-unwind" fn editor_status(l: *mut LuaState) -> c_int {
     1
 }
 
-/// `host.input_commands(json)`: what the slash menu offers, `[{name, args, hint}]`.
+/// `host.input_commands(json, session?)`: the slash menu and the session the reader is viewing.
 pub extern "C-unwind" fn input_commands(l: *mut LuaState) -> c_int {
     let commands: Vec<(String, bool, String)> = arg_string(l, 1)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -7140,6 +7153,7 @@ pub extern "C-unwind" fn input_commands(l: *mut LuaState) -> c_int {
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let ok = if state.editor.is_some() {
+        if let Some(id) = arg_string(l, 2) { state.displayed_session = id; }
         set_editor(&mut state, crate::screen::EditorSetup { commands: Some(commands), ..Default::default() });
         true
     } else { false };
@@ -7289,8 +7303,9 @@ pub fn restore_input() {
         state.selection = None;
         state.mouse_pending.clear();
         state.editor = None;
+        state.fleet = None;
         state.transcript.panel_close();
-state.panel = None;
+        state.panel = None;
         state.region = 0;
         state.transcript = Default::default();
         state.nav = false;

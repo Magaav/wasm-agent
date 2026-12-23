@@ -3934,14 +3934,27 @@ fn mesh_clear_in_lua(lua: &Core) {
     }
 }
 
-// Keep the ticket check aligned with wa_node_call's admission for a signed handle.
+// Match wa_node_call's signed handle and read-only watch routes. These
+// protocol bodies name a route instead of a capability; neither is a wildcard.
 // The inner body remains untouched and Lua still verifies its signature and target.
 fn mesh_ticket_capability(request: &serde_json::Value) -> Option<&str> {
     match request.get("capability") {
         Some(capability) => capability.as_str(),
-        None if request.get("route").and_then(|route| route.as_str()) == Some("handle") => Some("bash"),
-        None => None,
+        None => match request.get("route")?.as_str()? {
+            "handle" => Some("bash"),
+            "session_watch" => Some("session_watch"),
+            _ => None,
+        },
     }
+}
+
+#[test]
+fn signed_watch_requires_its_own_ticket() {
+    use serde_json::json;
+    assert_eq!(mesh_ticket_capability(&json!({"route":"session_watch", "args":{"action":"running"}})), Some("session_watch"));
+    assert_eq!(mesh_ticket_capability(&json!({"route":"session_watch", "capability":"read"})), Some("read"));
+    assert_eq!(mesh_ticket_capability(&json!({"route":"session_watch", "capability":false})), None);
+    assert_eq!(mesh_ticket_capability(&json!({"route":"session_start"})), None);
 }
 
 #[test]
