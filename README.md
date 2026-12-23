@@ -256,13 +256,9 @@ Rerun to update; the switch keeps a verified previous release and leaves node st
 Source work below is optional; use `--checkout DIR` for the developer bootstrap.
 This is a Termux program, not an APK or a background service. Pairing is separate.
 
-Then:
-
-```sh
-wa setup
-wa doctor
-wa ui
-```
+Type `wa` to open terminal chat (`/exit` returns to Termux). `wa ui` starts the separate web
+interface. For configuration and diagnostics use `wa setup` and `wa doctor`. If an older
+installation prints help instead of opening chat, rerun the install command above.
 
 The explicit form is still supported and does the same thing by hand. A fresh
 install, from a checkout in Termux:

@@ -12,6 +12,36 @@ rl_paths
 fail() { printf 'termux-bootstrap: %s\n' "$*" >&2; exit 1; }
 note() { printf 'termux-bootstrap: %s\n' "$*"; }
 
+# Earlier published launchers turn an empty argument list into `help`. Keep
+# their verified release trees byte-identical. Only replace our own symlink,
+# and return it to the bundle when the new launcher reaches the channel.
+install_terminal_entry() {
+  local link=$RL_PREFIX/bin/wa bundled=$RL_INSTALL/bin/wa compat=$RL_UPDATE/wa-tui
+  local current target=$bundled
+  [ -L "$link" ] || return 0
+  current=$(readlink "$link")
+  case "$current" in "$bundled"|"$compat") ;; *) return 0 ;; esac
+  if grep -Fxq 'command=${1:-help}' "$bundled"; then
+    target=$compat
+    cat > "$work/wa-tui" <<'SH'
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+root=${WA_TERMUX_INSTALL:-"$PREFIX/opt/wasm-agent-preview"}
+if [ "$#" -eq 0 ]; then exec "$root/wa"; fi
+exec "$root/bin/wa" "$@"
+SH
+    if ! cmp -s "$work/wa-tui" "$compat"; then
+      chmod 755 "$work/wa-tui"
+      mv -fT "$work/wa-tui" "$compat"
+    fi
+  fi
+  if [ "$current" != "$target" ]; then
+    ln -s "$target" "$work/entry"
+    mv -fT "$work/entry" "$link"
+    note 'wa opens terminal chat; wa ui opens the web interface'
+  fi
+}
+
 # A published bundle is the ONLY implicit channel, including on pre-updater
 # previews. Never execute the installed updater to bootstrap its replacement.
 install_published() {
@@ -38,6 +68,7 @@ install_published() {
   trap 'rmdir "$RL_UPDATE/lock"; rm -rf -- "$work"' EXIT
   rl_recover
   rl_bundle_install "$RL_RELEASE_BUNDLE" "$RL_RELEASE_MANIFEST_SHA" "$work/stage"
+  install_terminal_entry
 }
 
 if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --check ]; }; then

@@ -63,7 +63,7 @@ make_bundle() { # <dir> <commit>
   mkdir -p "$_d/bin" "$_d/ui"
   write_binary "$_d/wa" aarch64
   chmod +x "$_d/wa"
-  cp "$root/scripts/termux/wa" "$_d/bin/wa"
+  cp "${fixture_launcher:-$root/scripts/termux/wa}" "$_d/bin/wa"
   cp "$root/scripts/termux/wa-update.sh" "$_d/bin/wa-update"
   cp "$root/scripts/termux/release-lib.sh" "$_d/bin/release-lib.sh"
   chmod +x "$_d/bin/wa" "$_d/bin/wa-update"
@@ -298,15 +298,36 @@ write_index "$work/index.json" "$entry_b" "$entry_a"
   phone --check
   [ ! -e "$PREFIX/opt" ] && [ ! -e "$PREFIX/bin/wa" ] || die 'phone --check wrote an install'
   # Pre-font bundles like the first published release must still install.
-  RL_UI_ASSETS=$RL_UI_BASE make_bundle "$work/early" "$commit_a"
+  cat > "$work/legacy" <<'SH'
+#!/bin/sh
+command=${1:-help}
+printf 'legacy:%s:%s\n' "$command" "${2:-}"
+SH
+  fixture_launcher=$work/legacy RL_UI_ASSETS=$RL_UI_BASE make_bundle "$work/early" "$commit_a"
   pack_bundle "$work/early" "$work/early.tar.gz"
   early_sha=$(rl_sha256 "$work/early/bundle.manifest")
   early_size=$(wc -c < "$work/early.tar.gz" | tr -d ' ')
   write_index "$work/early.json" "$(entry_json "$commit_a" "$early_sha" "file://$work/early.tar.gz" "$early_size")"
   WA_TERMUX_RELEASE_INDEX_URL="file://$work/early.json" phone
   [ "$(rl_get "$active/installed.txt" source_commit)" = "$commit_a" ] || die 'early install'
+  if [ -L "$PREFIX/bin/wa" ]; then
+    # Also exercise the repair of an already-installed, immutable old bundle.
+    ln -sfn "$active/bin/wa" "$PREFIX/bin/wa"
+    WA_TERMUX_RELEASE_INDEX_URL="file://$work/early.json" phone
+    rl_manifest_verify "$active" || die 'repair touched the release'
+    probe=$work/probe
+    mkdir -p "$probe/bin"
+    cp "$active/bin/wa" "$probe/bin/wa"
+    printf '#!/bin/sh\nprintf "native:%%s\\n" "$#"\n' > "$probe/wa"
+    chmod +x "$probe/wa"
+    [ "$(WA_TERMUX_INSTALL=$probe sh "$PREFIX/bin/wa")" = native:0 ] || die 'bare wa did not reach native UI'
+    [ "$(WA_TERMUX_INSTALL=$probe sh "$PREFIX/bin/wa" status one)" = legacy:status:one ] || die 'explicit arguments lost'
+  fi
   mkdir -p "$HOME/.wasm-agent"; echo keep > "$HOME/.wasm-agent/state"
   phone --update
+  if [ -L "$PREFIX/bin/wa" ]; then
+    [ "$(readlink "$PREFIX/bin/wa")" = "$active/bin/wa" ] || die 'new bundle did not retake launcher'
+  fi
   [ "$(rl_get "$active/installed.txt" source_commit)" = "$commit_b" ] || die 'update failed'
   [ -s "$active/ui/fonts.css" ] && [ -s "$active/ui/fonts/waIcons-Regular.ttf" ] || die 'font assets missing'
   phone
