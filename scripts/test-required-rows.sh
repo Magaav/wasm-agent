@@ -157,6 +157,25 @@ done
 ok
 
 
+# Root installer names are paths, not letters in unrelated code. Exercise both the
+# Lua search and its fallback to non-Lua checks in a tree with no other readers.
+bridges="$WORK/bridges"
+mkdir -p "$bridges/scripts"
+: > "$bridges/scripts/fast-path.exclude"
+printf '%s\n' 'local i = window.width' 'return "./install", "./windows"' > "$bridges/scripts/test-noise.lua"
+printf '%s\n' 'echo installing windows' > "$bridges/scripts/test-noise.sh"
+printf '%s\n' 'check install-front-door bash scripts/test-install.sh' > "$bridges/scripts/fast.sh"
+for bridge in i w; do
+  printf 'cat "$ROOT/%s"\n' "$bridge" > "$bridges/scripts/test-install.sh"
+  report=$(cd "$bridges" && wa_fast_required_rows "$bridge") || fail "unaccounted installer $bridge: $report"
+  [[ $(kinds_of "$report") == none && $report == *scripts/test-install.sh* && $report != *test-noise* ]] \
+    || fail "installer $bridge selected unrelated tests: $report"
+  printf 'return io.open("./%s")\n' "$bridge" > "$bridges/scripts/test-reader.lua"
+  report=$(cd "$bridges" && wa_fast_required_rows "$bridge") || fail "installer reader: $report"
+  [ "$(rows_of "$report")" = scripts/test-reader.lua ] || fail "wrong reader for $bridge: $report"
+  ok
+done
+
 # ---- 3. every rule is derived from the tree ---------------------------------------------------------------
 git ls-files > "$WORK/tracked" || fail "git ls-files failed in $ROOT"
 # Read the tracked inventory once, not once per pattern. Keep the runner's

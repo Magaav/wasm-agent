@@ -153,6 +153,7 @@ function classifierParity() {
     'jobs/one.lua', 'benchmarks/x.mjs', 'review/notes.md', 'review-evidence/x.json', 'fixtures/data.json',
     'vault/keys.json', 'scripts/foo.sh', 'scripts/codemode-bundle.mjs', 'scripts/build-window.sh',
     'scripts/provision-codemode.sh', 'rust/wa-host/src/lib.rs', 'rust/Cargo.toml', 'wit/host.wit',
+    'i', 'w', 'x', 'wit/i', 'iw',
     'AGENTS.md', 'README.md', 'LICENSE', 'lane-policy.json', 'DESIGN.md', 'config/node.json',
   ];
   const script = `source "${path.join(REPO, 'scripts/lib/node-binaries.sh')}"; while read -r p; do if wa_compiled_input "$p"; then echo "$p 1"; else echo "$p 0"; fi; done`;
@@ -164,6 +165,9 @@ function classifierParity() {
     if (compiledInput(file) !== (answer === '1')) disagreements.push(`${file}: shell=${answer} js=${compiledInput(file) ? 1 : 0}`);
   }
   check('the compiled-inputs classifier agrees with scripts/lib/node-binaries.sh', disagreements.length === 0, disagreements.join(', '));
+
+  check('only exact installer bridges skip compilation, never retesting',
+    ['i', 'w'].every(p => !compiledInput(p) && testRelevant(p)) && ['x', 'wit/i', 'iw'].every(compiledInput), '');
 
   const promptDocs = fs.readFileSync(path.join(REPO, 'scripts/sync-prompt-docs.lua'), 'utf8');
   const instructions = fs.readFileSync(path.join(REPO, 'scripts/check-instructions.mjs'), 'utf8');

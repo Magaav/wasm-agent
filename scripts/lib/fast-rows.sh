@@ -768,6 +768,23 @@ wa_fast_is_document() {
   esac
 }
 
+# An installer bridge is a one-letter root path. A substring search for i picked every
+# Lua row. Keep quoted names and path components ("i", ./w, "$ROOT/i"), not parts
+# of words. Apply the same boundary to Lua rows, other tests and indirect readers.
+wa_fast_path_mentions() { # tests|carriers <path> [test files...]
+  local kind=$1 path=$2
+  shift 2
+  local -a pattern=(-F -e "$path")
+  case "$path" in
+    i|w) pattern=(-E -e "[/\\\\\"']$path([\"'[:space:]]|$)") ;;
+  esac
+  if [ "$kind" = carriers ]; then
+    git grep -n "${pattern[@]}" -- 'scripts/*' 'verify/*' 'factory/*'
+  else
+    grep -l "${pattern[@]}" -- "$@" < /dev/null
+  fi
+}
+
 # <path>... -> THE REQUIRED ROWS of a narrowed run, one tagged line per fact, on stdout (cwd = the tree root):
 #
 #   row<TAB><row><TAB><why>    a row this change requires (the map's rule, the naming rule, or the changed row
@@ -798,7 +815,7 @@ wa_fast_reach_through_carriers() {
       # as one turned every path a rule names into "used by scripts/lib/fast-rows.sh, which scripts/fast.sh uses",
       # i.e. the whole suite for a path the tables had just mapped (measured: scripts/lib/deploy-gate.mjs, whose
       # only mention here is the check map, answered `*`).
-      carriers=$(git grep -nF -- "$p" -- 'scripts/*' 'verify/*' 'factory/*' 2>/dev/null \
+      carriers=$(wa_fast_path_mentions carriers "$p" 2>/dev/null \
         | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^(scripts|factory)/test-' \
         | grep -vxF -- "$path" | grep -vxF -- scripts/lib/fast-rows.sh || true)
       for c in $carriers; do
@@ -863,7 +880,7 @@ wa_fast_required_rows() {
     # THE NAMING RULE (the planner's own, kept): a row whose own text carries the path reads it. Deleted paths
     # and documents keep the old behaviour for the same reason the map states its default: fewer rows must
     # never be an accident.
-    named=$(grep -lF -- "$path" $candidates 2>/dev/null < /dev/null || true)
+    named=$(wa_fast_path_mentions tests "$path" $candidates 2>/dev/null || true)
     if [ -n "$named" ]; then
       for r in $named; do rows_out="$rows_out$r|the row names $path"$'\n'; done
     fi
@@ -904,11 +921,11 @@ wa_fast_required_rows() {
       # ruled one is decided by wa_fast_check_map), and the nightly gate runs the rest - so naming the whole
       # suite would cost the run and still leave the change unexercised.
       printf 'skip\t%s\ta test file this fast path does not run as a Lua row (the full gate runs it)\n' "$path"
-    elif [ -n "$(grep -lF -- "$path" $other_tests 2>/dev/null < /dev/null | head -1)" ]; then
+    elif named=$(wa_fast_path_mentions tests "$path" $other_tests 2>/dev/null || true) && [ -n "$named" ]; then
       # NOTHING THIS RUN CAN EXECUTE NAMES THE PATH, BUT A TEST THAT NAMES IT EXISTS. Two facts, both by name:
       # a test the runner runs as a CHECK is never dropped by narrowing, so the change is exercised here; a test
       # only the full gate runs means the change is exercised there and never here - stated, not assumed.
-      for one in $(grep -lF -- "$path" $other_tests 2>/dev/null < /dev/null || true); do
+      for one in $named; do
         if wa_fast_runs_as_check "$one"; then
           printf 'none\t%s\t%s names it and this run executes that file as a check unless a rule narrows it away\n' "$path" "$one"
         else

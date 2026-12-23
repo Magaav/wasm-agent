@@ -142,6 +142,7 @@ wa_musl_linkers() {
 #     does). As a node input it made every engine edit rebuild wa (golden-path handover 12/12: 226 + 426 s
 #     for a one-line engine change); the kept engine is judged by its own inputs (scripts/required-rows.sh,
 #     engine_inputs). rust/Cargo.lock stays a compiled input, so an engine dependency move still rebuilds.
+#   * i and w are the two root installer scripts. Other unknown root files still require a build.
 WA_COMPILED_INPUT_RULES='
 + scripts/codemode*
 + scripts/build-*
@@ -167,6 +168,8 @@ WA_COMPILED_INPUT_RULES='
 - rust/wa-engine/*
 + */*
 - *.md
+- i
+- w
 + *
 '
 # Parsed once, at source time, into two arrays (sign, glob); the classifier below is a loop of builtins,
@@ -201,7 +204,8 @@ wa_compiled_input() {
 # /2 (08/12): releases/ is no longer a compiled input.
 # /3 (10/12): factory/, measure/ and records/ are no longer compiled inputs.
 # /4 (14/12): rust/wa-engine/ is not a node input (the engine has its own release key).
-WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/4'
+# /5: the root installer bridges i and w are not node inputs.
+WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/5'
 
 # THE INPUTS THE BINARY EMBEDS, READ OUT OF THE BUILD THAT EMBEDS THEM.
 #

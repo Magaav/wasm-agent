@@ -141,7 +141,8 @@ export function pathClass(file) {
 // invalidate every digest already recorded in the queue rather than silently re-match (the same rule
 // as WA_COMPILED_INPUTS_SCHEMA in scripts/lib/node-binaries.sh).
 // /3 (14/12): the compiled half follows WA_COMPILED_INPUTS_SCHEMA /4 (rust/wa-engine/ is not a node input).
-export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/3';
+// /4: follow WA_COMPILED_INPUTS_SCHEMA /5 (i and w are still test inputs).
+export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/4';
 
 // ---- git ---------------------------------------------------------------------------------------
 export function git(repo, args, options = {}) {
