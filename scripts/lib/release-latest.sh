@@ -39,7 +39,21 @@ wa_release_missing_windows_client() {
 wa_release_latest_client_gap() {
   local repo=${1:-} commit=${2:-} release tag assets missing name actual expected
   [ -n "$repo" ] && [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 2
-  release=$(curl -fsS --max-time 8 https://api.github.com/repos/Magaav/wasm-agent/releases/latest) || return 2
+  # Ask github.com with the operator's existing login, never a different GH_HOST.
+  # A mise shim may be installed but inactive in a service shell. Resolve only
+  # already installed tools; never install, prompt, or change global config here.
+  local cli=gh installed path
+  if ! gh --version >/dev/null 2>&1 && command -v mise >/dev/null 2>&1; then
+    installed=$(mise latest --installed gh 2>/dev/null) || installed=''
+    if [ -n "$installed" ] && path=$(mise which gh --tool="gh@$installed" 2>/dev/null); then
+      cli=$path
+    fi
+  fi
+  if GH_PROMPT_DISABLED=1 timeout 8 "$cli" auth token --hostname github.com >/dev/null 2>&1; then
+    release=$(GH_PROMPT_DISABLED=1 timeout 8 "$cli" api --hostname github.com repos/Magaav/wasm-agent/releases/latest) || return 2
+  else
+    release=$(curl -fsS --max-time 8 https://api.github.com/repos/Magaav/wasm-agent/releases/latest) || return 2
+  fi
   tag=$(jq -ser '
     select(length == 1) | .[0] |
     select(.draft == false and .prerelease == false and
