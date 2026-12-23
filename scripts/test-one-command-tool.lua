@@ -222,9 +222,10 @@ if part(4) then
   check(batch.threw == true and batch.code == 6, '4: a list wait throws its failed command, as Promise.all of direct calls does: ' .. json.encode(batch):sub(1, 200))
   local fine = probe('const h = await tools.bash({command:"sleep 1; echo fine", wait_s:0}); const r = await wait(h.op); text(JSON.stringify({returned:true, code:r.code, stdout:r.stdout}));')
   check(fine.returned == true and fine.code == 0, '4: exit 0 returns: ' .. json.encode(fine):sub(1, 200))
-  local bad = probe('const h = await tools.bash({command:"true", wait_s:0}); await wait(h.op, {nothrow:"yes"}); text(JSON.stringify({returned:true}));')
+  -- A fast command can settle inline with operation_id and no op; do not test wait(undefined).
+  local bad = probe('const h = await tools.bash({command:"true", wait_s:0}); await wait(h.op||h.operation_id, {nothrow:"yes"}); text(JSON.stringify({returned:true}));')
   check(bad.threw == true and has(bad.message, 'invalid_nothrow'), '4: a nothrow that is not a boolean is refused by name: ' .. json.encode(bad):sub(1, 200))
-  local unknown = probe('const h = await tools.bash({command:"true", wait_s:0}); await wait(h.op, {timeout:3}); text(JSON.stringify({returned:true}));')
+  local unknown = probe('const h = await tools.bash({command:"true", wait_s:0}); await wait(h.op||h.operation_id, {timeout:3}); text(JSON.stringify({returned:true}));')
   check(unknown.threw == true and has(unknown.message, 'wait_unknown_option'), '4: an undeclared wait option is refused by name: ' .. json.encode(unknown):sub(1, 200))
 end
 

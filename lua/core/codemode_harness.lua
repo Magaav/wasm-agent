@@ -360,6 +360,83 @@ return {
     if(typeof name!=='string'||!/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new TypeError('invalid vault key name');
     return Object.freeze({name:name,ref:'vault:'+name,value:'[...masked]'});
   }});
+  /* Local conveniences, never catalogue tools or peer routes. One visible command, one ordinary bash operation. */
+  if(Object.prototype.hasOwnProperty.call(G.tools,'bash')){
+   function fields(q,names){
+    if(!q||typeof q!=='object'||arrayIsArray(q)){ throw new TypeError('expected program options'); }
+    for(const k of objectKeys(q)){ if(!names.includes(k)){ throw new TypeError('unsupported program field: '+k); } }
+   }
+   function word(s){
+    if(typeof s!=='string'||s.includes('\0')){ throw new TypeError('program source and arguments must be strings without NUL'); }
+    return "'"+s.replace(/'/g,"'\\''")+"'";
+   }
+   function stage(s){
+    let argv,source;
+    if(arrayIsArray(s)){
+     if(s.length<2||objectKeys(s).some(k=>! /^(0|[1-9][0-9]*)$/.test(k)||Number(k)>=s.length)){ throw new TypeError('expected [runtime,source,...args]'); }
+     source=word(s[1]); argv=s;
+    }else{
+     fields(s,['argv','files']); argv=s.argv;
+     if(!arrayIsArray(argv)||argv.length<2||typeof argv[1]!=='string'||!/^([a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(argv[1])||argv[1].split('/').includes('..')){ throw new TypeError('expected a relative script name in argv[1]'); }
+     if(s.files!==undefined){
+      fields(s.files,[argv[1]]);
+      if(objectKeys(s.files).length!==1||argv[1].includes('/')){ throw new TypeError('inline files must contain just the entry; use an existing script for imports'); }
+      source=word(s.files[argv[1]]);
+     }
+    }
+    const engine=argv[0];
+    if(!['python3','node','bash'].includes(engine)){ throw new TypeError('program runtime must be python3, node or bash'); }
+    const args=Array.from(argv.slice(2),word).join(' ');
+    /* Source Bash inside a subshell, not a new bash -c that would lose the shell's path guard. */
+    if(engine==='bash'){
+     const script=source===undefined?word('./'+argv[1]):'/dev/fd/3 3<<<'+source;
+     return '(set -- '+args+'; builtin source '+script+')';
+    }
+    if(source===undefined){ return engine+' '+word('./'+argv[1])+' '+args; }
+    return engine==='node'?'node -e '+source+' -- '+args:'python3 -c '+source+' '+args;
+   }
+   /* Save $? and PIPESTATUS together. The terminal frame belongs to stderr, never the JSON stream. */
+   function programResult(r){
+    if(r.state==='pending'){ return {state:'pending',op:r.op}; }
+    const out={ok:false,op:r.op||r.operation_id,node:r.node,code:r.code,stderr:r.stderr};
+    const fail=error=>({...out,error});
+    if(!r.output_complete||r.stderr_truncated||r.stderr_elided_bytes){ return fail('incomplete'); }
+    const frame=/\nwa-pipe:(\d+):(\d+):([0-9 ]+)\n$/.exec(r.stderr||'');
+    if(!frame){ return fail(r.error||'missing_receipt'); }
+    const limit=Number(frame[1]); out.codes=frame[3].split(' ').map(Number);
+    out.stderr=r.stderr.slice(0,frame.index);
+    if(limit<1||limit>8192||out.codes.length>6||out.codes.length!==Number(frame[2])||out.codes.some(c=>!Number.isInteger(c)||c<0||c>255)){ return fail('invalid_receipt'); }
+    if(r.code!==0||r.ok===false||r.success===false||out.codes.some(c=>c!==0)){ return fail('stage'); }
+    if(r.stdout_truncated||r.stdout_elided_bytes||typeof r.stdout!=='string'||utf8Bytes(r.stdout)!==r.stdout_bytes){ return fail('incomplete'); }
+    if(r.stdout_bytes>limit){ return fail('limit'); }
+    try{ return {...out,ok:true,value:JSON.parse(r.stdout)}; }catch(e){ return fail('json'); }
+   }
+   function pipeline(steps,options={}){
+    fields(options,['input','maxBytes','wait_s','timeout_seconds']);
+    const {input,maxBytes=8192,wait_s,timeout_seconds}=options;
+    if(!arrayIsArray(steps)||steps.length<1||steps.length>6){ throw new TypeError('expected 1 to 6 program stages'); }
+    if(!Number.isInteger(maxBytes)||maxBytes<1||maxBytes>8192){ throw new TypeError('maxBytes must be 1 to 8192'); }
+    const line=Array.from(steps,stage).join(' | ');
+    const command='test -n "${BASH_VERSION:-}" || exit 125\nset +e\nset -o pipefail || exit 125\n'+line+'\nwa_pipe=("$?" "${PIPESTATUS[@]}")\nprintf "\\nwa-pipe:'+maxBytes+':'+steps.length+':%s\\n" "${wa_pipe[*]:1}" >&2\nexit "${wa_pipe[0]}"';
+    const args={command,nothrow:true};
+    if(input!==undefined){ args.stdin=typeof input==='string'?input:JSON.stringify(input,(_,v)=>{
+     if(['undefined','function','symbol'].includes(typeof v)||typeof v==='number'&&!Number.isFinite(v)){ throw new TypeError('expected JSON input'); }
+     return v;
+    }); }
+    if(wait_s!==undefined){ args.wait_s=wait_s; }
+    if(timeout_seconds!==undefined){ args.timeout_seconds=timeout_seconds; }
+    return track('tools.pipeline',boundTools.bash(args).then(programResult));
+   }
+   helpers.program=function(s,opts){
+    if(arrayIsArray(s)){ return pipeline([s],opts); }
+    if(opts!==undefined){ throw new TypeError('put options in the program object'); }
+    fields(s,['argv','files','input','maxBytes','wait_s','timeout_seconds']);
+    const {argv,files,...options}=s;
+    return pipeline([{argv,files}],options);
+   };
+   helpers.pipeline=pipeline;
+   helpers.programResult=programResult;
+  }
   helpers.at=makeAt(G.tools);
   var boundTools=wrapTools(G.tools,helpers), boundConsole=makeConsole(G.console);
   vars.bind({ tools:boundTools, console:boundConsole, results:results, parallel:parallel, searchTools:helpers.searchTools });

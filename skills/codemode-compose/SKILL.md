@@ -1,6 +1,6 @@
 ---
 name: codemode-compose
-description: Compose JS, Bash, Python, Node and existing scripts in one run. Use for pipelines, JSON stdin, large output, peer execution, independent probes and pending operations.
+description: Compose JS, Bash, Python, Node and existing scripts in one run. Use for tools.program, tools.pipeline, JSON stdin, large output, peer execution, independent probes and pending operations.
 ---
 
 # One run per decision
@@ -9,6 +9,27 @@ Keep predictable work together. Stop on a new choice, changed identity, missing
 permission or uncertain effect. One run is **not** a transaction: earlier calls
 may have finished even if the script throws. Inspect `done` and existing handles;
 never replay a write to recover its output.
+
+## One local chain, one operation
+
+With Bash available, use `tools.program(['python3', raw.source], {input})` for
+one program or `tools.pipeline` for up to six stages. Choose existing files for
+imports. Keep untrusted data in stdin, not source or command text.
+
+```js
+const h = await tools.pipeline([
+  ['python3', raw.emit], ['node', raw.transform], {argv:['python3','summarize.py']}
+], {input: request, wait_s: 0});
+if (h.state === 'pending') return {op: h.op};
+if (!h.ok) throw Error(JSON.stringify([h.op, h.error, h.codes]));
+return h.value;
+```
+
+Collect a pending job with `tools.programResult(await wait(op,{nothrow:true}))`.
+Check `ok` and the task-specific result. Final stdout: one JSON value, at most
+8192 bytes. Intermediate stdout is a pipe. Source and arguments are visible in
+the Bash command. Do not replay an effectful producer on failure: save a small
+verified checkpoint in `vars` and retry only the safe downstream part.
 
 ## Small result: reduce in JS
 
