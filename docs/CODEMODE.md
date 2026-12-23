@@ -233,6 +233,45 @@ one place, `lua/core/bash_result.lua`, applied where the answer leaves the dispa
 answer a script receives - so a direct call and a script see one shape whoever ran the command, including
 a peer that predates this shape and answers fat.
 
+## Local programs and pipes
+
+When the session has `bash`, the JS harness also offers `tools.program(stage, options)` and
+`tools.pipeline(stages, options)`. These are conveniences over **one ordinary local Bash call**,
+not extra catalogue tools, grants, a sandbox or a peer route. They require Bash with `pipefail`
+and `PIPESTATUS` and the selected interpreters on PATH. Use `tools.at(id).bash` explicitly for
+peers. No automatic fallback, retry, temporary program bundle or independent job queue.
+
+A stage is `[runtime, source, ...stringArgs]` or `{argv:[runtime, relativeScript, ...stringArgs]}`.
+Runtimes: `python3`, `node`, `bash`. For a single inline file, `files:{'main.py': source}` with
+`argv:['python3','main.py']` also works; this is inline code, **not** a materialized file. Use
+an existing workspace script for file-relative imports. Use simple relative names, no traversal.
+Python and Node use `-c` and `-e` respectively for inline code. Bash stages source the script in
+a subshell (inline via `/dev/fd/3`); `$1` is the first argument, `$0` is not a script name.
+Source and argv are quoted into the visible, policy-checked command. Use trusted source only;
+never put secrets there. Data belongs in `input`: strings are text, other JSON values are
+serialized, absent means no stdin. JS serialization and the usual Bash input limits apply.
+
+```js
+const stages = [['python3', raw.emit], ['node', raw.reduce]];
+const h = await tools.pipeline(stages, {input: {n: 1024}, wait_s: 0});
+const r = h.state === 'pending'
+  ? tools.programResult(await wait(h.op, {nothrow: true})) : h;
+if (!r.ok) throw Error(JSON.stringify([r.op, r.error, r.codes]));
+return r.value;
+```
+
+Options: `input`, `maxBytes` (1–8192, default 8192), `wait_s`, `timeout_seconds`. For the
+object form of `tools.program` put options in that object. Pipelines take 1–6 stages. stdout
+streams between stages without a JS round trip. Final stdout must be one JSON value, including
+its whitespace within the byte limit. This is an acceptance bound, not an execution quota.
+Check `ok` and validate the value against the task. A nonzero exit (including a broken pipe),
+missing status trailer, clipped output or invalid JSON is not a value. On settlement `codes`
+gives the ordered stage exits when available, `stderr` is combined diagnostic text. The shell
+appends the exit vector and limit to stderr; raw `read` and `wait` see that trailer. Use
+`tools.programResult` only with the corresponding Bash receipt. As for `tools.bash`, command
+admission can throw and an interrupted operation may have no final receipt. Keep the original
+handle and never assume a failed pipeline undid earlier effects.
+
 ## Large read bundles
 
 The model view of a successful, read-only script with multiple reads has a 12 KiB

@@ -321,6 +321,8 @@ local CODES={
   fix='send either `searchTools("text")` or `searchTools({names:[...]})`, never both.'},
  codemode_pending_limit={message='this script already holds the maximum number of open pending calls ({origin}).',
   fix='settle an open call with `wait(op)` or drop it with `cancel(op)` before starting another, or run the calls in series.'},
+ invalid_read_limit={message='`read(op)` needs an integer `limit` from 1 to {page_max} bytes ({origin}).',
+  fix='keep the same op, stream and offset; set `limit` to {page_max} or less (at least 1), then follow `next_offset` for more bytes.'},
  invalid_wait_s={message='`wait_s` is not a number of seconds this node accepts ({origin}).',
   fix='send `wait_s` as a non-negative number of seconds, e.g. `{wait_s:120}`.'},
  wait_requires_an_op_or_a_list={message='`wait` was called without an op handle or a list of them ({origin}).',
@@ -1094,6 +1096,10 @@ function M.build(code,fields,ctx)
   served=fields.served and bounded(fields.served,80) or '',
   file_bytes=fields.file_bytes and tostring(fields.file_bytes) or '',
   written_bytes=fields.written_bytes and tostring(fields.written_bytes) or ''}
+ -- The validator supplies the actual byte ceiling. Code-only descriptions use the same source.
+ if head=='invalid_read_limit' then
+  vars.page_max=tostring(fields.maximum or dofile('lua/core/bash_result.lua').VIEW.stdout.page)
+ end
  if fields.input==nil and detail then vars.input=bounded(detail) end
  -- A code with no detail (`{error='unknown_tool'}`) still names a tool in the call itself, so the
  -- sentence says which one instead of quoting nothing.
