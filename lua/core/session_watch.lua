@@ -92,7 +92,9 @@ end
 local function clip(text, limit)
   text = tostring(text or '')
   if #text <= limit then return text, false, #text end
-  return text:sub(1, limit), true, #text
+  -- Don't cut through a multibyte character in a peer's JSON reply.
+  local boundary = utf8.offset(text, 0, limit + 1)
+  return text:sub(1, boundary - 1), true, #text
 end
 
 -- One line, for a stream a reader follows in a terminal. Newlines become a visible marker rather
@@ -266,7 +268,7 @@ end
 local function message_event(row)
   local role = tostring(row.role or '')
   local at = tonumber(row.created_at) or nil
-  local base = { cursor = tonumber(row.seq) or 0, at = at, seq = tonumber(row.seq) or 0, role = role }
+  local base = { cursor = tonumber(row.seq) or 0, at = at, seq = tonumber(row.seq) or 0, role = role, phase = row.phase }
   if role == 'user' then
     local text, truncated, bytes = one_line(row.content, TEXT_LIMIT)
     base.kind = 'prompt'
@@ -490,6 +492,19 @@ end
 
 function M.watch(args, ctx)
   args = args or {}
+  -- An inventory is a projection of this same master-only, read-only watch.
+  -- An older peer refuses the missing session id; it did NOT report zero runs.
+  if args.action == 'running' then
+    local ok, rows = pcall(dofile('lua/core/steering.lua').running_sessions)
+    if not ok then return { error = 'running_sessions_unreadable', effect = 'none' } end
+    local redact = dofile('lua/core/redact.lua')
+    for _, row in ipairs(rows) do
+      local title = row.title ~= '' and row.title or row.objective
+      row.title = clip(redact.text(title), LINE_LIMIT)
+      row.objective = nil
+    end
+    return { ok = true, sessions = rows, node_id = (nodes.identity() or {}).node_id }
+  end
   local session_id = tostring(args.session_id or '')
   if session_id == '' then return { error = 'session_id_required', effect = 'none' } end
   local after = args.after
@@ -507,6 +522,11 @@ function M.watch(args, ctx)
   local limit = math.floor(tonumber(args.limit) or PAGE)
   if limit < 1 or limit > 1000 then return { error = 'invalid_watch_limit', range = '1-1000', effect = 'none' } end
 
+  -- First paint at the live end, then follow the ordinary forward cursor.
+  if args.tail == true and args.after == nil then
+    local bounds = memory.session_message_bounds(session_id)
+    after = math.max(0, (tonumber(bounds and bounds.last_seq) or 0) - limit)
+  end
   if wait_ms > 0 then wait_for_change(session_id, after, wait_ms) end
 
   local rows, problem = query(
@@ -597,7 +617,7 @@ end
 -- Prints one line per event and exits when the run ends. It is the same call a master makes from an
 -- agent (`session_watch`), so a human and a model follow a run on another node the same way, and the
 -- read-only guarantee is the peer's, not this loop's.
-local function event_line(event)
+function M.event_line(event)
   if event.kind == 'tool' then
     local state = event.ok and 'ok' or ('error ' .. tostring(event.error or 'failed'))
     return string.format('%d tool %s %s%s', event.cursor or 0, tostring(event.name or '?'), state,
@@ -678,7 +698,7 @@ function M.cli(argv)
         last_state = fingerprint
       end
       if not repeat_of_last then
-        if as_json then print(json.encode(event)) else print(event_line(event)) end
+        if as_json then print(json.encode(event)) else print(M.event_line(event)) end
       end
     end
     cursor = tonumber(answer.next_cursor) or cursor

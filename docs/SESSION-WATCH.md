@@ -63,6 +63,12 @@ wa call <peer> session_watch '{"action":"watch","session_id":"…","after":0,"wa
 {"ok":true,"events":[…],"next_cursor":4,"has_more":false,"done":true,"state":{…},"session":{…}}
 ```
 
+The [Fleet screen](TERMINAL.md#fleet-in-wa-chat) asks this same signed route for
+`{"action":"running"}`. It returns the serving `node_id` and `sessions` (id and redacted title),
+using steering's active-run and matching presence rule across owners, without recovering or
+modifying interrupted rows. For a selected session, `tail:true` without `after` starts near the
+live end (`limit` messages); subsequent polls use `next_cursor` as usual.
+
 Events, in order: `prompt` (what was asked), `assistant` (what was said), `tool` (`name`, `ok`, `ms`,
 and `error` when it failed), `compacted`, and a final `state` event with `state`, `outcome`,
 `witness`, `detail`, `waiting`, and the run's recorded outcome. Text is clipped per event (4000 bytes,

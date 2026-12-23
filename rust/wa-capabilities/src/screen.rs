@@ -135,6 +135,7 @@ impl EditorState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorAction {
     None,
+    Fleet,
     Submit(String),
     SubmitNow(String),
     Eof,
@@ -152,6 +153,8 @@ pub enum EditorAction {
 /// frame's business and never cross the wire as state.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanelState {
+    /// Zero-based index, used to keep the same target across a live refresh.
+    pub selected: usize,
     pub width: usize,
     pub rows: usize,
     /// The rows it takes at the bottom of the screen (`Panel::height`).
@@ -165,6 +168,7 @@ pub struct PanelState {
 fn panel_state_of(value: &Value) -> PanelState {
     let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
     PanelState {
+        selected: number("selected"),
         width: number("width"),
         rows: number("rows"),
         height: number("height"),
@@ -307,6 +311,7 @@ fn editor_action(value: &Value) -> EditorAction {
         "submit_now" => EditorAction::SubmitNow(text()),
         "eof" => EditorAction::Eof,
         "interrupt" => EditorAction::Interrupt,
+        "fleet" => EditorAction::Fleet,
         "nav" => EditorAction::Nav,
         "page_up" => EditorAction::PageUp,
         "page_down" => EditorAction::PageDown,
