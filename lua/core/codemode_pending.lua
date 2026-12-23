@@ -2059,6 +2059,14 @@ function M.begin(dispatch, opts)
         changed = true
       end
     end
+    -- The peer mirrors execution only. The caller waits by operation id and owns
+    -- the unread notice. Retire the mirror's notice (including old stuck rows)
+    -- into normal bounded history, without acknowledging the caller's result.
+    if opts.peer_mirror and record.reported == false and
+        (record.state == "done" or record.state == "failed" or record.state == "cancelled") then
+      record.reported = nil
+      changed = true
+    end
   end
   if changed then M.save(scope, index) end
   return index

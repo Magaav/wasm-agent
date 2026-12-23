@@ -1435,7 +1435,7 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     -- The peer session's own handle scope. No session is named on the records: a peer session has no
     -- conversation here to wake (lua/core/handle_wake.lua skips a record without one), and the caller owns
     -- the wait. begin() settles what already finished, so the open count is what really still runs.
-    local opts = { ctx = ctx, scope = host.sha256("peer-scope:" .. peer_session), dispatch = dispatch }
+    local opts = { ctx = ctx, scope = host.sha256("peer-scope:" .. peer_session), dispatch = dispatch, peer_mirror = true }
     pending.begin(dispatch, opts)
     return pending.invoke(dispatch, opts, "bash", params, json.encode(params), wait_s, nil)
   end
