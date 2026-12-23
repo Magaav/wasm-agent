@@ -4950,6 +4950,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-codemode-program",
+      "kind": "test",
+      "paths": [
+        "scripts/test-codemode-program.lua"
+      ],
+      "checks": [
+        "scripts/test-codemode-program.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-codemode-promises",
       "kind": "test",
       "paths": [
