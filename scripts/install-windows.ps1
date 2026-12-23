@@ -117,6 +117,9 @@ function Get-WaClientPlan([string]$Local, [string]$Profile, [bool]$Guest) {
   }
   if ($Guest -and !$exists) { return 'new-guest' }
   if ($Guest) { return 'update-guest' }
+  if (!$Guest -and ($env:WASM_AGENT_HOME -or $env:WASM_AGENT_VAULT_DIR)) {
+    throw 'standalone_home_override: use a clean shell for the profile client'
+  }
   return 'standalone'
 }
 
@@ -359,9 +362,13 @@ function New-WaLocalGuest([string]$Directory, [string]$Name, [string]$Exe) {
   # Native role/name files are read before registration. Never import an env or write a grant.
   [IO.File]::WriteAllText((Join-Path $config 'node.role'), "guest`n")
   [IO.File]::WriteAllText((Join-Path $config 'node.name'), ($Name.Trim() + "`n"))
+  return New-WaClientProbe $Directory $Exe 'node'
+}
+
+function New-WaClientProbe([string]$Directory, [string]$Exe, [string]$Arguments) {
   $start = New-Object Diagnostics.ProcessStartInfo
   $start.FileName = $Exe
-  $start.Arguments = 'node'
+  $start.Arguments = $Arguments
   $start.WorkingDirectory = $Directory
   $start.UseShellExecute = $false
   $start.RedirectStandardOutput = $true
@@ -371,6 +378,43 @@ function New-WaLocalGuest([string]$Directory, [string]$Name, [string]$Exe) {
   $start.EnvironmentVariables['WASM_AGENT_HOME'] = $Directory
   $start.EnvironmentVariables['PATH'] = [IO.Path]::GetDirectoryName($Exe) + ';' + $start.EnvironmentVariables['PATH']
   return $start
+}
+
+# Use the verified native client in the node's final home, never a PATH entry
+# or an inherited vault. Windows has durable user-scope DPAPI; no printed code.
+function Invoke-WaVaultProbe([Diagnostics.ProcessStartInfo]$Start) {
+  $process = [Diagnostics.Process]::Start($Start)
+  try {
+    $reply = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw "vault_command_failed: $($Start.Arguments); check wa vault status" }
+    if ($Start.Arguments -eq 'vault status') { return $reply }
+  } finally { $process.Dispose() }
+}
+
+function Initialize-WaClientVault([string]$Directory, [string]$Exe) {
+  $config = Join-Path $Directory '.wasm-agent'
+  $vault = Join-Path $config 'vault'
+  foreach ($dir in @($config, $vault)) {
+    if ((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "vault_reparse_point: $dir"
+    }
+  }
+  $start = New-WaClientProbe $Directory $Exe 'vault status'
+  $start.EnvironmentVariables['WASM_AGENT_VAULT_DIR'] = $vault
+  $state = (Invoke-WaVaultProbe $start) -split '\r?\n'
+  if ((($state -cmatch '^root:') -join ',') -ceq 'root: missing') {
+    $start.Arguments = 'vault init --no-recovery'
+    [void](Invoke-WaVaultProbe $start)
+    $start.Arguments = 'vault status'
+    $state = (Invoke-WaVaultProbe $start) -split '\r?\n'
+  }
+  if ((($state -cmatch '^root:') -join ',') -cne 'root: present' -or
+      (($state -cmatch '^durable slots:') -join ',') -cnotmatch '^durable slots: [1-9][0-9]* \(automatic: [0-9]+\)$' -or
+      !($state -cmatch '^slot [^\t]+\t(dpapi|passphrase|recovery)\t(automatic|needs a human \(wa vault unlock\))\t')) {
+    throw 'vault_not_ready: preserve the existing vault; inspect wa vault status'
+  }
+  Write-Output 'Node vault: present, durable slot verified.'
 }
 
 function Invoke-WaGuestIdentity([Diagnostics.ProcessStartInfo]$Start, [string]$Config) {
@@ -508,6 +552,8 @@ try {
   if ((Get-WaClientPlan $env:LOCALAPPDATA $env:USERPROFILE $Guest) -ne $plan) { throw 'installation_changed: retry' }
   Assert-WaClientUpdate $bin $release
   $unchanged = Install-WaClientFiles $stage $bin $commandDir $freshGuest
+  $nodeHome = if ($Guest) { $guestHome } else { $env:USERPROFILE }
+  Initialize-WaClientVault $nodeHome (Join-Path $bin 'wa.exe')
   # The persisted user PATH is not reloaded by the shell that invoked this script.
   # Keep process-only entries; never write them back to the user's PATH.
   $remaining = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ne $commandDir })

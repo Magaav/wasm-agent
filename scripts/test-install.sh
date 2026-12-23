@@ -36,7 +36,7 @@ fi
 rm -f "$T/.exec-probe"
 # The front door reads HOME for its default prefix and the core writes <home>/.wasm-agent: the fixture's
 # home is the only one this suite may touch.
-unset WASM_AGENT_HOME
+unset WASM_AGENT_HOME WA_INSTALL_HOME WASM_AGENT_VAULT_DIR WASM_AGENT_VAULT_PASSPHRASE WA_STUB_VAULT
 pass=0; failed=0
 ok()  { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad() { failed=$((failed+1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | tail -6 | sed 's/^/     /'; }
@@ -122,6 +122,38 @@ static int serve(int argc, char **argv) {
 }
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve(argc, argv);
+  if (argc >= 3 && !strcmp(argv[1], "vault") && strcmp(argv[2], "--help")) {
+    const char *mode = getenv("WA_STUB_VAULT"), *home = getenv("WASM_AGENT_HOME");
+    char path[4096];
+    if (!mode) mode = "";
+    if (!home || strcmp(home, getenv("HOME")) || !getenv("WASM_AGENT_VAULT_DIR")) return 2;
+    snprintf(path, sizeof(path), "%s/.wasm-agent/vault", home);
+    if (strcmp(path, getenv("WASM_AGENT_VAULT_DIR"))) return 3;
+    snprintf(path, sizeof(path), "%s/.wasm-agent/fixture-root", home);
+    if (!strcmp(argv[2], "status")) {
+      if (!strcmp(mode, "broken")) { puts("root: missing"); return 1; }
+      if (!strcmp(mode, "unknown")) { puts("root: unknown"); return 0; }
+      if (access(path, F_OK) && strcmp(mode, "volatile") && strcmp(mode, "damaged")) puts("root: missing");
+      else {
+        puts("root: present");
+        if (!strcmp(mode, "damaged")) puts("slot a\trecovery\tfile_missing\tcreated 0");
+        else puts("slot a\trecovery\tneeds a human (wa vault unlock)\tcreated 0");
+        printf("durable slots: %d (automatic: 0)\n", strcmp(mode, "volatile") && strcmp(mode, "incomplete"));
+      }
+      return 0;
+    }
+    if (!strcmp(argv[2], "init")) {
+      if (argc != 4 || strcmp(argv[3], "--no-recovery") || isatty(0)) return 4;
+      FILE *f = fopen(path, "a"); if (!f) return 5;
+      fputs("init\n", f); fclose(f);
+      puts("fixture-private-output");
+      return !strcmp(mode, "refuse");
+    }
+    return 6;
+  }
+  if (argc == 3 && !strcmp(argv[1], "vault") && !strcmp(argv[2], "--help")) {
+    puts("usage: wa vault <command>"); return 0;
+  }
   if (argc > 1 && strcmp(argv[1], "--build-info") == 0) {
     printf("version=%s\ncommit=%s\ntree=unknown\ndirty=false\nsource=git\nbuilt_epoch=1\nancestors=3\nancestors_complete=true\n",
            STUB_VERSION, STUB_COMMIT);
@@ -559,12 +591,15 @@ mkbase "$T/homebase" "$COMMIT" "$T/i4.json"
 # install's own process (started by this row, from the prefix just installed).
 H3="$T/home3"; P3="$H3/.local/bin"; PORT3=$(freeport)
 mkdir -p "$H3"
-home_run "$H3" "$P3" "$PORT3" -- --no-service >/dev/null 2>&1
+home_run "$H3" "$P3" "$PORT3" WASM_AGENT_VAULT_DIR="$T/other-vault" -- --no-service >/dev/null 2>&1
+eq 'unattended install initializes only its own vault' "$(cat "$H3/.wasm-agent/fixture-root")" init
+case "$rc:$out" in *fixture-private-output*) bad 'init output leaked' ;; 0:*'durable slot verified'*) ok 'vault verified without init output' ;; *) bad 'vault init' "$out" ;; esac
 [ -x "$P3/wa" ] && ok 'a prefix under its own home installs' || bad 'the under-home install did not land' "$out"
 "$P3/wa" serve --port "$PORT3" --client-port "$((PORT3 + 1))" >/dev/null 2>&1 &
 NODE_PID=$!
 for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT3/health" >/dev/null 2>&1 && break; sleep 0.1; done
 home_run "$H3" "$P3" "$PORT3" -- >/dev/null 2>&1
+eq 'rerun keeps the existing vault (one init)' "$(cat "$H3/.wasm-agent/fixture-root")" init
 [ "$rc" = 0 ] && ok "an install whose prefix is under its home completes (exit $rc)" || bad 'the under-home install (service)' "$out"
 case "$out" in *foreign_prefix*) bad 'a prefix under the home writes it: no foreign_prefix' "$out" ;; *) ok 'a prefix under the home is never foreign_prefix' ;; esac
 [ -f "$H3/.wasm-agent/env" ] && ok 'the env file was written in that home' || bad 'the env file was not written in the home the prefix belongs to' "$out"
@@ -726,6 +761,24 @@ case "$out" in *"node up on 127.0.0.1:$PORT10"*) ok 'and after the replacement i
 case "$out" in *node_not_ours*) bad 'the install called its own running node somebody else node' "$out" ;; *) ok 'and never node_not_ours about it' ;; esac
 case "$out" in *'previous bytes'*) ok 'it says that process is running the bytes from before the update' ;; *) bad 'the pre-update-process sentence' "$out" ;; esac
 kill "$OLD_PID" 2>/dev/null; wait "$OLD_PID" 2>/dev/null
+
+# A refusal or unknown status must never lead to a fresh vault or a success line.
+for mode in broken unknown volatile refuse incomplete symlink damaged; do
+  hv="$T/vault-$mode"; pv="$hv/.local/bin"; mkdir -p "$hv/.wasm-agent"
+  if [ "$mode" = symlink ]; then ln -s "$T/elsewhere" "$hv/.wasm-agent/vault"; fi
+  home_run "$hv" "$pv" "$(freeport)" WA_STUB_VAULT="$mode" -- --no-service >/dev/null 2>&1
+  case "$mode" in
+    broken) why=vault_status_failed ;;
+    unknown) why=vault_not_ready ;;
+    volatile|incomplete|damaged) why=vault_durable_slot_required ;;
+    refuse) why=vault_init_required ;;
+    symlink) why=vault_symlink_refused ;;
+  esac
+  case "$rc:$out" in 0:*|*fixture-private-output*|*'durable slot verified'*) bad "unsafe vault result: $mode" ;;
+    *"$why"*) ok "vault refused $mode: $why" ;; *) bad "vault refusal reason: $mode" "$out" ;; esac
+  case "$mode" in refuse|incomplete) eq "single init: $mode" "$(cat "$hv/.wasm-agent/fixture-root")" init ;;
+    *) [ ! -e "$hv/.wasm-agent/fixture-root" ] && ok "no init: $mode" || bad "unexpected init: $mode" ;; esac
+done
 
 # 4h. A HOME THAT CANNOT BE RESOLVED IS NOT A HOME THAT MATCHES EVERYTHING (mission
 # installer-writes-only-its-own-home, 02/12). "$install_home"/* with an empty home is /*, which calls every

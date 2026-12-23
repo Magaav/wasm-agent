@@ -99,6 +99,46 @@ function Test-Client {
   foreach ($def in $ast.EndBlock.Statements) {
     if ($def -is [Management.Automation.Language.FunctionDefinitionAst]) { . ([scriptblock]::Create($def.Extent.Text)) }
   }
+  # Intercept only native invocation. The actual installer selects arguments,
+  # isolates the guest/profile environment and decides whether to initialize.
+  function Test-ClientVault {
+    $fixture = @{ calls=@(); mode='new' }
+    function Invoke-WaVaultProbe($Start) {
+      if ($Start.FileName -ne $fixture.exe -or $Start.WorkingDirectory -ne $fixture.home -or
+          $Start.EnvironmentVariables['WASM_AGENT_HOME'] -ne $fixture.home -or
+          $Start.EnvironmentVariables['WASM_AGENT_VAULT_DIR'] -ne (Join-Path $fixture.home '.wasm-agent/vault') -or
+          $Start.EnvironmentVariables.ContainsKey('WASM_AGENT_VAULT_PASSPHRASE')) { throw 'ambient_vault_leaked' }
+      $fixture.calls += $Start.Arguments
+      if ($Start.Arguments -eq 'vault init --no-recovery') {
+        if ($fixture.mode -ne 'new') { throw 'unexpected_init' }
+        $fixture.mode = 'present'
+        return 'private-fixture-output'
+      }
+      if ($Start.Arguments -ne 'vault status') { throw 'unexpected_command' }
+      switch ($fixture.mode) {
+        'new' { return 'root: missing' }
+        'unknown' { return 'root: unknown' }
+        'broken' { throw 'vault_command_failed' }
+        'volatile' { return "root: present`ndurable slots: 0 (automatic: 0)" }
+        'damaged' { return "root: present`nslot a`tdpapi`tfile_missing`tcreated 0`ndurable slots: 1 (automatic: 1)" }
+        'present' { return "root: present`r`nslot a`tdpapi`tautomatic`tcreated 0`r`ndurable slots: 1 (automatic: 1)`r`n" }
+      }
+    }
+    $exe = Join-Path $work 'verified bin/wa.exe'
+    foreach ($part in 'guest','profile') {
+      $dir = Join-Path $work "vault fixture/$part"
+      $fixture.home = $dir; $fixture.exe = $exe
+      $fixture.mode = 'new'; $fixture.calls = @()
+      $answer = @(Initialize-WaClientVault $dir $exe; Initialize-WaClientVault $dir $exe)
+      Check ($answer.Count -eq 2 -and ($fixture.calls -join ',') -eq 'vault status,vault init --no-recovery,vault status,vault status') "vault: isolated $part init once, verify and rerun without output leak"
+    }
+    foreach ($mode in 'unknown','broken','volatile','damaged') {
+      $fixture.mode = $mode; $fixture.calls = @()
+      Refuse { Initialize-WaClientVault $dir $exe } 'vault_'
+      Check (($fixture.calls -join ',') -eq 'vault status') "vault: never initializes over $mode state"
+    }
+  }
+  Test-ClientVault
   $docs = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../docs/INSTALL.md'))
   $line = [regex]::Match($docs,'(?m)^powershell.exe -NoProfile -Command "(.+ -Guest)"').Groups[1].Value
   $pin = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'install-windows.ps1')).Hash
@@ -107,7 +147,7 @@ function Test-Client {
   # Exercise only the hash condition from the line against local bytes.
   # No WebClient, script invocation or fixture data is evaluated as a command.
   $condition = [regex]::Match($line, '; if \((\[BitConverter\].+?)\) \{ throw ').Groups[1].Value
-  $expected = "[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne '$pin'"
+  $expected = "[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -notin '$pin','db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9'"
   if ($condition -ne $expected) { throw 'unexpected_paste_condition' }
   $mismatch = [scriptblock]::Create($condition)
   Set-Variable waBytes ([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'install-windows.ps1')))
@@ -203,6 +243,7 @@ function Test-Client {
   Refuse { Assert-WaSetupAllowed $legacy personal } 'unmanaged_configuration'
   $profileDir = Join-Path $work 'new profile'
   $env:WASM_AGENT_HOME = $legacy
+  Refuse { Get-WaClientPlan $local $profileDir $false } 'standalone_home_override'
   $env:WASM_AGENT_NODE_ROLE = 'master'
   $env:WASM_AGENT_RENDEZVOUS = 'https://unused.invalid'
   $env:WASM_AGENT_NODE_KEY = Join-Path $legacy 'node.key'

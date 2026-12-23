@@ -62,6 +62,9 @@ build_stub() { # <out> <commit> <ancestors> [contained commits...]
 int main(int argc, char **argv) {
   const char *tree = "9b7d1c3e5f709254b1a8c6d4e2f0a1b3c5d7e9f11";
   if (argc > 1 && strcmp(argv[1], "--version") == 0) { printf("wasm-agent fixture %s\n", COMMIT); return 0; }
+  if (argc == 3 && !strcmp(argv[1], "vault") && !strcmp(argv[2], "--help")) {
+    puts("usage: wa vault <command>"); return 0;
+  }
   if (argc > 1 && strcmp(argv[1], "--build-info") == 0) {
     printf("version=fixture\ncommit=%s\ntree=%s\ndirty=false\nsource=git\nbuilt_epoch=1700000000\nancestors=%s\nancestors_complete=true\n", COMMIT, tree, ANCESTORS);
     return 0;

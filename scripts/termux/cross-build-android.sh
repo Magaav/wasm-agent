@@ -162,6 +162,7 @@ build_env=(
 build_cmd=(
   "$cargo_bin" build --release --locked --target "$target_triple"
   --manifest-path "$root/rust/Cargo.toml" -p wa-host --bin wa
+  -p wa-term --bin wa-term -p wa-operations-supervisor --bin wa-operations-supervisor
 )
 
 if [ "$check_only" = 1 ]; then
@@ -205,6 +206,11 @@ RL_MANIFEST_EXCLUDE=bundle.manifest
 
 rm -rf -- "$bundle"
 mkdir -p -- "$bundle/bin" "$bundle/ui"
+for peer in wa-term wa-operations-supervisor; do
+  tool=${bin%/*}/$peer
+  [ "$(rl_elf_abi "$tool")" = aarch64 ] || fail "wrong_abi: $tool"
+  install -m 755 "$tool" "$bundle/$peer" || fail "assemble_failed: $peer"
+done
 install -m 755 "$bin" "$bundle/wa" || fail "assemble_failed: $bundle/wa"
 install -m 755 "$root/scripts/termux/wa" "$bundle/bin/wa" || fail 'assemble_failed: bin/wa'
 install -m 755 "$root/scripts/termux/wa-update.sh" "$bundle/bin/wa-update" ||
@@ -212,6 +218,7 @@ install -m 755 "$root/scripts/termux/wa-update.sh" "$bundle/bin/wa-update" ||
 install -m 644 "$root/scripts/termux/release-lib.sh" "$bundle/bin/release-lib.sh" ||
   fail 'assemble_failed: bin/release-lib.sh'
 for _a in $RL_UI_ASSETS; do
+  case $_a in */*) mkdir -p -- "$bundle/ui/${_a%/*}" ;; esac
   install -m 644 "$root/ui/$_a" "$bundle/ui/$_a" || fail "ui_asset_missing: $root/ui/$_a"
 done
 install -m 644 "$root/LICENSE" "$bundle/LICENSE" || fail "license_missing: $root/LICENSE"
@@ -227,6 +234,7 @@ ndk_source_url=${WA_ANDROID_NDK_SOURCE_URL:-unknown}
 ndk_source_sha1=${WA_ANDROID_NDK_SOURCE_SHA1:-unknown}
 {
   printf 'bundle_format=1\n'
+  printf 'runtime_layout=mobile-vault-1\n'
   printf 'bundle_kind=cross-built-android\n'
   printf 'target_triple=%s\n' "$target_triple"
   printf 'elf_machine=%s\n' "$built_abi"
