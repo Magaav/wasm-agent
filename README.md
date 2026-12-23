@@ -132,9 +132,21 @@ a provider or authorization service is unavailable.
 
 ## Linux node
 
-A fresh Linux machine (aarch64 or x86_64; any distribution and any libc - Ubuntu 18.04 to 24.04, Debian,
-Alpine, a container or a small VPS) becomes a node from the published prebuilt bundle, with no compiler,
-in one command:
+**wa-omni-installer** uses public GitHub releases. Linux and Android arm64 (Termux), or Git Bash on Windows x64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Magaav/wasm-agent/main/i|sh
+```
+
+Windows x64 PowerShell (local guest, no enrollment):
+
+```powershell
+irm https://raw.githubusercontent.com/Magaav/wasm-agent/main/w|iex
+```
+
+Both short commands trust the bootstrap on GitHub `main`. For Windows with an independently
+pinned bootstrap see the [long command](docs/INSTALL.md#windows-x64-github-latest-client).
+The explicit Unix URL (also used by installed updaters) is:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Magaav/wasm-agent/main/scripts/install.sh | sh
@@ -187,7 +199,7 @@ clone (no network).
 
 ### Windows x64: local guest or standalone client
 
-Once GitHub Latest ships the signed Windows client, use the
+For the signed GitHub Latest Windows client, use the
 [verified CMD or PowerShell command](docs/INSTALL.md#windows-x64-github-latest-client).
 It checks the installer before execution and verifies the signed client before extraction.
 No admin or enrollment. The default command creates a local guest. For a standalone client,
@@ -232,29 +244,17 @@ See the [candidate guide](docs/release/RUNTIME.md) and
 
 ### Android / Termux developer preview
 
-An Android arm64 phone can build and run the local agent inside
-[Termux](https://termux.dev/). This is a source-based developer preview, not an
-APK, Play Store release, background Android service, or unrestricted controller
-of other apps. It runs with Termux's Android app authority and serves the existing
-UI only on the phone's loopback interface.
-
-**One command**, for a fresh phone, an older preview, or a node already on the
-update track. It clones `~/wasm-agent-bootstrap` when it is absent and fetches `main` into it when it
-is there, then runs the reviewed script from that clone (there is no `curl | sh`). The installer runs in
-this same session: a failing step is named (`bootstrap: <reason>`) and leaves the shell open, so nothing
-vanishes with the terminal - add `| tee ~/bootstrap.log` if you want the run kept:
+In Termux on Android arm64, install `curl`, `bash`, `tar`, `coreutils`, `findutils`, `diffutils` and `grep` if missing. Run:
 
 ```sh
-d=~/wasm-agent-bootstrap; if [ -d "$d/.git" ]; then git -C "$d" fetch -q --depth 1 origin main && git -C "$d" reset -q --hard FETCH_HEAD; else git clone -q --depth 1 https://github.com/Magaav/wasm-agent.git "$d"; fi && bash "$d/scripts/termux/bootstrap.sh"
+curl -fsSL https://raw.githubusercontent.com/Magaav/wasm-agent/main/i|sh
 ```
 
-`bootstrap.sh` picks the step from the installation's own state: a fresh install,
-the one-time migration of a preview older than `wa update`, or `wa update` on a node
-that already has it. Its options are `--checkout DIR`, `--repo URL`, `--upstream URL`
-and `--check` (report without changing anything). The upstream recorded for later
-updates defaults to the checkout's own `git remote`, so `upstream_url_unknown` cannot
-happen on a normal clone. Paste the same line again later to update: the clone is
-refreshed from `main` first, so the update runs today's script.
+Append ` -s -- --check` to verify without installing. `scripts/termux/bootstrap.sh` selects the newest
+**Android** bundle in `releases/index.json`, not a desktop tag. No checkout, SSH or compiler.
+Rerun to update; the switch keeps a verified previous release and leaves node state alone.
+Source work below is optional; use `--checkout DIR` for the developer bootstrap.
+This is a Termux program, not an APK or a background service. Pairing is separate.
 
 Then:
 
@@ -499,7 +499,7 @@ bash scripts/install-termux.sh --adopt-existing
 #   state_inside_install:<path> -> it refuses to move your state; fix the layout first
 ```
 
-The one command above does this migration for you (`bootstrap.sh` picks it, and
+The explicit developer bootstrap does this migration (`bootstrap.sh` picks it, and
 defaults `--upstream` from the clone's own remote).
 The bootstrap takes a verified byte-for-byte copy of the old installation as the
 rollback release, builds the checked-out revision and switches it in; the checkout

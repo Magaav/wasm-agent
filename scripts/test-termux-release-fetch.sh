@@ -68,6 +68,7 @@ make_bundle() { # <dir> <commit>
   cp "$root/scripts/termux/release-lib.sh" "$_d/bin/release-lib.sh"
   chmod +x "$_d/bin/wa" "$_d/bin/wa-update"
   for _a in $RL_UI_ASSETS; do
+    case $_a in */*) mkdir -p "$_d/ui/${_a%/*}" ;; esac
     printf 'asset %s\n' "$_a" > "$_d/ui/$_a"
   done
   printf 'license text\n' > "$_d/LICENSE"
@@ -178,6 +179,7 @@ make_install() { # <commit> [remote]
   cp "$root/scripts/termux/release-lib.sh" "$install/bin/release-lib.sh"
   chmod +x "$install/bin/wa" "$install/bin/wa-update"
   for _a in $RL_UI_ASSETS; do
+    case $_a in */*) mkdir -p "$install/ui/${_a%/*}" ;; esac
     printf 'asset %s\n' "$_a" > "$install/ui/$_a"
   done
   printf 'license text\n' > "$install/LICENSE"
@@ -278,6 +280,47 @@ size_a=$(wc -c < "$asset_a" | tr -d ' ')
 entry_b=$(entry_json "$commit_b" "$sha_b" "file://$asset_b" "$size_b")
 entry_a=$(entry_json "$commit_a" "$sha_a" "file://$asset_a" "$size_a")
 write_index "$work/index.json" "$entry_b" "$entry_a"
+
+# The public door, not an updater copied into a pre-populated phone. The fake
+# raw GitHub tree contains only what the installer explicitly downloads.
+(
+  export PREFIX="$work/com.termux/usr" HOME="$work/new-home" WASM_AGENT_HOME="$work/new-home"
+  unset WA_TERMUX_INSTALL WA_TERMUX_RELEASES WA_TERMUX_UPDATE_DIR WA_INSTALL_DIR WA_INSTALL_REPO
+  export WA_INSTALL_BASE="file://$work/raw" WA_INSTALL_ALLOW_LOCAL=1 WA_INSTALL_REF=main
+  mkdir -p "$PREFIX/bin" "$HOME" "$work/raw/main/scripts/termux" "$work/raw/main/scripts/lib"
+  cp "$root"/scripts/termux/{bootstrap,release-lib}.sh "$work/raw/main/scripts/termux/"
+  cp "$root/scripts/lib/git-env.sh" "$work/raw/main/scripts/lib/"
+  printf '#!/bin/sh\ncase "$1" in -m) echo aarch64 ;; *) echo Linux ;; esac\n' > "$PREFIX/bin/uname"
+  chmod +x "$PREFIX/bin/uname"
+  export PATH="$PREFIX/bin:$PATH"
+  phone() { sh "$root/scripts/install.sh" "$@"; }
+  active=$PREFIX/opt/wasm-agent-preview
+  phone --check
+  [ ! -e "$PREFIX/opt" ] && [ ! -e "$PREFIX/bin/wa" ] || die 'phone --check wrote an install'
+  # Pre-font bundles like the first published release must still install.
+  RL_UI_ASSETS=$RL_UI_BASE make_bundle "$work/early" "$commit_a"
+  pack_bundle "$work/early" "$work/early.tar.gz"
+  early_sha=$(rl_sha256 "$work/early/bundle.manifest")
+  early_size=$(wc -c < "$work/early.tar.gz" | tr -d ' ')
+  write_index "$work/early.json" "$(entry_json "$commit_a" "$early_sha" "file://$work/early.tar.gz" "$early_size")"
+  WA_TERMUX_RELEASE_INDEX_URL="file://$work/early.json" phone
+  [ "$(rl_get "$active/installed.txt" source_commit)" = "$commit_a" ] || die 'early install'
+  mkdir -p "$HOME/.wasm-agent"; echo keep > "$HOME/.wasm-agent/state"
+  phone --update
+  [ "$(rl_get "$active/installed.txt" source_commit)" = "$commit_b" ] || die 'update failed'
+  [ -s "$active/ui/fonts.css" ] && [ -s "$active/ui/fonts/waIcons-Regular.ttf" ] || die 'font assets missing'
+  phone
+  [ "$(rl_get "$active/installed.txt" previous_commit)" = "$commit_a" ] || die 'rerun lost rollback'
+  [ "$(cat "$HOME/.wasm-agent/state")" = keep ] || die 'state lost'
+  [ ! -d "$HOME/.local" ] || die 'Linux side effects on Termux'
+  rm "$work/early/ui/app.js"
+  pack_bundle "$work/early" "$work/bad.tar.gz"
+  bad_size=$(wc -c < "$work/bad.tar.gz" | tr -d ' ')
+  write_index "$work/bad.json" "$(entry_json "$commit_a" "$early_sha" "file://$work/bad.tar.gz" "$bad_size")"
+  if WA_TERMUX_RELEASE_INDEX_URL="file://$work/bad.json" phone --check > "$work/refusal" 2>&1; then die 'modified bundle accepted'; fi
+  grep -q bundle_incomplete "$work/refusal" || die 'wrong refusal for missing member'
+)
+ok 'wa-omni-installer: real phone channel, check, pre-font install, update, rerun and tamper refusal'
 
 # ---- 1. --check reports the index and the channel it would use -------------
 

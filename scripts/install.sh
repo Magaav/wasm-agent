@@ -23,9 +23,9 @@
 # THE CHANNELS, because "install from GitHub" is only true where a channel is published:
 #
 #   Linux (glibc or musl, x86_64 or aarch64)  releases/index-linux.json -> scripts/linux/bootstrap.sh
-#   Android / Termux (aarch64)                the phone updater track    -> scripts/termux/bootstrap.sh
+#   Android / Termux (aarch64)                releases/index.json        -> scripts/termux/bootstrap.sh
 #   macOS                                     NO published bundle yet; says so, and what to run instead
-#   Windows                                   NO published bundle yet; says so, and points at install.ps1
+#   Windows                                   GitHub Latest client via native PowerShell
 #
 # A platform with no published bundle is a NAMED REFUSAL here, before anything is downloaded - never a
 # failed download of an asset that was never published.
@@ -251,14 +251,21 @@ esac
 
 case "$os" in
   linux) CORE_PATH=scripts/linux/bootstrap.sh; CHANNEL='linux bundle (releases/index-linux.json)' ;;
-  android) CORE_PATH=scripts/termux/bootstrap.sh; CHANNEL='Termux preview (the phone updater track)' ;;
+  android) [ "$arch" = aarch64 ] || die "arch_unsupported: Android $arch (arm64 only)"
+           CORE_PATH=scripts/termux/bootstrap.sh; CHANNEL='Termux preview (the phone updater track)' ;;
   macos) die "no_published_bundle_for_macos: the release channel publishes Linux (static musl and glibc, x86_64 and aarch64) and Android/Termux bundles; there is no Apple bundle to download and this installer will not build one.
 This Mac can still run a node - build it here, which needs Rust and a checkout:
   git clone https://github.com/$REPO_SLUG.git ~/wasm-agent && bash ~/wasm-agent/scripts/deploy.sh
 Then this same command installs published bundles from that checkout: bash scripts/install.sh --repo ~/wasm-agent" ;;
-  windows) die "no_published_bundle_for_windows: the Windows release is installed by scripts/install.ps1, not by this POSIX script. In PowerShell:
-  irm https://raw.githubusercontent.com/$REPO_SLUG/main/scripts/install.ps1 | iex" ;;
-  *) die "os_unsupported: $(uname -s 2>/dev/null || echo unknown) (published channels: Linux, Android/Termux, and Windows through install.ps1)" ;;
+  windows)
+    # MSYS/Cygwin must not enter the Linux channel or the legacy SSH provisioner.
+    [ "$arch" = x86_64 ] || die "arch_unsupported: Windows $arch"
+    [ "${WA_OFFLINE:-0}" = 0 ] || die 'offline: Windows needs GitHub Latest'
+    [ "$ACTION:$JOIN_GIVEN:$ROLLBACK:$CORE_ARGS:$PREFIX_DIR" = "install:0:0::$HOME/.local/bin" ] ||
+      die 'windows_option_unsupported: use the default command for the GitHub Latest guest'
+    command -v powershell.exe >/dev/null 2>&1 || die 'powershell_required: irm https://raw.githubusercontent.com/Magaav/wasm-agent/main/w | iex'
+    exec powershell.exe -NoProfile -Command 'irm https://raw.githubusercontent.com/Magaav/wasm-agent/main/w | iex' ;;
+  *) die "os_unsupported: $(uname -s 2>/dev/null || echo unknown) (published channels: Linux, Android/Termux, and Windows via PowerShell)" ;;
 esac
 case "$arch" in
   x86_64|aarch64) ;;
@@ -268,13 +275,16 @@ esac
 # ---- 2. the prerequisites the core needs, named before anything is downloaded ---------------------
 missing=
 if [ -z "$REPO_DIR" ]; then
-  for tool in curl tar sha256sum python3; do
+  tools="curl tar sha256sum bash"
+  if [ "$os" = linux ]; then tools="$tools python3"; else tools="$tools cmp find od grep"; fi
+  for tool in $tools; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
 fi
 if [ -n "$missing" ]; then
   hint=
-  if command -v apt-get >/dev/null 2>&1; then hint='sudo apt-get install -y curl ca-certificates tar coreutils python3'
+  if [ "$os" = android ]; then hint='pkg install curl tar coreutils bash findutils diffutils grep'
+  elif command -v apt-get >/dev/null 2>&1; then hint='sudo apt-get install -y curl ca-certificates tar coreutils python3'
   elif command -v apk >/dev/null 2>&1; then hint='apk add bash curl ca-certificates tar coreutils python3'
   elif command -v dnf >/dev/null 2>&1; then hint='sudo dnf install -y curl ca-certificates tar coreutils python3'
   else hint='install curl, ca-certificates, tar, coreutils and python3'; fi
@@ -284,7 +294,7 @@ fi
 # One fetcher for every file this script takes from the network, so the scheme rules are in one place.
 fetch() { # URL DEST
   case "$1" in
-    https://*|http://*) curl -fsSL --retry 2 --connect-timeout 20 -o "$2" "$1" ;;
+    https://*) curl --proto '=https' -fsSL --retry 2 --connect-timeout 20 -o "$2" "$1" ;;
     file://*)
       [ "${WA_INSTALL_ALLOW_LOCAL:-0}" = 1 ] || die "local_url_refused: $1 (set WA_INSTALL_ALLOW_LOCAL=1 for a fixture)"
       cp -f -- "${1#file://}" "$2" ;;
@@ -392,6 +402,11 @@ PY
     mkdir -p "$tmp/config"
     fetch "$BASE/$CORE_REF/config/release-keys.txt" "$tmp/config/release-keys.txt" \
       || die "release_keys_unreachable: $BASE/$CORE_REF/config/release-keys.txt (the verifier has no trusted key without it; nothing was installed)"
+  else
+    # The phone core sources both files even on a fresh phone without git.
+    for dep in lib/git-env.sh termux/release-lib.sh; do
+      fetch "$BASE/$CORE_REF/scripts/$dep" "$tmp/scripts/$dep" || die "core_lib_unreachable: scripts/$dep"
+    done
   fi
   got_sha=$(sha256sum "$tmp/$CORE_PATH" | cut -d' ' -f1)
   if [ "$WANT_PIN" != absent ]; then
@@ -436,6 +451,7 @@ rc=0
 bash "$CORE" "$@" || rc=$?
 if [ "$rc" != 0 ]; then
   printf 'install: the %s core refused (exit %s).\n' "$CORE_PATH" "$rc" >&2
+  if [ "$os" = android ]; then exit "$rc"; fi
   # NOT "nothing was installed": WHAT is installed is a question about the prefix, and the answer is on disk.
   prefix_state >&2 || true
   if [ -x "$PREFIX_DIR/scripts/install.sh" ]; then
@@ -444,6 +460,10 @@ if [ "$rc" != 0 ]; then
   fi
   exit "$rc"
 fi
+
+# The phone bundle owns its own launcher, update and rollback. No Linux
+# fonts, user service, prefix state or desktop success hints apply here.
+if [ "$os" = android ]; then exit 0; fi
 
 # ---- 5. the updater, beside the binary -----------------------------------------------------------
 # A release bundle carries scripts/install.sh (these bytes, pinned by the bundle's files.sha256) and the core

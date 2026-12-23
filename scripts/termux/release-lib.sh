@@ -31,7 +31,20 @@
 
 # The UI files the launcher serves and the release claims to carry. Kept as a list, not a
 # directory copy, so an unreviewed file cannot ride into a release unnoticed.
-RL_UI_ASSETS='index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt'
+RL_UI_BASE='index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png'
+RL_UI_FONTS='fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt'
+
+RL_UI_ASSETS="$RL_UI_BASE $RL_UI_FONTS"
+
+# V1 bundles predate bundled fonts. Select the layout from the pinned file
+# list, not presence on disk. Every advertised member must still verify.
+rl_bundle_ui_assets() {
+  if grep -Eq '  ui/fonts(\.css$|/)' "$1/installed.sha256"; then
+    printf '%s' "$RL_UI_ASSETS"
+  else
+    printf '%s' "$RL_UI_BASE"
+  fi
+}
 
 rl_fail() { printf 'termux-update: %s\n' "$*" >&2; exit 1; }
 rl_note() { printf '%s\n' "$*"; }
@@ -656,7 +669,7 @@ rl_verify_release() { # <release_dir> [strict]
     # Run the candidate against a scratch home, never the operator's: a proof must not be
     # the thing that touches state.
     _rl_home=$(mktemp -d) || return 1
-    if "$_rl_d/wa" init > "$_rl_home/out" 2>/dev/null &&
+    if HOME="$_rl_home" WASM_AGENT_HOME="$_rl_home" "$_rl_d/wa" init > "$_rl_home/out" 2>/dev/null &&
        head -n 1 "$_rl_home/out" | grep -q '"schema"'; then
       rm -rf -- "$_rl_home"
     else
@@ -691,7 +704,7 @@ rl_bundle_verify() { # <bundle_dir>
                 installed.txt LICENSE ui/index.html; do
     [ -e "$_rl_b/$_rl_f" ] || { rl_warn "bundle_incomplete: missing $_rl_b/$_rl_f"; return 1; }
   done
-  for _rl_a in $RL_UI_ASSETS; do
+  for _rl_a in $(rl_bundle_ui_assets "$_rl_b"); do
     [ -e "$_rl_b/ui/$_rl_a" ] || { rl_warn "bundle_incomplete: missing $_rl_b/ui/$_rl_a"; return 1; }
   done
   _rl_claim_triple=$(rl_get "$_rl_b/bundle.manifest" target_triple)
@@ -1326,7 +1339,7 @@ rl_bundle_install() { # <bundle_dir> <manifest_sha256> <stage_dir>
     rbi_fail 'assemble_failed: bin/wa-update'
   install -m 644 "$_rbi_bundle/bin/release-lib.sh" "$_rbi_stage/bin/release-lib.sh" ||
     rbi_fail 'assemble_failed: bin/release-lib.sh'
-  for _rbi_a in $RL_UI_ASSETS; do
+  for _rbi_a in $(rl_bundle_ui_assets "$_rbi_bundle"); do
     case $_rbi_a in */*) mkdir -p -- "$_rbi_stage/ui/${_rbi_a%/*}" ;; esac
     install -m 644 "$_rbi_bundle/ui/$_rbi_a" "$_rbi_stage/ui/$_rbi_a" || rbi_fail "assemble_failed: ui/$_rbi_a"
   done

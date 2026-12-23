@@ -250,6 +250,20 @@ grep -qF "$README_LINE" "$FRONT" && ok 'and the installer header documents the s
 grep -qF 'docs/INSTALL.md' "$ROOT/README.md" && ok 'the README points at the design and research notes' \
   || bad 'README does not point at docs/INSTALL.md'
 
+# Prove the short GitHub spelling forwards --check and never runs a partial download.
+mkdir -p "$T/bridge"
+cat > "$T/bridge/curl" <<'SH'
+#!/bin/sh
+[ "$4" = https://raw.githubusercontent.com/Magaav/wasm-agent/main/scripts/install.sh ] && [ "$5" = -o ] || exit 2
+printf 'echo "forwarded:$*"\n' > "$6"
+exit "${DOWNLOAD_RC:-0}"
+SH
+chmod +x "$T/bridge/curl"
+out=$(PATH="$T/bridge:$PATH" sh -s -- --check < "$ROOT/i"); rc=$?
+[ "$rc:$out" = '0:forwarded:--check' ] && ok 'short URL forwards --check' || bad 'short URL failed' "$out"
+out=$(PATH="$T/bridge:$PATH" DOWNLOAD_RC=22 sh -s < "$ROOT/i"); rc=$?
+[ "$rc" != 0 ] && [ -z "$out" ] && ok 'failed transfer never ran' || bad 'short URL ran a partial file' "$out"
+
 # The Node pin: this file stopped downloading Node itself, and two other files read the pin OUT of it
 # (release-linux.sh stamps the bundle manifest and the index entry; build-requirements.sh provisions the
 # toolchain). Dropping the line with the rewrite broke both - so the line, and its readers, are pinned here.
@@ -303,9 +317,21 @@ if [ "$rc" != 0 ] && ! printf '%s' "$out" | grep -q 'index_unreachable'; then ok
 else bad 'macOS refused without touching the network' "$out"; fi
 
 say_matrix 'windows (msys)' MINGW64_NT-10.0 x86_64
-if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q 'no_published_bundle_for_windows' && printf '%s' "$out" | grep -q 'install.ps1'; then
-  ok 'Windows is refused by name and points at install.ps1'
+if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q 'windows_option_unsupported'; then
+  ok 'Windows never turns --check into a real install'
 else bad 'Windows refusal' "$out"; fi
+printf '#!/bin/sh\necho "powershell:$*"\n' > "$T/bin/powershell.exe"
+chmod +x "$T/bin/powershell.exe"
+out=$(env HOME="$T/home" PATH="$T/bin:$PATH" FAKE_UNAME_S=MINGW64_NT FAKE_UNAME_M=x86_64 sh "$FRONT" 2>&1); rc=$?
+case "$rc:$out" in
+  0:powershell:*raw.githubusercontent.com/Magaav/wasm-agent/main/w*) ok 'MSYS uses the native Windows bridge' ;;
+  *) bad 'Windows dispatch' "$out" ;;
+esac
+# Windows releases are staged with CRLF even when the test runs in a Linux checkout.
+win_sha=$(sed 's/\r$//;s/$/\r/' "$ROOT/scripts/install-windows.ps1" | sha256sum | cut -d' ' -f1)
+if grep -qF "$win_sha" "$ROOT/w" && grep -qF "$win_sha" "$ROOT/docs/INSTALL.md"; then
+  ok 'Windows short and long commands pin the same reviewed installer'
+else bad 'Windows installer pin drift' "$win_sha"; fi
 
 say_matrix 'unknown os' Plan9 x86_64
 if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q 'os_unsupported'; then ok 'an unknown OS is os_unsupported'
