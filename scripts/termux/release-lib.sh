@@ -619,6 +619,11 @@ rl_assemble() { # <src_root> <bin> <dest> <commit> <remote> <previous> <installe
   _rl_dest=$3
   rm -rf -- "$_rl_dest"
   mkdir -p -- "$_rl_dest/bin" "$_rl_dest/ui"
+  for _rl_peer in wa-term wa-operations-supervisor; do
+    if [ -f "${_rl_bin%/*}/$_rl_peer" ]; then
+      install -m 755 "${_rl_bin%/*}/$_rl_peer" "$_rl_dest/$_rl_peer" || rl_fail "assemble_failed: $_rl_peer"
+    fi
+  done
   install -m 755 "$_rl_bin" "$_rl_dest/wa" || rl_fail "assemble_failed: $_rl_bin"
   install -m 755 "$_rl_src/scripts/termux/wa" "$_rl_dest/bin/wa" || rl_fail 'assemble_failed: bin/wa'
   install -m 755 "$_rl_src/scripts/termux/wa-update.sh" "$_rl_dest/bin/wa-update" ||
@@ -669,6 +674,17 @@ rl_verify_release() { # <release_dir> [strict]
     # Run the candidate against a scratch home, never the operator's: a proof must not be
     # the thing that touches state.
     _rl_home=$(mktemp -d) || return 1
+    # Explicit rollback uses strict=0 and may predate the embedded vault.
+    if [ "${2:-1}" = 1 ]; then
+      if ! HOME="$_rl_home" WASM_AGENT_HOME="$_rl_home" WASM_AGENT_VAULT_DIR="$_rl_home/vault" \
+           "$_rl_d/wa" vault --help > "$_rl_home/usage" 2>/dev/null ||
+         ! grep -q '^usage: wa vault <command>' "$_rl_home/usage" ||
+         [ ! -x "$_rl_d/wa-term" ] || [ ! -x "$_rl_d/wa-operations-supervisor" ]; then
+        rm -rf -- "$_rl_home"
+        rl_warn 'candidate_incomplete: vault or companion programs missing'
+        return 1
+      fi
+    fi
     if HOME="$_rl_home" WASM_AGENT_HOME="$_rl_home" "$_rl_d/wa" init > "$_rl_home/out" 2>/dev/null &&
        head -n 1 "$_rl_home/out" | grep -q '"schema"'; then
       rm -rf -- "$_rl_home"
@@ -736,6 +752,13 @@ rl_bundle_verify() { # <bundle_dir>
   done < "$_rl_b/bundle.manifest"
   [ "$_rl_seen" -gt 0 ] ||
     { rl_warn "bundle_manifest_incomplete: $_rl_b/bundle.manifest lists no artefacts"; return 1; }
+  # Old archives are still valid rollback material. New archives carry the complete runtime.
+  if [ "$(rl_get "$_rl_b/bundle.manifest" runtime_layout)" = mobile-vault-1 ]; then
+    for _rl_peer in wa-term wa-operations-supervisor; do
+      [ -f "$_rl_b/$_rl_peer" ] && [ "$(rl_elf_abi "$_rl_b/$_rl_peer")" = aarch64 ] ||
+        { rl_warn "bundle_companion_invalid: $_rl_peer"; return 1; }
+    done
+  fi
   _rl_abi=$(rl_elf_abi "$_rl_b/wa")
   [ "$_rl_abi" = aarch64 ] ||
     { rl_warn "wrong_abi: $_rl_b/wa is $_rl_abi, this node needs an aarch64 ELF"; return 1; }
@@ -1333,6 +1356,11 @@ rl_bundle_install() { # <bundle_dir> <manifest_sha256> <stage_dir>
   # ---- stage the bundle as a release directory --------------------------------
   rm -rf -- "$_rbi_stage"
   mkdir -p -- "$_rbi_stage/bin" "$_rbi_stage/ui"
+  if [ "$(rl_get "$_rbi_bundle/bundle.manifest" runtime_layout)" = mobile-vault-1 ]; then
+    for _rbi_peer in wa-term wa-operations-supervisor; do
+      install -m 755 "$_rbi_bundle/$_rbi_peer" "$_rbi_stage/$_rbi_peer" || rbi_fail "assemble_failed: $_rbi_peer"
+    done
+  fi
   install -m 755 "$_rbi_bundle/wa" "$_rbi_stage/wa" || rbi_fail 'assemble_failed: wa'
   install -m 755 "$_rbi_bundle/bin/wa" "$_rbi_stage/bin/wa" || rbi_fail 'assemble_failed: bin/wa'
   install -m 755 "$_rbi_bundle/bin/wa-update" "$_rbi_stage/bin/wa-update" ||

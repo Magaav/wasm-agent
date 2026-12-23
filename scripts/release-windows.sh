@@ -90,6 +90,9 @@ for exe in wa.exe wa-operations-supervisor.exe wa-term.exe wa-sentinel.exe wa-wi
   docker run --rm -v "$STAGE:/stage" -e HOSTUID="$(id -u):$(id -g)" "$IMAGE" \
     bash -c "x86_64-w64-mingw32-strip --strip-debug /stage/$exe && chown \$HOSTUID /stage/$exe"
 done
+# The Linux packager cannot run a PE file. Check the native vault CLI marker in
+# the host being shipped, without changing the pinned Windows bootstrap.
+grep -aFq 'usage: wa vault <command>' "$STAGE/wa.exe" || die 'candidate_vault_missing: Windows host has no vault CLI'
 grep -a -q 'v2|' "$STAGE/wa.exe" || die "host_lacks_v2_announcement: this wa.exe cannot register with the current rendezvous"
 [ "$(git rev-parse HEAD)" = "$COMMIT" ] && [ -z "$(git status --porcelain --untracked-files=normal)" ] || die "source_changed_during_build"
 

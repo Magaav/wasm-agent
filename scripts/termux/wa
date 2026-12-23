@@ -182,6 +182,127 @@ update() {
   exit "$code"
 }
 
+# Mobile controls use only the Termux account. No plugin permissions are granted here.
+mobile_has() {
+  pm path "$1" 2>/dev/null | grep -q '^package:'
+}
+
+mobile_api() {
+  command -v "$1" >/dev/null 2>&1 || fail 'termux_api_cli_missing: pkg install termux-api'
+  mobile_has com.termux.api || fail 'termux_api_app_missing: install Termux:API from the same source as Termux'
+  timeout -k 2 12 "$@" || fail "mobile_api_failed: $1 (check Android permissions and app availability)"
+}
+
+mobile_hook() {
+  cat <<'HOOK'
+#!/data/data/com.termux/files/usr/bin/sh
+# wa:termux-boot-v1. Start only an existing outbound binding; no listener, keys or model.
+set -eu
+umask 077
+: "${PREFIX:=/data/data/com.termux/files/usr}"
+export PREFIX PATH="$PREFIX/bin:/system/bin"
+[ -s "$HOME/.wasm-agent/binding.json" ] || exit 0
+exec "$PREFIX/bin/wa" mobile attach
+HOOK
+}
+
+mobile_boot() {
+  dir=$HOME/.termux/boot
+  hook=$dir/90-wa-binding
+  [ ! -L "$dir" ] && [ ! -L "$HOME/.termux" ] && [ ! -L "$hook" ] || fail boot_symlink_refused
+  if [ -e "$hook" ]; then
+    [ -f "$hook" ] && mobile_hook | cmp -s - "$hook" || fail boot_script_not_owned
+  fi
+  case "$1" in
+    enable)
+      mobile_has com.termux.boot || fail 'termux_boot_missing: install and launch Termux:Boot once'
+      [ -s "$HOME/.wasm-agent/binding.json" ] || fail binding_missing
+      (umask 077; mkdir -p "$dir")
+      if [ ! -e "$hook" ]; then
+        # Construct outside boot: the receiver runs every script it finds inside.
+        tmp=$(mktemp "$HOME/.termux/wa-start.XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        mobile_hook > "$tmp"
+        chmod 700 "$tmp"
+        ln -T "$tmp" "$hook" || fail boot_install_refused
+      fi
+      [ -x "$hook" ] || fail boot_not_executable
+      printf '%s\n' 'WA boot hook installed. Verify after reboot and first unlock.' ;;
+    disable)
+      rm -f -- "$hook"
+      printf '%s\n' 'WA boot hook absent. Current runtime unchanged.' ;;
+    check)
+      mobile_has com.termux.boot || fail termux_boot_missing
+      [ -x "$hook" ] && [ -s "$HOME/.wasm-agent/binding.json" ] || fail boot_not_configured
+      sh -n "$hook" || fail boot_invalid
+      printf '%s\n' 'boot_hook=installed (does not prove a system boot)' ;;
+    *) fail 'usage: wa mobile boot enable|check|disable' ;;
+  esac
+}
+
+mobile() {
+  action=${1:-status}
+  if [ "$#" -gt 0 ]; then shift; fi
+  case "$action" in
+    notify|speak|boot) [ "$#" -eq 1 ] && [ -n "$1" ] || fail mobile_argument_required ;;
+    *) [ "$#" -eq 0 ] || fail mobile_unexpected_arguments ;;
+  esac
+  case "$action" in
+    status)
+      for package in com.termux.api com.termux.boot; do
+        if mobile_has "$package"; then state=installed; else state=not_visible; fi
+        printf '%s=%s\n' "$package" "$state"
+      done
+      if command -v termux-battery-status >/dev/null 2>&1; then echo api_cli=installed; else echo api_cli=missing; fi
+      if [ -x "$HOME/.termux/boot/90-wa-binding" ]; then echo boot_hook=present; else echo boot_hook=missing; fi
+      if "$native" vault --help 2>&1 | grep -q '^usage: wa vault '; then echo vault_cli=available; else echo vault_cli=missing; fi ;;
+    storage) df -Pk "$HOME" ;;
+    battery) mobile_api termux-battery-status ;;
+    notify) printf '%s' "$1" | mobile_api termux-notification --title WA ;;
+    speak) printf '%s' "$1" | mobile_api termux-tts-speak ;;
+    vibrate) mobile_api termux-vibrate -d 200 ;;
+    boot) mobile_boot "$1" ;;
+    attach)
+      # The native runtime owns the single-instance lease and revalidates consent.
+      [ -s "$config/binding.json" ] || fail binding_missing
+      exec "$native" bind run ;;
+    *) fail 'usage: wa mobile status|storage|battery|notify TEXT|speak TEXT|vibrate|boot enable|check|disable' ;;
+  esac
+}
+
+# On Android there is no Linux keyring. Prompt only at an actual terminal, for one
+# vault command, never for status, unattended startup, or a model process.
+mobile_vault() {
+  need_runtime
+  need_executable
+  case "${1:-}" in
+    init|list|show|set|rotate|delete|public-key|sign|import-string|import-provider-keys)
+      if [ -t 0 ] && [ -z "${WASM_AGENT_VAULT_PASSPHRASE:-}" ]; then
+        set +x
+        saved=$(stty -g) || fail no_terminal
+        trap 'stty "$saved"' EXIT
+        trap 'exit 1' HUP INT TERM
+        stty -echo || fail terminal_echo
+        printf 'Local vault passphrase: ' >&2
+        IFS= read -r pass || fail passphrase_required
+        printf '\n' >&2
+        [ -n "$pass" ] || fail passphrase_required
+        if [ "$1" = init ]; then
+          printf 'Confirm passphrase: ' >&2
+          IFS= read -r again || fail passphrase_required
+          printf '\n' >&2
+          [ "$pass" = "$again" ] || fail passphrase_mismatch
+          unset again
+        fi
+        stty "$saved"
+        trap - EXIT HUP INT TERM
+        export WASM_AGENT_VAULT_PASSPHRASE="$pass"
+        unset pass
+      fi ;;
+  esac
+  exec "$native" vault "$@"
+}
+
 # The native CLI selects its interactive terminal UI on an empty argument list.
 if [ "$#" -eq 0 ]; then
   need_runtime
@@ -191,12 +312,15 @@ fi
 command=$1
 shift
 case "$command" in
+  vault) mobile_vault "$@" ;;
+  mobile) mobile "$@" ;;
   setup) setup "$@" ;;
   doctor) doctor "$@" ;;
   update) update "$@" ;;
   ui) open_ui "$@" ;;
   help|--help|-h)
     printf '%s\n' 'Termux preview: wa (terminal chat) | wa setup | wa doctor | wa ui [--port N] [--no-open] | wa update [--check|--rollback]'
+    printf '%s\n' 'wa vault --help | wa mobile status|storage|battery|notify TEXT|speak TEXT|vibrate|boot enable|check|disable'
     printf '%s\n' 'All other commands are passed to the native wasm-agent CLI.'
     ;;
   *) need_runtime; need_executable; exec "$native" "$command" "$@" ;;
