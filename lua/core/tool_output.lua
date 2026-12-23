@@ -58,12 +58,19 @@ function M.store(text)
   return ref
 end
 
-function M.read(id, offset, limit)
-  if type(id) ~= "string" or #id ~= 64 or id:find("[^0-9a-fA-F]") then return {error="invalid_output_id"} end
+-- Local readers that need to decode and redact the whole value must verify it just like a page.
+function M.load(id)
+  if type(id) ~= "string" or #id ~= 64 or id:find("[^0-9a-fA-F]") then return nil, {error="invalid_output_id"} end
   local path = M.artifact_path(id:lower())
   local text = host.read_file(path)
-  if not text then return {error="output_not_found"} end
-  if host.sha256(text) ~= id:lower() then return {error="output_hash_mismatch"} end
+  if not text then return nil, {error="output_not_found"} end
+  if host.sha256(text) ~= id:lower() then return nil, {error="output_hash_mismatch"} end
+  return text
+end
+
+function M.read(id, offset, limit)
+  local text, err = M.load(id)
+  if not text then return err end
   -- Bound the *encoded view*, not the raw slice. The model sees the JSON of this table, and
   -- escaping inflates it - a slice of `\"` roughly doubles - so a slice sized to the budget
   -- produced a view over it, which the projector replaced with the omitted envelope. That lost

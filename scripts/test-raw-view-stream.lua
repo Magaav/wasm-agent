@@ -185,7 +185,8 @@ if #op_fake.expansions > 0 then
   local expanded = payload and payload[1] and payload[1].text or ''
   check(has(expanded, 'operation_id') and has(expanded, 'cleanup'),
     'the expanded rows are the WHOLE object, byte for byte: ' .. tostring(expanded):sub(1, 200))
-  local out_at, object_at = expanded:find('1\n2\n3', 1, true), expanded:find('operation_id', 1, true)
+  local out_at = visible(expanded):find('    1\n    2\n    3', 1, true)
+  local object_at = visible(expanded):find('operation_id', 1, true)
   check(out_at ~= nil and object_at ~= nil and out_at < object_at,
     'and the command\'s own output comes first in them, because that is what the reader opened: '
       .. tostring(expanded):sub(1, 120))

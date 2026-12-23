@@ -345,15 +345,13 @@ try {
   await mouse('live', 6, resultRow);
   let opened = screen_rows('live');
   fs.writeFileSync(path.join(WORK, 'opened.txt'), opened);
-  // A row of the opened result starts at the frame's own column (the text is drawn as it is, with no
-  // marker in front): the old pattern required a space before the line, which only the `⎿ `-marked
-  // first row had. Same intent, every line of the output must be on the screen.
+  // The same row opens over the indented result; every line of it must be on screen.
   const lost = [...LINES, 'end'].filter(line => !new RegExp('(^|\\n)\\s*' + line + '\\s').test(opened));
   check('a click on the result row shows every line of the output', lost.length === 0,
     'missing: ' + JSON.stringify(lost) + '\n' + opened);
   check('opened: still one copy', count(opened, /line 7/g) === 1, opened);
   // Every row the opened result covers answers the click (rust/wa-term `rows_with_copies`), so the fold
-  // is reached from a row of the text itself - the `⎿ ` row is not drawn while it is open.
+  // is reached from a row of the text itself as well as the heading.
   await mouse('live', 6, rowOf(opened, /line 1(?!\d)/));
   const folded = screen_rows('live');
   check('a second click folds it to the one row again',

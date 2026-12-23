@@ -254,8 +254,8 @@ do
       .. tostring(good_rows[2]))
   check(good_rows.expand and good_rows.expand[1]:find('operation_id', 1, true) ~= nil,
     'and its click carries the raw object after the output: ' .. tostring(good_rows.expand and good_rows.expand[1]))
-  check(good_rows.expand and good_rows.expand[1]:sub(1, 4) == 'fine',
-    'the output first, because that is what the reader opened it for')
+  check(good_rows.expand and good_rows.expand[1]:find(good_rows[1] .. '\n    fine', 1, true) == 1,
+    'the same label opens onto the command output, before the raw object')
 end
 
 -- The snapshot says what it looks like; these say why, so a failure names the rule that broke.
@@ -354,6 +354,12 @@ do
     for _, event in ipairs(heard) do states[event.state or '?'] = true end
     check(states.running == true and states.ok == true, 'each call started and settled: ' .. json.encode(heard[1] or {}))
     check(json.encode(quiet.calls) == json.encode(watched.calls), 'the call journal is unchanged too')
+    for _, event in ipairs(heard) do
+      if event.state == 'ok' and event.name == 'read' then
+        eq(event.result_sha256, watched.calls[1].evidence.sha256, 'a live read links to its own saved output')
+        check(event.output == nil and not has(json.encode(event), 'alpha'), 'private contents stay off the live stream')
+      end
+    end
     -- The call's own CONTENT reaches the view, and the envelope it came in does not (Victor 21/11:
     -- "under each tool row draw that call's CONTENT ... The operation envelope (ids, paths, timing,
     -- owner, flags) is NOT content"). The script really runs a command here: a view that is handed
@@ -441,6 +447,13 @@ do
   local folded = b.call_rows(m2, 100, o)
   eq(#folded, 1 + b.CALL_CONTENT_ROWS + 1, 'a call that printed 30 lines draws four and a fold')
   check(has(folded[#folded], '\226\128\166 +26 lines'), 'the fold counts the rest: ' .. tostring(folded[#folded]))
+
+  local interactive = opts(); interactive.expandable = true
+  b.settle(m2, 'c1', { ok = false, code = 'failed' })
+  local failed_rows = b.call_lines(m2, 100, interactive)
+  local more = failed_rows.expand and failed_rows.expand[#failed_rows]
+  check(has(failed_rows[2], 'line1') and has(more, 'line5') and has(more, 'line30') and not has(more, 'line4'),
+    'a failed command keeps its preview and the count opens exactly the remaining lines')
 
   -- A fan-out whose calls have content is one row per call (each with its own output), not a counter:
   -- a counter row cannot answer "what did each one say".

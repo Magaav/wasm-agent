@@ -233,7 +233,7 @@ end
 -- What a settled nested call says: its state, how long it took, and the error code the row shows in
 -- red (`web_http_429`, not "failed"). `{state:"pending", op}` is its own state - a call that
 -- outlived its wait is not a failure and not a success.
-local function live_settled(ctx, id, name, result, success, ms)
+local function live_settled(ctx, id, name, result, success, ms, reference)
   local r = type(result) == 'table' and result or nil
   local state = success and 'ok' or 'failed'
   if r and r.state == 'pending' then state = 'pending' end
@@ -250,7 +250,9 @@ local function live_settled(ctx, id, name, result, success, ms)
   live(ctx, { type = 'codemode_call', id = id, name = name, state = state,
     ms = ms,
     error = r and r.error or nil, code = r and (r.code or r.error) or nil, op = r and r.op or nil,
-    output = output })
+    -- Other tools have structured answers. A local transcript can open the same saved result
+    -- as a replay, without putting its private contents on the event stream.
+    output = output, result_sha256 = reference.sha256 })
 end
 
 local function note_fallback(op, reason)
@@ -947,7 +949,7 @@ local function start_call(s,call)
       if thrown then value,success=thrown,false end
       -- Keep the command's output and timing, but use the journal's verdict: an expected
       -- grep miss or a nothrow exit is an answer even when the process reported ok=false.
-      live_settled(ctx,call.id,call.tool,result,success,live_ms)
+      live_settled(ctx,call.id,call.tool,result,success,live_ms,reference)
       -- The shape the SCRIPT saw, recorded once per change (lua/core/return_shapes.lua never raises).
       if success and connector_name(call.tool) then return_shapes.learn(call.tool,current['function'].parameters,value) end
       -- Item 4 (round 3): a bash/shell call the DIRECT path would call a read (git status, rg, ls) is
