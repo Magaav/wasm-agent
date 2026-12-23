@@ -997,7 +997,9 @@ local function start_call(s,call)
       end
       local record={id=call.id,name=call.tool,node=at_node,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
         program=program,
-        exit=(exit_code~=nil and exit_code~=0) and exit_code or nil,
+        -- A helper warning can be dropped even on a zero exit. The note needs
+        -- that exit too, but quiet successes still carry no additional field.
+        exit=(program or exit_code~=0) and exit_code or nil,
         stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first,pending=pending_now}
       s.calls[#s.calls+1]=record
       -- AND THE SHAPE THIS RESULT HAD (keys only, never a value): a script that read a field the answer

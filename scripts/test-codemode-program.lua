@@ -68,6 +68,15 @@ assert(not truncated.ok and not truncated.value,json.encode(truncated))
 assert(truncated.error=='incomplete' and truncated.hint:find('stdout'),json.encode(truncated))
 local clipped=run([=[return tools.program(['bash','printf "%30000s" x >&2; echo true'])]=],1)
 assert(clipped.error=='incomplete' and clipped.hint:find('stderr'),clipped.error)
+assert(not clipped.stderr:find('wa-pipe:',1,true) and clipped.stderr:sub(-1)=='x'
+  and not clipped.codes and clipped.value==nil,'clipped stderr must not expose the wrapper or imply trusted exits')
+local raw_page=run('return await read('..json.encode(clipped.op)..',{stream:"stderr",offset:29998})',0)
+assert(raw_page.content:find('x\nwa-pipe:8192:1:0\n',1,true),'the original stream keeps its status trailer')
+local warning=tools.dispatch(memory,'codemode',{
+  code=[=[const r=await tools.program(['bash','echo warn >&2; echo 5']); return r.value;]=]
+},'master',ctx)
+local shown=dofile('lua/core/tool_output.lua').project('codemode',warning)
+assert(warning.ok and shown:find('bash exited 0 and the returned value dropped its stderr: warn',1,true),shown)
 local guard_check=run([=[return tools.program(['bash','type -t rm | grep -q function && echo 17'])]=],1)
 assert(guard_check.ok and guard_check.value==17,json.encode(guard_check))
 local failed=run([=[return tools.pipeline([['bash','sleep .3; echo 8; exit 4'],['bash','cat']],{wait_s:0})]=],1)
