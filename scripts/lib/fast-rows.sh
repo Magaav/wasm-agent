@@ -776,7 +776,13 @@ wa_fast_path_mentions() { # tests|carriers <path> [test files...]
   shift 2
   local -a pattern=(-F -e "$path")
   case "$path" in
-    i|w) pattern=(-E -e "[/\\\\\"']$path([\"'[:space:]]|$)") ;;
+    i|w)
+      # Match bare script arguments too, without treating a loop variable (local i = ...)
+      # as a path. Shell operators can touch either end, e.g. sh <i|cat or sh ./i; exit.
+      local launcher='(^|[^[:alnum:]_.-])((ba|da|k|z)?sh|(pwsh|powershell)([.]exe)?|source|cat|[.])'
+      local bare="$launcher([[:space:]]+-[^[:space:]]+)*([[:space:]]+|[[:space:]]*<[[:space:]]*)"
+      pattern=(-E -e "([/\\\\\"']|$bare)$path([\"'[:space:];|&<>()]|$)")
+      ;;
   esac
   if [ "$kind" = carriers ]; then
     git grep -n "${pattern[@]}" -- 'scripts/*' 'verify/*' 'factory/*'

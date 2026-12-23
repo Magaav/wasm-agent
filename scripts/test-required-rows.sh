@@ -162,7 +162,8 @@ ok
 bridges="$WORK/bridges"
 mkdir -p "$bridges/scripts"
 : > "$bridges/scripts/fast-path.exclude"
-printf '%s\n' 'local i = window.width' 'return "./install", "./windows"' > "$bridges/scripts/test-noise.lua"
+printf '%s\n' 'local i = window.width' 'local w = i + 1' 'local label = "id" .. i .. w' \
+  'return "./install", "./windows", "sh input", "pwsh -File wrapper", "<i>"' > "$bridges/scripts/test-noise.lua"
 printf '%s\n' 'echo installing windows' > "$bridges/scripts/test-noise.sh"
 printf '%s\n' 'check install-front-door bash scripts/test-install.sh' > "$bridges/scripts/fast.sh"
 for bridge in i w; do
@@ -170,11 +171,29 @@ for bridge in i w; do
   report=$(cd "$bridges" && wa_fast_required_rows "$bridge") || fail "unaccounted installer $bridge: $report"
   [[ $(kinds_of "$report") == none && $report == *scripts/test-install.sh* && $report != *test-noise* ]] \
     || fail "installer $bridge selected unrelated tests: $report"
+  # A shell can take the bridge as an unquoted argument. A control operator ends
+  # a pathname just as a quote does, even when it touches the final character.
+  printf 'return os.execute("sh %s")\n' "$bridge" > "$bridges/scripts/test-bare.lua"
+  printf 'return os.execute("sh ./%s; echo done")\n' "$bridge" > "$bridges/scripts/test-semi.lua"
+  printf 'return os.execute("pwsh -File %s && echo done")\n' "$bridge" > "$bridges/scripts/test-file.lua"
+  printf 'return os.execute("bash -e %s && echo done")\n' "$bridge" > "$bridges/scripts/test-options.lua"
+  printf 'return os.execute("sh <%s|cat")\n' "$bridge" > "$bridges/scripts/test-pipe.lua"
   printf 'return io.open("./%s")\n' "$bridge" > "$bridges/scripts/test-reader.lua"
   report=$(cd "$bridges" && wa_fast_required_rows "$bridge") || fail "installer reader: $report"
-  [ "$(rows_of "$report")" = scripts/test-reader.lua ] || fail "wrong reader for $bridge: $report"
+  expected=$(printf '%s\n' scripts/test-{bare,file,options,pipe,reader,semi}.lua | sort)
+  [ "$(rows_of "$report" | sort)" = "$expected" ] || fail "wrong readers for $bridge: $report"
+  rm "$bridges"/scripts/test-{bare,file,options,pipe,reader,semi}.lua
   ok
 done
+
+# With no direct reader, the same matcher must work through git grep on a helper.
+rm "$bridges/scripts/test-install.sh"
+printf 'sh i\n' > "$bridges/scripts/helper.sh"
+printf 'return os.execute("sh scripts/helper.sh")\n' > "$bridges/scripts/test-helper.lua"
+report=$(cd "$bridges" && git init -q && git add scripts/helper.sh && wa_fast_required_rows i) \
+  || fail "installer helper not followed: $report"
+[ "$(rows_of "$report")" = scripts/test-helper.lua ] || fail "wrong indirect reader: $report"
+ok
 
 # ---- 3. every rule is derived from the tree ---------------------------------------------------------------
 git ls-files > "$WORK/tracked" || fail "git ls-files failed in $ROOT"
