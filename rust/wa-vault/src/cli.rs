@@ -52,6 +52,29 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" => status_command(&options),
+        "broker" => {
+            if !options.has("--stdio") || !options.positional.is_empty() {
+                return Err("broker_stdio_required".into());
+            }
+            use std::io::{BufRead, Write};
+            let stdin = std::io::stdin();
+            let mut out = std::io::stdout().lock();
+            for line in stdin.lock().lines() {
+                let line = line.map_err(|_| "broker_read".to_string())?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let request: serde_json::Value = serde_json::from_str(&line).map_err(|_| "broker_request".to_string())?;
+                let answer = match crate::broker::dispatch(request) {
+                    Ok(value) => value,
+                    Err(error) => serde_json::json!({"error": error}),
+                };
+                writeln!(out, "{answer}").map_err(|_| "broker_write".to_string())?;
+                out.flush().map_err(|_| "broker_write".to_string())?;
+            }
+            Ok(())
+        }
+        "provider" => provider_command(&options),
         "ensure" => {
             // A misspelled --check or a dangling --dir must never provision
             // the default vault. Do not echo arbitrary arguments on refusal.
@@ -311,6 +334,82 @@ fn now_s() -> i64 {
 
 /// `wa vault fleet ...` (docs/VAULT.md "Fleet SSH recovery"). Prints names, endpoints, fingerprints and
 /// public lines; the private halves stay sealed in `ssh/<node>`.
+fn send_provider_share(peer: &str, bundle: &str, sender: &str) -> Result<String, String> {
+    let encoded = crate::hex::encode(bundle.as_bytes());
+    let exe = std::env::current_exe().map_err(|_| "share_delivery_unavailable".to_string())?;
+    let tmp = format!("/tmp/.wa-provider-share-$PPID-{}", &encoded[..8.min(encoded.len())]);
+    let command = format!(
+        r#"python3 -c 'import binascii,sys;open(sys.argv[1],"wb").write(binascii.unhexlify(sys.argv[2]))' {tmp} {encoded} && $HOME/.local/bin/wa vault provider import {tmp} --from '{sender}'; rc=$?; rm -f {tmp}; exit $rc"#
+    );
+    let args = serde_json::json!({"command": command}).to_string();
+    let output = std::process::Command::new(&exe)
+        .args(["call", peer, "bash", &args])
+        .output()
+        .map_err(|_| "share_delivery_unavailable".to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last = stdout.lines().rev().find(|line| line.trim_start().starts_with('{'))
+        .ok_or_else(|| "share_delivery_unreadable".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(last).map_err(|_| "share_delivery_unreadable".to_string())?;
+    if value.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(format!("share_delivery_refused:{}", value["error"].as_str().unwrap_or("remote")));
+    }
+    if value["ok"].as_bool() != Some(true) || value["process_exit_code"].as_i64().unwrap_or(1) != 0 {
+        return Err("share_delivery_failed".into());
+    }
+    Ok(value["stdout"].as_str().unwrap_or("").trim().to_string())
+}
+
+fn provider_command(options: &Flags) -> Result<(), String> {
+    let sub = options.positional.first().cloned().unwrap_or_default();
+    match sub.as_str() {
+        "" | "help" => {
+            println!("usage: wa vault provider list | share <key> --to <node> [--out <file>] | import <file|-> --from <node>");
+            Ok(())
+        }
+        "list" => {
+            let vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            for item in crate::broker::provider_list(&vault)? {
+                println!("{}", serde_json::to_string(&item).map_err(|_| "provider_encode".to_string())?);
+            }
+            Ok(())
+        }
+        "share" => {
+            let selector = options.positional.get(1).cloned().ok_or_else(|| "argument_required:key".to_string())?;
+            let peer = options.flag("--to").ok_or_else(|| "flag_required:--to".to_string())?;
+            let roster = fleet::Roster::read_signed()?;
+            let me = fleet_sync::NodeKey::load();
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            let bundle = crate::broker::provider_share(&mut vault, &roster, me, &selector, &peer, &operator_actor(), now_ms())?;
+            let text = serde_json::to_string(&bundle).map_err(|_| "bundle_encode".to_string())?;
+            if let Some(out) = options.flag("--out") {
+                write_private(Path::new(&out), text.as_bytes())?;
+                println!("{selector}: sealed for {peer} -> {out} (encrypted; on {peer}: wa vault provider import <file> --from {})", roster.local_name);
+            } else {
+                let reply = send_provider_share(&peer, &text, &roster.local_name)?;
+                println!("{selector}: shared with {peer}: {reply}");
+            }
+            Ok(())
+        }
+        "import" => {
+            let path = options.positional.get(1).cloned().ok_or_else(|| "argument_required:file".to_string())?;
+            let from = options.flag("--from").ok_or_else(|| "flag_required:--from".to_string())?;
+            let text = if path == "-" {
+                let mut body = String::new();
+                std::io::stdin().read_to_string(&mut body).map_err(|error| format!("bundle_unreadable:{error}"))?;
+                body
+            } else {
+                std::fs::read_to_string(&path).map_err(|error| format!("bundle_unreadable:{}", error.kind()))?
+            };
+            let roster = fleet::Roster::read_signed()?;
+            let me = fleet_sync::NodeKey::load();
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            println!("{}", crate::broker::provider_import(&mut vault, &roster, me, &text, &from, &operator_actor(), now_ms())?);
+            Ok(())
+        }
+        other => Err(format!("provider_subcommand_unknown:{other}")),
+    }
+}
+
 fn fleet_command(options: &Flags) -> Result<(), String> {
     let sub = options.positional.first().cloned().unwrap_or_default();
     let arg = |index: usize| options.positional.get(index).cloned().ok_or_else(|| "argument_required".to_string());
@@ -626,6 +725,12 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
                               chain records that it did
   import-string <name> --from <path>   create a sealed /vault string; no overwrite or echo
   import-provider-keys --from <keys-dir>
+  provider list               provider credentials in the one vault (names/metadata only)
+  provider share <key> --to <node> [--out <file>]
+                              share opencode-go | anthropic-api | mcp:<name> on demand;
+                              no --out delivers it over the node's mesh call
+  provider import <file|-> --from <node>
+                              verify and import a shared provider credential
   audit verify | audit tail [--lines N]
   fleet ...                   fleet SSH recovery entries (wa vault fleet help)";
 
