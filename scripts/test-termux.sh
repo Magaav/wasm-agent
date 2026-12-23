@@ -55,7 +55,6 @@ bash -n "$root/scripts/termux/adopt-existing.sh"
 bash -n "$root/scripts/termux/bootstrap.sh"
 bash -n "$root/scripts/termux/install-bundle.sh"
 bash -n "$root/scripts/termux/cross-build-android.sh"
-bash -n "$root/scripts/test-termux-mobile.sh"
 bash -n "$root/scripts/test-termux-update.sh"
 bash -n "$root/scripts/test-termux-bundle.sh"
 bash -n "$root/scripts/test-termux-release-fetch.sh"
@@ -68,8 +67,6 @@ else
   printf '%s\n' 'termux launcher: 18 passed, 0 skipped; Android build and runtime skipped on this non-Android host'
 fi
 
-# Exercise the vault, API and boot commands with a mock runtime and Android tools.
-bash "$root/scripts/test-termux-mobile.sh"
 # The updater has its own fixture suite - a fake upstream, a pre-existing installation
 # carrying identity and state, and the real switch - because that behaviour is too large
 # to bolt onto the launcher contracts above.

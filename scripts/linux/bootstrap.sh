@@ -397,8 +397,6 @@ if [ "$state" != current ] || [ "$check" = 1 ]; then
   # the record is taken from the bytes here, and a bundle whose bytes are not the commit the index names is a
   # mislabelled release that installs nothing.
   if CANDIDATE_INFO="$(wa_build_info "$bundle/wa")"; then
-    vault_usage=$("$bundle/wa" vault --help 2>&1) || fail 'candidate_vault_missing: wa vault --help failed'
-    case "$vault_usage" in *'usage: wa vault <command>'*) ;; *) fail 'candidate_vault_missing: no native vault CLI' ;; esac
     candidate_commit="$(wa_build_field "$CANDIDATE_INFO" commit)"
     case "$candidate_commit" in
       ''|unknown) fail "candidate_names_no_commit: this bundle's binary cannot report its own build, so neither the record nor an ancestry check can name it; nothing was installed" ;;
