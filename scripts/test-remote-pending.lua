@@ -106,6 +106,20 @@ local function peer_await(id, steps)
   return last or {}
 end
 
+-- A peer has no conversation to consume settlement notices. Old unread mirrors must
+-- not permanently lock out every conversation on the calling node (Nextcloud).
+do
+  local key = host.sha256('peer-scope:peer:' .. peer_caller.node_id)
+  local index = { ops = {} }
+  for i = 1, pending.MAX_OPEN do
+    local op = 'op-unread-' .. i
+    index.ops[op] = { op = op, tool = 'bash', state = 'done', reported = false, settled_at = i }
+  end
+  assert(pending.save(key, index))
+  local reply = peer_bash('echo capacity-restored', 5000)
+  check((reply.stdout or ''):find('capacity-restored', 1, true), 'peer admission: ' .. json.encode(reply):sub(1, 240))
+end
+
 -- 1. A command that outlives the budget is ADOPTED: a handle, not a kill.
 local slow = "printf 'run\\n' >> '" .. marker .. "'; sleep 6; echo rp-slow-done"
 local adopted = peer_bash(slow, 3000)
