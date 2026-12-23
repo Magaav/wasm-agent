@@ -1,26 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# The one command for a Termux node: clone the checkout if it is not there yet, then do
-# whichever of the three things this node actually needs, and say which one it did.
-#
-#   1. nothing installed           -> a fresh install          (scripts/install-termux.sh)
-#   2. an older preview installed  -> the one-time bootstrap   (scripts/termux/adopt-existing.sh)
-#   3. already on the update track -> `wa update`              (the installed updater)
-#
-# WHY. The operator asked for one paste-able line, and the three-step form had a real
-# failure mode of its own: an old preview has no `wa update`, so the operator has to know
-# which of the two scripts to run, and `--adopt-existing` used to be able to refuse with
-# `upstream_url_unknown` when the upstream was not passed. This script removes both
-# questions: it picks the step from the installation's own state, and it defaults the
-# upstream to the checkout's own remote instead of a hardcoded URL, so a normal `git clone`
-# always records where updates come from. `--upstream` still overrides it.
-#
-# It runs no `wa setup`, touches no provider key, and never clears state: node state lives
-# in ~/.wasm-agent, and every step it delegates to already guarantees that byte-for-byte.
-# It is a dispatcher, not a second implementation - each step is the reviewed script the
-# explicit form has always used, taken from the checkout being installed.
-#
-# Usage: the one-liner in the README, or from a checkout:
-#   bash scripts/termux/bootstrap.sh [--checkout DIR] [--repo URL] [--upstream URL] [--check]
+# wa-omni-installer: no checkout or compiler for an install or update.
+# The explicit --checkout/--repo/--upstream developer path below is kept for source work.
 . "$(cd "$(dirname "$0")/../.." && pwd)/scripts/lib/git-env.sh" && wa_git_isolate  # an inherited GIT_DIR is not this install (installer row, item 7)
 set -euo pipefail
 
@@ -31,6 +11,39 @@ rl_paths
 
 fail() { printf 'termux-bootstrap: %s\n' "$*" >&2; exit 1; }
 note() { printf 'termux-bootstrap: %s\n' "$*"; }
+
+# A published bundle is the ONLY implicit channel, including on pre-updater
+# previews. Never execute the installed updater to bootstrap its replacement.
+install_published() {
+  if [ "${WA_TERMUX_TEST:-0}" != 1 ]; then
+    [ "${PREFIX:-}" = /data/data/com.termux/files/usr ] && [ "$(uname -o)" = Android ] || fail termux_required
+    case "$(uname -m)" in aarch64|arm64) ;; *) fail android_arm64_required ;; esac
+  fi
+  work=$(mktemp -d) || fail scratch_unwritable
+  trap 'rm -rf -- "$work"' EXIT
+  rl_release_index_fetch "$work/index" || fail "index_unreachable: $RL_FETCH_DETAIL"
+  rl_release_index_parse "$work/index" "$work/entries" || fail "$RL_INDEX_ERROR: $RL_INDEX_DETAIL"
+  commit=$(rl_release_latest_commit "$work/entries") || fail no_published_android_release
+  note "Android arm64 release $commit from $(rl_release_index_url)"
+  rl_release_fetch "$work/entries" "$commit" "$work"
+  if [ "${1:-}" = --check ]; then
+    RL_MANIFEST_EXCLUDE=bundle.manifest
+    rl_bundle_verify "$RL_RELEASE_BUNDLE" || fail bundle_refused
+    note "verified $commit; nothing installed"
+    return
+  fi
+  # Share wa update's lock and switch journal. Never remove another writer's lock.
+  mkdir -p -- "$RL_UPDATE"
+  mkdir "$RL_UPDATE/lock" 2>/dev/null || fail update_in_progress
+  trap 'rmdir "$RL_UPDATE/lock"; rm -rf -- "$work"' EXIT
+  rl_recover
+  rl_bundle_install "$RL_RELEASE_BUNDLE" "$RL_RELEASE_MANIFEST_SHA" "$work/stage"
+}
+
+if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --check ]; }; then
+  install_published "$@"
+  exit 0
+fi
 
 checkout_dir=$self_root
 repo_url=

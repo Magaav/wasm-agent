@@ -1,6 +1,25 @@
 # Installing a node: one command, then the same command to update
 
-A new machine becomes a node with one line, and every later update is the line again:
+`wa-omni-installer` owns the platform adapters, offline installers and managed install helpers in
+`factory/module-map.json`. The public paths stay stable because existing bundles, launchers and
+release verification depend on them. Rerun the same command to update. No implicit enrollment.
+The Android channel is independent of GitHub Latest; its installer never falls back to a local build.
+
+**wa-omni-installer** uses public GitHub releases. Linux and Android arm64 (Termux), or Git Bash on Windows x64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Magaav/wasm-agent/main/i|sh
+```
+
+Windows x64 PowerShell (local guest, no enrollment):
+
+```powershell
+irm https://raw.githubusercontent.com/Magaav/wasm-agent/main/w|iex
+```
+
+Both short commands trust the bootstrap on GitHub `main`. For Windows with an independently
+pinned bootstrap see the [long command](#windows-x64-github-latest-client).
+The explicit Unix URL (also used by installed updaters) is:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Magaav/wasm-agent/main/scripts/install.sh | sh
@@ -119,7 +138,7 @@ all implemented:
 | platform | one command | channel | state |
 | --- | --- | --- | --- |
 | Linux, glibc or musl, x86_64/aarch64 | `curl … install.sh \| sh` | `releases/index-linux.json` → bundle (`wa-linux-<arch>[-musl]-<sha12>.tar.gz`) | **works, measured (6.95 s)**; static musl bundle runs on any libc |
-| Android / Termux, aarch64 | same line, detected from `PREFIX`/`uname -o` | the phone updater track (`scripts/termux/bootstrap.sh`), bundles from `releases/index.json` | works (the phone installer is the mature one; `docs/WHATSAPP-ARM64.md`) |
+| Android / Termux, aarch64 | same line, detected from `PREFIX`/`uname -o` | `scripts/termux/bootstrap.sh`, bundles from `releases/index.json` | works (the phone installer is the mature one; `docs/WHATSAPP-ARM64.md`) |
 | Windows x86_64 | [Native PowerShell or CMD](#windows-x64-github-latest-client) | GitHub Latest client; managed service separate | Windows uses `install-windows.ps1`, not the Unix front door or the legacy SSH `scripts/install.ps1`. |
 | macOS (arm64/x86_64) | **no node bundle is published** | - | refuses by name; a Mac builds with `scripts/deploy.sh`, and the front door then installs published bundles from that checkout (`--repo`) |
 
@@ -225,13 +244,13 @@ That client behaviour is **gone from this file**, on purpose, and nothing else i
 
 ## Windows x64: GitHub Latest client
 
-**New Windows x64 guest, without remote access.** Once Latest ships this reviewed installer,
+**New Windows x64 guest, without remote access.** To pin the installer before execution,
 paste the whole line into an interactive CMD or PowerShell window (Windows PowerShell 5.1, .NET Framework 4.6.1 or later, no admin).
 It checks the installer **before** running it. An older or changed installer fails closed; get the
 matching instructions from a trusted release, not a replacement hash from the download.
 
 ```text
-powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'a93072f8f342db0a13c7f48333b3c6188a44be3c19e1fb42bb8d915637d296c6') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
+powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
 ```
 
 Enter a name (blank cancels). This selects **local guest**, not personal/master or managed enrollment.
