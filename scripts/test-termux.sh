@@ -22,7 +22,9 @@ chmod +x "$prefix/bin/rg"
 printf 'WASM_AGENT_LLM_API_KEY=preserved-key\n' > "$work/home/.wasm-agent/env"
 
 export PREFIX="$prefix" HOME="$work/home" WASM_AGENT_HOME="$work/home" PATH="$prefix/bin:$PATH"
+[[ $(sh "$install/bin/wa") == 'native:' ]]
 help=$(sh "$install/bin/wa" help)
+[[ $(sh "$install/bin/wa" --help) == "$help" && $(sh "$install/bin/wa" -h) == "$help" ]]
 [[ "$help" == *'wa setup'* ]]
 delegated=$(sh "$install/bin/wa" status one)
 [[ "$delegated" == 'native:status one' ]]
@@ -60,9 +62,9 @@ bash -n "$root/scripts/test-termux-release-fetch.sh"
 # is renamed, the documented command must not keep pointing at nothing.
 grep -q 'scripts/termux/bootstrap.sh' "$root/README.md"
 if [[ "$permission_skip" == 1 ]]; then
-  printf '%s\n' 'termux launcher: 15 passed, 1 skipped (POSIX mode semantics unavailable on Windows); Android build and runtime skipped on this non-Android host'
+  printf '%s\n' 'termux launcher: 17 passed, 1 skipped (POSIX mode semantics unavailable on Windows); Android build and runtime skipped on this non-Android host'
 else
-  printf '%s\n' 'termux launcher: 16 passed, 0 skipped; Android build and runtime skipped on this non-Android host'
+  printf '%s\n' 'termux launcher: 18 passed, 0 skipped; Android build and runtime skipped on this non-Android host'
 fi
 
 # The updater has its own fixture suite - a fake upstream, a pre-existing installation

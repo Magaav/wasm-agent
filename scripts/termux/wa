@@ -182,15 +182,21 @@ update() {
   exit "$code"
 }
 
-command=${1:-help}
-[ "$#" -eq 0 ] || shift
+# The native CLI selects its interactive terminal UI on an empty argument list.
+if [ "$#" -eq 0 ]; then
+  need_runtime
+  need_executable
+  exec "$native"
+fi
+command=$1
+shift
 case "$command" in
   setup) setup "$@" ;;
   doctor) doctor "$@" ;;
   update) update "$@" ;;
   ui) open_ui "$@" ;;
   help|--help|-h)
-    printf '%s\n' 'Termux preview: wa setup | wa doctor | wa ui [--port N] [--no-open] | wa update [--check|--rollback]'
+    printf '%s\n' 'Termux preview: wa (terminal chat) | wa setup | wa doctor | wa ui [--port N] [--no-open] | wa update [--check|--rollback]'
     printf '%s\n' 'All other commands are passed to the native wasm-agent CLI.'
     ;;
   *) need_runtime; need_executable; exec "$native" "$command" "$@" ;;
