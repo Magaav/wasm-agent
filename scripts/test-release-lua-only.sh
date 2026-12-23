@@ -48,7 +48,9 @@ case "${*: -1}" in
   *) exit 1 ;;
 esac
 SH
-chmod +x "$WORK/bin/curl"
+# Never use the runner's GitHub login for the local Latest fixture.
+printf '%s\n' '#!/bin/sh' '[ "$1" = --version ]' > "$WORK/bin/gh"
+chmod +x "$WORK/bin/curl" "$WORK/bin/gh"
 export PATH="$WORK/bin:$PATH"
 # Use the exact checkout bytes for the release's Windows installer, not the
 # LF-only git blob. No live requests: the fixture supplies GitHub's inventory.

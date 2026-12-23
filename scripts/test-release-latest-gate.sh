@@ -132,6 +132,17 @@ test_client_gap() {
   inventory=$(jq -cn --arg pin "sha256:$digest" '{tag_name:"v1.2.3",draft:false,prerelease:false,
     assets:(["install-windows.ps1","wa-windows-x64.zip","wa-windows-x64.zip.sha256","SHA256SUMS","SHA256SUMS.sig"]
       | map({name:.,state:"uploaded",size:1,digest:$pin}))}')
+  local auth=no
+  timeout() { shift; "$@"; }
+  gh() {
+    [ "$*" != --version ] || return 0
+    [ "$auth" = yes ] || return 1
+    case "$*" in
+      'auth token --hostname github.com') return 0 ;;
+      'api --hostname github.com repos/Magaav/wasm-agent/releases/latest') printf '%s\n' "$response" ;;
+      *) return 1 ;;
+    esac
+  }
   curl() { [ "$response" != unavailable ] || return 22; printf '%s\n' "$response"; }
   probe() {
     response=$1
@@ -149,7 +160,11 @@ test_client_gap() {
                     '.assets[0].state="new"' '.assets[1].size=0' '.draft=true' '.prerelease=true' '.assets[0].name="a\nb"'; do
     same "ambiguous Latest is unknown: $bad_filter" "$(probe "$(jq -c "$bad_filter" <<<"$stale")")" '2:'
   done
-  unset -f curl probe
+  auth=yes
+  curl() { return 22; }
+  same 'authenticated coverage survives anonymous quota exhaustion' "$(probe "$inventory")" '0:'
+  same 'authenticated metadata still requires validation' "$(probe '{}')" '2:'
+  unset -f gh curl probe timeout
 }
 test_client_gap
 
