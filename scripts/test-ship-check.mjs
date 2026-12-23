@@ -62,6 +62,11 @@ ok(CORE.includes('prompt-docs') && CORE.includes('orphan-tests'), 'the core set 
 // The real runner: every check name the selector can return is a check fast.sh really has.
 const fastText = fs.readFileSync(path.join(ROOT, 'scripts/fast.sh'), 'utf8');
 const real = checksOf(fastText);
+for (const bridge of ['i', 'w']) {
+  const names = select({fastText, changed: [bridge]}).names;
+  ok(names.includes('install-front-door') && names.length < real.size,
+    `the installer bridge ${bridge} runs the front-door check without selecting everything`);
+}
 ok(real.size > 100, `the real runner's checks are read (${real.size})`);
 ok(CORE.every(name => real.has(name)), 'every core check exists in scripts/fast.sh', CORE.filter(n => !real.has(n)).join(', '));
 

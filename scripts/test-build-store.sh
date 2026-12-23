@@ -38,6 +38,12 @@ k1d=$(wa_build_store_key "$R" components "graph hooks") || k1d=''
 [ "$k1d" = "$k0" ] && ok || fail "uncommitted Lua keeps the key: '$k1d'"
 git -C "$R" checkout -q -- lua/core/a.lua
 
+# Root installer bridges ship as scripts. Neither changes any component's bytes.
+printf 'echo install\n' > "$R/i"; printf 'Write-Output install\n' > "$R/w"
+git -C "$R" add i w && git -C "$R" commit -qm 'installer bridges' || exit 1
+bridges=$(wa_build_store_key "$R" components "graph hooks") || bridges=''
+[ "$bridges" = "$k0" ] && ok || fail "root installer bridges changed the component key: '$k0' -> '$bridges'"
+
 # 4. what the caller names is part of the key
 k4=$(wa_build_store_key "$R" components "graph hooks mesh") || k4=''
 [ -n "$k4" ] && [ "$k4" != "$k0" ] && ok || fail "another component list is another key"

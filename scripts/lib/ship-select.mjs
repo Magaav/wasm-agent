@@ -80,6 +80,7 @@ export function shipOutcome(captured, run) {
 
 // [pattern over a changed path, pattern over a check NAME it selects]
 export const AREAS = [
+  [/^[iw]$/, /^install-front-door$/], // Root installer scripts have no slash for the script-text rule.
   [/^(lua\/core\/(cli_view|cli_input|cli_render|cli_screen|chat|local_views|views?|term|keymap|status_line|session_view|copy|links|run_block|markdown)[a-z_]*\.lua|rust\/wa-term\/)/, /-pty$/],
   [/^(rust\/wa-sentinel\/|lua\/core\/(deploy|update|install|upgrade|release|health|sentinel|remote_update|wave)[a-z_]*\.lua|scripts\/(deploy|upgrade|install|release)[a-z0-9._-]*)/,
     /^(deploy-|sentinel-|health-|install-|fresh-install|ledger-upgrade|release-|linux-channel|version-once|one-turn|main-health|publish-|prune-|node-binaries)/],
