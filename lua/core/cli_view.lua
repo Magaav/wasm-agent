@@ -1424,9 +1424,8 @@ function M.new(opts)
     budget = opts.budget or 0,
     context = 0,
     frame = 0, phase = "", round = 0, runs = 0, total_rounds = 0, pending = nil,
-    -- The code-mode block that is running (`lua/core/codemode_block.lua`'s model), how many call rows
-    -- of it are on screen, and the one that settled last - the block a newer one collapses.
-    code = nil, code_rows = 0, code_done = nil,
+    -- The current code-mode block (including its last drawn call rows) and the last settled block.
+    code = nil, code_done = nil,
     -- `shown_cols` is how many columns of the terminal the status line currently holds: the
     -- bound every in-place write is kept inside - see `METHODS:status_draw`. `screen` is the rows
     -- the view owns once it knows the console's height - see `METHODS:screen_on`. `framing` says a
@@ -3231,6 +3230,22 @@ local function is_codemode(name, args)
 end
 M.is_codemode = is_codemode
 
+-- Command and tool output is terminal text, not a tool heading or
+-- Markdown: keep indentation, table columns and blank lines. Never replay control bytes
+-- (including the transcript's own private markers) onto the reader's terminal.
+local function shell_line(line)
+  line = line:gsub("\27%][^\7\27]*\7", ""):gsub("\27%][^\7\27]*\27\\", "")
+    :gsub("\27%[[0-?]*[ -/]*[@-~]", ""):gsub("[%z\1-\8\11-\31\127]", "")
+  if not line:find("\t", 1, true) then return line end
+  local parts, start = {}, 1
+  for at in line:gmatch("()\t") do
+    local part = line:sub(start, at - 1)
+    parts[#parts + 1] = part .. string.rep(" ", 8 - columns(part) % 8)
+    start = at + 1
+  end
+  return table.concat(parts) .. line:sub(start)
+end
+
 -- What `lua/core/codemode_block.lua` needs from this view: the colour decision, the width fitter that
 -- keeps a code row's indentation, the argument summariser the rest of the transcript uses, and the
 -- JSON the model was given - so the block reads the same wherever it is drawn.
@@ -3253,7 +3268,28 @@ function METHODS:codemode_opts()
     syntax = markdown.scan_code,
     -- The host can fold a long result to one row that opens on a click (host.transcript_expand).
     expandable = self:transcript() and host and type(host.transcript_expand) == "function" or false,
+    clean_line = shell_line,
   }
+end
+
+-- A call's private result stays out of the event stream. Resolve its digest once, only for an
+-- interactive transcript, and only through the verified local store (never a path from a replay).
+local pure = dofile("lua/core/pure.lua")
+local redact_result = dofile("lua/core/redact.lua").value
+local function attach_result(call, script)
+  local sha256 = call.result_sha256
+  if not sha256 or call.output or call.detail or call.state == "pending" then return end
+  local raw, err = pure("lua/core/tool_output.lua").load(sha256)
+  if not raw then
+    call.detail = { "Output unavailable: " .. err }
+    return
+  end
+  local value = pure("lua/core/run_answer.lua").decode(raw)
+  -- The replay has the script, not each inner call's arguments. Keep key-file masking there too.
+  local args = next(call.args) and call.args or { command = script }
+  local safe = redact_result(value, { tool = call.name, args = args })
+  call.output = codemode_block.output_of(safe)
+  if not call.output then call.detail = codemode_block.detail_lines(safe) end
 end
 
 -- The running block, made to match its model: the heading (the tools it has called so far, and its
@@ -3273,8 +3309,12 @@ function METHODS:codemode_sync()
   -- scrolling during the wait is looking at.
   if self.pending and self.pending.block then self:tool_live("") end
   local o = self:codemode_opts()
+  if o.expandable then
+    for _, call in ipairs(model.calls) do attach_result(call, model.args.code or model.args.script) end
+  end
   local rows = codemode_block.call_lines(model, self.limit, o)
-  local old = self.code_rows or 0
+  local previous = model.drawn_calls or {}
+  local old = #previous
   if self:transcript() and host.transcript_rewrite then
     -- A settled call's row opens on a click to what the call said (`rows.expand`): the marker is
     -- handed to the host just before the row it belongs to, written or rewritten.
@@ -3285,12 +3325,17 @@ function METHODS:codemode_sync()
       end
     end
     for index = 1, math.min(old, #rows) do
-      mark(index)
-      pcall(host.transcript_rewrite, index - old - 1, rows[index])
+      -- Rewriting removes the host's open state. Leave a settled disclosure alone while
+      -- other calls arrive, but refresh it if a fan-out changed which result lives here.
+      if rows[index] ~= previous[index] or (rows.expand and rows.expand[index]) ~=
+          (previous.expand and previous.expand[index]) then
+        mark(index)
+        pcall(host.transcript_rewrite, index - old - 1, rows[index])
+      end
     end
     for index = old + 1, #rows do mark(index); self:write(rows[index] .. "\n") end
   end
-  self.code_rows = #rows
+  model.drawn_calls = rows
 end
 
 -- A code-mode call starting. The block before it collapses to its summary line - the one that is
@@ -3302,7 +3347,6 @@ function METHODS:codemode_start(event)
   -- no more eliding"); it used to fold to its one-row summary here.
   self.code_done = nil
   self.code = codemode_block.new(event.arguments, self.now())
-  self.code_rows = 0
   -- The block belongs to THIS call: its result settles the model named here and no other (codemode_settle).
   if self.pending then self.pending.code = self.code end
   if not self:transcript() then return end
@@ -3344,7 +3388,6 @@ function METHODS:codemode_settle(event)
   local o = self:codemode_opts()
   if not model then
     model = codemode_block.new(pending and pending.arguments or {}, self.now())
-    self.code_rows = 0
     if self:transcript() then
       -- Its own block, opened now: the rows below are written, never rewritten over someone else's.
       self:open_script_block()
@@ -3426,22 +3469,6 @@ function METHODS:oneline(text)
   local flat = tostring(text or ""):gsub("%s+", " ")
   if self:transcript() then return "\1c\1" .. flat end
   return clip(flat, self.limit)
-end
-
--- The editor already drew !command. Its output is terminal text, not a tool heading or
--- Markdown: keep indentation, table columns and blank lines. Never replay control bytes
--- (including the transcript's own private markers) onto the reader's terminal.
-local function shell_line(line)
-  line = line:gsub("\27%][^\7\27]*\7", ""):gsub("\27%][^\7\27]*\27\\", "")
-    :gsub("\27%[[0-?]*[ -/]*[@-~]", ""):gsub("[%z\1-\8\11-\31\127]", "")
-  if not line:find("\t", 1, true) then return line end
-  local parts, start = {}, 1
-  for at in line:gmatch("()\t") do
-    local part = line:sub(start, at - 1)
-    parts[#parts + 1] = part .. string.rep(" ", 8 - columns(part) % 8)
-    start = at + 1
-  end
-  return table.concat(parts) .. line:sub(start)
 end
 
 -- A newline-heavy command must not consume the native transcript's entire 20k-line
@@ -4153,7 +4180,8 @@ function METHODS:event(event)
         codemode_block.pending(model, id, event.op)
       else
         codemode_block.settle(model, id, { ok = event.state ~= "failed" and event.ok ~= false,
-          ms = event.ms, error = event.error, code = event.code, output = event.output })
+          ms = event.ms, error = event.error, code = event.code, output = event.output,
+          result_sha256 = event.result_sha256 })
       end
       self:codemode_sync()
       if self.pending then self:paint() end
@@ -4331,8 +4359,6 @@ end
 -- The ledger row is the ONLY source: no result file is opened, so two windows cannot disagree because one of
 -- them still had a file. What the row does not hold is not invented: a call's duration is absent, not zero.
 function M.stored_script_result(content)
-  -- The stateless handles the agent itself reads these modules through (lua/core/pure.lua): loaded once.
-  local pure = dofile("lua/core/pure.lua")
   local read_ok, view = pcall(pure("lua/core/tool_output.lua").parse_view, content)
   if not read_ok or type(view) ~= "table" then return nil end
   local run_answer = pure("lua/core/run_answer.lua")
@@ -4346,14 +4372,14 @@ function M.stored_script_result(content)
     local encoded_ok, encoded = pcall(json.encode, returned)
     result.value = encoded_ok and encoded or tostring(returned)
   end
-  local function add(name, status)
+  local function add(name, status, sha256)
     if type(name) ~= "string" or name == "" then return end
     status = tonumber(status)
     result.calls[#result.calls + 1] = { id = "stored-" .. (#result.calls + 1), name = name,
-      ok = not (status and status >= 400) }
+      ok = not (status and status >= 400), sha256 = sha256 }
   end
   for _, call in ipairs(type(view.calls) == "table" and view.calls or {}) do
-    if type(call) == "table" then add(call.name, call.status) end
+    if type(call) == "table" then add(call.name, call.status, codemode_block.call_digest(call)) end
   end
   -- A call with no evidence is named by the summary alone (`bash 200 · notes_append 200`).
   if #result.calls == 0 and type(view.summary) == "string" then

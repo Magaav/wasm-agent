@@ -147,6 +147,8 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     pending_expand: Vec<(usize, String)>,
     /// Where each expandable line was drawn in the last `view`: screen row -> (block, line).
     expand_rows: HashMap<usize, (usize, usize)>,
+    /// A newly opened code result, to locate once at the next frame's actual wrap width.
+    reveal_output: Option<(usize, usize)>,
     /// The expandable line under the pointer, drawn bright.
     expand_hover: Option<(usize, usize)>,
     /// The screen row whose copy icon the pointer is on: drawn bright, so the icon reads as a button
@@ -199,7 +201,8 @@ impl Default for Transcript {
             page_delta: 0, nav: false, live_row: None, pending_copy: Vec::new(), recounts: 0,
             copy_rows: HashMap::new(), copy_right: HashMap::new(), scrollbar: Scrollbar::Auto, counts: Vec::new(),
             count_width: 0, bar: false, bar_last: None, bar_hovered: false, bar_grab: None,
-            pending_expand: Vec::new(), expand_rows: HashMap::new(), expand_hover: None, copy_hover: None,
+            pending_expand: Vec::new(), expand_rows: HashMap::new(), reveal_output: None,
+            expand_hover: None, copy_hover: None,
             pending_card: Vec::new(), card_rows: HashMap::new(), notice: Notice::default(),
             first_row: isize::MAX, reserved: 0, below_rows: 0,
             notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None,
@@ -424,7 +427,9 @@ impl Transcript {
         }
         let Some(&(block, line)) = self.expand_rows.get(&row) else { return false };
         let Some(found) = self.blocks.get_mut(block) else { return false };
-        if !found.opened.remove(&line) { found.opened.insert(line); }
+        let opening = !found.opened.remove(&line);
+        if opening { found.opened.insert(line); }
+        self.reveal_output = (opening && found.code).then_some((block, line));
         if let Some(count) = self.counts.get_mut(block) { *count = None; }
         self.dirty = true;
         true
@@ -1304,6 +1309,18 @@ impl Transcript {
             self.bar = want;
             text_width = (if want { width - 1 } else { width }).max(1);
             total = self.total_rows(text_width);
+        }
+        // Following the bottom would show only the END of a long result. Use its header as
+        // the top in that case, keeping the normal fast path (and follow mode) for short ones.
+        if let Some((block, line)) = self.reveal_output.take() {
+            if self.focus.is_none() && self.following() && block < self.blocks.len() && total > height {
+                let tag = format!("{EXPAND_TAG}{block}:{line}");
+                let (_, markers) = self.rows_with_copies(block, text_width);
+                if let Some((at, _)) = markers.iter().find(|(_, marker)| marker == &tag) {
+                    let first = (0..block).map(|i| self.rows_cached(i)).sum::<usize>() + at;
+                    if first < total - height { self.top = Some(first as isize); }
+                }
+            }
         }
         // Following the bottom with nothing focused (the usual case, and every write of a replay):
         // only the blocks that reach the screen are wrapped, newest first. Wrapping the whole chat
@@ -2342,6 +2359,24 @@ mod tests {
         assert!(!t.view(60, 20).join("\n").contains("last"));
         t.set_expanded(true);
         assert!(t.view(60, 20).join("\n").contains("last"));
+    }
+
+    #[test]
+    fn clicking_long_code_output_shows_its_start_not_just_its_tail() {
+        let mut t = Transcript::default();
+        t.code_block();
+        t.write("return output;\n  ✓ bash · 1ms\n");
+        let label = "⎿ script output · 10,291 chars";
+        t.expandable(&[(0, format!("{label}\n    FIRST\n    {}\n    LAST", "x".repeat(10276)))]);
+        t.write(&format!("{label}\n"));
+        let folded = t.view(60, 8);
+        let row = folded.iter().position(|r| r.contains(label)).unwrap() + 1;
+        assert!(t.expand_at(row));
+        let opened = t.view(60, 8);
+        assert!(opened[0].contains(label) && opened[1].contains("FIRST"), "{opened:?}");
+        assert!(t.expand_at(2), "the body folds the same output");
+        assert_eq!(t.view(60, 8), folded);
+        assert!(t.following());
     }
 
     #[test]

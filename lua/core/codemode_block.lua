@@ -100,6 +100,7 @@ function M.settle(model, id, facts)
   -- envelope that carried it (M.output_of is the allow-list). Kept on the slot so the row is drawn
   -- again at any width, and so a settled call never loses what it said when the block is rewritten.
   call.output = f.output or call.output
+  call.result_sha256 = f.result_sha256 or call.result_sha256
   return call
 end
 
@@ -112,6 +113,11 @@ function M.pending(model, id, op)
   call.state = "pending"
   call.op = op
   return call
+end
+
+-- A live journal keeps the evidence object, while the saved view keeps just its digest.
+function M.call_digest(record)
+  return record.sha256 or (type(record.evidence) == "table" and record.evidence.sha256 or nil)
 end
 
 -- The script's own answer. `result.calls` is the journal every code-mode result carries (the model's
@@ -128,12 +134,16 @@ function M.finish(model, result, seconds)
   model.error = r.error
   model.evidence = r.evidence
   model.raw = r
-  if #model.calls == 0 and type(r.calls) == "table" then
-    for index, call in ipairs(r.calls) do
-      if type(call) == "table" then
-        local slot = M.begin_call(model, call.id or ("journal-" .. index), call.name)
-        M.settle(model, slot.id, { ok = call.ok ~= false, ms = call.ms, error = call.error, code = call.code })
+  local replay = #model.calls == 0
+  for index, call in ipairs(type(r.calls) == "table" and r.calls or {}) do
+    if type(call) == "table" then
+      local id = call.id or ("journal-" .. index)
+      if replay then
+        M.begin_call(model, id, call.name)
+        M.settle(model, id, { ok = call.ok ~= false, ms = call.ms, error = call.error, code = call.code })
       end
+      local slot = model.index[id]
+      if slot then slot.result_sha256 = slot.result_sha256 or M.call_digest(call) end
     end
   end
   return model
@@ -173,6 +183,7 @@ function M.opts(options)
     -- with empty space to its right (Victor 22/11). A plain rendering keeps cutting here.
     reflow = o.reflow == true,
     expandable = o.expandable == true,
+    clean_line = o.clean_line,
     columns = columns,
     clip = o.clip or function(text, limit)
       local value = tostring(text or "")
@@ -363,6 +374,8 @@ function M.call_content(call, width, o, whole, result_text)
   o = M.opts(o)
   if type(call) ~= "table" then return {}, 0 end
   if call.state == "running" or call.state == "pending" then return {}, 0 end
+  -- Structured receipts belong to the disclosure only, never to a pipe or the folded row.
+  if whole and o.expandable and call.detail then return call.detail, 0 end
   local output = M.output_of(call.output)
   if not output then return {}, 0 end
   -- ONE COPY OF THE OUTPUT (Victor 21/11: "duplicated info, unnecessary ... the compressed one is
@@ -416,14 +429,23 @@ function M.call_entries(model, width, o)
   local function add_call(call)
     local entry = { kind = "call", text = M.call_text(call, o, width) }
     entries[#entries + 1] = entry
-    local content = M.call_content(call, width, o, false, result_text)
+    local content, hidden = M.call_content(call, width, o, false, result_text)
     for _, row in ipairs(content) do
       entries[#entries + 1] = { kind = "content", text = row }
     end
     -- Nothing drawn under the row, and the call did say something: the row carries all of it.
     if o.expandable and #content == 0 then
       local all = M.call_content(call, width, o, true)
-      if #all > 0 then entry.expand = all end
+      if #all > 0 then
+        entry.expand = all
+        if call.detail then entry.indent = M.CALL_CONTENT_INDENT end
+      end
+    elseif o.expandable and hidden > 0 then
+      -- A failure keeps its preview; the counting row opens just the lines not shown.
+      local all = M.call_content(call, width, o, true)
+      local rest = {}
+      for i = #content, #all do rest[#rest + 1] = all[i] end
+      entries[#entries].expand = rest
     end
   end
   for _, group in ipairs(M.groups(model)) do
@@ -943,6 +965,29 @@ function M.wrap_marked(text, limit, o, mark)
   return pieces
 end
 
+-- A structured tool can answer with prose (read, skill), a receipt (notes_write), or both.
+-- Keep its own line breaks instead of showing a JSON string full of literal backslashes.
+function M.detail_lines(value)
+  if type(value) == "table" then
+    if type(value.content) == "string" and value.content ~= "" then value = value.content
+    elseif type(value.text) == "string" and value.text ~= "" then value = value.text
+    else return M.pretty(M.hide_evidence(M.readable(value)), { encode = json.encode }) end
+  end
+  local rows = {}
+  for line in (tostring(value):gsub("\r\n", "\n") .. "\n"):gmatch("([^\n]*)\n") do
+    rows[#rows + 1] = line
+  end
+  return rows
+end
+
+local function expanded_row(label, lines, o, indent)
+  local full = { label }
+  for _, line in ipairs(lines) do
+    full[#full + 1] = o.paint(indent .. (o.clean_line and o.clean_line(line) or line), "dim")
+  end
+  return table.concat(full, "\n")
+end
+
 -- The call rows as the transcript draws them: one row per call (or per fan-out), the ✓/✗/⏳ mark in
 -- its own colour. This is the row a running block rewrites in place as each call settles
 -- (`host.transcript_rewrite`), so it is built by one function and nothing else.
@@ -960,14 +1005,10 @@ function M.call_lines(model, width, o)
       local style = (mark == MARK_NO and "callFail") or (mark == MARK_WAIT and "callWait")
         or (mark == MARK_OK and "callOk") or "dim"
       rows[#rows + 1] = o.paint("  " .. entry.text, style)
-      if entry.expand then
-        -- What a click on this row shows in its place: the row itself, then every line the call
-        -- said (`rows.expand[index]`, the same contract `tail_rows` has).
-        local full = { rows[#rows] }
-        for _, line in ipairs(entry.expand) do full[#full + 1] = o.paint(line, "dim") end
-        rows.expand = rows.expand or {}
-        rows.expand[#rows] = table.concat(full, "\n")
-      end
+    end
+    if entry.expand then
+      rows.expand = rows.expand or {}
+      rows.expand[#rows] = expanded_row(rows[#rows], entry.expand, o, entry.indent or "")
     end
   end
   return rows
@@ -1244,7 +1285,7 @@ function M.tail_rows(model, width, options)
     local _, hidden = M.operation_preview(operation, width, inner, false)
     rows[#rows + 1] = o.paint("  " .. M.operation_note(operation, o, hidden), "dim")
   end
-  rows.expand = { [1] = table.concat(parts, "\n") }
+  rows.expand = { [1] = expanded_row(rows[1], parts, o, M.CALL_CONTENT_INDENT) }
   return rows
 end
 
