@@ -311,7 +311,10 @@ function M.run(argv)
     end
   elseif resume_last then
     session = memory.latest_thread(USER, NODE)
-    if not session then print("nothing to continue; starting a new session") end
+    if not session then
+      print("nothing to continue; starting a new session")
+      resume_last = false
+    end
   end
   if not session then
     local id = memory.start_session(NODE, "chat", { user_id = USER, node_id = NODE, title = "chat" })
@@ -1759,6 +1762,7 @@ function M.run(argv)
         return steer_lines()
       end
       ui.say(redact.text(notice))
+      view:skills_topic()
     elseif line == "/model" or line:sub(1, 7) == "/model "
       or line == "/reasoning" or line:sub(1, 11) == "/reasoning "
       or line == "/thinking" or line:sub(1, 10) == "/thinking " then

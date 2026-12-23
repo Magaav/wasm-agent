@@ -56,6 +56,10 @@ It cannot mint deployment or return authority. See [SENTINEL.md](SENTINEL.md).
 
 ## Inspecting context in the terminal
 
+New terminal sessions (including `/new`) start with a folded `[skills]` topic. Expand it to see the
+names and descriptions visible to `skill(query="*")` at startup. This is a local inventory, not an
+addition to the model input or chat history.
+
 A muted `[session_update] · policy (guidelines)` topic identifies the change. Click its title or
 character count, or focus it with Ctrl+Up and use Right/Left, to inspect the redacted text. Ctrl+O
 toggles the focused or newest expandable block. The same display covers the session prefix, wakes,

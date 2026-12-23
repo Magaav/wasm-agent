@@ -106,5 +106,70 @@ check(has(chart,'Self wakes      ') and has(chart,'93.0%'), 'preserve the aligne
 local event = topics.row({role='user',phase='session_update',content='test',
   trace={{kind='session_update',reasons={'policy'},parts={'guidelines'}}}})
 check(event.detail=='policy (guidelines)', 'the policy change names its source')
+-- Bootstrap is visible before the first turn, including after /new. Restrict the
+-- catalogue to the fixtures so the host's installed skills cannot mask a miss.
+env.WASM_AGENT_CLI_VIEW, env.WA_SKIP_UPDATE_CHECK = 'live', '1'
+env.WASM_AGENT_CLI_OPENING, env.WASM_AGENT_CLI_FRAME = 'on', 'on'
+env.TERM, env.NO_COLOR = 'xterm-256color', ''
+local root = 'fixture-skills'
+env.WASM_AGENT_SKILLS = root
+local dirs, files = {}, {}
+local function skill(name, description, hidden)
+  dirs[#dirs+1] = {name=name,kind='dir'}
+  files[root..'/'..name..'/SKILL.md'] = '---\nname: '..name..'\ndescription: '..description..'\n'
+    .. (hidden and 'disable-model-invocation: true\n' or '') .. '---\nPRIVATE BODY\n'
+end
+local read_file = host.read_file
+host.read_file = function(path, ...) return files[path] or read_file(path, ...) end
+host.list_dir = function(path)
+  if path==root then return json.encode({entries=dirs}) end
+  if files[path..'/SKILL.md'] then return '{"entries":[{"name":"SKILL.md","kind":"file"}]}' end
+  return '{"entries":[]}'
+end
+skill('fixture-hidden', 'not discoverable', true)
+check(topics.skills().caption=='0 skills available','hidden-only catalogue is empty')
+skill('fixture-9', 'Procedure 9')
+check(topics.skills().caption=='1 skill available','singular count')
+for i=8,1,-1 do skill('fixture-'..i, 'Procedure '..i) end
+local _, boot = capture()
+local before = #requests
+host.isatty = function() return true end
+host.terminal_size = function() return '{"columns":100,"rows":30}' end
+host.terminal_write = function() return true end
+host.input_start = function() return '{"started":true,"editor":true}' end
+host.input_editor = function() return true end
+host.input_stop = function() end
+host.operation = function() return '{"ok":false,"error":"fixture offline"}' end
+host.opening_start = function() return '{"started":true}' end
+local opening
+host.opening_header = function(raw) opening = plain(table.concat(json.decode(raw).lines,'\n')); return true end
+local sent_new = false
+host.input_take = function()
+  if sent_new then return '{"lines":[],"eof":true}' end
+  sent_new = true
+  skill('fixture-added', 'New é🙂\27[2J fixture-context-topics')
+  return '{"lines":["/new","/exit"],"eof":true}'
+end
+local chat=dofile('lua/core/chat.lua')
+check(chat.run({'chat'})==0,'new chat processes /new and exits')
+check(#boot==2 and has(boot[1].closed,'[skills]') and has(boot[2].closed,'[skills]'),'one skills topic per new session')
+check(has(boot[1].closed,'9 skills available') and not has(boot[1].closed,'fixture-')
+  and not has(boot[1].closed,'appended to context'),'compact skills count, not an injection')
+check(opening and has(opening,boot[1].closed:sub(1,-2)), 'opening hands off the folded topic')
+check(has(boot[1].full,'fixture-1 — Procedure 1') and has(boot[1].full,'fixture-9 — Procedure 9')
+  and not has(boot[1].full,'fixture-added'),'entire visible catalogue, beyond one discovery page')
+check(not has(boot[1].full,'fixture-hidden') and not has(boot[1].full,'PRIVATE BODY') and not has(boot[1].full,root),'metadata only')
+check(has(boot[2].closed,'10 skills available') and has(boot[2].full,'fixture-added — New é🙂')
+  and not has(boot[2].full,'\27') and not has(boot[2].full,'fixture-context-topics'),'/new refreshes and sanitizes skills')
+check(chat.run({'chat','--session',sid})==0,'resume exits at fixture EOF')
+for i=3,#boot do check(not has(boot[i].closed,'[skills]'),'resume does not invent a new bootstrap') end
+local fallback = capture()
+local output = ''
+host.transcript_expand = function() return false end
+host.transcript_write = function(text) output=output..text end
+fallback:skills_topic()
+check(has(output,'10 skills available') and not has(output,'fixture-'), 'no catalogue dump if expansion is refused')
+check(#requests==before,'bootstrap makes no model request')
+print(boot[1].closed)
 print(update.closed..summary.closed..chart)
 print('context topics ok ('..checks..' checks)')
