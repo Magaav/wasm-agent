@@ -674,16 +674,14 @@ rl_verify_release() { # <release_dir> [strict]
     # Run the candidate against a scratch home, never the operator's: a proof must not be
     # the thing that touches state.
     _rl_home=$(mktemp -d) || return 1
-    # Explicit rollback uses strict=0 and may predate the embedded vault.
-    if [ "${2:-1}" = 1 ]; then
-      if ! HOME="$_rl_home" WASM_AGENT_HOME="$_rl_home" WASM_AGENT_VAULT_DIR="$_rl_home/vault" \
-           "$_rl_d/wa" vault --help > "$_rl_home/usage" 2>/dev/null ||
-         ! grep -q '^usage: wa vault <command>' "$_rl_home/usage" ||
-         [ ! -x "$_rl_d/wa-term" ] || [ ! -x "$_rl_d/wa-operations-supervisor" ]; then
-        rm -rf -- "$_rl_home"
-        rl_warn 'candidate_incomplete: vault or companion programs missing'
-        return 1
-      fi
+    # Rollback already returned above; only a new candidate needs the native vault.
+    if ! HOME="$_rl_home" WASM_AGENT_HOME="$_rl_home" WASM_AGENT_VAULT_DIR="$_rl_home/vault" \
+         "$_rl_d/wa" vault --help > "$_rl_home/usage" 2>/dev/null ||
+       ! grep -q '^usage: wa vault <command>' "$_rl_home/usage" ||
+       [ ! -x "$_rl_d/wa-term" ] || [ ! -x "$_rl_d/wa-operations-supervisor" ]; then
+      rm -rf -- "$_rl_home"
+      rl_warn 'candidate_incomplete: vault or companion programs missing'
+      return 1
     fi
     if HOME="$_rl_home" WASM_AGENT_HOME="$_rl_home" "$_rl_d/wa" init > "$_rl_home/out" 2>/dev/null &&
        head -n 1 "$_rl_home/out" | grep -q '"schema"'; then

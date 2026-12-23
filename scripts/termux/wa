@@ -202,7 +202,7 @@ umask 077
 : "${PREFIX:=/data/data/com.termux/files/usr}"
 export PREFIX PATH="$PREFIX/bin:/system/bin"
 [ -s "$HOME/.wasm-agent/binding.json" ] || exit 0
-exec "$PREFIX/bin/wa" mobile attach
+exec "$PREFIX/bin/wa" bind run
 HOOK
 }
 
@@ -224,7 +224,10 @@ mobile_boot() {
         trap 'rm -f -- "$tmp"' EXIT
         mobile_hook > "$tmp"
         chmod 700 "$tmp"
-        ln -T "$tmp" "$hook" || fail boot_install_refused
+        # Android app data can refuse hard links. A no-clobber rename must also
+        # consume the temporary file (mv -n may skip and still return success).
+        mv -nT "$tmp" "$hook" && [ ! -e "$tmp" ] || fail boot_install_refused
+        trap - EXIT
       fi
       [ -x "$hook" ] || fail boot_not_executable
       printf '%s\n' 'WA boot hook installed. Verify after reboot and first unlock.' ;;
@@ -262,10 +265,6 @@ mobile() {
     speak) printf '%s' "$1" | mobile_api termux-tts-speak ;;
     vibrate) mobile_api termux-vibrate -d 200 ;;
     boot) mobile_boot "$1" ;;
-    attach)
-      # The native runtime owns the single-instance lease and revalidates consent.
-      [ -s "$config/binding.json" ] || fail binding_missing
-      exec "$native" bind run ;;
     *) fail 'usage: wa mobile status|storage|battery|notify TEXT|speak TEXT|vibrate|boot enable|check|disable' ;;
   esac
 }

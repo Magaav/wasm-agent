@@ -122,6 +122,9 @@ static int serve(int argc, char **argv) {
 }
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve(argc, argv);
+  if (argc == 3 && !strcmp(argv[1], "vault") && !strcmp(argv[2], "--help")) {
+    puts("usage: wa vault <command>"); return 0;
+  }
   if (argc > 1 && strcmp(argv[1], "--build-info") == 0) {
     printf("version=%s\ncommit=%s\ntree=unknown\ndirty=false\nsource=git\nbuilt_epoch=1\nancestors=3\nancestors_complete=true\n",
            STUB_VERSION, STUB_COMMIT);
