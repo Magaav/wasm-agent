@@ -76,17 +76,17 @@ end
 -- 2. read(op) IS the supervisor's read, page for page; tools.read_op is the same call.
 if part(2) then
   local parity = run('const h = await tools.bash({command:"seq 1 3000; seq 1 40 >&2", wait_s:0});'
-    .. ' await wait(h.op);'
+    .. ' const op = h.op || h.operation_id; if (h.state === "pending") await wait(op);'
     .. ' const asks = [{}, {offset:100, limit:50}, {stream:"stderr"}, {stream:"stderr", offset:5, limit:7}, {offset:13000, limit:24576}];'
     .. ' const out = [];'
     .. ' for (const a of asks) {'
-    .. '   const mine = await read(h.op, a);'
-    .. '   const alias = await tools.read_op(h.op, a);'
+    .. '   const mine = await read(op, a);'
+    .. '   const alias = await tools.read_op(op, a);'
     .. '   out.push({a, mine, alias});'
     .. ' }'
-    .. ' let bad; try { await read(h.op, {offest: 3}); } catch (e) { bad = String(e && e.message || e); }'
-    .. ' let badStream; try { await read(h.op, {stream: "both"}); } catch (e) { badStream = String(e && e.message || e); }'
-    .. ' text(JSON.stringify({op: h.op, out, bad, badStream}));')
+    .. ' let bad; try { await read(op, {offest: 3}); } catch (e) { bad = String(e && e.message || e); }'
+    .. ' let badStream; try { await read(op, {stream: "both"}); } catch (e) { badStream = String(e && e.message || e); }'
+    .. ' text(JSON.stringify({op, out, bad, badStream}));')
   local got = value_of(parity)
   check(type(got.out) == 'table' and #got.out == 5, '2: five pages were read: ' .. json.encode(got):sub(1, 400))
   for index, row in ipairs(got.out or {}) do
@@ -105,6 +105,20 @@ if part(2) then
   end
   check(has(got.bad, 'read_unknown_option') and has(got.bad, 'offest'), '2: an undeclared option is refused by name: ' .. tostring(got.bad))
   check(has(got.badStream, 'invalid_read_stream'), '2: a stream that is not stdout/stderr is refused by name: ' .. tostring(got.badStream))
+  -- The structured refusal already knew the ceiling. An uncaught read lost it in the
+  -- model-facing message and fix, sending the caller to a different tool's schema.
+  local ceiling = bash_result.VIEW.stdout.page
+  for _, name in ipairs({'read', 'tools.read_op'}) do
+    local call = name .. '(' .. json.encode(got.op) .. ', {offset: 2, limit: '
+    local bad = run('return await ' .. call .. (ceiling + 1) .. '})')
+    check(bad.code == 'invalid_read_limit' and has(bad.message, tostring(ceiling)),
+      '2: ' .. name .. ' names the limit in its error: ' .. tostring(bad.message))
+    check(has(bad.fix, tostring(ceiling)) and has(bad.fix, 'next_offset'),
+      '2: ' .. name .. ' tells the caller how to page: ' .. tostring(bad.fix))
+    local page = value_of(run('text(JSON.stringify(await ' .. call .. ceiling .. '})))'))
+    check(page.offset == 2 and page.op == got.op and page.content and page.content:sub(1, 1) == '2',
+      '2: ' .. name .. ' resumes the same output at the same cursor with the advertised maximum')
+  end
 end
 
 -- 3. PEERS ARE THE SAME CALL: the same table of calls on a local handle and on a scratch peer's.
