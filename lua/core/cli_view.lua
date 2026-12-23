@@ -2457,7 +2457,14 @@ end
 -- (`METHODS:resized`).
 function METHODS:welcome(opts)
   self.welcome = opts or {}
-  return self:render_welcome()
+  if self.welcome.continued or not self:transcript() then return self:render_welcome() end
+  -- Two transcript blocks, one first paint. Hand the same folded rows to the opening.
+  local hold = host.transcript_hold
+  if hold then pcall(hold, true) end
+  self:render_welcome()
+  self.welcome_skills = self:skills_topic()
+  if hold then pcall(hold, false) end
+  return true
 end
 
 -- The welcome block at the width the view has NOW. Idempotent: it writes the block where output goes,
@@ -2522,6 +2529,7 @@ function METHODS:welcome_painted()
   -- notice and the reload source that way, so they are part of the SAME write - and so of the same frame).
   for _, line in ipairs((stored.notes) or {}) do notes[#notes + 1] = line end
   if #notes > 0 then block = block .. "\n" .. table.concat(notes, "\n") end
+  if self.welcome_skills then block = block .. "\n" .. self.welcome_skills end
   return block
 end
 
@@ -3741,7 +3749,9 @@ function METHODS:context_event(event)
     heading = heading .. ' · ' .. clip(safe(detail), math.max(12, self.limit - columns(heading) - 4))
   end
   local caption = '  ' .. RESULT .. ' '
-  if name == 'compaction' then
+  if event.caption then
+    caption = caption .. safe(event.caption)
+  elseif name == 'compaction' then
     caption = caption .. 'replaced context · '
     if event.before and event.after then
       caption = caption .. number(event.before) .. ' → ' .. number(event.after) .. ' chars'
@@ -3773,8 +3783,11 @@ function METHODS:context_event(event)
     local ok, accepted = pcall(host.transcript_expand, json.encode({{at=1, text=opened}}))
     marked = ok and accepted
   end
+  -- A host that rejects this expansion should not spill the whole catalogue above the prompt.
+  if not marked and name == 'skills' then body = '' end
   local description = marked and muted(caption .. ' ▸') or muted(caption) .. (body ~= '' and ('\n' .. body) or '')
-  self:write(muted(heading) .. '\n' .. description .. '\n')
+  local rendered = muted(heading) .. '\n' .. description
+  self:write(rendered .. '\n')
   self:topic(false)
   if seq then
     self.context_drawn = self.context_drawn or {}
@@ -3782,6 +3795,16 @@ function METHODS:context_event(event)
   end
   if name == 'session_start' then self.context_started = true end
   if name == 'recovery' then self.context_recovery = text end
+  return rendered
+end
+
+function METHODS:skills_topic()
+  if not (self.screen and self:transcript() and host.transcript_expand) then return end
+  local ok, event = pcall(context_topics.skills)
+  if not ok then
+    event = {name='skills', caption='Skills unavailable', text='Could not read the skill catalogue.'}
+  end
+  return self:context_event(event)
 end
 
 function METHODS:context_reset()

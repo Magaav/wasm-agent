@@ -100,6 +100,16 @@ local function tool_text(tools)
   return tools and #tools > 0 and json.encode(tools) or ''
 end
 
+-- A reader-only inventory, not an addition to the provider's prompt.
+function M.skills()
+  local lines = {}
+  for _, skill in ipairs(dofile('lua/core/skills.lua').visible(true)) do
+    lines[#lines+1] = skill.name .. ' — ' .. skill.description
+  end
+  return {name='skills', caption=M.number(#lines) .. (#lines == 1 and ' skill available' or ' skills available'),
+    text=#lines > 0 and table.concat(lines, '\n') or 'No skills are visible to this session.'}
+end
+
 function M.start(system, tools)
   local definitions = tool_text(tools)
   return {name='session_start', text=system, definitions=definitions,

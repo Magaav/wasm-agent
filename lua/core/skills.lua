@@ -237,14 +237,22 @@ function M.usage()
     .. "repairing a spell, load the `spells` skill."
 end
 
+-- The complete metadata catalogue shared by discovery, full prompts and the TUI.
+function M.visible(refresh)
+  local visible = {}
+  for _, skill in ipairs(M.list(refresh)) do
+    if not skill.hidden then
+      visible[#visible + 1] = {name=skill.name, description=skill.description, path=skill.path, dir=skill.dir}
+    end
+  end
+  return visible
+end
+
 function M.prompt_block(mode)
   if mode=='search' then
     return 'Before specialized work, find a procedure with skill(query="<task keywords>") and load it with skill(name="<name>"); a known name loads directly. query="*" pages the whole catalogue (offset/snapshot); lexical search can miss synonyms.\n'..M.usage()
   end
-  local visible = {}
-  for _, skill in ipairs(M.list()) do
-    if not skill.hidden then visible[#visible + 1] = skill end
-  end
+  local visible = M.visible()
   if #visible == 0 then return nil end
   local lines = {
     "The following skills provide specialized instructions for specific tasks.",
@@ -274,10 +282,7 @@ function M.search(args,scope)
   if type(limit)~='number' or limit%1~=0 or limit<1 or limit>8 then return {error='invalid_skill_limit'} end
   if type(offset)~='number' or offset%1~=0 or offset<0 or offset==math.huge then return {error='invalid_skill_offset'} end
   if offset>0 and type(args.snapshot)~='string' then return {error='skill_snapshot_required'} end
-  local visible={}
-  for _,skill in ipairs(M.list(true)) do
-    if not skill.hidden then visible[#visible+1]={name=skill.name,description=skill.description,path=skill.path,dir=skill.dir} end
-  end
+  local visible=M.visible(true)
   local snapshot=host.sha256(json.encode({skills=visible,query=query,scope=scope or {}}))
   if args.snapshot~=nil and args.snapshot~=snapshot then return {error='skill_catalogue_changed',effect='none'} end
   local terms={};for term in query:lower():gmatch('[%w_]+')do terms[#terms+1]=term end
