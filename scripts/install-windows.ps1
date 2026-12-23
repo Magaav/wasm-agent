@@ -512,6 +512,19 @@ try {
   # Keep process-only entries; never write them back to the user's PATH.
   $remaining = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ne $commandDir })
   $env:Path = (@($commandDir) + $remaining) -join ';'
+  # The bundled faces (ui/fonts) are installed and registered for this user, so the terminal can draw
+  # the icons; the record lands in the home this install uses. Never fails the install.
+  $waFonts = Join-Path $bin 'wa.exe'
+  if (Test-Path -LiteralPath $waFonts) {
+    $previousHome = $env:WASM_AGENT_HOME
+    if ($Guest) { $env:WASM_AGENT_HOME = $guestHome } else { Remove-Item Env:WASM_AGENT_HOME -ErrorAction SilentlyContinue }
+    try { & $waFonts setup fonts 2>&1 | ForEach-Object { Write-Output $_ } }
+    catch { Write-Warning "wa setup fonts failed: $($_.Exception.Message)" }
+    finally {
+      if ($null -eq $previousHome) { Remove-Item Env:WASM_AGENT_HOME -ErrorAction SilentlyContinue }
+      else { $env:WASM_AGENT_HOME = $previousHome }
+    }
+  }
   if ($unchanged) { Write-Output 'Client already matches the verified release; no swap or new backup.' }
   if ($Guest) {
     $entry = Join-Path $commandDir 'wa.cmd'
