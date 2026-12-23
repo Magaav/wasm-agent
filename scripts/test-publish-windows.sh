@@ -144,6 +144,7 @@ for arg; do
     mkdir -p "$out"
     [ "${FAIL_BUILD:-0}" = 0 ] || exit 1
     for exe in wa wa-term wa-operations-supervisor wa-sentinel wa-window; do echo 'v2|' > "$out/$exe.exe"; done
+    if [[ ${NO_VAULT:-0} == 0 ]]; then echo 'usage: wa vault <command>' >> "$out/wa.exe"; fi
     exit 0 ;;
   esac
 done
@@ -151,10 +152,14 @@ SH
 package() { bash scripts/release-windows.sh "$version" --assets "$fixture/assets" --out "$fixture/package"; }
 if FAIL_BUILD=1 package; then echo 'failed build returned success'; exit 1; fi
 failed=$(head -1 "$fixture/targets")
+if NO_VAULT=1 package 2>"$fixture/no-vault"; then echo 'missing vault CLI accepted'; exit 1; fi
+grep -Fq 'candidate_vault_missing:' "$fixture/no-vault"
+[[ ! -e $fixture/package/$name ]]
+: > "$fixture/targets"
 package
 (cd "$fixture/package" && sha256sum -c "$name.sha256")
 [[ -d $failed && -f target/windows-x64-release/neighbor ]]
-[[ $(wc -l < "$fixture/targets") == 4 ]]
+[[ $(wc -l < "$fixture/targets") == 3 ]]
 while read -r target; do [[ ! -e ${target%/*} ]]; done < <(tail -3 "$fixture/targets")
 cd "$source_tree"
 rm -rf -- "$fixture"
