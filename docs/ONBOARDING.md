@@ -166,7 +166,7 @@ An older ZIP with only `upgrade.sh` cannot perform this procedure. Do not use a 
    If fetched as `https://rendezvous.colmeio.com/releases/install.ps1`, save it locally first,
    compare `Get-FileHash -Algorithm SHA256` with the independently reviewed release pin, then run
    `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` only on a match.
-   This checkout's CRLF script SHA-256 is `d35ab2dd4faa4be0e5edb0790ab363a60da8738c0fc929d1b5d3543cfe809917`;
+   This checkout's CRLF script SHA-256 is `6f80cd2f25a86a133f8ac2d6e65f8e1905e0faf1ce3615f80828210dce392786`;
    the package publisher updates the descriptor and ZIP, **not** that hosted script.
    Never run a remote script body directly. Public enrollment and renewal require local `CONNECT`.
    For isolated fixtures `-ManifestPath` can name a local descriptor with a `file:` archive;

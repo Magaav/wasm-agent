@@ -70,7 +70,8 @@
 # WA_OFFLINE=1 (never touch the network; the core must then come from --repo).
 #
 # Exit codes: 0 done or nothing to do; 2 usage/unknown option; 1 a named refusal (the core's own word is
-# printed as the core printed it). Nothing is installed on any non-zero exit.
+# printed as the core printed it). Client files may already be installed on a late failure.
+# Node installs also check the local vault. Save the recovery code offline in a private terminal.
 set -eu
 WA_INSTALL_FRONT_DOOR=1
 
@@ -459,6 +460,70 @@ if [ "$rc" != 0 ]; then
     say "to put the replaced pair back:      ⧉ $PREFIX_DIR/scripts/install.sh --rollback" >&2
   fi
   exit "$rc"
+fi
+
+# One vault per installed node. A foreign prefix is a files-only install: never
+# initialize the invoking user's vault for it. Never parse init's recovery code.
+ensure_node_vault() (
+  set +x
+  umask 077
+  node_home=${WASM_AGENT_HOME:-$install_home}
+  node_home=${node_home%/}
+  case "$node_home/" in /|*/../*|*/./*) die 'vault_home_invalid' ;; /*) ;; *) die 'vault_home_invalid' ;; esac
+  if [ "$os" = linux ]; then
+    case "$PREFIX_DIR/" in
+      */../*|*/./*) die 'vault_prefix_invalid' ;;
+      "$node_home"/*) ;;
+      *) say 'foreign_prefix: vault: files only; run wa vault init as the node owner'; exit 0 ;;
+    esac
+    set -- "$PREFIX_DIR/wa"
+  else
+    # Use the verified bundle launcher, not a caller's PATH or a foreign symlink.
+    WA_TERMUX_INSTALL=${WA_TERMUX_INSTALL:-${PREFIX:-/data/data/com.termux/files/usr}/opt/wasm-agent-preview}
+    export WA_TERMUX_INSTALL
+    set -- sh "$WA_TERMUX_INSTALL/bin/wa"
+  fi
+  HOME=$node_home
+  WASM_AGENT_HOME=$node_home
+  WASM_AGENT_VAULT_DIR=$node_home/.wasm-agent/vault
+  export HOME WASM_AGENT_HOME WASM_AGENT_VAULT_DIR
+  for dir in "$node_home/.wasm-agent" "$WASM_AGENT_VAULT_DIR"; do
+    [ ! -L "$dir" ] || die 'vault_symlink_refused: check the node home'
+  done
+  # A missing, unsupported or broken status is not permission to initialize.
+  state=$("$@" vault status </dev/null) || die 'vault_status_failed: check the installed wa vault status'
+  if [ "$(printf '%s\n' "$state" | sed -n '/^root:/p')" = 'root: missing' ]; then
+    if [ -t 1 ] && [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
+      say 'Initializing the node vault. Save the recovery code offline.'
+      "$@" vault init </dev/tty >/dev/tty 2>&1 || die 'vault_init_failed: run wa vault status before retrying'
+    else
+      # No terminal to receive a recovery code. The native keystore requires
+      # another durable slot (e.g. TPM2 or a provisioned passphrase), or refuses.
+      "$@" vault init --no-recovery </dev/null >/dev/null ||
+        die 'vault_init_required: finish wa vault init in a private terminal, then rerun the installer'
+    fi
+    state=$("$@" vault status </dev/null) || die 'vault_status_failed: verify with wa vault status'
+  fi
+  [ "$(printf '%s\n' "$state" | sed -n '/^root:/p')" = 'root: present' ] ||
+    die 'vault_not_ready: this node requires a release with wa vault status and init'
+  # A manifest counts even slots whose wrap files have disappeared. Require
+  # an actual durable slot, not just a count or a transient keyring cache.
+  printf '%s\n' "$state" | awk -F '\t' '
+    /^durable slots:/ { summaries++; if ($0 ~ /^durable slots: [1-9][0-9]* \(automatic: [0-9]+\)$/) positive=1 }
+    /^slot / && $2 ~ /^(passphrase|recovery)$/ && $3 == "needs a human (wa vault unlock)" { usable=1 }
+    /^slot / && $2 ~ /^(tpm2|host)$/ && $3 == "automatic" { usable=1 }
+    END { exit !(summaries == 1 && positive && usable) }
+  ' ||
+    die 'vault_durable_slot_required: preserve this vault; inspect wa vault status before adding a recovery slot'
+  say 'node vault: present, durable slot verified'
+)
+
+if [ "$ACTION" != check ] && [ "$ROLLBACK" != 1 ]; then
+  if [ "$os" = linux ] && [ -z "${WASM_AGENT_HOME:-$install_home}" ]; then
+    say 'home_unknown: vault: files only; run wa vault init as the node owner'
+  else
+    ensure_node_vault
+  fi
 fi
 
 # The phone bundle owns its own launcher, update and rollback. No Linux

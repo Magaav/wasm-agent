@@ -146,6 +146,29 @@ The refusal is a feature: the failure mode it replaces is a download that 404s h
 installer that download an asset for the wrong libc. The front door asks the channel question before any
 download, and answers it in the operator's words.
 
+## One vault per node
+
+The omni installer checks `wa vault status` on each install or update, including a rerun.
+It runs `wa vault init` only for an explicitly missing root, then checks for a root and a
+present durable slot. A locked vault need not be unlocked for this check. It does not prove
+that a saved recovery code works. No existing root is replaced, no secrets are copied between
+nodes and no guest permissions change. The installer uses the node's own `.wasm-agent/vault`;
+`--check`, rollback and a files-only Linux install outside the node home do not initialize it.
+
+- **Linux or Termux:** install in a private terminal. Save the one-time recovery code offline.
+  On Termux, use a strong, unique passphrase when prompted. If the terminal is redirected,
+  setup uses `wa vault init --no-recovery`: provision a durable method such as a working TPM2
+  or an operator-supplied `WASM_AGENT_VAULT_PASSPHRASE` through a secure environment, not a
+  command-line argument, shell history or a shared env file. Otherwise setup refuses.
+- **Windows:** the updated installer uses `--no-recovery` with user-scoped DPAPI in the guest
+  home or standalone user's profile, before opening a guest. Run the standalone installer
+  without home or vault overrides. A guest does not import the caller's vault.
+- **If setup stops:** client files may already be installed. Inspect `wa vault status` as
+  that node's owner. For a missing root run `wa vault init` privately, save the code offline
+  and rerun the installer. For a keyring-only root that still opens, use `wa vault slot add
+  recovery` **before rebooting**, save the code offline and check status again. Never reset a
+  locked or damaged vault to satisfy the installer. See [key slots](VAULT.md#key-slots-the-root-key-survives-a-reboot).
+
 ## The glibc floor: what a release binary may need, and what a host must have
 
 A glibc-linked `wa` needs the symbol versions it was linked against, and a host whose glibc is older
@@ -246,11 +269,13 @@ That client behaviour is **gone from this file**, on purpose, and nothing else i
 
 **New Windows x64 guest, without remote access.** To pin the installer before execution,
 paste the whole line into an interactive CMD or PowerShell window (Windows PowerShell 5.1, .NET Framework 4.6.1 or later, no admin).
-It checks the installer **before** running it. An older or changed installer fails closed; get the
+It checks the installer **before** running it. Only the exact reviewed installer and its published
+v0.1.38 predecessor are accepted during rollout. **The predecessor does not set up the vault**:
+run `wa vault status`, then `wa vault init` privately if missing. Other bytes fail closed; get the
 matching instructions from a trusted release, not a replacement hash from the download.
 
 ```text
-powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -ne 'db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
+powershell.exe -NoProfile -Command "Set-Variable ErrorActionPreference Stop; [Net.ServicePointManager]::SecurityProtocol=3072; Set-Variable waBytes ((New-Object Net.WebClient).DownloadData('https://github.com/Magaav/wasm-agent/releases/latest/download/install-windows.ps1')); if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]](Get-Variable waBytes -ValueOnly))).Replace('-','') -notin '2efaf67d07d87a4217f633b9efc6e730ff7d2dcfe5fb4e988f219ad0726eb2a4','db0d9336b87ab719209510e38b196fa835c0d2978977a7af436e0d2d36d1a9a9') { throw 'Installer hash mismatch; check the release instructions' }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([byte[]](Get-Variable waBytes -ValueOnly)))) -Guest"
 ```
 
 Enter a name (blank cancels). This selects **local guest**, not personal/master or managed enrollment.

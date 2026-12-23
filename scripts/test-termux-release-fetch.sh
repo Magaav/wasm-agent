@@ -263,8 +263,23 @@ expect_out_lacks() { # <label> <pattern> <output>
 
 # ---- the released bundle for commit B, and its index -----------------------
 
+# The fixture ELF describes another architecture; its launcher implements the
+# native vault protocol so the omni installer needs no test-only bypass.
+cat > "$work/vault-launcher" <<'SH'
+#!/bin/sh
+set -eu
+[ "$HOME" = "$WASM_AGENT_HOME" ] && [ "$WASM_AGENT_VAULT_DIR" = "$HOME/.wasm-agent/vault" ] || exit 2
+case "$*" in
+  'vault status')
+    if [ -f "$HOME/vault-init" ]; then
+      printf 'root: present\nslot a\tpassphrase\tneeds a human (wa vault unlock)\tcreated 0\ndurable slots: 1 (automatic: 0)\n'
+    else echo 'root: missing'; fi ;;
+  'vault init --no-recovery') echo init >> "$HOME/vault-init" ;;
+  *) exit 3 ;;
+esac
+SH
 bundle_b=$work/bundle-b
-make_bundle "$bundle_b" "$commit_b"
+fixture_launcher=$work/vault-launcher make_bundle "$bundle_b" "$commit_b"
 asset_b=$work/wa-android-bundle-bbbbbbbbbbbb.tar.gz
 pack_bundle "$bundle_b" "$asset_b"
 sha_b=$(rl_sha256 "$bundle_b/bundle.manifest")
@@ -295,12 +310,15 @@ write_index "$work/index.json" "$entry_b" "$entry_a"
   export PATH="$PREFIX/bin:$PATH"
   phone() { sh "$root/scripts/install.sh" "$@"; }
   active=$PREFIX/opt/wasm-agent-preview
+  export WA_FIXTURE_VAULT="$work/vault-launcher"
   phone --check
+  [ ! -f "$HOME/vault-init" ] || die '--check initialized a vault'
   [ ! -e "$PREFIX/opt" ] && [ ! -e "$PREFIX/bin/wa" ] || die 'phone --check wrote an install'
   # Pre-font bundles like the first published release must still install.
   cat > "$work/legacy" <<'SH'
 #!/bin/sh
 command=${1:-help}
+if [ "$command" = vault ]; then exec sh "$WA_FIXTURE_VAULT" "$@"; fi
 printf 'legacy:%s:%s\n' "$command" "${2:-}"
 SH
   fixture_launcher=$work/legacy RL_UI_ASSETS=$RL_UI_BASE make_bundle "$work/early" "$commit_a"
@@ -334,6 +352,7 @@ SH
   [ "$(rl_get "$active/installed.txt" previous_commit)" = "$commit_a" ] || die 'rerun lost rollback'
   [ "$(cat "$HOME/.wasm-agent/state")" = keep ] || die 'state lost'
   [ ! -d "$HOME/.local" ] || die 'Linux side effects on Termux'
+  [ "$(cat "$HOME/vault-init")" = init ] || die 'vault was not initialized exactly once'
   rm "$work/early/ui/app.js"
   pack_bundle "$work/early" "$work/bad.tar.gz"
   bad_size=$(wc -c < "$work/bad.tar.gz" | tr -d ' ')
