@@ -260,21 +260,6 @@ Type `wa` to open terminal chat (`/exit` returns to Termux). `wa ui` starts the 
 interface. For configuration and diagnostics use `wa setup` and `wa doctor`. If an older
 installation prints help instead of opening chat, rerun the install command above.
 
-New Android bundles include the local `wa vault` CLI and the terminal and operation
-helpers. Check `wa vault status`; run `wa vault init` interactively and keep the recovery
-code offline. The launcher prompts for a passphrase on the terminal, not at boot.
-Binding is not provider credential transfer. A local vault does not make a guest a
-member of the shared fleet vault. Never put a passphrase in a boot script.
-
-Use `wa mobile status` and `wa mobile storage` without Android integrations. For
-`wa mobile battery`, `notify 'text'`, `speak 'text'` or `vibrate`, install the
-Termux:API app from the same signing source as Termux and run `pkg install termux-api`.
-These are fixed commands under the Termux user; no UI control or new fleet grants.
-For opt-in outbound reconnect, install and open Termux:Boot once, then after pairing
-use `wa mobile boot enable`. `wa mobile boot check` checks the hook, not delivery:
-verify remote status after reboot and first unlock. `wa mobile boot disable` removes
-only that hook. Android battery policy can still stop Termux.
-
 The explicit form is still supported and does the same thing by hand. A fresh
 install, from a checkout in Termux:
 

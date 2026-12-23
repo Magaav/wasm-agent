@@ -3,7 +3,8 @@
 # architecture pick, every hash refusal, the foreign-install refusal, --check, and the idempotent
 # re-run. No network and no systemd: real bundles built from local files, `file:` index URLs under the
 # explicit WA_LINUX_RELEASE_ALLOW_LOCAL=1 opt-in, a fake pinned Node, and --no-service.
-# A small native fixture answers the build and vault probes. No production keys or state.
+# The binaries are /bin/true - an ELF of this machine that answers `--version` - so the ELF and
+# "candidate runs" checks are real; a real `wa` is proven by the end-to-end run, not here.
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 BOOT="$ROOT/scripts/linux/bootstrap.sh"
@@ -19,7 +20,7 @@ fi
 rm -f "$T/.exec-probe"
 # The installer writes its config under WASM_AGENT_HOME when set; the gate exports one, so the fixture's
 # own HOME is the only home here (30/10: the gate found the config in its home, not the fixture's).
-unset WASM_AGENT_HOME WA_INSTALL_HOME
+unset WASM_AGENT_HOME
 pass=0; failed=0
 ok()  { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad() { failed=$((failed+1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | tail -5 | sed 's/^/     /'; }
@@ -32,27 +33,8 @@ COMMIT=0123456789abcdef0123456789abcdef01234567
 # `SHA256SUMS.sig` from the same place the bundle came from before it installs anything. The test key is the
 # committed fixture one (`tests/fixtures/release-sign/keys.txt`), never a real vault key.
 sign_release() { python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$1" --key A >/dev/null 2>&1; }
-cat > "$T/host.c" <<'C'
-#include <stdio.h>
-#include <string.h>
-int main(int argc, char **argv) {
-  if (argc > 1 && !strcmp(argv[1], "--build-info")) {
-    puts("version=fixture\ncommit=" BUILD "\ntree=unknown\ndirty=false\nsource=git\nbuilt_epoch=1\nancestors=3\nancestors_complete=true");
-  } else if (argc == 3 && !strcmp(argv[1], "vault") && !strcmp(argv[2], "--help")) {
-#ifdef MISSING_VAULT
-    return 1;
-#else
-    puts("usage: wa vault <command>");
-#endif
-  }
-  return 0;
-}
-C
-cc -DBUILD=\"$COMMIT\" -o "$T/host" "$T/host.c" || exit 1
-cc -DBUILD=\"$COMMIT\" -DMISSING_VAULT -o "$T/no-vault" "$T/host.c" || exit 1
 mkbundle() { # NAME [tamper] [target] -> prints manifest sha; archive at $T/rel-NAME/NAME.tar.gz
-  local name=$1 dir="$T/src/$1" btarget=${3:-$TARGET} bin="$T/host"; rm -rf "$dir"; mkdir -p "$dir/ui" "$dir/scripts"
-  [ "${2:-}" = no-vault ] && bin="$T/no-vault"
+  local name=$1 dir="$T/src/$1" btarget=${3:-$TARGET} bin=/bin/true; rm -rf "$dir"; mkdir -p "$dir/ui" "$dir/scripts"
   [ "${2:-}" = norun ] && bin=/bin/false
   cp "$bin" "$dir/wa"; cp /bin/true "$dir/wa-sentinel"; echo '<html>' > "$dir/ui/index.html"; echo '//' > "$dir/scripts/mcp-web.mjs"
   ( cd "$dir" && find . -type f ! -name files.sha256 -printf '%P\n' | LC_ALL=C sort | while read -r f; do sha256sum -- "$f"; done ) > "$dir/files.sha256"
@@ -133,29 +115,29 @@ mkindex "$T/i-elf.json" "$(entry elfbad "$elfb" "$TARGET")"
 run "$T/i-elf.json" "$T/p1"; [ $rc -ne 0 ] && grep -q elf_machine_mismatch <<<"$out" && ok 'a binary that is not an ELF of this machine is refused' || bad 'ELF refusal' "$out"
 
 # fresh install, then the idempotent re-run
-fakenode "$T/home/p2"
+fakenode "$T/p2"
 mkindex "$T/i-good.json" "$(entry good "$good" "$TARGET")"
-run "$T/i-good.json" "$T/home/p2"
-if [ $rc -eq 0 ] && grep -q '^via=linux-bootstrap$' "$T/home/p2/installed.txt" && grep -q '^release=v0.0.0-test$' "$T/home/p2/installed.txt" \
-   && [ -x "$T/home/p2/wa" ] && [ -f "$T/home/p2/ui/index.html" ] && [ -f "$T/home/p2/scripts/mcp-web.mjs" ]; then ok 'fresh install: files, ui/, scripts/ and installed.txt (via, release)'
+run "$T/i-good.json" "$T/p2"
+if [ $rc -eq 0 ] && grep -q '^via=linux-bootstrap$' "$T/p2/installed.txt" && grep -q '^release=v0.0.0-test$' "$T/p2/installed.txt" \
+   && [ -x "$T/p2/wa" ] && [ -f "$T/p2/ui/index.html" ] && [ -f "$T/p2/scripts/mcp-web.mjs" ]; then ok 'fresh install: files, ui/, scripts/ and installed.txt (via, release)'
 else bad 'fresh install' "$out"; fi
-grep -q "^WA_NODE=$T/home/p2/node/bin/node$" "$T/home/.wasm-agent/env" && ok 'WA_NODE points at the pinned Node' || bad 'WA_NODE in env' "$(cat "$T/home/.wasm-agent/env" 2>/dev/null)"
+grep -q "^WA_NODE=$T/p2/node/bin/node$" "$T/home/.wasm-agent/env" && ok 'WA_NODE points at the pinned Node' || bad 'WA_NODE in env' "$(cat "$T/home/.wasm-agent/env" 2>/dev/null)"
 # `wa` on PATH (31/10): a clean install that ends with 'wa: command not found' is a bad hand-off. The
 # installer writes the guarded PATH line into the user's own startup files and still prints the export
 # for the shell it ran in (a child cannot change that shell).
-grep -qF "$T/home/p2" "$T/home/.profile" && grep -q 'wasm-agent: `wa` lives in' "$T/home/.profile" \
+grep -qF "$T/p2" "$T/home/.profile" && grep -q 'wasm-agent: `wa` lives in' "$T/home/.profile" \
   && ok 'a clean install puts the install dir on PATH for later shells (~/.profile, guarded)' || bad 'no PATH line in ~/.profile' "$(cat "$T/home/.profile" 2>/dev/null)"
-grep -q "PATH: added $T/home/p2 to" <<<"$out" && ok 'the run says which files it added the directory to' || bad 'PATH add not reported' "$out"
+grep -q "PATH: added $T/p2 to" <<<"$out" && ok 'the run says which files it added the directory to' || bad 'PATH add not reported' "$out"
 grep -q 'note: this shell started before the install' <<<"$out" && ok 'the shell that ran the installer gets the export to use now' || bad 'export hint missing' "$out"
-before=$(stat -c %Y.%i "$T/home/p2/wa")
+before=$(stat -c %Y.%i "$T/p2/wa")
 sleep 1
-run "$T/i-good.json" "$T/home/p2"
-[ $rc -eq 0 ] && grep -q 'install .*: current' <<<"$out" && [ "$(stat -c %Y.%i "$T/home/p2/wa")" = "$before" ] \
+run "$T/i-good.json" "$T/p2"
+[ $rc -eq 0 ] && grep -q 'install .*: current' <<<"$out" && [ "$(stat -c %Y.%i "$T/p2/wa")" = "$before" ] \
   && ok 're-run with the same bundle: current, nothing replaced' || bad 'idempotent re-run' "$out"
 [ "$(grep -c '^WA_NODE=' "$T/home/.wasm-agent/env")" = 1 ] && ok 'config keys are written once' || bad 'config duplicated'
 [ "$(grep -cF 'wasm-agent: `wa` lives in' "$T/home/.profile")" = 1 ] && ok 're-runs do not duplicate the PATH guard' || bad 'duplicated PATH guard' "$(cat "$T/home/.profile")"
 profile_before=$(md5sum "$T/home/.profile" | cut -d' ' -f1)
-old_path=$PATH; PATH="$T/home/p2:$PATH"; run "$T/i-good.json" "$T/home/p2"; PATH=$old_path
+old_path=$PATH; PATH="$T/p2:$PATH"; run "$T/i-good.json" "$T/p2"; PATH=$old_path
 [ "$profile_before" = "$(md5sum "$T/home/.profile" | cut -d' ' -f1)" ] && ! grep -q 'PATH: added' <<<"$out" \
   && ok 'a prefix already on PATH is left alone: no write, no note' || bad 'touched a satisfied PATH' "$out"
 
@@ -171,19 +153,13 @@ out=$(WA_BOOTSTRAP_LIBC='glibc 2.17' HOME="$T/home5" XDG_CACHE_HOME="$T/cache" W
       --prefix "$T/p5" --no-service --rendezvous none --port 59997 --client-port 59998 2>&1); rc=$?
 [ $rc -eq 0 ] && grep -q 'node_runtime_skipped: glibc 2.17 is older than Node' <<<"$out" && [ -x "$T/p5/wa" ] && ! grep -q '^WA_NODE=' "$T/home5/.wasm-agent/env" 2>/dev/null \
   && ok 'glibc older than Node 2.28: the node installs, Node is skipped by name, no WA_NODE' || bad 'old glibc node skip' "$out"
-novault=$(mkbundle novault no-vault)
-mkindex "$T/i-novault.json" "$(entry novault "$novault" "$TARGET")"
-run "$T/i-novault.json" "$T/novault"
-[ $rc -ne 0 ] && grep -q candidate_vault_missing <<<"$out" && [ ! -e "$T/novault/wa" ] \
-  && ok 'a build without the local vault is refused before install' || bad 'vault refusal' "$out"
 norun=$(mkbundle norun norun "$MUSL")
 mkindex "$T/i-norun.json" "$(entry norun "$norun" "$MUSL")"
 run "$T/i-norun.json" "$T/p6"; [ $rc -ne 0 ] && grep -q "candidate_does_not_run: wa --version failed on this machine (.*bundle $MUSL)" <<<"$out" && [ ! -e "$T/p6/wa" ] \
   && ok 'a binary that cannot run is refused with the libc and bundle named; nothing installed' || bad 'candidate refusal' "$out"
 
 # an install this script did not make
-mkdir -p "$T/p3"; cp /bin/true "$T/p3/wa"
-printf 'commit=deadbeef\nvia=deploy.sh\nsha256=%s\n' "$(sha256sum "$T/p3/wa" | cut -d' ' -f1)" > "$T/p3/installed.txt"
+mkdir -p "$T/p3"; cp /bin/true "$T/p3/wa"; printf 'commit=deadbeef\nvia=deploy.sh\n' > "$T/p3/installed.txt"
 run "$T/i-good.json" "$T/p3"; [ $rc -ne 0 ] && grep -q existing_install_not_ours <<<"$out" && ok 'a deploy-managed install is refused' || bad 'foreign refusal' "$out"
 fakenode "$T/p3"
 run "$T/i-good.json" "$T/p3" --adopt; [ $rc -eq 0 ] && grep -q '^via=linux-bootstrap$' "$T/p3/installed.txt" && ls -d "$T"/p3.pre-bootstrap-* >/dev/null 2>&1 \
