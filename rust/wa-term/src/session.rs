@@ -178,7 +178,9 @@ impl Session {
             "panel_open" => {
                 let width = count(a, 1)?;
                 let rows = count(a, 2)?;
-                self.panel = Some(Panel::from_spec(&a[0], width, rows));
+                let mut panel = Panel::from_spec(&a[0], width, rows);
+                panel.refresh(self.panel.take(), &a[0]);
+                self.panel = Some(panel);
                 json!(panel_state(self.panel.as_ref().expect("just set")))
             }
             "panel_size" => {
@@ -216,7 +218,7 @@ impl Session {
                 json!(panel_state(self.panel.as_ref().expect("just escaped")))
             }
             "panel_state" => json!(panel_state(self.panel.as_ref().expect("a panel is open"))),
-            "panel_render" => json!({ "frame": proto::bytes(self.panel.as_ref().expect("a panel is open").render().as_bytes()) }),
+            "panel_render" => json!({ "frame": proto::bytes(self.panel.as_mut().expect("a panel is open").frame().as_bytes()) }),
             "panel_take" => match self.panel.as_mut().and_then(|panel| panel.result.take()) {
                 Some(result) => json!(result),
                 None => Value::Null,
@@ -304,6 +306,7 @@ fn panel_state(panel: &Panel) -> Value {
         "width": panel.width,
         "rows": panel.rows,
         "height": panel.height(),
+        "selected": panel.selected,
         "pasting": panel.pasting(),
         "done": panel.result.is_some(),
     })
@@ -343,6 +346,7 @@ fn gesture_name(gesture: crate::keymap::Gesture) -> Option<&'static str> {
 fn action_value(action: Action) -> Value {
     match action {
         Action::None => json!({ "kind": "none" }),
+        Action::Fleet => json!({ "kind": "fleet" }),
         Action::Submit(text) => json!({ "kind": "submit", "text": text }),
         Action::SubmitNow(text) => json!({ "kind": "submit_now", "text": text }),
         Action::Eof => json!({ "kind": "eof" }),

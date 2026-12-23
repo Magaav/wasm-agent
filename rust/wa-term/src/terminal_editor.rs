@@ -146,7 +146,7 @@ pub struct RawMode;
 pub fn try_raw() -> Option<RawMode> { None }
 
 #[derive(Debug, PartialEq)]
-pub enum Action { None, Submit(String), SubmitNow(String), Eof, Interrupt, Nav, PageUp, PageDown, Bottom,
+pub enum Action { None, Fleet, Submit(String), SubmitNow(String), Eof, Interrupt, Nav, PageUp, PageDown, Bottom,
     /// The draft's selection, for the host to put on the clipboard (OSC 52): Ctrl+C or Ctrl+Insert with
     /// text selected (operator 17/11: "ctrl+a should select whole text-area so we can copy it").
     Copy(String),
@@ -848,6 +848,7 @@ impl Editor {
             }
             A::PasteEnd => { self.paste = false; Action::Pasted(self.paste_from.min(self.cursor)) }
             // A plain movement ends a selection; Left/Right land on its edge, as every editor does.
+            A::Left if self.chars.is_empty() && !self.bash && !self.paste && !self.children_focus => Action::Fleet,
             A::Left => {
                 if let Some((a, _)) = self.selection() { self.cursor = a; } else { self.cursor = self.cursor.saturating_sub(1); }
                 self.anchor = None;
@@ -1274,6 +1275,10 @@ pub struct Panel {
     /// Whether the rows are numbered. A menu is numbered; a page of groups is not (`/mcp`'s list, 24/11:
     /// "no numbering" - the number in front of a row is one thing the operator asked to be rid of).
     pub numbered: bool,
+    /// A page taking the whole terminal, not just the box. Its optional read-only
+    /// transcript has its own scroll position, never the chat's.
+    fullscreen: bool,
+    history: Option<crate::transcript::Transcript>,
     pub input: Option<bool>, pub placeholder: String, pub hint: String,
     /// A field that keeps its spaces: what an `input: "line"` page types into. A `text` field drops
     /// whitespace (it has always been a name, a key or a path); a message draft is a sentence, and a
@@ -1360,7 +1365,8 @@ impl Panel {
             _ if !options.is_empty() => "\u{2191}\u{2193} to move \u{b7} Enter to select \u{b7} Esc or \u{2190} to go back".into(),
             _ => "Esc or \u{2190} to go back".into(),
         };
-        Panel { title: text("title"), lines, options, selected, numbered, input, placeholder: text("placeholder"), hint,
+        let fullscreen = spec.get("fullscreen").and_then(|v| v.as_bool()).unwrap_or(false);
+        Panel { title: text("title"), lines, options, selected, numbered, fullscreen, input, placeholder: text("placeholder"), hint,
             spaces, keys, key_actions, line_copies, text: value, width, rows, ..Default::default() }
     }
 
@@ -1383,7 +1389,9 @@ impl Panel {
     }
     pub fn pasting(&self) -> bool { self.paste }
     /// Rows the panel takes, borders included.
-    pub fn height(&self) -> usize { (self.body() + 2).min(self.rows.saturating_sub(2)) }
+    pub fn height(&self) -> usize {
+        if self.fullscreen { self.rows } else { (self.body() + 2).min(self.rows.saturating_sub(2)) }
+    }
 
     fn finish(&mut self, value: serde_json::Value) { self.result = Some(value); }
     /// A lone Esc: back to the chat.
@@ -1434,6 +1442,18 @@ impl Panel {
     /// What a row of the table says a key does to this page. Exhaustive, as the draft's own match is.
     fn perform(&mut self, act: keymap::PanelAct, byte: u8) {
         use keymap::PanelAct as A;
+        // Fleet does not number its rows. Loading and status pages are not
+        // answers, and a pasted digit must never open a session.
+        if self.fullscreen && matches!(act, A::ChooseDigit) { return; }
+        if let Some(history) = self.history.as_mut() {
+            match act {
+                A::Prev => return history.page(1),
+                A::Next => return history.page(-1),
+                A::Choose => return history.sync(),
+                A::Back => return self.finish(serde_json::json!({"action":"back"})),
+                _ => {}
+            }
+        }
         match act {
             A::Prev => { if !self.options.is_empty() { self.selected = (self.selected + self.options.len() - 1) % self.options.len(); } }
             A::Next => { if !self.options.is_empty() { self.selected = (self.selected + 1) % self.options.len(); } }
@@ -1444,7 +1464,7 @@ impl Panel {
                     self.finish(serde_json::json!({"action": "submit", "text": text.trim()}));
                 } else if !self.options.is_empty() {
                     self.finish(serde_json::json!({"action": "select", "index": self.selected + 1}));
-                } else {
+                } else if !self.fullscreen {
                     self.escape(); // a panel that only shows something: Enter closes it too
                 }
             }
@@ -1580,6 +1600,7 @@ impl Panel {
     }
 
     fn hit_at(&self, screen_row: usize) -> Option<Hit> {
+        if self.fullscreen { return None; }
         let (plan, _) = self.plan();
         let top = self.rows.saturating_sub(plan.len() + 1);
         if screen_row <= top { return None; }
@@ -1613,6 +1634,63 @@ impl Panel {
             }
             _ => false,
         }
+    }
+
+    /// A live refresh must not reset a split escape sequence or the reader's
+    /// scrollback. Only the peer's new rows cross the wire after initial replay.
+    pub fn refresh(&mut self, old: Option<Panel>, spec: &serde_json::Value) {
+        if !self.fullscreen { return; }
+        if let Some(old) = old.filter(|p| p.fullscreen && spec["refresh"] == true) {
+            self.escape = old.escape;
+            self.paste = old.paste;
+            self.history = old.history;
+        }
+        if spec["watch"] == true {
+            let history = self.history.get_or_insert_with(Default::default);
+            for line in &self.lines {
+                history.block(false);
+                history.write(&format!("{line}\n"));
+            }
+        }
+    }
+
+    pub fn frame(&mut self) -> String {
+        if !self.fullscreen { return self.render(); }
+        let (w, h) = (self.width.max(1), self.rows);
+        let mut frame = String::from("\x1b[?25l");
+        let mut put = |row: usize, text: &str| {
+            frame.push_str(&format!("\x1b[{row};1H\x1b[2K{text}{RESET}"));
+        };
+        if h == 0 { return frame; }
+        put(1, &format!("{PANEL}\x1b[1m{}", clip_cells(&self.title, w)));
+        let room = h.saturating_sub(2);
+        let mut hint = self.hint.clone();
+        if let Some(history) = self.history.as_mut() {
+            if room > 0 {
+                let rows = history.view(w, room);
+                for i in 0..room { put(i+2, rows.get(i).map_or("", String::as_str)); }
+            }
+        } else {
+            // Flatten headings and options together before choosing the window.
+            // Off-screen node headings cost no rows. Centre the active session.
+            let mut rows = Vec::new();
+            let mut focus = 0;
+            for (i, option) in self.options.iter().enumerate() {
+                if let Some(name) = &option.heading {
+                    rows.push(format!("{PANEL}{}", clip_cells(name, w)));
+                }
+                let active = i == self.selected;
+                if active { focus = rows.len(); }
+                let (colour, mark) = if active { (SELECTED, "❯ ") } else { (RESET, "  ") };
+                let line = format!("{mark}{}  {}", option.label, option.hint);
+                rows.push(format!("{colour}{}", clip_cells(&line, w)));
+            }
+            let start = focus.saturating_sub(room / 2).min(rows.len().saturating_sub(room));
+            for i in 0..room { put(i+2, rows.get(start+i).map_or("", String::as_str)); }
+            if rows.len() > room { hint = format!("{}/{}  {hint}", self.selected+1, self.options.len()); }
+        }
+        if h > 1 { put(h, &format!("{HINT}{}", clip_cells(&hint, w))); }
+        frame
     }
 
     pub fn render(&self) -> String {
@@ -2020,6 +2098,69 @@ mod tests {
         for &byte in bytes { action = editor.feed(byte); }
         action
     }
+    #[test]
+    fn fleet_left_only_on_an_empty_chat_draft() {
+        for left in [b"\x1b[D", b"\x1bOD"] {
+            let mut e = Editor::default();
+            assert_eq!(type_bytes(&mut e, left), Action::Fleet);
+            e.insert_text("abc");
+            assert_eq!(type_bytes(&mut e, left), Action::None);
+            assert_eq!(e.cursor, 2);
+            e.cursor = 0;
+            assert_eq!(type_bytes(&mut e, left), Action::None);
+            let mut bash = Editor::default();
+            bash.bash = true;
+            assert_eq!(type_bytes(&mut bash, left), Action::None);
+            let mut paste = Editor::default();
+            type_bytes(&mut paste, b"\x1b[200~");
+            assert_eq!(type_bytes(&mut paste, left), Action::None);
+        }
+    }
+
+    #[test]
+    fn fleet_watch_scroll_survives_refresh_and_enter_returns_live() {
+        let spec = serde_json::json!({"fullscreen":true,"watch":true,"lines":["first", "second", "third"]});
+        let mut panel = Panel::from_spec(&spec, 48, 4);
+        panel.refresh(None, &spec);
+        assert!(panel.frame().contains("third"));
+        for byte in b"\x1b[A" { panel.feed(*byte); }
+        assert!(panel.frame().contains("first"));
+        panel.feed(27);
+        let more = serde_json::json!({"fullscreen":true,"watch":true,"refresh":true,"lines":["fourth"]});
+        let mut live = Panel::from_spec(&more, 48, 4);
+        live.refresh(Some(panel), &more);
+        assert!(live.frame().contains("first"));
+        for byte in b"[B" { live.feed(*byte); }
+        assert!(!live.frame().contains("first"));
+        live.feed(b'\r');
+        let frame = live.frame();
+        assert!(frame.contains("third") && frame.contains("fourth"));
+        for byte in b"\x1b[D" { live.feed(*byte); }
+        assert_eq!(live.result.unwrap()["action"], "back");
+    }
+
+    #[test]
+    fn fleet_panel_owns_every_row_and_keeps_the_choice_visible() {
+        let options: Vec<_> = (1..=80).map(|i| serde_json::json!({"label":format!("session-{i:02}")})).collect();
+        let spec = serde_json::json!({"fullscreen":true,"title":"Fleet","options":options,"numbered":false});
+        let mut panel = Panel::from_spec(&spec, 48, 31);
+        panel.feed(b'2');
+        assert!(panel.result.is_none());
+        assert_eq!(panel.height(), 31);
+        assert!(panel.frame().contains("session-20"));
+        for byte in b"\x1b[A" { panel.feed(*byte); }
+        for (width, height) in [(48,31), (14,5), (90,100)] {
+            panel.width = width;
+            panel.rows = height;
+            let frame = panel.frame();
+            assert_eq!(frame.matches("\x1b[2K").count(), height);
+            assert!(frame.contains("session-80"));
+            assert!(frame.contains("\x1b[1;1H") && frame.contains(&format!("\x1b[{height};1H")));
+        }
+        panel.feed(b'\r');
+        assert_eq!(panel.result.unwrap()["index"], 80);
+    }
+
     /// Ctrl+Enter asks for the line NOW; Enter queues it. The chord is the reader's, so it is decided
     /// here, once, and the same act is reachable from the fallback chord (Ctrl+G) for a terminal whose
     /// Ctrl+Enter arrives as a plain Enter, and from the xterm form. docs/HOST.md has the rule.

@@ -499,7 +499,11 @@ function M.run(argv)
   -- it cannot lose a line typed while the run was working (docs/HOTRELOAD.md).
   reload.store.input = input
   -- The slash menu: typing `/` lists these under the box, the way Claude Code does.
-  if input.editor and host.input_commands then pcall(host.input_commands, json.encode(commands.menu())) end
+  local function display_session(id)
+    view.session_id = id
+    if input.editor and host.input_commands then pcall(host.input_commands, json.encode(commands.menu()), id) end
+  end
+  display_session(agent.session_id)
   -- Set once the view is up (below): the `/status` snapshot refreshed at every round of a run.
   local refresh_status
   -- Publish the views that are missing or older than `opts.max_age`. Never blocks on the network
@@ -1361,10 +1365,13 @@ function M.run(argv)
   local switched_from = nil
   -- One thread's newest messages, drawn once (the resume path's replay, with its own window).
   local function replay_thread(target)
+    display_session(target)
+    view.last_seq = 0
     local REPLAY = tonumber(host.getenv("WASM_AGENT_CLI_REPLAY")) or 400
     if REPLAY <= 0 then
       view:context_reset()
       view.context_through = tonumber((memory.session_message_bounds(target) or {}).last_seq)
+      view:mark_drawn(view.context_through)
       local_views.forget('/context')
       return
     end
@@ -1376,6 +1383,7 @@ function M.run(argv)
     pcall(replay_context, target)
     local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
     if hold then pcall(hold, false) end
+    if replayed and #rows > 0 then view:mark_drawn(rows[#rows].seq) end
     if not replayed then view:warn(redact.text("could not draw the thread: " .. tostring(problem))) end
   end
   local function session_name(session, id)
@@ -1395,6 +1403,7 @@ function M.run(argv)
     end
     local came_from = tostring(agent.session_id)
     agent.session_id = target
+    tail_state, last_caught = nil, nil
     provider.scope_session(target)
     switched_from = came_from
     -- The mid-run /sessions snapshot marks the session a run is in and queues a switch to the others, so the
@@ -1751,6 +1760,8 @@ function M.run(argv)
       local previous = agent.session_id
       local id, notice = commands.new_session({ previous = previous, user = USER, node = NODE })
       agent = agentlib.new(id, printer(view), "master", USER, NODE)
+      display_session(id)
+      view.last_seq, tail_state, last_caught = 0, nil, nil
       -- The REPL is the operator: `/new` cannot be reached by a script (`--once` never reads a line).
       agent.operator_present = true
       view:context_reset()

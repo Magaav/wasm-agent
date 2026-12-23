@@ -47,9 +47,16 @@ local function store_images(entries)
   end
   return references
 end
+-- The same liveness question for an observer, a steering writer and the fleet.
+local function live(r, here)
+  if not r or r.state~='active' then return false end
+  if r.boot==here then return true end
+  local presence=memory.presence_live and memory.presence_live(r.session_id,RECOVER_LIVE_SECONDS)
+  return presence and tostring(presence.boot or '')==tostring(r.boot or '')
+end
 local function recover(owner,sid)
   local r=query('SELECT * FROM steering_runs WHERE owner=? AND session_id=?',{owner,sid})[1]
-  if r and r.state=='active' and r.boot~=boot() then
+  if r and r.state=='active' and not live(r,boot()) then
     -- ANOTHER PROCESS IS SERVING THIS RUN - which is the ordinary case, not an interruption: every
     -- process has its own boot identity (`host.runtime_info().boot_id`), so a `wa steer` from a shell,
     -- a sentinel wake, or the window's node always sees a foreign boot. Treating that as "interrupted"
@@ -63,13 +70,9 @@ local function recover(owner,sid)
     -- `boot` must equal the run's. Only then, and only while the heartbeat is within a tool call's
     -- tolerance, is the run still active. A row from another process, no row at all, or a stale one is
     -- an interruption: the run is marked `unknown` and its queued notes are `deferred`, never replayed.
-    local live = memory.presence_live and memory.presence_live(sid, RECOVER_LIVE_SECONDS)
-    local same_owner = live and tostring(live.boot or '') == tostring(r.boot or '')
-    if not same_owner then
-      exec("UPDATE steering_runs SET state='unknown' WHERE session_id=? AND boot=?",{sid,r.boot})
-      exec("UPDATE steering_inbox SET state='deferred',detail='run interrupted; reconcile before resubmitting' WHERE owner=? AND session_id=? AND run_id=? AND state='queued'",{owner,sid,r.run_id})
-      r.state='unknown'
-    end
+    exec("UPDATE steering_runs SET state='unknown' WHERE session_id=? AND boot=?",{sid,r.boot})
+    exec("UPDATE steering_inbox SET state='deferred',detail='run interrupted; reconcile before resubmitting' WHERE owner=? AND session_id=? AND run_id=? AND state='queued'",{owner,sid,r.run_id})
+    r.state='unknown'
   end
   return r
 end
@@ -139,11 +142,21 @@ end
 -- presence heartbeat is within the tolerance and carries the run's boot; nil otherwise.
 function M.live_target(owner,sid)
   local r=query('SELECT * FROM steering_runs WHERE owner=? AND session_id=?',{owner,tostring(sid or '')})[1]
-  if not r or r.state~='active' then return nil end
-  if r.boot==boot() then return r end
-  local live=memory.presence_live and memory.presence_live(sid,RECOVER_LIVE_SECONDS)
-  if live and tostring(live.boot or '')==tostring(r.boot or '') then return r end
-  return nil
+  if live(r, boot()) then return r end
+end
+
+-- Start at active runs, not the newest N conversations: an old busy thread must
+-- not disappear behind newer idle ones. Return no messages, prompts or receipts.
+function M.running_sessions()
+  local here, rows = boot(), {}
+  for _,r in ipairs(query([[SELECT r.session_id,r.state,r.boot,s.title,s.objective
+    FROM steering_runs r JOIN sessions s ON s.id=r.session_id
+    WHERE r.state='active' ORDER BY s.started_at DESC,s.id]],{})) do
+    if live(r,here) then
+      rows[#rows+1]={id=r.session_id,title=r.title,objective=r.objective}
+    end
+  end
+  return rows
 end
 function M.pending(owner,sid,rid)
   return query("SELECT id FROM steering_inbox WHERE owner=? AND session_id=? AND run_id=? AND state='queued' LIMIT 1",{owner,sid,rid})[1]~=nil

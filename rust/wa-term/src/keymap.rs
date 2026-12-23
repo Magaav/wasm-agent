@@ -358,7 +358,8 @@ pub const BINDINGS: &[Binding] = &[
 
     // ---- the draft: moving -----------------------------------------------------------------
     d("Moving", "Left", Trigger::Seq(b"\x1b[D"), DraftAct::Left,
-      "one character left (a selection ends at its near edge)"),
+      "open Fleet on an empty chat draft; otherwise one character left or the near edge of a selection"),
+    d("Moving", "Left", Trigger::Seq(b"\x1bOD"), DraftAct::Left, "the same, in the terminal's application mode"),
     d("Moving", "Right", Trigger::Seq(b"\x1b[C"), DraftAct::Right,
       "one character right (a selection ends at its far edge)"),
     d("Moving", "Up", Trigger::Seq(b"\x1b[A"), DraftAct::Up,

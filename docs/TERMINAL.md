@@ -153,6 +153,19 @@ forwarded to the input editor exactly as read. The chat can only take a key an o
 history recall, undo/redo, paste and bash mode are untouched. A mouse report is not a key: wheel
 reports never reach the draft.
 
+### Fleet in `wa chat`
+
+Press **Left** on an empty chat draft to use the whole terminal for Fleet, even during a run.
+Left still edits a nonempty draft. **Up/Down** move between rows; **Enter** switches to a local
+session through `/session` or opens a peer's live **read-only** watch. In a watch, **Up/Down**
+scroll, **Enter** follows the latest output again and **Left** returns to Fleet. **Esc** closes
+either screen without interrupting the chat underneath.
+
+The current session stays available even when idle. Other sessions are live runs grouped by node,
+not the newest conversations. The list refreshes as nodes answer. Offline nodes, refusals and
+older nodes without inventory support are not counted as idle. Both listing and watching use the
+master-only [session watch](SESSION-WATCH.md); remote output never becomes local input.
+
 ## Scrolling, the marker, the wheel and the scrollbar
 
 The position is kept as **rows above the bottom** (`Chat::scrolled`), and output that arrives while the

@@ -1497,10 +1497,14 @@ fn settle_view(inner: &Arc<Inner>, id: &str, state: &str, result: Value, error: 
     inner.changed.notify_all();
 }
 
+/// The same native factory also serves read-only console work on a separate
+/// thread and SQLite connection. Never borrow a running interpreter.
+pub(crate) static INTERPRETER: OnceLock<crate::core_component::NativeFactory> = OnceLock::new();
+
 /// Register the fresh-interpreter runner. Called once by `main.rs`; an
 /// unregistered runtime refuses `start` rather than silently doing nothing.
 pub fn set_factory(factory: Box<dyn Fn() -> wa_host_support::lua::Lua + Send + Sync>) {
-    let factory = Arc::new(factory);
+    let factory = INTERPRETER.get_or_init(|| Arc::from(factory));
     let runner: Runner = Arc::new(move |receipt: &str| {
         let lua = factory();
         // The runner owns the thread-local context: the manager's cancel flag and

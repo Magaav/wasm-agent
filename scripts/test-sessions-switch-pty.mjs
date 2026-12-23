@@ -319,6 +319,16 @@ try {
   await sleep(400);
   tmux(['send-keys', '-t', SESSION, 'Enter']);
   await waitFor(() => completions >= 3, 'the held model call', 60000);
+  // Left is a reader action, not a slash line queued behind the held request.
+  tmux(['send-keys', '-t', SESSION, 'Left']);
+  await waitFor(() => screen().includes('This session') && screen().includes('1 running'), 'Fleet during a run', 8000);
+  const fleet = screen().trimEnd().split('\n');
+  check('Fleet takes rows 1 through 44, without the chat or composer',
+    fleet.length === 44 && fleet[0].startsWith('Fleet') && fleet[43].includes('Esc Back') &&
+    !screen().includes('a slow one') && !screen().includes('Type a message'), screen());
+  tmux(['send-keys', '-t', SESSION, 'Escape']);
+  await waitFor(() => !screen().includes('This session') && screen().includes('a slow one'), 'one Esc restores alpha', 5000);
+  check('Esc returned to the session, not a new run', completions === 3);
   // The turn is in flight now (its answer is held for HOLD_MS). The reader opens the list over it.
   tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
   await waitFor(() => (screen().includes('Sessions (') && screen().includes('Enter switches now') ? true : null), 'the list mid-run', 8000);
@@ -358,6 +368,26 @@ try {
   tmux(['send-keys', '-t', SESSION, 'Enter']);
   await waitFor(() => (screen().includes('answer 2') ? true : null), 'alpha drawn again with its answer', 30000);
   check('back in alpha, the answer the turn gave while beta was on screen is there', true);
+
+  // A second console's live run: the fleet picker must use the normal local
+  // switch, not merely draw its name. The real steering and presence rows are
+  // confined to this scratch ledger.
+  const live = path.join(WORK, 'live.lua');
+  fs.writeFileSync(live, [
+    "local memory = dofile('lua/core/memory.lua')",
+    'memory.setup()',
+    "local id = host.getenv('TARGET')",
+    'memory.presence_begin(id)',
+    "dofile('lua/core/steering.lua').begin('master',id,'fixture-run')",
+  ].join('\n'));
+  lua(live, {WA_SCRIPT: live, TARGET: ids.b});
+  tmux(['send-keys', '-t', SESSION, 'Left']);
+  await waitFor(() => screen().includes('This session') && screen().includes('beta'), 'live beta in Fleet', 10000);
+  tmux(['send-keys', '-t', SESSION, 'Down', 'Enter']);
+  await waitFor(() => screen().includes('switched to beta') && !screen().includes('This session'), 'Fleet switch', 10000);
+  tmux(['send-keys', '-t', SESSION, '/session', 'Enter']);
+  await waitFor(() => screen().includes(ids.b), 'the actual session id after switching', 10000);
+  check('Enter opens the selected live session without submitting a prompt', completions === 3);
 
   check('the fixture served every model call', completions >= 3, 'completions=' + completions);
   check('the provider key is in no file the session wrote', !spawnSync('grep', ['-rlF', KEY, WORK], {encoding: 'utf8'}).stdout);
