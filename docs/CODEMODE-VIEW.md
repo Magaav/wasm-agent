@@ -29,13 +29,13 @@ value belonged; and nothing said which tools ran, whether they worked, or how lo
    step mark carries the verdict's colour (green, red, accent while a call is pending).
 2. **The script is shown once**: the first six rows, dim with syntax colours, then `… +N lines`. The
    whole script is in `/console`.
-3. **One row per inner call**: `✓ bash · ls lua/core · 0.2s`, `✗ web_read · example.com ·
-   web_http_429` (the error code, never the word "failed"), `⏳ mcp_whatsapp_send · to=me · pending
-   op-77`. A fan-out of the same tool - `Promise.all`, `.map` - is ONE row with live counts:
-   `bash ×10 ⏳4 ✓5 ✗1`.
-4. **The result is the script's value**, pretty and cut to three rows (`… +N lines (/console shows
-   all)`). An evidence envelope is replaced in the value by `…evidence` and named once under it, by
-   size and digest; its path is in `/console`, which prints the result the model received.
+3. **Click an inner call** to see its output below the status row. Click the label or body to fold
+   it again. Repeated calls with results have separate rows. Commands show stdout and stderr;
+   other tools show their text or structured result. The terminal checks the saved result's digest
+   and masks secrets before display. If the result is missing on replay, the row says so when opened.
+4. **Click `⎿ script output · N chars`** to read what the script printed and returned, separately
+   from the calls it made. Long outputs open at the beginning. One-line answers and errors stay
+   visible without a click. Ctrl+O toggles the outputs together.
 5. **Live follow.** The code-mode block that is running is expanded and streams: each call's row is
    written when the call starts and rewritten in place when it settles (`host.transcript_rewrite`),
    then the value lands under it. When a new code-mode block starts, the previous one collapses to ONE

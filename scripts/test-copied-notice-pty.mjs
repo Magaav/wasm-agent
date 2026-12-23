@@ -98,13 +98,29 @@ async function waitFor(predicate, label, timeout = 40000) {
   throw new Error('timed out waiting for ' + label + '\n' + screen().join('\n'));
 }
 
+// The frame the reader is looking at once it has stopped changing (a stream's last row can land
+// while the row is still reading it; the box and the checks below are about a settled picture).
+const settle = async () => {
+  let frame = null;
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const now = screen();
+    if (frame && frame.join('\n') === now.join('\n')) return now;
+    frame = now;
+    await sleep(150);
+  }
+  return frame;
+};
+
 let status = 0;
 try {
   await waitFor(rows => rows.some(r => r.includes('Type a message')), 'the prompt');
   tmux(['send-keys', '-t', SESSION, '-l', 'show me a fence']);
   tmux(['send-keys', '-t', SESSION, 'Enter']);
-  await waitFor(rows => rows.some(r => r.includes('\u29c9')), 'the fence and its copy icon');
-  const before = screen();
+  // The copy icon arrives with the opening fence, before the answer has stopped moving.
+  // Take the reference frame only once the closing edge has arrived and the chat is stable.
+  await waitFor(rows => rows.some(r => r.includes('\u29c9')) && rows.some(r => r.includes('└─')),
+    'the complete fence and its copy icon');
+  const before = await settle();
   const iconRow = before.findIndex(r => r.includes('\u29c9'));
   const iconCol = before[iconRow].indexOf('\u29c9');
 
@@ -163,18 +179,6 @@ try {
   const cell = (row, col) => [...(row || '')][col] ?? ' ';
   const isBar = (row, col) => BAR.includes(cell(row, col));
   const wordsRow = frame => frame.findIndex(r => /Copied 11 characters/.test(r));
-  // The frame the reader is looking at once it has stopped changing (a stream's last row can land
-  // while the row is still reading it; the box and the checks below are about a settled picture).
-  const settle = async () => {
-    let frame = null;
-    for (let attempt = 0; attempt < 80; attempt += 1) {
-      const now = screen();
-      if (frame && frame.join('\n') === now.join('\n')) return now;
-      frame = now;
-      await sleep(150);
-    }
-    return frame;
-  };
   const page = bytes => tmux(['send-keys', '-t', SESSION, '-l', bytes]);
   // The box over the frame, the four rules of the box's own rows, and the frame back afterwards.
   const boxOver = async (label, before) => {

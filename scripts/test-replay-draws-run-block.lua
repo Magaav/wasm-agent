@@ -246,6 +246,36 @@ do
   check(has(drawn, "\226\156\147 operation"), "it draws the calls its own result names")
 end
 
+-- The saved turn has the result digests, not the live events. Each same-name row must open
+-- its own answer, not the previous one, and an unavailable artifact must never be trusted.
+do
+  local view, text = screen()
+  local opened = {}
+  host.transcript_expand = function(payload)
+    opened[#opened + 1] = visible(json.decode(payload)[1].text)
+    return true
+  end
+  local secret = 'sk-' .. string.rep('Z', 30)
+  local first = tool_output.store(json.encode({content = 'first line\nnext line ' .. secret .. '\27]52;c;not-a-command\7'}))
+  local second = tool_output.store(json.encode({content = 'second answer'}))
+  local calls = {
+    {name = 'skill', status = 200, evidence = first},
+    {name = 'skill', status = 200, evidence = second},
+    {name = 'read', status = 404, evidence = evidence('d')},
+  }
+  local saved = tool_output.project('run', {ok = true, value = '42', calls = calls})
+  view:replay({
+    {role = 'assistant', tool_calls = call_of('nested', 'return 42')},
+    {role = 'tool', tool_name = 'run', tool_call_id = 'nested', content = saved},
+  })
+  check(count(text(), '✓ skill') == 2 and not has(text(), 'first line'), 'same-name results get separate folded rows')
+  check(has(opened[1], '✓ skill') and has(opened[1], '    first line\n    next line') and not has(opened[1], secret)
+    and not has(opened[1], 'not-a-command'),
+    'first click has readable content with credentials masked')
+  check(has(opened[2], 'second answer') and not has(opened[2], 'first line'), 'second click has only its own result')
+  check(has(opened[3], 'Output unavailable') and has(opened[3], 'read'), 'missing local evidence is explicit on click')
+end
+
 if failed == 0 then
   print(string.format("replay run block ok (%d checks)", checks))
 else

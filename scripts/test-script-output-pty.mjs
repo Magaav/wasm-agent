@@ -58,7 +58,8 @@ function check(name, condition, detail = '') {
 // Turn 1: a run block that returns 2,549 characters. Turn 2: a run block that throws. Then a sentence.
 const CHARS = 2549;
 const PLAN = [
-  {tool: 'run', args: {code: 'return "x".repeat(' + CHARS + ');'}, final: 'that is the long one'},
+  {tool: 'run', args: {code: 'await tools.notes_write({text:"test note"}); return "x".repeat(' + CHARS + ');'},
+    final: 'that is the long one'},
   {tool: 'run', args: {code: 'throw new Error("boom: the script failed");'}, final: 'and that one failed'},
 ];
 let turn = 0;
@@ -182,6 +183,28 @@ try {
   check('nothing of the output is printed under it', !/xxxxx/.test(text1), text1);
   check('and the /console sentence is gone', !text1.includes('the whole result is in /console'), text1);
 
+  // Exercise the actual mouse route, not just Ctrl+O: both the folded row and the body answer.
+  function click(needle) {
+    const frame = capture();
+    const row = frame.findIndex(line => line.includes(needle));
+    if (row < 0) throw new Error('no row to click: ' + needle + '\n' + frame.join('\n'));
+    const pos = (frame[row].indexOf(needle) + 1) + ';' + (row + 1);
+    tmux(['send-keys', '-t', SESSION, '-l', `\x1b[<0;${pos}M\x1b[<0;${pos}m`]);
+  }
+  check('the nested receipt is folded', !text1.includes('"replaced"'), text1);
+  click('✓ notes_write');
+  await waitFor(() => screen().includes('"replaced"'), 'click to open notes_write', 5000);
+  check('the nested tool opens without opening the script result', !screen().includes('xxxxx'), screen());
+  click('✓ notes_write');
+  await waitFor(() => !screen().includes('"replaced"'), 'click to fold notes_write', 5000);
+  click('script output');
+  await waitFor(() => screen().includes('xxxxx'), 'click to open script output', 5000);
+  check('click keeps the script output label above the content, like bash',
+    /script output · 2,549 chars.*\n    xxxxx/.test(screen()), screen());
+  click('xxxxx');
+  await waitFor(() => !screen().includes('xxxxx'), 'click to fold script output', 5000);
+  check('clicking the body restores the original label', screen().includes('script output · 2,549 chars'), screen());
+
   // ---- Ctrl+O opens it in place, and the same key folds it back ---------------------------------
   tmux(['send-keys', '-t', SESSION, 'C-o']);
   let opened = false;
@@ -190,7 +213,7 @@ try {
     opened = true;
   } catch { opened = false; }
   check('Ctrl+O draws the whole output in place', opened, screen());
-  check('and the fold row is gone while it is open', !screen().includes('script output \u00b7 2,549 chars'), screen());
+  check('Ctrl+O keeps the label too', screen().includes('script output \u00b7 2,549 chars'), screen());
   tmux(['send-keys', '-t', SESSION, 'C-o']);
   let folded = false;
   try {
