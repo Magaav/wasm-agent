@@ -3281,7 +3281,7 @@ local function attach_result(call, script)
   if not sha256 or call.output or call.detail or call.state == "pending" then return end
   local raw, err = pure("lua/core/tool_output.lua").load(sha256)
   if not raw then
-    call.detail = { "Output unavailable: " .. err }
+    call.detail = { "Output unavailable: " .. err.error }
     return
   end
   local value = pure("lua/core/run_answer.lua").decode(raw)
