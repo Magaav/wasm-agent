@@ -90,6 +90,7 @@ local function summary_of(calls)
   -- answered status 200 WITH process_exit_code 1 and stderr 'no such column: bucket_id', and the run line said
   -- only 'remote 200' - so a failed command looked like success and its empty stdout read as 'no rows'.
   if call.exit and call.exit~=0 then part=part..' exit='..tostring(call.exit) end
+  if call.program then part=part..' '..call.program end
   if call.stderr_bytes and call.stderr_bytes>0 then part=part..' stderr '..tostring(call.stderr_bytes)..' B' end
   parts[#parts+1]=part
  end
@@ -403,7 +404,8 @@ end
 -- `searchTools("select:showCall")[0]` and the compatibility alias `describeTool("showCall")` the same
 -- object, and keeps the help text in one place. The help is NOT repeated under a `schema` key: an entry
 -- says each thing once (measured 10/12: a `select:subagent` entry was 7868 B with the copy, 3961 B without).
-local function builtin_entries()
+local compose=dofile('lua/core/codemode_policy.lua').compose
+local function builtin_entries(catalog,execution)
  local entries={}
  local function add(help)
   local entry={}
@@ -420,6 +422,18 @@ local function builtin_entries()
  add(pending_calls.CANCEL_HELP)
  add(pending_calls.READ_HELP)
  add(presentation.help)
+ local bash,skill=compose(catalog,execution)
+ if bash then
+  local more=skill and ' See skill codemode-compose.' or ''
+  local contract=' One local Bash operation; final stdout: one JSON value ≤8192 bytes. Check ok before value.'..more
+  local stage=' Stage: [runtime,source,...stringArgs] (bash/python3/node), not argv. Pass data in input.'
+  add{name='program',description='JS tools.program(stage, options?)'..contract..stage,
+   code="return await tools.program(['bash','cat'],{input:{n:42}})"}
+  add{name='pipeline',description='JS tools.pipeline(stages, options?) pipes 1–6 stages.'..contract..stage,
+   code="return await tools.pipeline([['bash','echo 42'],['bash','cat']])"}
+  add{name='programResult',description='JS tools.programResult(receipt) decodes one local Bash helper result (JSON ≤8192 bytes); no new call. Keep pending op; never replay.'..more,
+   code='return tools.programResult(await wait(op,{nothrow:true}))'}
+ end
  table.sort(entries,function(a,b)return a.name<b.name end)
  return entries
 end
@@ -506,7 +520,7 @@ local function discovery_schema(schema)
 end
 
 local function tool_lookup(catalog,execution,dispatch)
- local builtins=builtin_entries()
+ local builtins=builtin_entries(catalog,execution)
  local function names()
   local list={}
   for _,schema in ipairs(catalog)do list[#list+1]=schema['function'].name end
@@ -962,6 +976,19 @@ local function start_call(s,call)
         local command = type(params) == "table" and tostring(params.command or "") or ""
         read_only = command ~= "" and dofile("lua/core/orchestration_mode.lua").read_only_command(command) or nil
       end
+      -- Only the generated wrapper owns the terminal status line. Keep raw
+      -- evidence, stream pages and the receipt fed to programResult unchanged.
+      local program
+      if call.tool=='bash' and stderr_text and type(params.command)=='string'
+          and params.command:find('wa_pipe=("$?" "${PIPESTATUS[@]}")',1,true) then
+        local start,codes=stderr_text:match('()\nwa%-pipe:%d+:%d+:([0-9 ]+)\n$')
+        if start then
+          stderr_text=stderr_text:sub(1,start-1)
+          if stderr_text~='' or exit_code~=0 then
+            program=tostring(value.op or value.operation_id or '')..' stages ['..codes:gsub(' ', ',')..']'
+          end
+        end
+      end
       local stderr_first=nil
       if stderr_text and stderr_text~='' then
         local line=stderr_text:match('([^\n]*)') or ''
@@ -969,6 +996,7 @@ local function start_call(s,call)
         stderr_first=line
       end
       local record={id=call.id,name=call.tool,node=at_node,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
+        program=program,
         exit=(exit_code~=nil and exit_code~=0) and exit_code or nil,
         stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first,pending=pending_now}
       s.calls[#s.calls+1]=record
@@ -1243,7 +1271,7 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
  -- the help text (`searchTools`, `results`, `showCall`) has one copy, and the component's batch,
  -- listing, keyword and alias answers are the node's bytes, not a second rendering of them.
  local builtins={}
- for _,entry in ipairs(builtin_entries())do
+ for _,entry in ipairs(builtin_entries(catalog,execution))do
   builtins[#builtins+1]={name=entry.name,description=tostring(entry.description or ''),
    execution=entry.execution,entry_json=json.encode(entry)}
  end
@@ -1660,7 +1688,7 @@ local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,
  local session_key=type(ctx.session_id)=='string' and ctx.session_id~='' and ctx.session_id
    or ('no-session:'..tostring(host.uuid and host.uuid() or '')..':'..tostring(host.now and host.now() or 0))
  local scope=host.sha256(json.encode({session=session_key,user=ctx.user_id,role=role,workspace=workspace,profile=ctx.subagent and ctx.subagent.allowed or nil}))
- args={code=harness.decorate(args.code,session_vars(memory,scope),select(1,pause_limits()),select(2,pause_limits())),timeout_ms=args.timeout_ms}
+ args={code=harness.decorate(args.code,session_vars(memory,scope),select(1,pause_limits()),select(2,pause_limits()),compose(catalog,execution)),timeout_ms=args.timeout_ms}
  -- One handle table for this script, on either loop: a call that outlives its wait answers
  -- {state:"pending", op} and wait(op)/cancel(op) answer it. A wait is bounded by its own wait_s and by
  -- the sandbox's CPU guard, never by a wall clock (18/11: a script is not killed for waiting).
@@ -1719,7 +1747,7 @@ local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,
     elseif returned~=nil then local ok,encoded=pcall(json.encode,returned); text=ok and encoded or nil end
     for _,call in ipairs(type(result.calls)=='table' and result.calls or {}) do
       local first=call.stderr_first
-      if type(first)=='string' and first~='' and ((call.exit and call.exit~=0) or call.ok==false) then
+      if type(first)=='string' and first~='' and (call.program or (call.exit and call.exit~=0) or call.ok==false) then
         if not (type(text)=='string' and text:find(first,1,true)) then call.stderr_dropped=first end
       end
       call.stderr_first=nil

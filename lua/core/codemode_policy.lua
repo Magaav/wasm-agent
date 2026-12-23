@@ -283,8 +283,26 @@ end
 -- sent beside it: they name a call and a direct-call shortcut the node does not offer, and a model
 -- reads every door it is shown. The connector and peer indexes stay: they are the facts a script
 -- needs, not a second guidance.
+-- A descriptor alone can be a blocked placeholder (including peer-only tools).
+-- Prompt, JS helpers and discovery all use the same local preflight.
+function M.compose(catalog,execution)
+ local have={}
+ for _,item in ipairs(catalog or {})do
+  local name=item['function'].name
+  if name=='bash' or name=='skill' then
+   local status=execution and execution(name).status
+   have[name]=status~='blocked' and status~='unknown'
+  end
+ end
+ return have.bash==true,have.skill==true
+end
 function M.prompt(catalog,opts)
  local lines={dofile('lua/core/raw_code.lua').guidance_for()}
+ local bash,skill=M.compose(opts and opts.grants or catalog,opts and opts.execution)
+ if bash then
+  lines[#lines+1]='In run with local Bash: plain commands → tools.bash; small JSON → JS helpers tools.program (one) / tools.pipeline (chain).'
+   ..(skill and ' Examples, errors & output pages: skill codemode-compose.' or '')
+ end
  local index=M.connector_index(catalog);if index then lines[#lines+1]=index end
  local peers=M.peer_index();if peers then lines[#lines+1]=peers end
  return table.concat(lines,'\n')

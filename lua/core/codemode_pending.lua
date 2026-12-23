@@ -1748,7 +1748,7 @@ end
 function M.read(dispatch, opts, asked, read_opts)
   if type(asked) ~= "string" or asked == "" then
     return { error = "read_requires_an_op", effect = "none",
-      note = "read(op, {offset, limit, stream}) takes one op id: the one a call answered as op or operation_id" }
+      note = "read(op, {offset, limit, stream}) needs h.op ?? h.operation_id from the original command; do not replay it" }
   end
   local request, refused = bash_result.page_request(read_opts)
   if not request then return refused end
@@ -2257,7 +2257,7 @@ M.WAIT_HELP = {
 M.READ_HELP = {
   name = "read_op",
   description = "read(op, {offset, limit, stream}) - also tools.read_op(op, {...}) - reads one page of a command's output from a byte cursor, while it runs or after: {op, operation_id, stream, offset, next_offset, content, available_bytes, text_lossy} and content_base64 when text_lossy is true. stream is stdout (default) or stderr, offset defaults to 0, and limit (at most 24576 bytes, one page) defaults to what operation read reads. Follow next_offset to read on. A handle started on a peer is read on that peer and the page names its node. It dispatches nothing with an effect.",
-  code = "const h = await tools.bash({command:'make all', wait_s:0});\nlet page = await read(h.op);\nwhile (page.next_offset < page.available_bytes) page = await read(h.op, {offset: page.next_offset});\nreturn page.content.slice(-400);",
+  code = "const h = await tools.bash({command:'make all', wait_s:0});\nconst op = h.op ?? h.operation_id; let page = await read(op);\nwhile (page.next_offset < page.available_bytes) page = await read(op, {offset: page.next_offset});\nreturn page.content.slice(-400);",
 }
 
 M.PENDING_HELP = {

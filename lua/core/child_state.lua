@@ -288,30 +288,35 @@ end
 -- The turn's claim: this process image runs this row now, and the row says so. Answers (row, claimed): a row
 -- that is already settled is NOT claimed (`claimed` false, `why` says 'settled'), and its caller must not run
 -- the turn - a settled row is final.
-function M.claim(session_id, at)
+function M.claim(session_id, at, turn_id)
   if type(session_id) ~= 'string' or session_id == '' then return nil, false, 'no_session' end
   local row = M.row_by_session(session_id)
   if not row then return nil, false, 'no_child_row' end
   if M.SETTLED[tostring(row.state or '')] then return row, false, 'settled' end
   at = at or now()
   local me = M.runtime()
-  exec("UPDATE sessions SET state='running', run_started_at=COALESCE(run_started_at,?), lease_until=?, "
-    .. "last_progress_at=?, host_pid=?, host_boot=? WHERE id=? AND kind='child' AND state NOT IN " .. SETTLED_SQL,
-    { at, at + M.lease_seconds(), at, me.pid, me.boot, session_id })
-  return M.row_by_session(session_id) or row, true
+  local changed = exec("UPDATE sessions SET state='running', run_started_at=COALESCE(run_started_at,?), lease_until=?, "
+    .. "last_progress_at=?, host_pid=?, host_boot=? WHERE id=? AND child_id=? AND kind='child' AND state NOT IN " .. SETTLED_SQL,
+    { at, at + M.lease_seconds(), at, me.pid, me.boot, session_id, turn_id or row.child_id })
+  local current = M.row_by_session(session_id) or row
+  if changed.changes ~= 1 then
+    return current, false, current.child_id ~= (turn_id or row.child_id) and 'superseded' or 'settled'
+  end
+  return current, true
 end
 
 -- The terminal write of the turn itself. `state` is the label the turn reported; the internal `unknown` a
 -- runtime may hold is never a row state, so anything that is not terminal lands as 'failed' with its error,
 -- exactly as session_row.rs decides it. Answers true when this write is the one that settled the row.
-function M.settle(session_id, state, result, error, at)
+function M.settle(session_id, state, result, error, at, turn_id)
   if type(session_id) ~= 'string' or session_id == '' then return false end
   state = tostring(state or '')
   local label = M.SETTLED[state] and state or 'failed'
   at = at or now()
   local changed = exec("UPDATE sessions SET state=?, result=?, error=?, settled_at=?, lease_until=NULL, "
-    .. "last_progress_at=? WHERE id=? AND kind='child' AND state NOT IN " .. SETTLED_SQL,
-    { label, result ~= nil and json.encode(result) or NULL, tostring(error or ''), at, at, session_id })
+    .. "last_progress_at=? WHERE id=? AND kind='child' AND state NOT IN " .. SETTLED_SQL
+    .. (turn_id and ' AND child_id=?' or ''),
+    { label, result ~= nil and json.encode(result) or NULL, tostring(error or ''), at, at, session_id, turn_id })
   return changed.changes == 1
 end
 

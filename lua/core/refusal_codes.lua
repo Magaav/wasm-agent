@@ -295,6 +295,7 @@ return {
   ['mesh_unavailable']='binding.lua, nodes.lua',
   ['message_changed']='session_view.lua',
   ['message_range_out_of_bounds']='session_view.lua',
+  ['missing_followup_prompt']='subagents.lua',
   ['mixed_edit_forms']='file_tools.lua',
   ['mode_unknown']='remote_update.lua',
   ['model_less_requires_an_explicit_value']='provider.lua',
