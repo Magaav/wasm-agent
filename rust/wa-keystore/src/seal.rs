@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::{Error, Result};
 
 /// The one blob version this build writes and reads.
-const BLOB_VERSION: u8 = 1;
+pub(crate) const BLOB_VERSION: u8 = 1;
 
 pub(crate) fn seal_with(key: &[u8; 32], context: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));

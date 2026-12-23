@@ -270,6 +270,7 @@ cat > "$work/vault-launcher" <<'SH'
 set -eu
 [ "$HOME" = "$WASM_AGENT_HOME" ] && [ "$WASM_AGENT_VAULT_DIR" = "$HOME/.wasm-agent/vault" ] || exit 2
 case "$*" in
+  'vault --help') printf 'usage: wa vault <command>\n  status read\n  init create\n' ;;
   'vault status')
     if [ -f "$HOME/vault-init" ]; then
       printf 'root: present\nslot a\tpassphrase\tneeds a human (wa vault unlock)\tcreated 0\ndurable slots: 1 (automatic: 0)\n'

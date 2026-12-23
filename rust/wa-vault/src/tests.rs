@@ -567,3 +567,63 @@ fn windows_rss_kib() -> Option<u64> {
     let counters = unsafe { counters.assume_init() };
     Some((counters.WorkingSetSize / 1024) as u64)
 }
+
+#[test]
+fn ensure_serializes_create_and_reports_only_non_secret_boot_state() {
+    use crate::ensure::ensure;
+    let dir = temp("ensure").join("vault");
+    let opts = wa_keystore::Options::new(&dir).with_protection(wa_keystore::Protection::PassphraseFile);
+    assert_eq!(ensure(&opts, false).state, "missing");
+    assert!(!dir.exists());
+    assert_eq!(ensure(&opts, true).state, "missing");
+    assert!(!dir.join(wa_keystore::ROOT_FILE).exists());
+    let supplied = opts.clone().with_passphrase(PASSPHRASE);
+    let lease = FileStore::exclusive(dir.clone()).unwrap();
+    assert_eq!(ensure(&supplied, true).state, "vault_busy");
+    drop(lease);
+    let created = ensure(&supplied, true);
+    assert!(created.provisioned && created.verified && !created.automatic);
+    assert_eq!(created.action, "created");
+    let bytes = std::fs::read(dir.join(wa_keystore::ROOT_FILE)).unwrap();
+    let rerun = ensure(&supplied, true);
+    assert_eq!(rerun.action, "none");
+    let locked = ensure(&opts, false);
+    assert_eq!(locked.state, "owner_required");
+    assert!(locked.provisioned && !locked.verified);
+    let refused = ensure(&opts.clone().with_passphrase(PLANTED), true);
+    assert!(!refused.provisioned);
+    let report = serde_json::to_string(&[created, rerun, locked, refused]).unwrap();
+    for forbidden in [PLANTED, PASSPHRASE, dir.to_str().unwrap()] {
+        assert!(!report.contains(forbidden));
+    }
+    assert_eq!(std::fs::read(dir.join(wa_keystore::ROOT_FILE)).unwrap(), bytes);
+}
+
+#[test]
+fn ensure_preserves_orphaned_and_ambiguous_state() {
+    for file in [crate::store::DOC_FILE, crate::store::AUDIT_FILE, "slot-passphrase-old.wrap",
+                 wa_keystore::MANIFEST_FILE, wa_keystore::ROOT_FILE] {
+        let dir = temp("partial");
+        let opts = wa_keystore::Options::new(&dir).with_protection(wa_keystore::Protection::PassphraseFile)
+            .with_passphrase(PASSPHRASE);
+        std::fs::write(dir.join(file), PLANTED).unwrap();
+        let report = crate::ensure::ensure(&opts, true);
+        assert!(!report.provisioned);
+        assert_ne!(report.state, "missing");
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), PLANTED.as_bytes());
+        assert_eq!(dir.join(wa_keystore::ROOT_FILE).exists(), file == wa_keystore::ROOT_FILE);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn ensure_refuses_dangling_links_and_foreign_homes() {
+    let dir = temp("linked");
+    let other = temp("other");
+    std::os::unix::fs::symlink(&other, dir.join(".wasm-agent")).unwrap();
+    let redirected = wa_keystore::Options::new(dir.join(".wasm-agent/vault"));
+    assert_eq!(crate::ensure::ensure(&redirected, true).state, "vault_invalid");
+    assert!(!other.join("vault").exists());
+    std::os::unix::fs::symlink(dir.join("absent"), other.join(wa_keystore::ROOT_FILE)).unwrap();
+    assert_eq!(crate::ensure::ensure(&wa_keystore::Options::new(&other), true).state, "vault_invalid");
+}

@@ -397,6 +397,16 @@ pub struct Added {
     pub recovery_code: Option<RecoveryCode>,
 }
 
+/// Non-secret result of checking reboot protection independently of the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    Verified(SlotKind),
+    Enrolled(SlotKind),
+    OwnerRequired,
+    Volatile,
+    Locked,
+}
+
 /// One slot's state as `wa vault status` reports it, without opening the vault.
 #[derive(Clone, Debug)]
 pub struct SlotState {
@@ -689,13 +699,22 @@ impl Keystore {
         let id = if kind == SlotKind::Keyring {
             "keyring".to_string()
         } else {
+            let mut attempts = 0;
             loop {
+                attempts += 1;
+                if attempts > 32 {
+                    return Err(Error::bad("slot_path_unavailable"));
+                }
                 let mut tag = [0u8; 2];
                 ring::rand::SystemRandom::new()
                     .fill(&mut tag)
                     .map_err(|_| Error::bad("keystore_entropy_unavailable"))?;
                 let id = format!("{}-{}", kind.as_str(), hex(&tag));
-                if !manifest.slots.iter().any(|slot| slot.id == id) {
+                let unused = |ext| matches!(
+                    self.dir.join(format!("slot-{id}.{ext}")).symlink_metadata(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if !manifest.slots.iter().any(|slot| slot.id == id) && unused("wrap") && unused("cred") {
                     break id;
                 }
             }
@@ -810,8 +829,7 @@ impl Keystore {
         }
     }
 
-    /// Read a vault's slots and their states without unlocking or creating anything.
-    pub fn inspect(options: &Options) -> Result<Inspection> {
+    fn existing_manifest(options: &Options) -> Result<Option<Manifest>> {
         let dir = &options.dir;
         let root_file = dir.join(ROOT_FILE);
         let manifest = match Manifest::read(dir)? {
@@ -823,6 +841,112 @@ impl Keystore {
             }
             None => None,
         };
+        Ok(manifest)
+    }
+
+    /// Inspect the durable wraps directly. Unlike open_slots this never refreshes
+    /// last_used, reseeds a cache, or mistakes a keyring hit for reboot safety.
+    /// The caller owns the vault lease and decides whether the directory is new.
+    pub fn ensure_durable(options: &Options, repair: bool) -> Result<Durability> {
+        let scratch = options.scratch_default()?;
+        let options = scratch.as_ref().unwrap_or(options);
+        let Some(mut manifest) = Self::existing_manifest(options)? else {
+            return Err(Error::bad("keystore_root_missing"));
+        };
+        if manifest.persisted && (manifest.root_id.len() != 16 || !manifest.root_id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(Error::bad("keystore_slots_corrupt"));
+        }
+        let mut store = Self::unopened(options);
+        let mut owner = false;
+        let mut verified = None;
+        let mut files = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for slot in &manifest.slots {
+            if !files.insert(&slot.file) || !ids.insert(&slot.id) || !safe_file(&slot.id)
+                || (slot.file != ROOT_FILE && !slot.file.starts_with("slot-"))
+            {
+                return Err(Error::bad("keystore_slots_corrupt"));
+            }
+            if !slot.kind.durable() {
+                continue;
+            }
+            let plain = match slot.kind {
+                SlotKind::Recovery | SlotKind::Passphrase => {
+                    let blob = store.slot_blob(slot).map_err(|_| Error::bad("slot_file_missing"))?;
+                    if blob.len() != crate::PASSPHRASE_ROOT_LEN || blob[16] != seal::BLOB_VERSION {
+                        return Err(Error::bad("keystore_root_corrupt"));
+                    }
+                    match (slot.kind, &options.passphrase) {
+                        (SlotKind::Passphrase, Some(secret)) => Self::decrypt_passphrase(&blob, secret)?,
+                        _ => {
+                            owner = true;
+                            continue;
+                        }
+                    }
+                }
+                _ => store.open_automatic_slot(slot).map_err(|_| Error::bad("durable_slot_unavailable"))?,
+            };
+            let root: &[u8; 32] = plain.as_slice().try_into().map_err(|_| Error::bad("keystore_root_corrupt"))?;
+            if manifest.persisted && root_id(root) != manifest.root_id {
+                return Err(Error::bad("root_mismatch"));
+            }
+            if slot.kind.automatic() || verified.is_none() {
+                verified = Some(slot.kind);
+            }
+        }
+        if let Some(kind) = verified {
+            return Ok(Durability::Verified(kind));
+        }
+        if owner {
+            return Ok(Durability::OwnerRequired);
+        }
+        // Only an unambiguous, still-readable volatile primary is eligible.
+        // No host fallback, recovery code, or change to the old wrapping key.
+        if manifest.slots.len() != 1 || manifest.slots[0].file != ROOT_FILE {
+            return Err(Error::bad("keystore_slots_corrupt"));
+        }
+        let Ok(plain) = store.open_automatic_slot(&manifest.slots[0]) else {
+            return Ok(Durability::Locked);
+        };
+        let root: &[u8; 32] = plain.as_slice().try_into().map_err(|_| Error::bad("keystore_root_corrupt"))?;
+        if manifest.persisted && manifest.root_id != root_id(root) {
+            return Err(Error::bad("root_mismatch"));
+        }
+        if !repair {
+            return Ok(Durability::Volatile);
+        }
+        store.root = Some(Zeroizing::new(*root));
+        let request = if store.auto_durable && creds::available(&store.creds_bin, SlotKind::Tpm2).is_ok() {
+            SlotRequest::Tpm2
+        } else if let Some(secret) = &options.passphrase {
+            SlotRequest::Passphrase(secret.clone())
+        } else {
+            return Ok(Durability::Volatile);
+        };
+        let slot = store.stage_slot(&mut manifest, request)?.slot;
+        let mut publish = || -> Result<Durability> {
+            let back = match (slot.kind, &options.passphrase) {
+                (SlotKind::Passphrase, Some(secret)) => store.open_passphrase_slot(&slot, secret)?,
+                _ => store.open_automatic_slot(&slot).map_err(|_| Error::bad("durable_slot_unavailable"))?,
+            };
+            if back.as_slice() != root {
+                return Err(Error::bad("root_mismatch"));
+            }
+            manifest.write(&options.dir)?;
+            Ok(Durability::Enrolled(slot.kind))
+        };
+        let result = publish();
+        if result.is_err() {
+            let _ = std::fs::remove_file(options.dir.join(&slot.file));
+        }
+        result
+    }
+
+    /// Read a vault's slots and their states without unlocking or creating anything.
+    pub fn inspect(options: &Options) -> Result<Inspection> {
+        let dir = &options.dir;
+        let manifest = Self::existing_manifest(options)?;
+        let root_file = dir.join(ROOT_FILE);
         let protection = if root_file.exists() {
             std::fs::read(&root_file).ok().and_then(|blob| Keystore::protection_for_file(options, &blob).ok())
         } else {

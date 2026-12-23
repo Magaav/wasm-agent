@@ -31,7 +31,7 @@ mod seal;
 mod creds;
 mod slots;
 
-pub use slots::{Added, Inspection, RecoveryCode, Slot, SlotKind, SlotRequest, SlotState, MANIFEST_FILE};
+pub use slots::{Durability, Added, Inspection, RecoveryCode, Slot, SlotKind, SlotRequest, SlotState, MANIFEST_FILE};
 
 /// The `systemd-creds` binary the `tpm2`/`host` slots call (from PATH).
 const DEFAULT_CREDS_BIN: &str = "systemd-creds";

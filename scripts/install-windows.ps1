@@ -388,7 +388,7 @@ function Invoke-WaVaultProbe([Diagnostics.ProcessStartInfo]$Start) {
     $reply = $process.StandardOutput.ReadToEnd()
     $process.WaitForExit()
     if ($process.ExitCode -ne 0) { throw "vault_command_failed: $($Start.Arguments); check wa vault status" }
-    if ($Start.Arguments -eq 'vault status') { return $reply }
+    if ($Start.Arguments -ne 'vault init --no-recovery') { return $reply }
   } finally { $process.Dispose() }
 }
 
@@ -400,8 +400,23 @@ function Initialize-WaClientVault([string]$Directory, [string]$Exe) {
       throw "vault_reparse_point: $dir"
     }
   }
-  $start = New-WaClientProbe $Directory $Exe 'vault status'
+  $start = New-WaClientProbe $Directory $Exe 'vault --help'
   $start.EnvironmentVariables['WASM_AGENT_VAULT_DIR'] = $vault
+  $usage = Invoke-WaVaultProbe $start
+  if ($usage -cnotmatch '(?m)^usage: wa vault <command>') { throw 'vault_help_failed' }
+  if ($usage -cmatch '(?m)^  ensure ') {
+    $start.Arguments = 'vault ensure --json'
+    $result = (Invoke-WaVaultProbe $start) | ConvertFrom-Json
+    if ($result.provisioned -ne $true) { throw 'vault_not_ready' }
+    if ($result.state -ceq 'owner_required') {
+      Write-Output 'Node vault: owner_required; verify saved recovery or passphrase privately.'
+    } elseif ($result.state -ceq 'ready' -and $result.verified -eq $true) {
+      Write-Output 'Node vault: present, durable slot verified.'
+    } else { throw 'vault_not_ready' }
+    return
+  }
+  if ($usage -cnotmatch '(?m)^  status ' -or $usage -cnotmatch '(?m)^  init ') { throw 'vault_help_failed' }
+  $start.Arguments = 'vault status'
   $state = (Invoke-WaVaultProbe $start) -split '\r?\n'
   if ((($state -cmatch '^root:') -join ',') -ceq 'root: missing') {
     $start.Arguments = 'vault init --no-recovery'
@@ -414,7 +429,7 @@ function Initialize-WaClientVault([string]$Directory, [string]$Exe) {
       !($state -cmatch '^slot [^\t]+\t(dpapi|passphrase|recovery)\t(automatic|needs a human \(wa vault unlock\))\t')) {
     throw 'vault_not_ready: preserve the existing vault; inspect wa vault status'
   }
-  Write-Output 'Node vault: present, durable slot verified.'
+  Write-Output 'Node vault: legacy release, durable slot present; unlock not verified.'
 }
 
 function Invoke-WaGuestIdentity([Diagnostics.ProcessStartInfo]$Start, [string]$Config) {

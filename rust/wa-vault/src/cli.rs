@@ -52,6 +52,29 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" => status_command(&options),
+        "ensure" => {
+            // A misspelled --check or a dangling --dir must never provision
+            // the default vault. Do not echo arbitrary arguments on refusal.
+            let mut seen = std::collections::HashSet::new();
+            if !options.positional.is_empty() || options.flags.iter().any(|(flag, value)| {
+                !seen.insert(flag) || match flag.as_str() {
+                    "--check" | "--json" => value.is_some(),
+                    "--dir" => value.as_ref().is_none_or(|v| v.trim().is_empty()),
+                    _ => true,
+                }
+            }) {
+                return Err("vault_ensure_arguments_invalid".into());
+            }
+            let dir = vault_dir(&options)?;
+            let report = crate::ensure::ensure(&wa_keystore::Options::from_env(dir), !options.has("--check"));
+            if options.has("--json") {
+                println!("{}", serde_json::json!(report));
+            } else {
+                println!("vault_ensure: {} action={} protection={} verified={} automatic={} next={}",
+                    report.state, report.action, report.protection.unwrap_or("none"), report.verified, report.automatic, report.next);
+            }
+            if report.provisioned { Ok(()) } else { Err(format!("{}: {}", report.state, report.next)) }
+        }
         "init" => init_command(&options),
         "unlock" => unlock_command(&options, options.has("--recovery-code")),
         "recover" => {
@@ -573,6 +596,8 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
 
   status                      where the vault is, its key slots and whether the keyring key
                               survived (never a value; does not unlock or create anything)
+  ensure [--check] [--json]   ensure durable protection; --check never writes. owner_required
+                              means present, NOT verified. Never prompts or emits a secret.
   init [--no-recovery]        create a vault: keyring + tpm2 (where available) + a recovery
                               code printed ONCE; --no-recovery requires another durable slot
   migrate-keyring [--recovery-code] [--stdin]  Verify human recovery and migrate this Linux vault
@@ -872,7 +897,11 @@ fn create_vault(options: &Flags, dir: &Path) -> Result<(), String> {
 
 fn init_command(options: &Flags) -> Result<(), String> {
     let dir = vault_dir(options)?;
-    if has_root(&dir) {
+    crate::ensure::check_path(&dir)?;
+    wa_host_support::paths::private_dir(&dir);
+    crate::ensure::has_material(&dir)?;
+    let _lease = FileStore::exclusive(dir.clone())?;
+    if crate::ensure::has_material(&dir)? {
         return Err(format!("vault_exists: {} already has a root key; use wa vault slot add", dir.display()));
     }
     create_vault(options, &dir)
@@ -884,6 +913,7 @@ fn unlock_command(options: &Flags, recovery: bool) -> Result<(), String> {
     if !has_root(&dir) {
         return Err("vault_missing: run wa vault init".to_string());
     }
+    let _lease = FileStore::exclusive(dir.clone())?;
     let automatic = if recovery { None } else { wa_keystore::Keystore::open(&wa_keystore::Options::from_env(&dir)).ok() };
     let mut keystore = match automatic {
         Some(keystore) => keystore,
@@ -917,6 +947,7 @@ fn unlock_command(options: &Flags, recovery: bool) -> Result<(), String> {
 }
 
 fn lock_command(options: &Flags) -> Result<(), String> {
+    let _lease = FileStore::exclusive(vault_dir(options)?)?;
     let (keystore, _) = open_keystore(options)?;
     let dropped = keystore.forget_keyring_key().map_err(keystore_error)?;
     println!("locked: keyring key {}", if dropped { "dropped" } else { "was already absent" });
@@ -941,6 +972,7 @@ fn slot_command(options: &Flags) -> Result<(), String> {
             if !has_root(&dir) {
                 return Err("vault_missing: run wa vault init".to_string());
             }
+            let _lease = FileStore::exclusive(dir.clone())?;
             let mut keystore =
                 wa_keystore::Keystore::open(&wa_keystore::Options::from_env(&dir)).map_err(keystore_error)?;
             print_note(&keystore);
@@ -952,6 +984,7 @@ fn slot_command(options: &Flags) -> Result<(), String> {
         "remove" => {
             let id = options.positional.get(1).cloned().ok_or_else(|| "argument_required:id".to_string())?;
             let dir = vault_dir(options)?;
+            let _lease = FileStore::exclusive(dir.clone())?;
             let mut keystore =
                 wa_keystore::Keystore::open(&wa_keystore::Options::from_env(&dir)).map_err(keystore_error)?;
             print_note(&keystore);
@@ -974,6 +1007,7 @@ fn reinit_command(options: &Flags) -> Result<(), String> {
     if !has_root(&dir) {
         return Err("vault_missing: run wa vault init".to_string());
     }
+    let _lease = FileStore::exclusive(dir.clone())?;
     let env = wa_keystore::Options::from_env(&dir);
     let inspection = wa_keystore::Keystore::inspect(&env).map_err(keystore_error)?;
     if inspection.durable > 0 {
@@ -993,7 +1027,7 @@ fn reinit_command(options: &Flags) -> Result<(), String> {
     }
     std::fs::rename(&dir, &aside).map_err(|error| format!("reinit_move_aside:{error}"))?;
     println!("old vault ({why}) moved aside, not deleted: {}", aside.display());
-    create_vault(options, &dir)
+    init_command(options)
 }
 
 fn open_policy(options: &Flags) -> Result<Policy, String> {
@@ -1087,6 +1121,14 @@ impl Flags {
             .iter()
             .find(|(flag, _)| flag == name)
             .and_then(|(_, value)| value.clone())
+    }
+}
+
+#[test]
+fn ensure_refuses_ambiguous_arguments_before_resolving_a_vault() {
+    for command in ["ensure --dire", "ensure --dir --check", "ensure --chek", "ensure --dir one --dir two", "ensure secret"] {
+        let args: Vec<_> = command.split_whitespace().map(str::to_string).collect();
+        assert_eq!(dispatch(&args).unwrap_err(), "vault_ensure_arguments_invalid");
     }
 }
 

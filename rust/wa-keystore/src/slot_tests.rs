@@ -124,6 +124,8 @@ fn after_a_reboot_the_tpm2_slot_opens_with_no_human_and_reseeds_the_keyring() {
     let inspected = Keystore::inspect(&opts(&dir, ring, DEFAULT_CREDS_BIN)).expect("inspect");
     assert_eq!(inspected.keyring_key, "lost");
     assert_eq!(inspected.tpm2, "available");
+    assert_eq!(Keystore::ensure_durable(&opts(&dir, ring, DEFAULT_CREDS_BIN), true).unwrap(), Durability::Verified(SlotKind::Tpm2));
+    assert!(keyring::read_existing(&dir, ring).unwrap().is_none(), "ensure never reseeds the keyring");
 
     let rebooted = open(&opts(&dir, ring, DEFAULT_CREDS_BIN)).expect("tpm2 opens alone");
     assert!(rebooted.opened_by().unwrap().starts_with("tpm2-"));
@@ -232,12 +234,17 @@ fn a_lost_keyring_only_vault_is_named_and_status_says_the_key_is_lost() {
     let healthy = Keystore::inspect(&forced).expect("inspect");
     assert_eq!(healthy.keyring_key, "present");
     assert_eq!(healthy.durable, 0);
+    assert_eq!(Keystore::ensure_durable(&forced, true).unwrap(), Durability::Volatile);
+    assert!(!dir.join(MANIFEST_FILE).exists());
     drop(keystore);
 
     assert!(keyring::forget(&dir, ring).unwrap(), "the reboot");
     let inspected = Keystore::inspect(&forced).expect("inspect without opening");
     assert_eq!(inspected.keyring_key, "lost");
     assert!(inspected.slots[0].state.starts_with("lost"), "{}", inspected.slots[0].state);
+    assert_eq!(Keystore::ensure_durable(&forced, true).unwrap(), Durability::Locked);
+    assert!(!dir.join(MANIFEST_FILE).exists());
+    assert_eq!(std::fs::read(dir.join(ROOT_FILE)).unwrap(), blob);
     let error = open(&forced).err().expect("locked for good");
     assert!(error.reason().starts_with("vault_keyring_lost_no_durable_slot:"), "{}", error.reason());
     assert!(error.reason().contains("wa vault reinit"));
@@ -258,4 +265,33 @@ fn no_secret_reaches_the_manifest_the_options_debug_or_the_notes() {
     assert!(manifest.starts_with("wa-keystore-slots v1\nroot_id\t"), "{manifest}");
     assert!(!all_files(&dir).windows(22).any(|window| window == b"very-secret-passphrase"));
     assert!(!keystore.note().unwrap_or("").contains("very-secret-passphrase"));
+}
+
+#[test]
+fn ensure_migrates_only_a_live_keyring_once_and_checks_the_same_root_after_reboot() {
+    let dir = temp("ensure");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
+    let bare = opts(&dir, ring, NO_CREDS);
+    let legacy = Keystore::open(&bare).unwrap();
+    let original = generate_root().unwrap();
+    let blob = legacy.wrap_root(&original, &mut None).unwrap();
+    write_0600(&dir.join(ROOT_FILE), &blob).unwrap();
+    let supplied = bare.clone().with_passphrase("fixture only");
+    assert_eq!(Keystore::ensure_durable(&supplied, false).unwrap(), Durability::Volatile);
+    assert!(!dir.join(MANIFEST_FILE).exists());
+    assert_eq!(Keystore::ensure_durable(&supplied, true).unwrap(), Durability::Enrolled(SlotKind::Passphrase));
+    let manifest = std::fs::read(dir.join(MANIFEST_FILE)).unwrap();
+    assert_eq!(Keystore::ensure_durable(&supplied, true).unwrap(), Durability::Verified(SlotKind::Passphrase));
+    assert_eq!(Keystore::ensure_durable(&bare, true).unwrap(), Durability::OwnerRequired);
+    assert_eq!(std::fs::read(dir.join(MANIFEST_FILE)).unwrap(), manifest);
+    assert_eq!(std::fs::read(dir.join(ROOT_FILE)).unwrap(), blob);
+    assert!(keyring::forget(&dir, ring).unwrap());
+    assert_eq!(Keystore::ensure_durable(&supplied, false).unwrap(), Durability::Verified(SlotKind::Passphrase));
+    assert!(keyring::read_existing(&dir, ring).unwrap().is_none());
+    let reopened = open(&supplied).unwrap();
+    assert!(reopened.root().unwrap().as_ref() == original.as_ref());
+    let slot = reopened.slots().into_iter().find(|s| s.kind.durable()).unwrap();
+    std::fs::remove_file(dir.join(slot.file)).unwrap();
+    assert!(Keystore::ensure_durable(&supplied, true).is_err(), "a cache hit must not hide a missing wrap");
 }
