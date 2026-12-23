@@ -123,8 +123,44 @@ check(tostring(approve.who_asks(detached, noenv)):find('no terminal', 1, true), 
 check(tostring(approve.who_asks(operator, function(n) return n == 'WASM_AGENT_IN_TURN' and '1' or nil end)):find('WASM_AGENT_IN_TURN', 1, true),
   'a turn marker refuses even on an operator-looking tree')
 check(tostring(approve.who_asks(function() return nil end, noenv)):find('cannot be read', 1, true), 'unknown is refused')
+approve.getenv = noenv
 local io6 = recorder()
 local cli = approve.act_request(io6.say, nil, 'send', 'req-000000000000', nil)
-check(type(cli) == 'table' and (cli.error == 'operator_request_not_operator' or cli.error == nil), 'the CLI path asks who_asks first: ' .. json.encode(cli))
+check(type(cli) == 'table' and cli.error == 'operator_request_not_operator', 'the CLI path asks who_asks first: ' .. json.encode(cli))
+
+-- 7. a master's own top-level session is the operator's surface (lua/core/authority.lua): it decides a
+-- request, including its own, without a human terminal; a guest or child session stays refused.
+local author = dofile('lua/core/authority.lua')
+check(author.session_is_top_level_master(sid), 'the master top-level session is recognised: ' .. tostring(sid))
+local guest_sid = memory.start_session('', 'guest request', { user_id = 'guest' })
+check(not author.session_is_top_level_master(guest_sid), 'a guest session is not the operator surface')
+local function env_for(id)
+  return function(name)
+    if name == 'WA_OPERATION_SESSION' or name == 'WA_SESSION_ID' then return id end
+    return nil
+  end
+end
+approve.getenv = env_for(sid)
+local master_io = recorder()
+local settled_cli = approve.act_request(master_io.say, nil, 'send', first.request, nil)
+check(type(settled_cli) == 'table' and settled_cli.error == 'operator_request_settled',
+  'a master top-level session passes the CLI gate (settled request): ' .. json.encode(settled_cli))
+local third = value_of(run("return await tools.node_update({node:'peer-nowhere', reason:'row 29 top-level self'})"))
+check(third.state == 'waiting_operator' and third.request ~= first.request, 'files a waiting request: ' .. json.encode(third))
+local self_ok = approve.decide_request(third.request, true, nil, stub)
+check(self_ok.ok == true and self_ok.request.state == 'approved' and #ran == 2,
+  'the master top-level session approves its own request: ' .. json.encode(self_ok))
+approve.getenv = env_for(guest_sid)
+local guest_cli = approve.act_request(recorder().say, nil, 'send', third.request, nil)
+check(type(guest_cli) == 'table' and guest_cli.error == 'operator_request_not_operator',
+  'a guest session is refused by the CLI gate: ' .. json.encode(guest_cli))
+approve.getenv = function(name)
+  if name == 'WASM_AGENT_PROVENANCE' then return 'child' end
+  return env_for(sid)(name)
+end
+local child_cli = approve.act_request(recorder().say, nil, 'send', third.request, nil)
+check(type(child_cli) == 'table' and child_cli.error == 'operator_request_not_operator',
+  'a child session is refused even when the env names a master session: ' .. json.encode(child_cli))
+approve.getenv = noenv
 
 print('node update request ok (' .. checks .. ' checks)')

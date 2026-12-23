@@ -32,6 +32,16 @@ local M = {}
 -- is compiled into a fresh environment whose `dofile` is routed, so a reloaded `/approve` draws with
 -- the reload tree's balloon, and this module keeps no state of its own that a swap would drop.
 local balloon = dofile('lua/core/balloon.lua')
+local authority = dofile('lua/core/authority.lua')
+
+-- Test seam for the environment questions below (unset = host.getenv).
+M.getenv = nil
+local function env(name)
+  local fn = M.getenv or (type(host) == 'table' and host.getenv) or nil
+  if type(fn) ~= 'function' then return nil end
+  local ok, value = pcall(fn, name)
+  return ok and value or nil
+end
 
 -- The one routed door. `whatsapp.route` names the node that holds the account (nil = this one), and
 -- `whatsapp.forward` is the ordinary remote call with the answer kept as it is. A test injects
@@ -663,9 +673,10 @@ function M.decide_request(id, approve, note, opts)
   local row = rows[id]
   if not row then return { ok = false, error = 'operator_request_unknown', request = id } end
   if row.state ~= 'waiting_operator' then return { ok = false, error = 'operator_request_settled', request = id, state = row.state } end
-  -- The requesting session's own shell (`wa approve` through its bash) is not the operator.
-  local ambient = host.getenv and tostring(host.getenv('WA_SESSION_ID') or '') or ''
-  if ambient ~= '' and ambient == row.session_id then
+  -- The requesting session's own shell (`wa approve` through its bash) is not the operator, unless
+  -- that session is a master's own top-level session: that is the operator's surface (authority.lua).
+  local ambient = tostring(env('WA_SESSION_ID') or '')
+  if ambient ~= '' and ambient == row.session_id and not authority.session_is_top_level_master(ambient) then
     return { ok = false, error = 'operator_request_self_approval', request = id }
   end
   local wake = opts.wake or default_wake
@@ -736,11 +747,15 @@ end
 
 function M.act_request(say, ctx, action, id, text)
   if ctx == nil and action ~= 'show' then
-    -- The command line (lua/core/init.lua passes no ctx); the TUI passes its own.
-    local why = M.who_asks()
-    if why then
-      say('  operator_request_not_operator: ' .. why .. '. Decide it at your own terminal or with /approve in the TUI.')
-      return { error = 'operator_request_not_operator', request = id, reason = why }
+    -- The command line (lua/core/init.lua passes no ctx); the TUI passes its own. A master's own
+    -- top-level session decides as the operator (authority.lua); everyone else still needs the
+    -- operator's own terminal (who_asks).
+    if authority.asking_master_session({ getenv = M.getenv }) == nil then
+      local why = M.who_asks(nil, M.getenv)
+      if why then
+        say('  operator_request_not_operator: ' .. why .. '. Decide it at your own terminal or with /approve in the TUI.')
+        return { error = 'operator_request_not_operator', request = id, reason = why }
+      end
     end
   end
   if action == 'show' then

@@ -24,6 +24,7 @@ local path_guard = dofile("lua/core/path_guard.lua")
 -- session pays nothing (lua/core/bash_containment.lua says what it is, what it is not, what was measured).
 local containment = dofile("lua/core/bash_containment.lua")
 local mcp = dofile('lua/core/mcp.lua')
+local authority = dofile('lua/core/authority.lua')
 local envelope = dofile('lua/core/envelope.lua')
 local web = dofile('lua/core/web.lua')
 local diagnose = dofile("lua/core/diagnose.lua")
@@ -2092,6 +2093,13 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- model=true: this is the model's door (a script's tools.mcp, a direct call, a peer's dispatch), so the registry
     -- refuses it the grants only a person may make - 'read' (lua/core/mcp.lua, M.control put and M.add).
     local control={role=role,subagent=ctx.subagent,session_id=ctx.session_id,cwd=session_cwd(memory,ctx),model=true}
+    -- A master's own top-level session is the operator's surface (lua/core/authority.lua): MCP
+    -- management is free for it - vault connectors and read grants need no human-only marks. Row
+    -- ownership (created_by) stays the model's, as a tool call always was.
+    if is_master(role) and not ctx.subagent and not ctx.remote and not ctx.peer
+        and authority.session_is_top_level_master(ctx.session_id,memory) then
+      control.top_level_master=true
+    end
     if (args.action==nil or args.action=='list') and (role=='master' or role=='admin') and not ctx.subagent then
       return mcp.summary(args.id)
     end

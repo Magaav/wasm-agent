@@ -357,7 +357,7 @@ local function run_control(command, arg, session, thread, credential, pending)
   end
   if pending and (pending.thread ~= thread or pending.owner ~= user.id) then return "Fleet · confirmation cancelled" end
   local lines = {}
-  local ctx = {served=true, expected=pending and pending.digest}
+  local ctx = {served=true, expected=pending and pending.digest, role='master', user_id=user.id, session_id=thread}
   local function asked() return pending and pending.word or "" end
   local ok = pcall(function()
     dofile("lua/core/binding_cli.lua").run(command, arg, asked,

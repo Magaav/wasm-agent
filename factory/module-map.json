@@ -64798,6 +64798,27 @@
         "whatsapp-go-retired"
       ],
       "note": "One public installer and platform adapters. Keep the paths consumed by released updaters, signatures and operator tooling stable."
+    },
+    {
+      "id": "lua-core-authority",
+      "kind": "lua",
+      "paths": [
+        "lua/core/authority.lua"
+      ],
+      "checks": [
+        "scripts/test-authority.lua"
+      ]
+    },
+    {
+      "id": "row-authority",
+      "kind": "test",
+      "paths": [
+        "scripts/test-authority.lua"
+      ],
+      "checks": [
+        "scripts/test-authority.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

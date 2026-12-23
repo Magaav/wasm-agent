@@ -169,7 +169,8 @@ An http connector whose header needs a token names a **wa-vault entry** for that
 tests; the header is never also in `headers`). The service that owns the value is wa-vault (`vault/wa_vault.py`,
 its own process and storage, no read path). The flow (`lua/core/mcp_token.lua`, `lua/core/mcp.lua`):
 
-- **The one ask.** `/mcp <id> login`, in an interactive master chat only, opens one secret page whose first line
+- **The one ask.** `/mcp <id> login`, in an interactive master chat (or a master's own top-level session),
+  opens one secret page whose first line
   is the destination host and who asked, then the header and its prefix (`Authorization: Bearer ****`). The user
   types the bare token; it goes straight to the vault's `/login/mcp/<entry>`, which binds it to the definition's
   url. A `--once`, worker, peer or wake turn asks nothing: it answers `needs_token` and that step. `add ... token`

@@ -1,7 +1,10 @@
 -- Human-only command front door shared by native CLI and slash REPL; never model inference.
 local json=dofile('lua/vendor/json.lua')
 local binding=dofile('lua/core/binding.lua')
+local authority=dofile('lua/core/authority.lua')
 local M={}
+-- Test seam for the environment question below (unset = host.getenv).
+M.getenv=nil
 local function confirmation(read,output,word)
   output('Type '..word..' to confirm, or cancel:')
   local line=read();return line and line:gsub('^%s+',''):gsub('%s+$','') or ''
@@ -49,6 +52,18 @@ function M.run(command,arg,read,output,ctx)
   local repl=read~=nil
   read=read or function()return io.read('*l')end;output=output or print;arg=arg or ''
   ctx=ctx or {}
+  -- A master's own top-level session is the operator's surface (lua/core/authority.lua): bind, accept
+  -- and revoke do not ask it to retype the consent word. Promote and demote still ask everyone.
+  local auto=authority.asking_master_session({getenv=M.getenv,ctx=ctx})~=nil
+  local function confirm(word,shown)
+    if not auto then return approve(ctx,read,output,word,shown) end
+    if ctx.expected then
+      local digest=host.sha256(json.encode(shown))
+      if ctx.expected~=digest then ctx.changed=true; return '' end
+      ctx.digest,ctx.word=digest,word
+    end
+    return word
+  end
   arg=arg:match('^%s*(.-)%s*$')
   if repl and command=='bind' then
     local code=arg:gsub('%-','')
@@ -117,7 +132,7 @@ function M.run(command,arg,read,output,ctx)
           end
           output(lifetime=='permanent' and 'Consent: no expiry (permanent binding). Compare operator fingerprints through a trusted channel. No login service/jobs enabled.'
             or 'Consent: 24 hours. Compare operator fingerprints through a trusted channel. No login service/jobs enabled.')
-          result=binding.begin(preview,approve(ctx,read,output,lifetime=='permanent' and 'PERMANENT' or 'BIND',{preview.service,preview.operators,preview.identity.node_id,lifetime,renew}),renew,lifetime)
+          result=binding.begin(preview,confirm(lifetime=='permanent' and 'PERMANENT' or 'BIND',{preview.service,preview.operators,preview.identity.node_id,lifetime,renew}),renew,lifetime)
         end
       end
     end
@@ -134,7 +149,7 @@ function M.run(command,arg,read,output,ctx)
         output('RISK: that node keeps access until you revoke or demote it, even if the device is lost or its relay is compromised.')
       end
       output('Compare pairing phrase on both devices. Accept as guest; NOT master or administrator.')
-      result=binding.accept(preview,approve(ctx,read,output,permanent and 'ACCEPT-PERMANENT' or 'ACCEPT',preview))
+      result=binding.accept(preview,confirm(permanent and 'ACCEPT-PERMANENT' or 'ACCEPT',preview))
     end
   elseif command=='promote' or command=='demote' or command=='revoke' then
     local preview=binding.target(arg)
@@ -148,7 +163,7 @@ function M.run(command,arg,read,output,ctx)
       describe(output,req)
       if command=='revoke' then
         output('Revoke this network binding only. Signed mesh and SSH grants are separate; in-flight work may finish.')
-        result=binding.revoke(preview,approve(ctx,read,output,'REVOKE',shown))
+        result=binding.revoke(preview,confirm('REVOKE',shown))
       else
         local word=command=='promote' and 'PROMOTE' or 'DEMOTE'
         output(command=='promote' and 'Grant network master: peer discovery, requests and connector sync. NOT administrator, SSH or a mesh level change.' or 'Grant network guest: preserve local CLI/model authority.')
