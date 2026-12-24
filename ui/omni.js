@@ -1,6 +1,6 @@
-// Opt-in web adapter for wit/terminal. The chat shell still owns every input,
+// Opt-in web adapter for wit/term-view. The chat shell still owns every input,
 // message, selection and permission. Only the transient opening is a canvas.
-const api = 'wa:terminal/display@0.1.0#';
+const api = 'wa:term-view/display@0.1.0#';
 const font = 'WA Mono';
 const asset = name => new URL('./terminal/' + name, import.meta.url);
 async function get(name) {

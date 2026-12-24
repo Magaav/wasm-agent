@@ -24,7 +24,7 @@ case ${1:-} in
     trap 'rm -rf -- "$stage"' EXIT
     inputs="$stage/renderer"
     mkdir -p "$inputs/rust" "$inputs/wit"
-    cp -R wit/terminal "$inputs/wit/"
+    cp -R wit/term-view "$inputs/wit/"
     while read -r crate; do
       mkdir "$inputs/rust/$crate"
       cp -R "rust/$crate/Cargo.toml" "rust/$crate/src" "$inputs/rust/$crate/"
