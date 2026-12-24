@@ -116,8 +116,29 @@ function M.validate(a)
   if spots>1 then return 'at most one spot' end
 end
 
--- The supervisor enforces session ownership. Additionally check the runtime owner
--- before ANY read/cancel so a Surface handle cannot stand in for the session's bash.
+-- The runner checks the session. Its task owner is run:<id> inside a turn,
+-- shared with bash, and replaces our owner hint. Keep the last 128 Surface
+-- launch IDs per session (no scene data), across turns and Lua workers. One
+-- atomic append so concurrent inspections cannot lose each other's receipts.
+local function receipts(session) return 'surface.ops.v1:'..session end
+local function remember(session,id)
+  local ok,raw=pcall(host.sql_exec,[[
+    INSERT INTO meta(key,value) VALUES(?,json_array(?))
+    ON CONFLICT(key) DO UPDATE SET value=json_insert(
+      CASE WHEN json_array_length(value)>=128 THEN json_remove(value,'$[0]') ELSE value END,
+      '$[#]',?)]],json.encode({receipts(session),id,id}))
+  local decoded,row=pcall(json.decode,ok and raw or '')
+  return decoded and type(row)=='table' and row.ok==true and row.changes==1
+end
+
+local function issued(session,id)
+  local ok,raw=pcall(host.sql_query,[[
+    SELECT 1 AS found FROM meta, json_each(meta.value) AS op
+    WHERE meta.key=? AND op.value=? LIMIT 1]],json.encode({receipts(session),id}))
+  local decoded,rows=pcall(json.decode,ok and raw or '')
+  return decoded and type(rows)=='table' and rows[1] and rows[1].found==1
+end
+
 local function call(action,args,session)
   args.session=session
   args.owner='surface:'..session
@@ -131,8 +152,9 @@ end
 
 local function observe(id,session,action)
   local state=call('status',{id=id},session)
-  if state.owner~='surface:'..session then
-    return {error=state.error or 'surface_not_owned',op=id}
+  if state.error then return {error=state.error,op=id} end
+  if state.session~=session or not issued(session,id) then
+    return {error='surface_not_owned',op=id}
   end
   if action=='cancel' and not state.settled then
     local result=call('cancel',{id=id},session)
@@ -177,6 +199,12 @@ function M.call(a,ctx)
   local launched=call('start',request,session)
   local id=launched.operation_id
   if not id then return {error=launched.error or 'surface_start_failed'} end
+  if not remember(session,id) then
+    -- This is the supervisor's fresh launch ID, never a caller-supplied op.
+    local stopped=call('cancel',{id=id},session)
+    return {error='surface_operation_unavailable',detail='could not record Surface launch',
+      op=id,cancel_error=stopped.error}
+  end
   -- A launch is not a paint. Never wait out the scene or relaunch on a slow start.
   for _=1,12 do
     local state=call('wait',{id=id,wait_ms=50,tool='surface'},session)

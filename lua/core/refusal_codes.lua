@@ -611,6 +611,7 @@ return {
   ['superseded_by_steering']='agent.lua, tools.lua',
   ['surface_invalid']='surface.lua',
   ['surface_local_only']='tools.lua',
+  ['surface_not_owned']='surface.lua',
   ['surface_operation_unavailable']='surface.lua',
   ['surface_presenter_failed']='surface.lua',
   ['surface_session_required']='surface.lua',

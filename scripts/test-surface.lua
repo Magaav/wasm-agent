@@ -41,6 +41,8 @@ if host.platform().os=='linux' then
 else
   print('SKIP Surface pixels: not a Linux adapter host')
 end
+-- WA_SCRIPT uses a fresh, uninitialised DB. Exercise the node's actual receipt SQL.
+assert(json.decode(host.sql_exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)','[]')).ok)
 local launches,reads,cancels,waits=0,0,0,0
 local request
 local out=''
@@ -53,7 +55,7 @@ host.operation=function(verb,raw)
   if verb=='start' then
     launches=launches+1
     request=a
-    return json.encode({operation_id='op-1',state='accepted'})
+    return json.encode({operation_id='op-'..launches,state='accepted'})
   end
   if a.session~='A' then return json.encode({error='operation_not_yours'}) end
   if verb=='wait' then waits=waits+1 end
@@ -62,7 +64,9 @@ host.operation=function(verb,raw)
     return json.encode({content=out})
   end
   if verb=='cancel' then cancels=cancels+1; state='cancelled' end
-  return json.encode({owner=a.id=='op-1' and 'surface:A' or 'A',state=state,
+  -- The runner stamps the current task owner, not the caller's owner hint.
+  -- Both the overlay and unrelated bash in one turn have this SAME owner.
+  return json.encode({session=a.session,owner='run:27354',operation_id=a.id,state=state,
     output_bytes=#out,ok=state=='completed',settled=state~='running'})
 end
 check(send(inspect,nil,'guest').error=='forbidden_for_role:guest','no guest')
@@ -97,7 +101,8 @@ check(request.args[#request.args]==dofile('lua/core/surface_wayland.lua'),'shipp
 local cancel={action='cancel',op=result.op}
 local before=reads
 check(send(cancel,{session_id='B'}).error=='operation_not_yours','another session')
-check(send({action='cancel',op='op-2'}).error=='surface_not_owned','unrelated bash')
+check(send({action='status',op='op-2'}).error=='surface_not_owned','no read of same-run bash')
+check(send({action='cancel',op='op-2'}).error=='surface_not_owned','no cancel of same-run bash')
 check(reads==before and cancels==0,'no unrelated reads or cancels')
 out='{"state":"painted","first_ms":30}\n{"state":"fin'
 local status={action='status',op=result.op}
@@ -107,4 +112,23 @@ state='completed';out=out..'ished","paints":5}\n'
 check(send(status).paints==5 and send(cancel).settled and cancels==1,'expiry, no duplicate cancellation')
 state='failed';out='{"error":"surface_no_wayland_display"}\n'
 check(send(status).error=='surface_no_wayland_display','named failure')
+local sql_query,sql_exec=host.sql_query,host.sql_exec
+local priorReads,priorCancels=reads,cancels
+host.sql_query=function() error('no receipt store') end
+check(send(cancel).error=='surface_not_owned' and reads==priorReads and cancels==priorCancels,'no access without a receipt')
+host.sql_query=sql_query
+host.sql_exec=function() return '{"error":"store unavailable"}' end
+state='running'
+check(send(draw).error=='surface_operation_unavailable' and cancels==priorCancels+1,'stop fresh launch if receipt write failed')
+host.sql_exec=sql_exec
+-- Each dispatch loads a fresh module. The last 128 launches remain available,
+-- including concurrent inspection results, but neither an evicted nor a failed
+-- registration can authorize the session to act on another operation.
+state='completed';out='{"state":"inspected"}\n'
+local last
+for _=1,128 do last=send(inspect) end
+check(last.state=='inspected' and send({action='status',op=last.op}).settled,'newest receipt survives reload')
+check(send({action='status',op='op-3'}).state=='inspected','oldest retained receipt')
+check(send(status).error=='surface_not_owned','oldest receipt evicted')
+check(send({action='status',op='op-2'}).error=='surface_not_owned','failed launch not registered')
 print('surface ok ('..checks..' checks)')
