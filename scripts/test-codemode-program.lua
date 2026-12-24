@@ -22,8 +22,12 @@ local grants={{['function']={name='bash'}},{['function']={name='skill'}}}
 local blocked=function() return {status='blocked'} end
 local function cue(opts) return policy.prompt({},opts) end
 assert(cue({grants=grants}):find('codemode-compose',1,true))
-assert(cue({grants={grants[1]}}):find('tools.program',1,true))
-assert(not cue({grants={grants[1]}}):find('codemode-compose',1,true))
+local bash_only=cue({grants={grants[1]}})
+for _,part in ipairs({'tools.program(stage','tools.pipeline(stages','[runtime, source, ...stringArgs]',
+                      'options.input','8192 bytes','result.ok','result.value'})do
+  assert(bash_only:find(part,1,true),'missing program guidance: '..part)
+end
+assert(not bash_only:find('codemode-compose',1,true))
 assert(not cue({grants=grants,execution=blocked}):find('tools.program',1,true))
 assert(not cue({grants={grants[2]}}):find('tools.program',1,true))
 local lookup=dofile('lua/core/codemode.lua').lookup(grants,blocked)

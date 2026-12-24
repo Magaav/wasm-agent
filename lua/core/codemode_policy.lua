@@ -300,7 +300,9 @@ function M.prompt(catalog,opts)
  local lines={dofile('lua/core/raw_code.lua').guidance_for()}
  local bash,skill=M.compose(opts and opts.grants or catalog,opts and opts.execution)
  if bash then
-  lines[#lines+1]='In run with local Bash: plain commands → tools.bash; small JSON → JS helpers tools.program (one) / tools.pipeline (chain).'
+  lines[#lines+1]='In run with local Bash: plain commands → tools.bash; small JSON → tools.program(stage, options); chains → tools.pipeline(stages, options).'
+   ..' Stage: [runtime, source, ...stringArgs] (python3/node/bash), not argv. Pass data via options.input.'
+   ..' Final stdout: one JSON value ≤8192 bytes (UTF-8, whitespace included). Check result.ok before result.value.'
    ..(skill and ' Examples, errors & output pages: skill codemode-compose.' or '')
  end
  local index=M.connector_index(catalog);if index then lines[#lines+1]=index end
