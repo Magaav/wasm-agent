@@ -1237,7 +1237,10 @@ function M.run(opts)
   end
   local terminals, rows = opts.terminals or M.terminals(opts.home), {}
   for _, terminal in ipairs(terminals) do
-    local row = M.configure_terminal(terminal, run_opts)
+    -- Windows packages register the fonts, not a new default for unrelated
+    -- terminal sessions. Keep the rows so previous backup pointers survive.
+    local row = opts.register_only and { name = terminal.name, action = "left alone", why = "register only" }
+      or M.configure_terminal(terminal, run_opts)
     row.path = terminal.path
     rows[#rows + 1] = row
     if row.action == "edited" then
@@ -1324,6 +1327,7 @@ function M.cli(args)
     if word == "--undo" then opts.undo = true
     elseif word == "--dry-run" then opts.dry_run = true
     elseif word == "--verbose" then opts.verbose = true
+    elseif word == "--register-only" then opts.register_only = true
     elseif word == "--force" then opts.force = true
     elseif word == "fonts" then
       -- 'wa setup fonts': the subcommand name, when the caller hands over the whole tail.

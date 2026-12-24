@@ -90,6 +90,7 @@ longer blocks `mission.sh start`).
 | [omni-pty](omni-pty.md) | focused checks passed | Compare completed turns on the real wa-term PTY; normal and delayed finish 20/20. |
 | Pinned request PTY | landed #469 1a956bb3e18b | Wait for the completed turn before comparing frames or shrinking the terminal. Linux PTY: 40/40 with normal and delayed stream completion. |
 | Release admission | landed #457 4f2153464 | Exclusive writer, dry-run isolation and lost-reply protection. Main health green, 845 checks, 2 skipped. |
+| [omni-win](omni-win.md) | verified with #511; ready for factory | Windows Terminal opt-in: 132 client and 30 upgrade fixtures on Linux. Native test pending. |
 | Windows client reruns | landed #459 104f5b874 | 102 PowerShell fixtures on Linux, 82 channel checks. Not published or tested natively. |
 | Latest installer coverage | landed #460 ed3f52ea8 | Compare GitHub's Windows installer digest with the target checkout bytes; unknown metadata is not a measured gap. Main health green, 845 checks, 2 skipped. Not published. |
 | Lua-only host reuse | landed #461 dac5cb40e | Recompute cached manifest inputs before skipping a build. 121 focused checks, not published. |

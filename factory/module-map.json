@@ -64617,6 +64617,7 @@
         "scripts/prepare-sentinel-private-install.py",
         "scripts/release-install.sh",
         "scripts/release/install.ps1",
+        "scripts/terminal-profile.ps1",
         "scripts/termux/adopt-existing.sh",
         "scripts/termux/bootstrap.sh",
         "scripts/termux/install-bundle.sh",

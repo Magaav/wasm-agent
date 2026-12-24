@@ -251,7 +251,8 @@ path, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
 records = []
 with zipfile.ZipFile(path, 'w') as package:
     for name in ('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
-                 'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE'):
+                 'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE',
+                 'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt', 'scripts/terminal-profile.ps1'):
         data = (name + ' from ' + commit).encode()
         package.writestr(name, data)
         records.append(dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))

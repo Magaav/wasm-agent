@@ -12,6 +12,7 @@ function New-Fixture([string]$Name, [switch]$Legacy) {
   New-Item -ItemType Directory -Path $folder | Out-Null
   $assets = @(Get-WaReleaseFiles)
   if ($Legacy) {
+    $assets = @($assets | Where-Object { $_ -cne 'scripts/terminal-profile.ps1' -and $_ -cnotlike 'assets/terminal/*' })
     $assets = ($assets -cne 'scripts/lib/windows-bash.ps1' -cne 'wa-term.exe') -replace '^scripts/upgrade-managed\.ps1$', 'scripts/upgrade.sh'
   }
   $records = @(foreach ($asset in $assets) {
@@ -78,6 +79,7 @@ try {
     param($p); [IO.File]::WriteAllText((Join-Path $p 'ui/app.js'), 'x', $utf8)
   } 'asset_size_mismatch'
   Reject 'missing-asset' { param($p); Remove-Item -LiteralPath (Join-Path $p 'WebView2Loader.dll') } 'does not exist'
+  Reject 'missing-terminal-font' { param($p); Remove-Item -LiteralPath (Join-Path $p 'assets/terminal/WA-Mono-Regular.ttf') } 'does not exist'
   Reject 'unexpected-config' {
     param($p); [IO.File]::WriteAllText((Join-Path $p 'env'), 'not-a-real-secret', $utf8)
   } 'unexpected_asset'

@@ -38,6 +38,11 @@ function Assert-GuestLayout {
 function Test-InstalledPackage([string]$Path) {
   # Only the old side may have the shell stub, pre-MinGit or pre-renderer inventory.
   $files = @(Get-WaReleaseFiles)
+  # Only a complete pre-profile inventory is a valid predecessor. The full
+  # manifest and file hashes below still reject a partial or damaged profile.
+  if (!(Test-Path -LiteralPath (Join-Path $Path 'scripts/terminal-profile.ps1'))) {
+    $files = @($files | Where-Object { $_ -cne 'scripts/terminal-profile.ps1' -and $_ -cnotlike 'assets/terminal/*' })
+  }
   if (Test-Path -LiteralPath (Join-Path $Path 'scripts/upgrade.sh')) {
     $files = $files -replace '^scripts/upgrade-managed\.ps1$', 'scripts/upgrade.sh'
     if (!(Test-Path -LiteralPath (Join-Path $Path 'scripts/lib/windows-bash.ps1'))) {
