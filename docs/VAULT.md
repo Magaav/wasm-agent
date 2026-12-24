@@ -282,6 +282,32 @@ button for it yet.)
   the public generation and read an upstream answer. It does not refuse `Sec-Fetch-*`: Node's fetch,
   the real client, sends `Sec-Fetch-Mode: cors` (and no Origin, no Sec-Fetch-Site).
 
+## Provider credential sharing (on demand, per key)
+
+Provider credentials live in the single Rust vault under `broker/v1`; the trusted HTTP adapter
+reaches that owner through `wa vault broker --stdio` (or `WA_VAULT_OWNER_LIB` when a cdylib is
+installed) and never keeps its own key files. Any live node in the signed roster (guests included)
+may be a source or recipient once its ML-KEM-768 key is pinned (`wa vault fleet pq-key` /
+`pq-pin`).
+
+```
+wa vault provider list
+wa vault provider share opencode-go --to apps-vnic          # or anthropic-api | mcp:<name>
+wa vault provider share mcp:colmeio-cloud --to mail --out bundle.json
+wa vault provider import bundle.json --from avell
+```
+
+`share` seals the selected value plus its non-secret binding (for MCP entries: upstream, header,
+prefix) to the target node's hybrid X25519 + ML-KEM-768 key, signed by the sender's roster key.
+With no `--out` it delivers the encrypted bundle over the node's `wa call <node> bash` capability
+and imports it there; `--out` writes the bundle for any private transfer. `import` verifies the
+signed roster, sender, target and bundle, then atomically updates the local broker state (provider
+key/generation or MCP generation and binding) and bumps the generation so the running adapter picks
+it up. Explicit re-sharing is an on-demand rotation; an older bundle is refused
+(`provider_share_superseded`). `release-signing` and Anthropic OAuth accounts are never shareable.
+A fresh node initializes owner mode with `python3 wa_vault.py --init-owner` (or stages an existing
+legacy directory with `--stage-owner`).
+
 ## Offline broker staging (Linux, opt-in; not an automatic service upgrade)
 
 `vault/wa_vault.py` can use the in-process Rust `wa-vault` library instead of writing

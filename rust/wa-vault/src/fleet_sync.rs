@@ -53,6 +53,7 @@ pub const BUNDLE_KIND_V1: &str = "wa-fleet-share-v1";
 pub const PQ_KEY_KIND: &str = "wa-fleet-pq-key-v1";
 pub const OP_SHARE: &str = "share";
 pub const OP_REVOKE: &str = "revoke";
+pub const OP_PROVIDER: &str = "provider";
 const KDF_DOMAIN: &[u8] = b"wa-fleet-share-v2|x25519+mlkem768|xchacha20poly1305";
 const KDF_DOMAIN_V1: &[u8] = b"wa-fleet-share-v1|x25519|xchacha20poly1305";
 const MLKEM_SEED_DOMAIN: &[u8] = b"wa-fleet-mlkem768-seed-v1";
@@ -297,15 +298,27 @@ fn peer_master<'a>(roster: &'a Roster, peer: &str) -> Result<&'a str, String> {
     roster.key(peer).ok_or_else(|| format!("peer_key_unknown:{peer} (the roster carries no public_key for it)"))
 }
 
-/// `pq-key`: this master's ML-KEM-768 encapsulation key, signed by its node key, for a sender to pin.
-/// Its master role and its node key are the signed roster's (a sender's pin checks the same thing).
+/// A non-revoked node in the signed roster, master or guest, with a mesh key.
+fn peer_member<'a>(roster: &'a Roster, peer: &str) -> Result<&'a str, String> {
+    if !roster.signed {
+        return Err("roster_unsigned:roles and keys must come from the fleet-key-signed mesh roster".to_string());
+    }
+    if let Some(why) = roster.conflict(peer) {
+        return Err(format!("roster_disagrees:{peer} {why}"));
+    }
+    if roster.role(peer).is_none() {
+        return Err(format!("node_unknown:{peer}"));
+    }
+    roster.key(peer).ok_or_else(|| format!("peer_key_unknown:{peer} (the roster carries no public_key for it)"))
+}
+
+/// `pq-key`: this node's ML-KEM-768 encapsulation key, signed by its node key, for a sender to pin.
+/// Any live node in the signed roster may have one (provider sharing includes guests).
 pub fn pq_key(roster: &Roster, me: Result<NodeKey, String>, now_ms: i64) -> Result<PqKeyDoc, String> {
     if !roster.signed {
         return Err("roster_unsigned:roles and keys must come from the fleet-key-signed mesh roster".to_string());
     }
-    if !roster.is_master() {
-        return Err(format!("guest_not_vault_member:{}", roster.local_name));
-    }
+    peer_member(roster, &roster.local_name)?;
     let me = me?;
     me_in_roster(roster, &me)?;
     let mut doc = PqKeyDoc {
@@ -361,7 +374,7 @@ fn verify_pin(roster: &Roster, doc: &PqKeyDoc) -> Result<String, String> {
     if doc.node == roster.local_name {
         return Err("pq_pin_self".to_string());
     }
-    let roster_key = peer_master(roster, &doc.node)?;
+    let roster_key = peer_member(roster, &doc.node)?;
     if roster_key != doc.node_key {
         return Err(format!("pq_key_unverified:{} (signed by a key the roster does not carry for it)", doc.node));
     }
@@ -634,6 +647,88 @@ fn verify_and_apply(
         format!("{name}: received from {} and sealed in this vault (version {}); wa ssh {target} works here", bundle.from, meta.version),
         "ok".to_string(),
     ))
+}
+
+/// Seal an operator-selected provider credential for one roster node (provider sharing, guests allowed).
+pub(crate) fn provider_seal(
+    vault: &mut Vault,
+    roster: &Roster,
+    me: Result<NodeKey, String>,
+    selector: &str,
+    peer: &str,
+    payload: &[u8],
+    _actor: &Actor,
+    now_ms: i64,
+) -> Result<Bundle, String> {
+    fleet::valid_node(peer)?;
+    let peer_key = peer_member(roster, peer)?;
+    if peer == roster.local_name {
+        return Err("share_to_self".to_string());
+    }
+    let me = me?;
+    me_in_roster(roster, &me)?;
+    let to_key = key32(peer_key, &format!("peer_key_invalid:{peer}"))?;
+    let registry = fleet::load(vault)?;
+    let pin = registry.pq_keys.get(peer).cloned().ok_or_else(|| {
+        format!("peer_pq_key_unpinned:{peer} (on {peer}: wa vault fleet pq-key --out <file>; here: wa vault fleet pq-pin <file>)")
+    })?;
+    let mut bundle = Bundle {
+        kind: BUNDLE_KIND.into(),
+        op: OP_PROVIDER.into(),
+        target: selector.into(),
+        from: roster.local_name.clone(),
+        from_key: hex::encode(&me.public),
+        to: peer.into(),
+        to_key: hex::encode(&to_key),
+        at: now_ms,
+        ..Bundle::default()
+    };
+    if pin.node_key != bundle.to_key {
+        return Err(format!("peer_pq_key_stale:{peer} (pinned under another mesh key; pin its current pq-key)"));
+    }
+    seal_payload(&mut bundle, &pin, payload)?;
+    bundle.sig = hex::encode(&me.sign(&bundle.signed_bytes())?);
+    Ok(bundle)
+}
+
+/// Verify and open a provider share bundle addressed to this node (guests allowed).
+pub(crate) fn provider_open(
+    roster: &Roster,
+    me: Result<NodeKey, String>,
+    text: &str,
+    expect_from: &str,
+) -> Result<(Bundle, Zeroizing<Vec<u8>>), String> {
+    if !roster.signed {
+        return Err("roster_unsigned:roles and keys must come from the fleet-key-signed mesh roster".to_string());
+    }
+    if text.len() > MAX_BUNDLE {
+        return Err("bundle_unreadable:too_large".to_string());
+    }
+    let bundle: Bundle = serde_json::from_str(text.trim()).map_err(|_| "bundle_unreadable".to_string())?;
+    if bundle.kind != BUNDLE_KIND || bundle.op != OP_PROVIDER {
+        return Err("bundle_unreadable:kind".to_string());
+    }
+    fleet::valid_node(&bundle.from)?;
+    fleet::valid_node(&bundle.to)?;
+    if bundle.from != expect_from {
+        return Err(format!("bundle_sender_mismatch:{} (expected {})", bundle.from, expect_from));
+    }
+    let me = me?;
+    if bundle.to != roster.local_name || bundle.to_key != hex::encode(&me.public) {
+        return Err(format!("bundle_not_for_this_node:{} (sealed for {})", roster.local_name, bundle.to));
+    }
+    me_in_roster(roster, &me)?;
+    let from_key = peer_member(roster, &bundle.from)?;
+    if from_key != bundle.from_key {
+        return Err(format!("bundle_sender_unverified:{}", bundle.from));
+    }
+    let sender = key32(&bundle.from_key, "bundle_tampered")?;
+    let signature = hex::decode(&bundle.sig).ok_or_else(|| "bundle_tampered:signature".to_string())?;
+    UnparsedPublicKey::new(&ED25519, sender)
+        .verify(&bundle.signed_bytes(), &signature)
+        .map_err(|_| "bundle_tampered:signature".to_string())?;
+    let plain = open_payload(&me, &bundle)?;
+    Ok((bundle, plain))
 }
 
 fn seal_payload(bundle: &mut Bundle, pin: &PqPin, plain: &[u8]) -> Result<(), String> {

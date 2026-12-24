@@ -400,7 +400,7 @@ fn usage() {
     println!("    create a fleet ed25519 key (the roster's trust anchor) at exactly <path>: mode 0600,");
     println!("    never inside the node home or a git checkout, never over an existing key. Prints the");
     println!("    public key to pin as mesh.roster_key (docs/MESH.md §1).");
-    println!("wa fleet sign <roster.json> --key <path> [--expires-days N] [--out <path>]");
+    println!("wa fleet sign <roster.json> [--key <path|vault:name>] [--expires-days N] [--out <path>]");
     println!("    sign the roster's canonical bytes and write the signed document (default:");
     println!("    <name>.signed.json). Refuses unknown fields, duplicate ids, a bad address and a");
     println!("    non-roster template BEFORE it uses the key.");
@@ -458,6 +458,10 @@ fn change_signer(key: &str, args: &[String]) -> Result<Box<dyn RosterSigner>, St
 ///
 /// `Some(reason)` refuses the verb; the warning prints and does not refuse, because an operator with a
 /// key file is not doing anything wrong yet — he is one command away from doing it right.
+fn effective_key(args: &[String]) -> Option<String> {
+    flag_value(args, "--key").or_else(|| Some("vault:fleet".to_string()))
+}
+
 fn operator_gate(template: &Path, key: Option<&str>) -> Option<String> {
     if let Some(key) = key {
         if !key.starts_with("vault:") {
@@ -555,7 +559,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     // belongs? `keygen` writes a new key and `show` only reads, so neither passes through the gate.
     if matches!(sub, "sign" | "revoke" | "rotate" | "anchor") {
         if let Some(template) = args.get(2).filter(|argument| !argument.starts_with("--")) {
-            if let Some(reason) = operator_gate(Path::new(template), flag_value(args, "--key").as_deref()) {
+            if let Some(reason) = operator_gate(Path::new(template), effective_key(args).as_deref()) {
                 eprintln!("{reason}");
                 return Some(3);
             }
@@ -586,10 +590,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                 eprintln!("sign needs a roster file: wa fleet sign <roster.json> --key <path>");
                 return Some(2);
             };
-            let Some(key) = flag_value(args, "--key") else {
-                eprintln!("sign needs --key <path>: the roster is signed by the operator's fleet key");
-                return Some(2);
-            };
+            let key = flag_value(args, "--key").unwrap_or_else(|| "vault:fleet".to_string());
             let expires = match flag_value(args, "--expires-days") {
                 Some(text) => match text.parse::<u64>() {
                     Ok(days) if days > 0 && days <= MAX_EXPIRY_DAYS => Some(days),
@@ -660,10 +661,11 @@ pub fn run(args: &[String]) -> Option<i32> {
                 eprintln!("revoke needs a node: wa fleet revoke <node|node_id> --roster <signed.json> --key <path|vault:name>");
                 return Some(2);
             };
-            let (Some(roster), Some(key)) = (flag_value(args, "--roster"), flag_value(args, "--key")) else {
-                eprintln!("revoke needs --roster <signed.json> and --key <path|vault:name>");
+            let Some(roster) = flag_value(args, "--roster") else {
+                eprintln!("revoke needs --roster <signed.json>");
                 return Some(2);
             };
+            let key = flag_value(args, "--key").unwrap_or_else(|| "vault:fleet".to_string());
             let answer = match change_signer(&key, args) {
                 Ok(mut signer) => {
                     let out = flag_value(args, "--out");
@@ -687,10 +689,11 @@ pub fn run(args: &[String]) -> Option<i32> {
             Some(if answer["ok"] == true { 0 } else { 1 })
         }
         "rotate" => {
-            let (Some(roster), Some(key)) = (flag_value(args, "--roster"), flag_value(args, "--key")) else {
-                eprintln!("rotate needs --roster <signed.json> and --key <the NEW key: path|vault:name>");
+            let Some(roster) = flag_value(args, "--roster") else {
+                eprintln!("rotate needs --roster <signed.json>");
                 return Some(2);
             };
+            let key = flag_value(args, "--key").unwrap_or_else(|| "vault:fleet".to_string());
             let answer = match change_signer(&key, args) {
                 Ok(mut signer) => {
                     let out = flag_value(args, "--out");
@@ -714,10 +717,11 @@ pub fn run(args: &[String]) -> Option<i32> {
                 eprintln!("anchor needs the signed roster: wa fleet anchor <signed.json> --key <old key> --new <hex>");
                 return Some(2);
             };
-            let (Some(key), Some(new_key)) = (flag_value(args, "--key"), flag_value(args, "--new")) else {
+            let Some(new_key) = flag_value(args, "--new") else {
                 eprintln!("anchor needs --key <the key a node pins NOW> and --new <the new fleet public key>");
                 return Some(2);
             };
+            let key = flag_value(args, "--key").unwrap_or_else(|| "vault:fleet".to_string());
             let answer = match change_signer(&key, args) {
                 Ok(mut signer) => match crate::fleetchange::anchor(Path::new(roster), signer.as_mut(), &new_key) {
                     Ok(signature) => json!({

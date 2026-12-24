@@ -53,6 +53,8 @@ import json
 import os
 import re
 import sys
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -182,24 +184,53 @@ class OwnerStore(dict):
 
 
 class RustOwner:
-    """Trusted broker process only. No child process, argv, stdout or HTTP readback."""
+    """Trusted broker process only. One Rust vault owner, reached by CDLL or the wa binary pipe."""
     def __init__(self, identity):
         import ctypes
         lib = os.environ.get('WA_VAULT_OWNER_LIB', '')
         self.directory = os.environ.get('WASM_AGENT_VAULT_DIR', '')
-        if not all(map(os.path.isabs, (lib, self.directory))) or not identity or len(ADMIN_TOKEN) < 24:
+        if not os.path.isabs(self.directory) or not identity or len(ADMIN_TOKEN) < 24:
             raise ValueError('owner configuration required')
         self.identity = identity
-        self.invoke = ctypes.CDLL(lib).wa_vault_broker_v1
-        self.invoke.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-        self.invoke.restype = ctypes.c_size_t
         self.lock = threading.Lock()
+        self.invoke = None
+        self.process = None
+        if lib:
+            if not os.path.isabs(lib):
+                raise ValueError('owner library configuration required')
+            self.invoke = ctypes.CDLL(lib).wa_vault_broker_v1
+            self.invoke.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            self.invoke.restype = ctypes.c_size_t
+        else:
+            binary = os.environ.get('WA_VAULT_OWNER_BIN') or shutil.which('wa') or os.path.join(os.path.expanduser('~'), '.local', 'bin', 'wa')
+            if not os.path.isabs(binary) or not os.path.exists(binary):
+                raise ValueError('owner binary required')
+            self.process = subprocess.Popen(
+                [binary, 'vault', 'broker', '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, bufsize=1)
 
     def call(self, op, **fields):
-        import ctypes
-        payload = json.dumps(dict(fields, op=op, dir=self.directory, admin=ADMIN_TOKEN,
-                                  id=self.identity), ensure_ascii=False).encode()
+        request = dict(fields, op=op, dir=self.directory, admin=ADMIN_TOKEN, id=self.identity)
         with self.lock:
+            if self.process is not None:
+                payload = json.dumps(request, ensure_ascii=False) + '\n'
+                try:
+                    self.process.stdin.write(payload)
+                    self.process.stdin.flush()
+                    line = self.process.stdout.readline()
+                except (BrokenPipeError, OSError):
+                    line = ''
+                if not line:
+                    raise VaultError(503, 'vault_owner_refused', 'sealed vault unavailable or changed; reconcile status')
+                try:
+                    answer = json.loads(line)
+                except ValueError:
+                    raise VaultError(503, 'vault_owner_refused', 'sealed vault unavailable or changed; reconcile status') from None
+                if isinstance(answer, dict) and isinstance(answer.get('error'), str):
+                    raise VaultError(503, 'vault_owner_refused', answer['error'])
+                return answer
+            import ctypes
+            payload = json.dumps(request, ensure_ascii=False).encode()
             buf = ctypes.create_string_buffer((4 << 20) + 1024)
             n = self.invoke(payload, len(payload), buf, len(buf))
             if not n:
@@ -327,6 +358,22 @@ def stage_owner(source):
         f.write(identity + '\n')
         f.flush()
         os.fsync(f.fileno())
+
+
+def init_owner():
+    """Fresh owner-mode broker: an empty legacy source staged into the one Rust vault."""
+    source = tempfile.mkdtemp(prefix='wa-broker-init-', dir='/tmp' if os.name == 'posix' else None)
+    try:
+        os.chmod(source, 0o700)
+        keys = os.path.join(source, 'keys')
+        os.mkdir(keys, 0o700)
+        meta = {'_vault_id': str(uuid.uuid4()), '_mcp': {}, '_go_operations': []}
+        with open(os.path.join(source, 'vault.json'), 'w', encoding='utf-8') as handle:
+            json.dump(meta, handle)
+        os.chmod(os.path.join(source, 'vault.json'), 0o600)
+        stage_owner(source)
+    finally:
+        shutil.rmtree(source, ignore_errors=True)
 
 
 def read_store():
@@ -2055,6 +2102,10 @@ def main():
         return 2
     try:
         if len(sys.argv) > 1:
+            if len(sys.argv) == 2 and sys.argv[1] == '--init-owner':
+                init_owner()
+                log('owner broker initialized and verified')
+                return 0
             if len(sys.argv) != 3 or sys.argv[1] != '--stage-owner':
                 return 2
             stage_owner(sys.argv[2])

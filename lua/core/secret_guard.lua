@@ -29,7 +29,7 @@ local M = {}
 --
 -- These are refused for READS as well as writes, like every other root here: one list, one rule, and a
 -- refusal that is the same whichever tool asked.
-M.ROOTS = { '.wasm-agent/secrets', '.wasm-agent/keys', '.wasm-agent/node.key',
+M.ROOTS = { '.wasm-agent/secrets', '.wasm-agent/keys', '.wasm-agent/node.key', '.config/wa-vault',
   '.config/wasm-agent-sandbox', 'wasm-agent-sandbox/vault',
   '.wasm-agent/memory.db', '.wasm-agent/scripts', '.local/bin/scripts', 'wasm-agent-sandbox/scripts',
   '.wasm-agent/mcp/'..'requests',
