@@ -141,6 +141,21 @@ wa rm-rec slot remove "$REC_ID" || fail "remove a durable slot while another rem
 if wa rm-pass slot remove "$PASS_ID"; then fail "the last durable slot was removed"; fi
 out rm-pass | grep -q "slot_remove_refused_last_durable:$PASS_ID" || fail "last durable not named"
 
+# A portable file slot: one 0600 file, no keyring, TPM or DPAPI - opens with no human on any OS/device.
+wa add-file slot add file || fail "slot add file"
+out add-file | grep -q $'^slot added: file-' || fail "slot add file named no id"
+wa status-file status || fail "status after file slot"
+FILE_ID=$(out status-file | sed -n 's/^slot \(file-[0-9a-f]*\)\t.*/\1/p')
+[ -n "$FILE_ID" ] || fail "file slot not listed"
+out status-file | grep -q "^slot $FILE_ID"$'\t'"file"$'\t'"automatic" || fail "file slot not reported automatic"
+wa lock-file lock || fail "lock before the file slot opens"
+wa list-file list || fail "the file slot did not open after the reboot"
+out list-file | grep -q 'keyring_reseeded_from:file-' || fail "the keyring slot was not re-seeded from file"
+wa status-file-open status || fail "status after file open"
+out status-file-open | grep -q '^keyring key: present' || fail "the re-seeded key is not present"
+wa remove-file slot remove "$FILE_ID" || fail "remove file slot"
+[ ! -e "$V/slot-$FILE_ID.wrap" ] || fail "the removed file slot left its wrap"
+
 # No secret in any output but init's one code line and reveal's one value.
 for f in "$OUT"/*; do
   case "$f" in "$INIT_OUT") continue ;; esac

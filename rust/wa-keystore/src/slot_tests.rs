@@ -295,3 +295,73 @@ fn ensure_migrates_only_a_live_keyring_once_and_checks_the_same_root_after_reboo
     std::fs::remove_file(dir.join(slot.file)).unwrap();
     assert!(Keystore::ensure_durable(&supplied, true).is_err(), "a cache hit must not hide a missing wrap");
 }
+
+/// The portable slot: one 0600 file, no keyring/TPM/DPAPI - opens with no human on any OS and device.
+#[test]
+fn a_file_slot_opens_with_no_human_after_a_reboot_and_reseeds_the_keyring() {
+    let dir = temp("file-reboot");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
+    let mut first = Keystore::open(&opts(&dir, ring, NO_CREDS).with_passphrase("right horse")).expect("open");
+    first.ensure_root().expect("root");
+    let added = first.add_slot(SlotRequest::File).expect("file slot");
+    assert!(added.slot.id.starts_with("file-"));
+    assert_eq!(added.slot.kind, SlotKind::File);
+    let keystore = std::sync::Arc::new(first);
+    let sealed = keystore.for_namespace("vault").seal("k|1", b"value").expect("seal");
+    drop(keystore);
+
+    assert!(keyring::forget(&dir, ring).unwrap());
+    let rebooted = open(&opts(&dir, ring, NO_CREDS)).expect("the file slot opens alone");
+    assert!(rebooted.opened_by().unwrap().starts_with("file-"));
+    assert!(rebooted.reseeded());
+    assert!(rebooted.note().unwrap().contains("keyring_reseeded_from:file-"), "{:?}", rebooted.note());
+    assert_eq!(rebooted.for_namespace("vault").open("k|1", &sealed).expect("same root").as_slice(), b"value");
+    drop(rebooted);
+    let fast = open(&opts(&dir, ring, NO_CREDS)).expect("fast path");
+    assert_eq!(fast.opened_by(), Some("keyring"));
+}
+
+#[test]
+fn a_file_slot_is_owner_only_durable_and_a_damaged_one_is_refused_by_name() {
+    let dir = temp("file-durable");
+    let _fixture = keyring::fixture::Fixture::new();
+    let ring = keyring::user_keyring();
+    let mut keystore = Keystore::open(&opts(&dir, ring, NO_CREDS).with_passphrase("p1")).expect("open");
+    keystore.ensure_root().expect("root");
+    let file = keystore.add_slot(SlotRequest::File).expect("file slot").slot;
+    assert!(keyring::forget(&dir, ring).unwrap());
+
+    let bare = opts(&dir, ring, NO_CREDS);
+    assert_eq!(Keystore::ensure_durable(&bare, false).unwrap(), Durability::Verified(SlotKind::File));
+    assert!(keyring::read_existing(&dir, ring).unwrap().is_none(), "ensure never reseeds the keyring");
+    let inspected = Keystore::inspect(&bare).expect("inspect");
+    let state = inspected.slots.iter().find(|state| state.slot.id == file.id).expect("slot");
+    assert_eq!(state.state, "automatic");
+    assert_eq!(inspected.automatic_durable, 1);
+    assert_eq!(SlotKind::parse("file").unwrap(), SlotKind::File);
+    assert_eq!(SlotKind::File.as_str(), "file");
+
+    let path = dir.join(&file.file);
+    let blob = std::fs::read(&path).expect("blob");
+    assert_eq!(blob.len(), 32 + crate::SEALED_ROOT_LEN, "a key ahead of one sealed root");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777, 0o600);
+    }
+    let mut bad = blob.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xff;
+    write_0600(&path, &bad).unwrap();
+    let locked = open(&bare).err().expect("a damaged file slot cannot open");
+    assert!(locked.reason().contains(&format!("{}=", file.id)), "{}", locked.reason());
+    assert!(!locked.reason().contains("sealed_blob_refused"));
+
+    write_0600(&path, &blob).unwrap();
+    let mut reopened = Keystore::open(&bare).expect("open");
+    reopened.ensure_root().expect("root");
+    let removed = reopened.remove_slot(&file.id).expect("remove the file slot");
+    assert_eq!(removed.kind, SlotKind::File);
+    assert!(!path.exists(), "a removed slot's file is destroyed");
+}

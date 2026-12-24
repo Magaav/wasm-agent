@@ -558,6 +558,7 @@ fingerprint so a slot copied from another vault is refused as `root_mismatch`).
 | `keyring` | kernel user keyring (`root-key.wrap`) | no | no |
 | `tpm2` | `systemd-creds --user --with-key=host+tpm2 --name=wa-vault-root` (`slot-<id>.cred`) | yes | no |
 | `host` | `systemd-creds --user --with-key=host` - for a host with no TPM; weaker (bound to `/var/lib/systemd/credential.secret`) | yes | no |
+| `file` | a random 256-bit key in the same 0600 slot file, ahead of the sealed root (`slot-<id>.wrap`, 105 bytes) - portable to any OS or device, Termux/Android included | yes | no |
 | `passphrase` | Argon2id (64 MiB, 3 passes) of an operator passphrase (`slot-<id>.wrap`) | yes | yes |
 | `recovery` | HKDF of a 160-bit code printed ONCE, `XXXX-XXXX-...` (9 groups, base32, 20-bit checksum) | yes | yes |
 
@@ -567,7 +568,7 @@ available in --uid= scoped mode`), `--user --with-key=host+tpm2` round-trips in 
 (`Name in credential doesn't match expectations`). `systemd-creds` binds TPM PCR 7 by default: a Secure Boot
 policy change can make a `tpm2` slot refuse, which is exactly why a new vault also gets a recovery code.
 
-**Open order**: keyring, then `dpapi`/`tpm2`/`host`, then - only when a passphrase (`WASM_AGENT_VAULT_PASSPHRASE`,
+**Open order**: keyring, then `dpapi`/`tpm2`/`host`/`file`, then - only when a passphrase (`WASM_AGENT_VAULT_PASSPHRASE`,
 or `wa vault unlock`) or a recovery code (`wa vault unlock --recovery-code` / `recover`) was supplied - the human
 slots. When the keyring slot failed and another slot opened, the keyring slot is **re-seeded** (atomic rewrite),
 once, with one note (`vault: keyring_reseeded_from:tpm2-ab12 (the keyring slot was keyring_key_lost)`). Opening no
@@ -583,7 +584,7 @@ longer creates a keyring key when the entry is absent (the old path planted a ju
 only the keyring slot exists; never a value, never unlocks or creates), `wa vault init [--no-recovery]`,
 `wa vault unlock [--recovery-code] [--stdin]`, `wa vault recover --recovery-code`, `wa vault lock` (drops this
 vault's keyring key - what a reboot does; refused with no durable slot), `wa vault slot add
-tpm2|host|passphrase|recovery|keyring`, `wa vault slot remove <id>` (refuses the last durable slot and the
+tpm2|host|file|passphrase|recovery|keyring`, `wa vault slot remove <id>` (refuses the last durable slot and the
 `root-key.wrap` slot), `wa vault reinit --i-understand-the-old-entries-are-lost`. A passphrase or code is read from
 the terminal with echo off, or from stdin - never an argument; a recovery code is never read from the environment.
 
@@ -601,7 +602,11 @@ while the keyring key is present.
 write, create, or reseed a keyring. Without it, the CLI holds the vault lease and creates a
 new, independent root only in an empty vault. It uses the usual durable methods above or
 Windows user-scope DPAPI. There is no automatic downgrade to a host-only key. Android/Termux
-uses a private passphrase and recovery, not an assumed Android Keystore integration.
+uses a private passphrase and recovery, not an assumed Android Keystore integration. A host with no
+keyring, DPAPI or systemd-creds (Termux/Android included) gets a no-human slot only by the explicit
+`wa vault slot add file`: a random wrapping key in a 0600 file beside the sealed root. It is portable to
+every OS and the weakest automatic slot - the OS account, the file mode and disk encryption are the
+boundary - so it is never enrolled automatically.
 
 | `state` | Meaning and action |
 | --- | --- |
