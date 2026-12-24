@@ -5831,10 +5831,10 @@ fn opening_tick(state: &mut ConsoleInput) {
     // playing on the new screen, and the star's cell is recomputed for the new window - the same block,
     // wrapped at the new width, hanging from the new output region's last row. A window that no longer
     // holds the box (under the opening's own floor) has no such cell: that ends it, exactly as a window
-    // under 60x14 never had an opening at all.
+    // below the platform floor never had an opening at all.
     if let Some((columns, rows)) = console_size() {
         if columns as usize != width || rows as usize != height {
-            if columns < OPENING_MIN_COLUMNS || rows < OPENING_MIN_ROWS {
+            if !opening_fits(columns, rows, cfg!(target_os = "android")) {
                 finish_opening(state);
                 return;
             }
@@ -5886,7 +5886,7 @@ fn finish_opening(state: &mut ConsoleInput) {
 /// The Lua view decides whether a start should have one at all (`cli_view.opening`: a resumed session,
 /// a message argument, the setting, NO_COLOR); this side answers whether it CAN. A console that reports
 /// no size, no raw editor (a pipe, `WASM_AGENT_CLI_EDITOR=off`, a window too short for the box) or one
-/// under 60x14 is refused BY NAME - never a silent pass that the pty test would then have to guess at.
+/// below the opening floor is refused BY NAME - never a silent pass that the pty test would then have to guess at.
 pub extern "C-unwind" fn opening_start(l: *mut LuaState) -> c_int {
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5898,7 +5898,7 @@ pub extern "C-unwind" fn opening_start(l: *mut LuaState) -> c_int {
         push_json(l, &json!({"started": false, "reason": "no_editor"}));
         return 1;
     }
-    if columns < OPENING_MIN_COLUMNS || rows < OPENING_MIN_ROWS {
+    if !opening_fits(columns, rows, cfg!(target_os = "android")) {
         push_json(l, &json!({"started": false, "reason": "too_small", "columns": columns, "rows": rows}));
         return 1;
     }
@@ -5969,9 +5969,12 @@ pub extern "C-unwind" fn opening_header(l: *mut LuaState) -> c_int {
     1
 }
 
-/// The console the opening refuses: Victor's own floor ("a window smaller than 60x14").
-const OPENING_MIN_COLUMNS: i32 = 60;
-const OPENING_MIN_ROWS: i32 = 14;
+/// Match cli_view.opening at startup AND after a resize. A phone gets a compact
+/// welcome, not a shorter editor. Desktop geometry is independent of the theme.
+fn opening_fits(columns: i32, rows: i32, android: bool) -> bool {
+    let minimum = if android { 34 } else { 60 };
+    columns >= minimum && rows >= 14
+}
 
 /// Configure and draw the live editor's input row after the view sets its scroll region.
 /// No reader thread is started here: it must already be the *one* input_start reader.
@@ -7617,6 +7620,16 @@ fn terminal_tee(index: usize, mut from: impl std::io::Read + Send + 'static, ech
 mod terminal_tests {
     use super::usable_size;
     use serde_json::json;
+
+    #[test]
+    fn only_android_gets_the_compact_opening_floor() {
+        for width in [33, 34, 42, 59, 60, 100] {
+            assert_eq!(super::opening_fits(width, 14, true), width >= 34);
+            assert_eq!(super::opening_fits(width, 14, false), width >= 60);
+            assert!(!super::opening_fits(width, 13, true));
+            assert!(!super::opening_fits(width, 13, false));
+        }
+    }
 
     /// What the queue remembers about a line: the kind the reader sent it with, and whether that
     /// kind is what ends a run's wait. These are the values the host's take answer carries.

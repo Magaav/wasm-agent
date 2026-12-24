@@ -1,0 +1,59 @@
+# Surface: local visual guidance
+
+`await tools.surface({action:'inspect'})` reports compositor outputs by connector as
+`[[originX,originY],[width,height]]` in logical pixels, the default output and supported modes.
+This is the **node's desktop**, not a remote browser or the machine displaying a chat.
+Ask for the user's permission before presenting. The tool is master-only, not a peer or worker
+capability, and unavailable in an enforced workspace. Presentation shares the local client claim.
+
+```js
+const scene = await tools.surface({action:'draw', view:[1280,720], ms:6000, layers:[
+  {kind:'spot', at:[936,206], radius:69, dim:0.34},
+  {kind:'arrow', at:[799,374], to:[916,290], draw:700},
+  {kind:'label', at:[805,423], text:'The outer moon', start:650},
+  {kind:'ink', points:[[690,480],[720,463],[780,465],[840,459]], width:6, color:'#70f6d7', start:900, draw:450}
+]})
+return scene
+```
+
+- `draw`: `monitor` names one connector; otherwise the focused or sole output. Coordinates
+  start at its top left, not at the global origin. Omit `view` for logical pixels. A supplied
+  view stretches to fit, so match the aspect ratio. Also supported: `circle` (`at`, `radius`)
+  and `box` (`at`, `to`, opposite corners). One `spot` dims **behind** the other layers.
+  This is a visual cue, **not** a privacy mask or redaction. Labels are literal plain text.
+  All layers accept `color`, `start` and `end` (ms from the local start). `draw` on an arrow
+  or stroke is its reveal duration. Up to 64 layers, 512 points per stroke, 2048 points total.
+- `halo`: follow the pointer across outputs. `targets`: also show estimated control hints
+  with hover feedback. These are layout templates for the Omarchy 26px bar, Chromium toolbar
+  and foot, **not** visual recognition, actual button state, or page contents. They can be wrong
+  with another theme or layout. Avoid ambiguous windows (floating/fullscreen/special workspace).
+  Cursor reads run locally every ~16 ms. The small pointer layer moves separately; a layout
+  refresh (~240 ms) or hover change can invalidate a full map. No per-frame model calls.
+- All presentations expire in `ms` (500–60000, default 8000). One at a time per desktop user.
+  `painted` means the first draw callback ran, **not** a compositor scanout or user acknowledgement.
+  `first_ms` counts from presenter startup, not model/tool latency. `starting` means keep the op,
+  **do not start again**. `await tools.surface({action:'status',op:scene.op})` returns the latest
+  report and settlement; `cancel` takes the same op in the same session. `finished` reports
+  local elapsed time, paints and aggregate counters, not a trace of pointer positions.
+
+## Adapter and failure boundary
+
+`lua/core/surface.lua` validates the data contract before launch. `surface_wayland.lua` carries
+fixed Python source in the shipped Lua tree. The existing operation supervisor runs it as a
+bounded child with isolated Python imports and JSON stdin, not a shell command. No service,
+installation, downloads, screenshots, keyboard grabs, clicks or microphone. Windows have empty
+input regions; the compositor removes the layers when the client exits. The supervisor deadline
+also covers a stuck presenter. Output changes terminate the overlay rather than retarget it.
+
+First adapter: Linux Wayland with `/usr/bin/python3`, PyGObject, Pycairo and GI Cairo bindings,
+GTK4 and gtk4-layer-shell (`libgtk4-layer-shell.so.0` and typelib). Live modes require Hyprland's
+local IPC. Window metadata is used locally for templates; no window titles are returned. Missing
+platform, desktop, known targets or dependencies are refusals, not a fallback to controlling the UI.
+The portable contract does not install an adapter on other operating systems.
+
+`scripts/test-surface.lua` checks the schema, validation, role gates and supervised lifecycle
+without opening a desktop. On an adapter host, `python3 scripts/test-surface-wayland.py` also
+checks actual Cairo pixels, hover geometry and timing offscreen. To check live, inspect first,
+show a brief `halo` and `targets`,
+check focus and layer removal on cancellation and timeout. Test click-through only on a private
+headless compositor with a synthetic window; compare baseline, during and after pixels.
