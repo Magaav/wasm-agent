@@ -642,6 +642,8 @@ local function tool_lookup(catalog,execution,dispatch)
   -- `parameters` keeps its JSON-schema shape (type, properties, required) without the per-property
   -- prose; `select:` gives the whole schema.
   local function compact(schema)
+   -- Positional helpers like read_op have no named parameters. Encode {} rather than [].
+   if schema==nil then return setmetatable({},{__json_empty='object'}) end
    if type(schema)~='table' or type(schema.properties)~='table' then return schema end
    local props={}
    for key,value in pairs(schema.properties)do
@@ -1336,9 +1338,14 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
     -- so the argument and result references hold the same bytes on both paths (`output.store` hashes
     -- them, and the parity suite compares those hashes).
     for _,answer in ipairs(progress.answered or {})do
+     -- Plain decoding turns the empty parameter schema of a positional helper into [].
+     -- Preserve the shape when it occurs, or the journal hashes a different answer.
+     local text=answer.result_json or '{}'
+     local shaped=text:find('{}',1,true) and contract.parse(text)
+     local value=shaped and contract.materialize(shaped) or json.decode(text)
      attempts[#attempts+1]={id=answer.id,name=answer.name,target='global',admitted=false,ok=answer.ok==true,
       arguments=output.store(answer.args_json or '{}'),
-      result=output.store(json.encode(json.decode(answer.result_json or '{}')))}
+      result=output.store(json.encode(value))}
     end
     local step=progress.step or {}
     if step.kind=='aborted' then loop_error=tostring(step.reason)

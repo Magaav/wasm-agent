@@ -101,6 +101,8 @@ script's own line 1 is line 2 of the compiled source.
   "github" reads that gh runs through tools.bash instead of an empty list (22/11).
   Keyword hits rank an exact name first (case-insensitive), then by how many terms match the name,
   then by how many match either the name or description. Ties sort by name before applying the limit.
+  For positional helpers such as `read_op`, keyword hits carry an empty parameter schema (`{}`);
+  the description gives the calling convention.
   The shape is documented where the model asks for it: `searchTools("select:searchTools")`.
   `describeTool(name)` survives only as a hidden compatibility alias for `searchTools("select:"..name)[0]`
   and is in no catalogue or guidance text.

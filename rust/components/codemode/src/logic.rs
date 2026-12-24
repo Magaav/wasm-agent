@@ -552,7 +552,9 @@ fn compact_match(value: &Value) -> Value {
     if let Some(name) = value.get("name") { out.insert("name".into(), name.clone()); }
     let first = value.get("description").and_then(Value::as_str).unwrap_or_default().split('\n').next().unwrap_or_default().to_string();
     out.insert("description".into(), Value::String(first));
-    if let Some(parameters) = value.get("parameters") { out.insert("parameters".into(), compact_parameters(parameters)); }
+    // Positional helpers like read_op have no named parameters, but keyword hits share one shape.
+    let parameters = value.get("parameters").map(compact_parameters).unwrap_or_else(|| json!({}));
+    out.insert("parameters".into(), parameters);
     if let Some(callable) = value.get("callable") { out.insert("callable".into(), callable.clone()); }
     if let Some(route) = value.get("route") { out.insert("route".into(), route.clone()); }
     Value::Object(out)
@@ -997,6 +999,7 @@ mod tests {
             assert!(ok);
             let names: Vec<_> = value.as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap()).collect();
             assert_eq!(names, expected, "{query}");
+            assert!(value.as_array().unwrap().iter().all(|row| row["parameters"].is_object()));
         }
     }
 

@@ -47,6 +47,8 @@ local stem_name
 for _,t in ipairs(tools.all('master',ctx)) do local n=t['function'].name if n:match('^read$') then stem_name=n end end
 r=run('const s = await searchTools("files read");\nreturn s.length > 0 && s.every(x => x.schema === undefined && typeof x.parameters === "object" && typeof x.name === "string");')
 check(r.ok and tostring(r.value)=='true','a word search is compact: name, parameters, no schema: '..tostring(r.value):sub(1,200))
+r=run('const [op] = await searchTools("read_op", {limit:1}); return op.name === "read_op" && JSON.stringify(op.parameters) === "{}";')
+check(r.ok and tostring(r.value)=='true','a positional helper has an empty parameter schema in keyword results')
 -- select: and the script's tools.<name> both resolve a connector named without its hash suffix (unique stem only)
 local cat={{type='function',['function']={name='mcp_google_imap_list_accounts_828ac338',description='List accounts',parameters={type='object',properties={}}}},
  {type='function',['function']={name='mcp_x_get_aaaa1111',description='a',parameters={type='object',properties={}}}},
