@@ -1,0 +1,52 @@
+"""Offscreen checks for the shipped GTK adapter (with its normal GI dependencies)."""
+import os
+from pathlib import Path
+
+# Load the same fixed presenter, not a copy. No compositor or IPC, even in a live login.
+os.environ.update(GDK_BACKEND='wayland', WAYLAND_DISPLAY='wayland-nonexistent', XDG_RUNTIME_DIR='/nonexistent')
+source = (Path(__file__).resolve().parents[1] / 'lua/core/surface_wayland.lua').read_text()
+player = {'__name__': 'offscreen'}
+exec(source.split('return [==[\n', 1)[1].rsplit(']==]', 1)[0], player)
+cairo = player['cairo']
+
+
+def image(size):
+    return cairo.ImageSurface(cairo.FORMAT_ARGB32, *size)
+
+
+def pixel(canvas, x, y):
+    canvas.flush()
+    offset = canvas.get_stride() * y + x * 4
+    return any(canvas.get_data()[offset:offset+4])
+
+
+def frame(layers, ms):
+    canvas = image((400, 300))
+    visible = player['scene'](cairo.Context(canvas), (400, 300), {'view': [800, 600], 'layers': layers}, ms)
+    return visible, canvas
+
+
+spot = dict(kind='spot', at=[300, 250], radius=50, start=120, end=600)
+assert not frame([spot], 119)[0] and not frame([spot], 600)[0]
+visible, mask = frame([spot], 120)
+assert visible and pixel(mask, 15, 15) and not pixel(mask, 150, 125)
+ink = dict(kind='ink', points=[[100, 300], [110, 300], [700, 300]], draw=500)
+assert not frame([ink], 0)[0]
+_, stroke = frame([ink], 250)
+assert pixel(stroke, 175, 150) and not pixel(stroke, 250, 150)
+assert pixel(frame([ink], 500)[1], 250, 150)
+for x, y in [(0, 0), (1599, 899), (400, 230)]:
+    left, top, u, v = player['placement'](x, y, 1600, 900)
+    assert left + u == x and top + v == y and 0 <= left <= 1524 and 0 <= top <= 824
+ring = image((76, 76))
+player['halo'](cairo.Context(ring), dict(point=(0, 0, 38, 38), hot=-1))
+assert pixel(ring, 58, 38) and not pixel(ring, 38, 38)
+for left in [12, 200]:
+    items, calls = player['regions'](1600, 900, [('chromium', left, 38, 1176, 625, True)], True)
+    index = player['hit'](items, left+95, 101)
+    assert index >= 0 and items[index][4] == 'Reload'
+    if left == 200:
+        assert player['hit'](items, 107, 101) == -1
+    player['paint'](cairo.Context(image((1600, 900))), dict(map=(items, calls), hot=index, size=(1600, 900)))
+assert not player['regions'](1600, 900, [], False)[0]
+print('surface Wayland ok: delayed paint, mask, ink length, edge halo, hover remap')

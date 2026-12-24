@@ -62,6 +62,7 @@ alias for `master`. Binding between nodes is `master:master` or `master:guest`.
 | environment (pi) | `bash`, `read`, `write`, `edit`, `ls`, `grep` | master |
 | shell | `shell` (shell on the client host, also the UI terminal) | master |
 | client | `client` (screenshot, frame, mouse, keyboard, shell, CDP) | master |
+| desktop | [`surface`](docs/SURFACE.md) (click-through visual guidance on this node, not the UI client) | local master, no worker or bound workspace |
 | nodes | `nodes`, `remote` | master |
 | spells | `spell_save`, `spell_run`, `spell_list`, `spell_get`, `spell_forget` (crystallized macros) | master |
 | plugins | every WASM plugin | master |
