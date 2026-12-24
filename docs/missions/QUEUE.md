@@ -87,6 +87,7 @@ longer blocks `mission.sh start`).
 | Factory status | landed #451 b0b5ccb91, replay matched | gate 296 s; published 668 s; cut 1524 s; local healthy 49 s; settled 64 s |
 | [fh-cut-state](fh-cut-state.md) | landed #454 3d1673ed1 | #453 reverted for queue ancestry, corrected in #454. 3,996 focused checks including 19 queue checks. Original replay: 71 projected journals with stubbed probes (0/29 unfinished counted as released). |
 | Speed board fixture | landed #455 fbfd9039a | Pinned the test core count, not the production guard. Main health green, 845 checks. |
+| [omni-pty](omni-pty.md) | focused checks passed | Compare completed turns on the real wa-term PTY; normal and delayed finish 20/20. |
 | Pinned request PTY | landed #469 1a956bb3e18b | Wait for the completed turn before comparing frames or shrinking the terminal. Linux PTY: 40/40 with normal and delayed stream completion. |
 | Release admission | landed #457 4f2153464 | Exclusive writer, dry-run isolation and lost-reply protection. Main health green, 845 checks, 2 skipped. |
 | Windows client reruns | landed #459 104f5b874 | 102 PowerShell fixtures on Linux, 82 channel checks. Not published or tested natively. |
