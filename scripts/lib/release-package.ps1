@@ -12,7 +12,8 @@ function Get-WaReleaseFiles {
     'scripts/upgrade-managed.ps1', 'LICENSE', 'README.md', 'AGENTS.runtime.md',
     'bin/wa.cmd', 'scripts/first-run.ps1', 'scripts/lib/first-run.ps1',
     'scripts/lib/release-package.ps1', 'scripts/lib/managed-guest.ps1',
-    'scripts/lib/windows-bash.ps1', 'install.ps1'
+    'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt',
+    'scripts/terminal-profile.ps1', 'scripts/lib/windows-bash.ps1', 'install.ps1'
   )
 }
 

@@ -2,8 +2,8 @@
 setlocal
 if "%~1"=="" goto tui
 if /I "%~1"=="chat" if "%~2"=="" goto tui
-if /I "%~1"=="setup" if /I not "%~2"=="fonts" goto managed
-if /I "%~1"=="doctor" goto managed
+if /I "%~1"=="setup" if /I not "%~2"=="fonts" if /I not "%~2"=="terminal" goto managed
+if /I "%~1"=="doctor" if /I not "%~2"=="terminal" goto managed
 if /I "%~1"=="ui" goto managed
 if /I "%~1"=="connect" goto managed
 if /I "%~1"=="disconnect" goto managed
