@@ -423,11 +423,12 @@ return {
     const incomplete=[];
     if(r.stdout_truncated||r.stdout_elided_bytes){ incomplete.push('stdout'); }
     if(r.stderr_truncated||r.stderr_elided_bytes){ incomplete.push('stderr'); }
-    if(incomplete.includes('stderr')){ return fail('incomplete',incomplete.join(' and ')+' clipped; read the original op, not a replay.'); }
     const frame=/\nwa-pipe:(\d+):(\d+):([0-9 ]+)\n$/.exec(r.stderr||'');
+    /* The clipped preview keeps the tail. Hide the wrapper there too, but never trust its codes after clipping. */
+    if(frame){ out.stderr=r.stderr.slice(0,frame.index); }
+    if(incomplete.includes('stderr')){ return fail('incomplete',incomplete.join(' and ')+' clipped; read the original op, not a replay.'); }
     if(!frame){ return fail(!r.output_complete?'incomplete':r.error||'missing_receipt','Inspect the recorded operation; no complete status frame. Do not replay.'); }
     const limit=Number(frame[1]); out.codes=frame[3].split(' ').map(Number);
-    out.stderr=r.stderr.slice(0,frame.index);
     if(limit<1||limit>8192||out.codes.length>6||out.codes.length!==Number(frame[2])||out.codes.some(c=>!Number.isInteger(c)||c<0||c>255)){ return fail('invalid_receipt'); }
     if(incomplete.length||!r.output_complete||typeof r.stdout!=='string'||utf8Bytes(r.stdout)!==r.stdout_bytes){
      return fail('incomplete',(incomplete.length?'stdout clipped':'output incomplete or lossy')+'; read the original op, not a replay.');
