@@ -35,7 +35,10 @@ use serde_json::{json, Value};
 /// the calls whose answer nobody reads without waiting (`reply: false`), and the program acknowledges them in
 /// batches ([`ack`]) and speaks first when a frame is due ([`event`]: a notice expired, the editor's strip moved).
 /// A program of 2 cannot do either, so it is refused at the handshake by name, both numbers in the message.
-pub const PROTOCOL: u32 = 3;
+///
+/// 4: `menu_mouse` carries the whole gesture, not just the press. Menu input can return selected
+/// text to the node for the terminal clipboard without answering or closing a page.
+pub const PROTOCOL: u32 = 4;
 
 /// How the two sides talk after the handshake (protocol 3). The node chooses; the program follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

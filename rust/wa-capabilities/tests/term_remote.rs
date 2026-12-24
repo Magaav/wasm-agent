@@ -322,20 +322,20 @@ fn the_reply_wire_draws_the_same_golden() {
     }
 }
 
-/// A PROGRAM OF PROTOCOL 2 AGAINST A NODE OF 3 is refused by name at the handshake, both numbers in the message -
+/// The preceding protocol is refused by name at the handshake, both numbers in the message -
 /// on either wire, because the hello carries the number before it names a wire.
 #[cfg(unix)]
 #[test]
-fn a_protocol_2_program_is_refused_by_a_protocol_3_node() {
-    let older = wa_term_proto::PROTOCOL - 1;
-    assert_eq!(older, 2, "this row is about the 2 -> 3 bump");
+fn a_program_one_protocol_behind_is_refused_on_both_wires() {
+    let current = wa_term_proto::PROTOCOL;
+    let older = current - 1;
     for wire in [wa_term_proto::Wire::Stream, wa_term_proto::Wire::Reply] {
-        // What a protocol-2 wa-term does (rust/wa-term/src/bin/wa-term.rs at 2): answer with its own number, exit 2.
+        // An older wa-term answers with its own number, then exits with status 2.
         let script = fake(&format!("older-{}", wire.as_str()), &format!(r#"read line; printf '{{"v":{older},"ok":{{"protocol":{older},"program":"wa-term"}},"dirty":false}}\n'; exit 2"#));
         let mut screen = Screen::remote_with(&script, wire);
         let failure = screen.attach_error().expect("a refusal");
         assert_eq!(failure.code, "term_protocol_mismatch", "{}", failure.message);
-        assert!(failure.message.contains("protocol 2") && failure.message.contains("speaks 3"), "both numbers: {}", failure.message);
+        assert!(failure.message.contains(&format!("protocol {older}")) && failure.message.contains(&format!("speaks {current}")), "both numbers: {}", failure.message);
         assert_eq!(screen.render(40, 10), "", "nothing is drawn");
         forget(&script);
     }

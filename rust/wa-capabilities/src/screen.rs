@@ -165,6 +165,13 @@ pub struct PanelState {
     pub done: bool,
 }
 
+#[derive(Default)]
+pub struct MenuReply {
+    pub handled: bool,
+    pub panel: Option<PanelState>,
+    pub copy: Option<String>,
+}
+
 fn panel_state_of(value: &Value) -> PanelState {
     let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
     PanelState {
@@ -650,17 +657,26 @@ impl Screen {
             .unwrap_or_default()
     }
     /// One key byte: a move, a choice, a typed character.
-    pub fn panel_key(&mut self, byte: u8) -> PanelState {
+    pub fn panel_key(&mut self, byte: u8) -> (PanelState, Option<String>) {
         self.remote.want("panel_key", json!([byte])).ok()
-            .map(|value| panel_state_of(&value))
+            .map(|value| (panel_state_of(&value), value["copy"].as_str().map(str::to_owned)))
             .unwrap_or_default()
     }
-    /// A press on the open panel, at a 1-based screen row (`panel_click`): the page answers when the row
-    /// copies something, and `done` says so.
-    pub fn panel_click(&mut self, row: usize, col: usize) -> PanelState {
-        self.remote.want("panel_click", json!([row, col])).ok()
-            .map(|value| panel_state_of(&value))
-            .unwrap_or_default()
+
+    /// Menu hit testing and clipboard text both belong to the program that painted the rows.
+    pub fn menu_mouse(&mut self, event: crate::selection::Mouse) -> MenuReply {
+        use crate::selection::Mouse::*;
+        let (kind, row, col) = match event {
+            Press(r, c) => ("press", r, c), Drag(r, c) => ("drag", r, c),
+            Release(r, c) => ("release", r, c), Motion(r, c) => ("motion", r, c),
+            WheelUp(r, c) => ("up", r, c), WheelDown(r, c) => ("down", r, c),
+            Other => return MenuReply::default(),
+        };
+        self.remote.want("menu_mouse", json!([kind, row, col])).ok().map(|value| MenuReply {
+            handled: value["handled"] == true,
+            panel: value.get("panel").map(panel_state_of),
+            copy: value["copy"].as_str().map(str::to_owned),
+        }).unwrap_or_default()
     }
 
     pub fn panel_escape(&mut self) -> PanelState {

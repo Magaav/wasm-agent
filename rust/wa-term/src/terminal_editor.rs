@@ -1,6 +1,11 @@
 //! The interactive CLI's input row. This is a terminal capability, not agent logic:
 //! Lua decides what to do with submitted lines. A reader thread owns keystrokes so it
 //! can redraw a draft even while Lua is blocked in the model or a tool.
+mod menu;
+use menu::{Menu, Plan, Row};
+pub(crate) use menu::Response;
+use crate::scroll::bar::Bar;
+use crate::selection::Mouse;
 use crate::keymap;
 use std::io::{self, Write};
 use std::sync::Mutex;
@@ -190,6 +195,7 @@ pub struct Editor {
     last_interrupt: Option<std::time::Instant>,
     /// The slash menu: what it offers, which row is selected, and whether Esc closed it for this draft.
     pub commands: Vec<Command>, menu_at: usize, menu_hidden: bool,
+    menu: Menu,
     /// The hint row under the box, as the view last set it (plain text; painted dim here), and what
     /// it shows right-aligned: the model in use.
     pub footer: String, pub footer_right: String,
@@ -390,6 +396,8 @@ impl Editor {
     /// recalled from the history is not an edit: the menu stays closed on it, so Down keeps walking
     /// the history after Up brought back a `/command`.
     pub fn feed(&mut self, byte: u8) -> Action {
+        if let Some(text) = self.menu.take_copy(byte) { return Action::Copy(text); }
+        self.menu.clear_pointer();
         // A key is about the cursor: the box goes back to showing its line.
         self.scroll = None;
         self.notice.clear();
@@ -443,9 +451,9 @@ impl Editor {
         if let Some(action) = self.menu_key(byte) { return action; }
         let action = self.feed_key(byte);
         if self.history_at != before_history {
-            self.menu_at = 0; self.menu_hidden = self.history_at.is_some();
+            self.menu.first = None; self.menu_at = 0; self.menu_hidden = self.history_at.is_some();
         } else if self.chars.len() != before || before_text.is_some_and(|text| text != self.text()) {
-            self.menu_at = 0; self.menu_hidden = false;
+            self.menu.first = None; self.menu_at = 0; self.menu_hidden = false;
         }
         action
     }
@@ -462,15 +470,24 @@ impl Editor {
             let act = keymap::menu_seq(&sequence)?;
             self.escape.clear();
             let n = items.len();
+            if matches!(act, keymap::MenuAct::PageUp | keymap::MenuAct::PageDown) {
+                let bar = self.menu_plan(&items, self.top()).bar;
+                let step = crate::transcript::page_step(bar.track);
+                let delta = if act == keymap::MenuAct::PageUp { -step } else { step };
+                self.scroll_menu(bar, bar.first.saturating_add_signed(delta));
+                return Some(Action::None);
+            }
             self.menu_at = match act {
                 keymap::MenuAct::MovePrev => (self.menu_at + n - 1) % n,
                 keymap::MenuAct::MoveNext => (self.menu_at + 1) % n,
                 _ => return None,
             };
+            self.menu.first = None;
             return Some(Action::None);
         }
         if self.paste { return None; }
         let act = keymap::menu_byte(byte)?;
+        self.menu.first = None;
         let chosen = self.commands[items[self.menu_at.min(items.len() - 1)]].clone();
         match act {
             keymap::MenuAct::Complete => {
@@ -504,7 +521,44 @@ impl Editor {
         }
         items
     }
-    pub fn menu_rows(&self) -> usize { self.menu_items().len().min(MENU_MAX) }
+    pub fn menu_rows(&self) -> usize {
+        let n = self.menu_items().len();
+        if n == 0 { return 0; }
+        n.min(MENU_MAX).min(self.top().saturating_sub(2))
+    }
+
+    fn menu_plan(&self, items: &[usize], top: usize) -> Plan {
+        let track = items.len().min(MENU_MAX).min(top.saturating_sub(2));
+        let selected = self.menu_at.min(items.len().saturating_sub(1));
+        let follow = selected.saturating_sub(track.saturating_sub(1));
+        let first = self.menu.first.unwrap_or(follow).clamp(follow, selected).min(items.len() - track);
+        let bar = Bar::new(track, items.len(), first);
+        let name_width = items.iter().map(|&i| self.commands[i].name.chars().count()).max().unwrap_or(0) + 3;
+        let rows = items.iter().enumerate().skip(first).take(track).map(|(i, &index)| {
+            let command = &self.commands[index];
+            let name = clip_cells(&format!("{:<name_width$}", command.name), self.width);
+            let room = self.width.saturating_sub(visible_cells(&name) + 1);
+            let hint = clip_cells(&command.hint, room);
+            let color = if i == selected { SELECTED } else { RESET };
+            (format!("{color}{name}{RESET}{HINT}{hint}{RESET}"), None)
+        }).collect();
+        Plan { top: top - track, width: self.width.max(1), rows, offset: 0, cursor: None, bar }
+    }
+
+    fn scroll_menu(&mut self, bar: Bar, first: usize) {
+        if bar.track == 0 { return; }
+        let first = first.min(bar.total.saturating_sub(bar.track));
+        self.menu.first = Some(first);
+        self.menu_at = self.menu_at.clamp(first, first + bar.track - 1);
+    }
+
+    pub(crate) fn menu_mouse(&mut self, event: Mouse) -> Response {
+        let plan = self.menu_plan(&self.menu_items(), self.top());
+        match self.menu.mouse(event, &plan) {
+            Response::Scroll(first) => { self.scroll_menu(plan.bar, first); Response::Handled }
+            other => other,
+        }
+    }
     /// A lone Esc (the host saw nothing follow it): closes the slash menu for this draft.
     pub fn escape(&mut self) -> bool {
         let lone = self.escape.as_slice() == b"\x1b";
@@ -1091,7 +1145,6 @@ impl Editor {
         let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
         let bottom = self.bottom();
         let items = self.menu_items();
-        let menu = items.len().min(MENU_MAX);
         let mut frame = String::from("\x1b[?25l");
         for (offset, row) in self.queued_rows().iter().enumerate() {
             frame.push_str(&format!("\x1b[{};1H\x1b[2K{row}", self.out_bottom() + 1 + offset));
@@ -1166,19 +1219,7 @@ impl Editor {
         frame.push_str(&format!("\x1b[{};1H\x1b[2K{border}{}{RESET}", bottom, "\u{2500}".repeat(self.width)));
         // The footer under the box, and the slash menu above the input, opening upward toward the chat.
         frame.push_str(&self.footer_frame());
-        if menu > 0 {
-            let selected = self.menu_at.min(items.len() - 1);
-            let first = selected.saturating_sub(MENU_MAX - 1).min(items.len().saturating_sub(MENU_MAX));
-            let name_width = items.iter().map(|&i| self.commands[i].name.chars().count()).max().unwrap_or(0) + 3;
-            for (offset, &index) in items.iter().skip(first).take(MENU_MAX).enumerate() {
-                let command = &self.commands[index];
-                let name = format!("{:<name_width$}", command.name);
-                let room = self.width.saturating_sub(name.chars().count() + 1);
-                let hint: String = clip_cells(&command.hint, room);
-                let color = if first + offset == selected { SELECTED } else { RESET };
-                frame.push_str(&format!("\x1b[{};1H\x1b[2K{color}{name}{RESET}{HINT}{hint}{RESET}", top - menu + offset));
-            }
-        }
+        if !items.is_empty() { self.menu_plan(&items, top).paint(&mut frame, &self.menu); }
         if cursor.0 >= first && cursor.0 < first + shown {
             frame.push_str(&format!("\x1b[{};{}H", top + 1 + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1));
             frame.push_str("\x1b[?25h");
@@ -1259,16 +1300,16 @@ pub struct PanelOption {
     pub copy: Option<String>,
 }
 
+/// What a row of a panel is, for the pointer: an option, or a line of a copy fence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit { Option(usize), Line(usize) }
+
 /// A panel over the bottom of the screen, the way Claude Code shows `/model` or `/usage`: a title, a
 /// few lines, then a list to pick from or a field to type in, and Esc closes it. Lua describes it
 /// (`host.panel`) and gets back what the reader chose; while it is open every keystroke is its own.
 ///
 /// A secret field shows bullets and nothing else, never enters the editor's history and never
 /// reaches the transcript: its text goes only into the result handed to the caller.
-/// What a row of a panel is, for the pointer: an option, or a line of a copy fence.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Hit { Option(usize), Line(usize) }
-
 #[derive(Default)]
 pub struct Panel {
     pub title: String, pub lines: Vec<String>, pub options: Vec<PanelOption>, pub selected: usize,
@@ -1279,6 +1320,8 @@ pub struct Panel {
     /// transcript has its own scroll position, never the chat's.
     fullscreen: bool,
     history: Option<crate::transcript::Transcript>,
+    history_rows: Vec<String>,
+    menu: Menu,
     pub input: Option<bool>, pub placeholder: String, pub hint: String,
     /// A field that keeps its spaces: what an `input: "line"` page types into. A `text` field drops
     /// whitespace (it has always been a name, a key or a path); a message draft is a sentence, and a
@@ -1370,34 +1413,36 @@ impl Panel {
             spaces, keys, key_actions, line_copies, text: value, width, rows, ..Default::default() }
     }
 
-    /// The rows a page's group headings take: one each, and only on a page that has them (`/mcp`'s list).
-    /// Counted over every option rather than only the visible ones - an upper bound, so the window never
-    /// grows past the screen because a heading appeared in it.
-    fn heading_rows(&self) -> usize {
-        self.options.iter().filter(|option| option.heading.is_some()).count()
-    }
-    /// How many options are on screen at once; the window follows the selection.
-    fn visible_options(&self) -> usize {
-        let fixed = 2 + 2 + self.lines.len() + 1 + 2; // dividers, title + gap, lines, gap, gap + hint
-        let headings = self.heading_rows();
-        self.options.len().min(PANEL_OPTIONS).min(self.rows.saturating_sub(fixed + 2 + headings).max(1))
-    }
-    fn body(&self) -> usize {
-        let choice = if self.input.is_some() { 2 } else if self.options.is_empty() { 0 } else { 1 + self.visible_options() };
-        let headings = if self.input.is_some() || self.options.is_empty() { 0 } else { self.heading_rows() };
-        2 + self.lines.len() + choice + headings + 2
-    }
     pub fn pasting(&self) -> bool { self.paste }
-    /// Rows the panel takes, borders included.
+
+    /// The title, hint, dividers and field stay put. Only the body scrolls. Count the
+    /// actual blanks and headings, not just options: both take space on the track.
     pub fn height(&self) -> usize {
-        if self.fullscreen { self.rows } else { (self.body() + 2).min(self.rows.saturating_sub(2)) }
+        if self.fullscreen { return self.rows; }
+        let extra = if self.input.is_some() { 2 } else if self.options.is_empty() { 0 } else {
+            let headings: usize = self.options.iter().enumerate().filter_map(|(i, option)| {
+                option.heading.as_ref().map(|h| usize::from(i > 0) + usize::from(!h.is_empty()))
+            }).sum();
+            1 + headings + self.options.len().min(PANEL_OPTIONS)
+        };
+        (6 + self.lines.len() + extra).min(self.rows.saturating_sub(2))
     }
+
+    pub(crate) fn resize(&mut self, width: usize, rows: usize) {
+        self.width = width;
+        self.rows = rows;
+        self.menu.clear_pointer();
+        if !self.options.is_empty() { self.menu.first = None; }
+    }
+
+    pub(crate) fn take_copy(&mut self, byte: u8) -> Option<String> { self.menu.take_copy(byte) }
 
     fn finish(&mut self, value: serde_json::Value) { self.result = Some(value); }
     /// A lone Esc: back to the chat.
     pub fn escape(&mut self) { self.escape.clear(); self.finish(serde_json::json!({"action": "cancel"})); }
 
     pub fn feed(&mut self, byte: u8) {
+        self.menu.clear_pointer();
         if !self.escape.is_empty() {
             self.escape.push(byte);
             if discard_long_control(&mut self.escape, byte) { return; }
@@ -1447,22 +1492,33 @@ impl Panel {
         if self.fullscreen && matches!(act, A::ChooseDigit) { return; }
         if let Some(history) = self.history.as_mut() {
             match act {
-                A::Prev => return history.page(1),
-                A::Next => return history.page(-1),
                 A::Choose => return history.sync(),
                 A::Back => return self.finish(serde_json::json!({"action":"back"})),
                 _ => {}
             }
         }
         match act {
-            A::Prev => { if !self.options.is_empty() { self.selected = (self.selected + self.options.len() - 1) % self.options.len(); } }
-            A::Next => { if !self.options.is_empty() { self.selected = (self.selected + 1) % self.options.len(); } }
+            A::PageUp | A::PageDown => self.scroll_by_key(act == A::PageUp, true),
+            A::Prev | A::Next if self.options.is_empty() || self.history.is_some() => {
+                self.scroll_by_key(act == A::Prev, false);
+            }
+            A::Prev | A::Next => {
+                let n = self.options.len();
+                self.selected = if act == A::Prev { (self.selected + n - 1) % n } else { (self.selected + 1) % n };
+                self.menu.first = None;
+            }
             A::Back => { if self.text.is_empty() { self.escape(); } } // Left goes back unless a field has text
             A::Choose => {
                 if self.input.is_some() {
                     let text: String = self.text.iter().collect();
                     self.finish(serde_json::json!({"action": "submit", "text": text.trim()}));
                 } else if !self.options.is_empty() {
+                    // A manual scroll can leave just the explanatory text visible. Never
+                    // activate an invisible choice: the first Enter brings the marker back.
+                    if self.menu.first.is_some() && !self.plan().rows.iter().any(|(_, hit)| *hit == Some(Hit::Option(self.selected))) {
+                        self.menu.first = None;
+                        return;
+                    }
                     self.finish(serde_json::json!({"action": "select", "index": self.selected + 1}));
                 } else if !self.fullscreen {
                     self.escape(); // a panel that only shows something: Enter closes it too
@@ -1511,87 +1567,141 @@ impl Panel {
         }
     }
 
-    /// The panel, anchored to the bottom row, and the cursor where typing goes (hidden otherwise):
-    /// a divider above and below, and the text at the edge - no box, no padding.
-    /// THE ROWS THIS PANEL DRAWS, and which OPTION each one is (`None` for a title, a line, a heading
-    /// and the hint). One plan, used by `render` and by the pointer: a click that hit-tested a second
-    /// copy of this layout would drift from what is on the screen.
-    fn plan(&self) -> (Vec<(String, Option<Hit>)>, Option<(usize, usize)>) {
-        let w = self.width.max(20);
-        let fit = |text: &str| -> String {
+    /// One plan for rendering, pointer selection and click targets. Flatten the body
+    /// before taking its window so even a page made entirely of lines can scroll.
+    fn plan(&self) -> Plan {
+        let w = self.width.max(1);
+        let height = self.height();
+        let inner = if self.fullscreen { height } else { height.saturating_sub(2) };
+        let top = if self.fullscreen { 1 } else { self.rows.saturating_sub(inner) };
+        let mut rows: Vec<Row> = Vec::new();
+        let mut body: Vec<Row> = Vec::new();
+        let mut footer: Vec<Row> = Vec::new();
+        let mut cursor = None;
+        let mut focus = 0;
+        let gap = !self.fullscreen && inner >= 5 + 2 * usize::from(self.input.is_some());
+        let fit = |text: &str| {
             let mut out = String::new(); let mut used = 0; let mut sequence = false;
             for ch in text.chars() {
                 if sequence { out.push(ch); if ch.is_ascii_alphabetic() { sequence = false; } continue; }
                 if ch == '\x1b' { out.push(ch); sequence = true; continue; }
                 let cw = cell_width(ch); if used + cw > w { break; } out.push(ch); used += cw;
             }
-            if sequence || out.contains('\x1b') { out.push_str(RESET); }
+            if out.contains('\x1b') { out.push_str(RESET); }
             out
         };
-        let mut rows: Vec<(String, Option<Hit>)> = Vec::new();
-        rows.push((format!("\x1b[1m{}{RESET}", fit(&self.title)), None));
-        rows.push((String::new(), None));
-        for (index, text) in self.lines.iter().enumerate() {
-            let copies = self.line_copies.get(index).is_some_and(Option::is_some);
-            let shown = fit(text);
-            // A copy fence's opening row carries the icon where the chat's does (`┌─ ⧉ title`): the same
-            // function places it, so a page and the chat cannot draw two different fences.
-            let shown = if copies { crate::transcript::icon_after_corner(&shown).map(|(row, _)| row).unwrap_or(shown) } else { shown };
-            rows.push((shown, copies.then_some(Hit::Line(index))));
+        let field = usize::from(self.input.is_some());
+        if self.fullscreen || inner >= field + 2 {
+            let colour = if self.fullscreen { PANEL } else { "" };
+            rows.push((format!("{colour}\x1b[1m{}{RESET}", fit(&self.title)), None));
+            if gap { rows.push(Default::default()); }
         }
-        let mut cursor = None;
+        if self.history.is_some() {
+            body.extend(self.history_rows.iter().map(|text| (text.clone(), None)));
+        } else {
+            for (index, text) in self.lines.iter().enumerate() {
+                let copies = self.line_copies.get(index).is_some_and(Option::is_some);
+                let mut shown = fit(text);
+                if copies {
+                    if let Some((row, _)) = crate::transcript::icon_after_corner(&shown) { shown = fit(&row); }
+                }
+                body.push((shown, copies.then_some(Hit::Line(index))));
+            }
+        }
         if let Some(secret) = self.input {
-            rows.push((String::new(), None));
-            let (body, col) = if self.text.is_empty() {
-                (format!("{PROMPT}{HINT}{}{RESET}", fit(&self.placeholder)), 2)
+            if gap { footer.push(Default::default()); }
+            let (text, col) = if self.text.is_empty() {
+                (format!("{PROMPT}{HINT}{}{RESET}", self.placeholder), 2)
             } else if secret {
                 let n = self.text.len();
                 let dots = n.min(w.saturating_sub(20));
-                (format!("{PROMPT}{}{HINT} ({n} characters){RESET}", "\u{2022}".repeat(dots)), 2 + dots)
+                (format!("{PROMPT}{}{HINT} ({n} characters){RESET}", "•".repeat(dots)), 2 + dots)
             } else {
                 let shown = fit(&format!("{PROMPT}{}", self.text.iter().collect::<String>()));
-                let used = shown.chars().map(cell_width).sum();
+                let used = visible_cells(&shown);
                 (shown, used)
             };
-            cursor = Some((rows.len(), col));
-            rows.push((body, None));
+            cursor = Some((footer.len(), (col + 1).min(w)));
+            footer.push((fit(&text), None));
         } else if !self.options.is_empty() {
-            rows.push((String::new(), None));
-            let label_width = self.options.iter().map(|option| option.label.chars().count()).max().unwrap_or(0) + 2;
-            let shown = self.visible_options();
-            let start = self.selected.saturating_sub(shown - 1).min(self.options.len() - shown);
-            for (index, option) in self.options.iter().enumerate().skip(start).take(shown) {
-                // A group's name, drawn as a row of its own above the row it starts: never a choice, never
-                // marked, and a blank row keeps it apart from the group above it.
+            if gap { body.push(Default::default()); }
+            let label_width = self.options.iter().map(|o| o.label.chars().count()).max().unwrap_or(0) + 2;
+            let digits = self.options.len().to_string().len();
+            for (index, option) in self.options.iter().enumerate() {
                 if let Some(heading) = option.heading.as_deref() {
-                    if index > 0 { rows.push((String::new(), None)); }
-                    if !heading.is_empty() { rows.push((fit(heading), None)); }
+                    if self.fullscreen { body.push((format!("{PANEL}{}{RESET}", fit(heading)), None)); }
+                    else {
+                        if index > 0 { body.push(Default::default()); }
+                        if !heading.is_empty() { body.push((fit(heading), None)); }
+                    }
                 }
-                let mark = if index == self.selected { "\u{276f}" } else { " " };
-                let digits = self.options.len().to_string().len();
-                let head = if self.numbered {
-                    fit(&format!("{mark} {:>digits$}. {:<label_width$}", index + 1, option.label))
-                } else {
-                    fit(&format!("{mark} {:<label_width$}", option.label))
-                };
-                let room = w.saturating_sub(head.chars().map(cell_width).sum());
-                let tail: String = clip_cells(&option.hint, room);
-                rows.push((if index == self.selected { format!("{SELECTED}{head}{tail}{RESET}") }
-                    else { format!("{head}{HINT}{tail}{RESET}") }, Some(Hit::Option(index))));
+                let active = index == self.selected;
+                if active { focus = body.len(); }
+                let mark = if active { "❯" } else { " " };
+                let head = if self.fullscreen { format!("{mark} {}  ", option.label) }
+                    else if self.numbered { format!("{mark} {:>digits$}. {:<label_width$}", index + 1, option.label) }
+                    else { format!("{mark} {:<label_width$}", option.label) };
+                let head = fit(&head);
+                let tail = clip_cells(&option.hint, w.saturating_sub(visible_cells(&head)));
+                let line = if active { format!("{SELECTED}{head}{tail}{RESET}") }
+                    else { format!("{head}{HINT}{tail}{RESET}") };
+                body.push((line, Some(Hit::Option(index))));
             }
         }
-        rows.push((String::new(), None));
-        let hint = if self.options.len() > self.visible_options() {
-            format!("{} \u{b7} {}/{}", self.hint, self.selected + 1, self.options.len())
-        } else { self.hint.clone() };
-        rows.push((format!("{HINT}{}{RESET}", fit(&hint)), None));
-        let keep = self.height().saturating_sub(2);
-        if rows.len() > keep {
-            let drop = (rows.len() - keep).min(rows.len().saturating_sub(2));
-            rows.drain(2..2 + drop);
-            if let Some((row, _)) = cursor.as_mut() { *row -= drop; }
+        let hint = inner >= field + 3 || (self.fullscreen && inner >= 2);
+        if gap { footer.push(Default::default()); }
+        let offset = rows.len();
+        let track = inner.saturating_sub(offset + footer.len() + usize::from(hint));
+        let follow = focus.saturating_sub(if self.fullscreen { track / 2 } else { track.saturating_sub(1) });
+        let first = self.menu.first.unwrap_or(follow).min(body.len().saturating_sub(track));
+        let bar = self.history.as_ref().and_then(|h| h.bar()).unwrap_or(Bar::new(track, body.len(), first));
+        rows.extend(body.into_iter().skip(first).take(track));
+        rows.resize_with(offset + track, Default::default);
+        if let Some((row, _)) = &mut cursor { *row += top + rows.len(); }
+        rows.extend(footer);
+        if hint {
+            let mut text = self.hint.clone();
+            if bar.scrolling() && !self.options.is_empty() {
+                let count = format!("{}/{}", self.selected + 1, self.options.len());
+                text = if self.fullscreen { format!("{count}  {text}") } else { format!("{text} · {count}") };
+            }
+            rows.push((format!("{HINT}{}{RESET}", fit(&text)), None));
         }
-        (rows, cursor)
+        rows.truncate(inner);
+        Plan { top, width: w, rows, cursor, offset, bar }
+    }
+
+    fn scroll_by_key(&mut self, up: bool, page: bool) {
+        let bar = self.plan().bar;
+        let step = if page { crate::transcript::page_step(bar.track) } else { 1 };
+        let delta = if up { -step } else { step };
+        if let Some(history) = self.history.as_mut() { history.page(-delta); }
+        else { self.scroll_to(bar.first.saturating_add_signed(delta).min(bar.total.saturating_sub(bar.track))); }
+    }
+
+    fn scroll_to(&mut self, first: usize) {
+        self.menu.first = Some(first);
+        // Keep Enter on a visible option when the window moves past the marker.
+        if !self.options.is_empty() {
+            let plan = self.plan();
+            if let Some(nearest) = plan.rows.iter().filter_map(|(_, hit)| match hit {
+                Some(Hit::Option(i)) => Some(*i), _ => None,
+            }).min_by_key(|i| i.abs_diff(self.selected)) { self.selected = nearest; }
+        }
+    }
+
+    pub(crate) fn mouse(&mut self, event: Mouse) -> Response {
+        if self.result.is_some() { return Response::Handled; }
+        let plan = self.plan();
+        match self.menu.mouse(event, &plan) {
+            Response::Scroll(first) => {
+                if let Some(history) = self.history.as_mut() { history.page(plan.bar.first as isize - first as isize); }
+                else { self.scroll_to(first); }
+            }
+            Response::Click(row) => { self.click(row); }
+            answer => return answer,
+        }
+        Response::Handled
     }
 
     /// Which option a screen row (1-based) is, when it is one: what a click on this panel means.
@@ -1601,10 +1711,8 @@ impl Panel {
 
     fn hit_at(&self, screen_row: usize) -> Option<Hit> {
         if self.fullscreen { return None; }
-        let (plan, _) = self.plan();
-        let top = self.rows.saturating_sub(plan.len() + 1);
-        if screen_row <= top { return None; }
-        plan.get(screen_row - top - 1).and_then(|(_, hit)| *hit)
+        let plan = self.plan();
+        plan.rows.get(screen_row.checked_sub(plan.top)?).and_then(|(_, hit)| *hit)
     }
 
     /// The text a click on this row copies, when the page gave that row one (`copy` in the spec): an
@@ -1639,13 +1747,13 @@ impl Panel {
     /// A live refresh must not reset a split escape sequence or the reader's
     /// scrollback. Only the peer's new rows cross the wire after initial replay.
     pub fn refresh(&mut self, old: Option<Panel>, spec: &serde_json::Value) {
-        if !self.fullscreen { return; }
-        if let Some(old) = old.filter(|p| p.fullscreen && spec["refresh"] == true) {
+        if let Some(old) = old.filter(|p| p.fullscreen == self.fullscreen && spec["refresh"] == true) {
+            self.menu = old.menu;
             self.escape = old.escape;
             self.paste = old.paste;
             self.history = old.history;
         }
-        if spec["watch"] == true {
+        if self.fullscreen && spec["watch"] == true {
             let history = self.history.get_or_insert_with(Default::default);
             for line in &self.lines {
                 history.block(false);
@@ -1655,55 +1763,24 @@ impl Panel {
     }
 
     pub fn frame(&mut self) -> String {
-        if !self.fullscreen { return self.render(); }
-        let (w, h) = (self.width.max(1), self.rows);
-        let mut frame = String::from("\x1b[?25l");
-        let mut put = |row: usize, text: &str| {
-            frame.push_str(&format!("\x1b[{row};1H\x1b[2K{text}{RESET}"));
-        };
-        if h == 0 { return frame; }
-        put(1, &format!("{PANEL}\x1b[1m{}", clip_cells(&self.title, w)));
-        let room = h.saturating_sub(2);
-        let mut hint = self.hint.clone();
         if let Some(history) = self.history.as_mut() {
-            if room > 0 {
-                let rows = history.view(w, room);
-                for i in 0..room { put(i+2, rows.get(i).map_or("", String::as_str)); }
-            }
-        } else {
-            // Flatten headings and options together before choosing the window.
-            // Off-screen node headings cost no rows. Centre the active session.
-            let mut rows = Vec::new();
-            let mut focus = 0;
-            for (i, option) in self.options.iter().enumerate() {
-                if let Some(name) = &option.heading {
-                    rows.push(format!("{PANEL}{}", clip_cells(name, w)));
-                }
-                let active = i == self.selected;
-                if active { focus = rows.len(); }
-                let (colour, mark) = if active { (SELECTED, "❯ ") } else { (RESET, "  ") };
-                let line = format!("{mark}{}  {}", option.label, option.hint);
-                rows.push(format!("{colour}{}", clip_cells(&line, w)));
-            }
-            let start = focus.saturating_sub(room / 2).min(rows.len().saturating_sub(room));
-            for i in 0..room { put(i+2, rows.get(start+i).map_or("", String::as_str)); }
-            if rows.len() > room { hint = format!("{}/{}  {hint}", self.selected+1, self.options.len()); }
+            let room = self.rows.saturating_sub(2);
+            if room > 0 { self.history_rows = history.view(self.width.max(1), room); }
         }
-        if h > 1 { put(h, &format!("{HINT}{}", clip_cells(&hint, w))); }
-        frame
+        self.render()
     }
 
     pub fn render(&self) -> String {
-        let w = self.width.max(20);
-        // Colour sequences (`ESC [ ... m`, a `/status` bar) take no cells: copied through, not counted.
-        let (plan, cursor) = self.plan();
-        let rows: Vec<String> = plan.into_iter().map(|(text, _)| text).collect();
-        let top = self.rows.saturating_sub(rows.len() + 1);
-        let divider = format!("{PANEL}{}{RESET}", "\u{2500}".repeat(w));
-        let mut frame = format!("\x1b[?25l\x1b[{top};1H\x1b[2K{divider}");
-        for (offset, row) in rows.iter().enumerate() { frame.push_str(&format!("\x1b[{};1H\x1b[2K{row}", top + 1 + offset)); }
-        frame.push_str(&format!("\x1b[{};1H\x1b[2K{divider}", self.rows));
-        if let Some((row, col)) = cursor { frame.push_str(&format!("\x1b[{};{}H\x1b[?25h", top + 1 + row, col + 1)); }
+        let plan = self.plan();
+        let mut frame = String::from("\x1b[?25l");
+        if !self.fullscreen && self.height() >= 2 {
+            let divider = format!("{PANEL}{}{RESET}", "─".repeat(plan.width));
+            for row in [plan.top - 1, self.rows] { frame.push_str(&format!("\x1b[{row};1H\x1b[2K{divider}")); }
+        }
+        plan.paint(&mut frame, &self.menu);
+        if let Some((row, col)) = plan.cursor.filter(|(row, _)| plan.contains(*row)) {
+            frame.push_str(&format!("\x1b[{row};{col}H\x1b[?25h"));
+        }
         frame
     }
 }
@@ -2897,9 +2974,9 @@ mod tests {
         let frame = p.render();
         assert!(frame.contains("\u{250c}\u{2500} \u{29c9} sign-in link"), "the fence opens with the chat's icon: {frame:?}");
         assert_eq!(frame.matches('\u{29c9}').count(), 1, "one icon, on the opening row");
-        let (plan, _) = p.plan();
-        let top = p.rows.saturating_sub(plan.len() + 1);
-        let fence_rows: Vec<usize> = plan.iter().enumerate()
+        let plan = p.plan();
+        let top = plan.top - 1;
+        let fence_rows: Vec<usize> = plan.rows.iter().enumerate()
             .filter(|(_, (_, hit))| matches!(hit, Some(Hit::Line(_)))).map(|(at, _)| top + 1 + at).collect();
         assert_eq!(fence_rows.len(), 3, "the three fence rows are copy targets: {fence_rows:?}");
         for row in &fence_rows { assert_eq!(p.copy_at(*row).as_deref(), Some(link), "row {row} copies the link"); }
