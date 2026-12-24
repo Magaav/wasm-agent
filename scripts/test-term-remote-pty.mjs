@@ -227,12 +227,18 @@ async function run(name, extra) {
   await waitFor(() => screen().includes('Type a message'), 'the prompt of ' + name);
   type('draw the transcript');
   key(['Enter']);
-  await waitFor(() => screen().includes(ANSWER + ' ' + (LINES - 1) + ' of the stream'), 'the last line of the answer in ' + name);
-  // The frame settles when the run ends: two captures in a row that agree, then the screen is it.
+  const last = ANSWER + ' ' + (LINES - 1) + ' of the stream';
+  await waitFor(() => screen().includes(last), 'the last line of the answer in ' + name);
+  // The last chunk can sit motionless before [DONE]. As in pinned-request-pty,
+  // require a finished run (no spinner) and the first turn's totals together.
+  // Compare the actual pair of stable captures, not a third, unchecked read.
   let previous = null;
   for (let attempt = 0; attempt < 60; attempt += 1) {
-    const now = screen();
-    if (previous === now) return perRun(rows(), name);
+    const frame = rows();
+    const finished = frame.some(row => row.trimStart().startsWith('›1·') && row.includes('Δ↑'));
+    const complete = finished && frame[ROWS - 1]?.includes('1 Σ↑') && frame.some(row => row.includes(last));
+    const now = complete ? frame.join('\n') : null;
+    if (complete && previous === now) return perRun(frame, name);
     previous = now;
     await sleep(250);
   }
