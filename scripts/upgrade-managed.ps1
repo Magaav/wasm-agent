@@ -50,7 +50,13 @@ function Test-InstalledPackage([string]$Path) {
   if (!(Test-Path -LiteralPath (Join-Path $Path 'ui/omni.js'))) {
     $files = @($files | Where-Object { $_ -cne 'ui/omni.js' -and $_ -cnotlike 'ui/terminal/*' })
   }
-  Test-WaPackageInventory $Path $files
+  $verified = Test-WaPackageInventory $Path $files
+  # Read only after the inventory has rejected links and verified the files.
+  if ($files -cnotcontains 'ui/omni.js' -and
+      (Select-String -LiteralPath (Join-Path $Path 'ui/app.js') -SimpleMatch -CaseSensitive -Quiet -Pattern './omni.js')) {
+    throw 'incomplete_terminal_view'
+  }
+  $verified
 }
 
 function Assert-Stopped {

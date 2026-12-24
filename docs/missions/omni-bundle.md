@@ -4,9 +4,10 @@ Carry ui/omni.js and ui/terminal/{display.wasm,profile.json,WA-Mono-Regular.ttf,
 
 ## Verification on Linux
 
-- A disposable snapshot combined the Windows adapter, Termux profile and browser assets. `scripts/test-release-tools.ps1` passed 31 checks in PowerShell; `scripts/test-termux-bundle.sh` and `scripts/test-termux-update.sh` passed 46 and 94. These are installer fixtures, not native OS proof.
+- A disposable snapshot combined the Windows adapter, Termux profile and browser assets. `scripts/test-release-tools.ps1` passed 32 checks in PowerShell; `scripts/test-termux-bundle.sh` and `scripts/test-termux-update.sh` passed 46 and 94. These are installer fixtures, not native OS proof.
 - The release parts packer staged all five actual files and unpacked identical bytes. It refused a tree missing `display.wasm`. The upgrade inventory rejected each individual omission and the whole group missing from a page importing it, and accepted the previous layout.
 - `scripts/test-sentinel-install-proof.sh` reproduced a false pass on a partial commit with leftover installed files. `scripts/verify-deployed.sh` now checks the commit's page and directory too. Complete and older layouts passed; partial and import-only layouts failed as expected. The JS install predicate passed 39 checks.
 - `scripts/test-release-install-target-installer.sh` passed 31 checks on a disposable combined snapshot. The real stager compared the five files against Git; a recorder stood in for the swap. No live upgrade or publication was performed.
 - A consistent ZIP manifest did not prevent an incomplete view. The new `scripts/test-linux-channel.sh` cases exercise both Windows staging and final ZIP validation. Both now reject a missing asset or an importing page without its payload, and accept complete and pre-view layouts. The 16 checks also passed with the actual web assets in scratch.
+- The managed Windows upgrader also checks the previous installation before treating it as a legacy rollback copy. A page importing `./omni.js` without its payload used to reach confirmation even with consistent file hashes. The fixture now verifies rejection before staging and a successful genuine legacy upgrade.
 - Leave `scripts/test-upgrade-ui-fonts.sh` to an external runner: the in-turn guard refused the upgrade entry point here.
