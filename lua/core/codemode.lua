@@ -613,20 +613,37 @@ local function tool_lookup(catalog,execution,dispatch)
   end
   if type(query)~='string' or #query>256 then return {error='tool_search_query_required'},false end
   if type(limit)~='number' or limit%1~=0 or limit<1 or limit>8 then return {error='invalid_tool_search_limit'},false end
-  local matches={}
+  -- Same rank as search_tools in codemode/src/logic.rs. A new mention in help
+  -- text must never push the named tool off the first page.
+  local lowered=query:lower():match('^%s*(.-)%s*$')
+  local terms,matches={},{}
+  for term in lowered:gmatch('[%w_]+')do terms[#terms+1]=term end
   for _,name in ipairs(list)do
    local found=entry(name,list)
-   local hay=(found.name..' '..tostring(found.description or '')):lower()
-   local score=0
-   for term in query:lower():gmatch('[%w_]+')do if hay:find(term,1,true)then score=score+1 end end
-   if score>0 then found.score=score;matches[#matches+1]=found end
+   local key,description=found.name:lower(),tostring(found.description or ''):lower()
+   local named,hits=0,0
+   for _,term in ipairs(terms)do
+    if key:find(term,1,true)then named=named+1;hits=hits+1
+    elseif description:find(term,1,true)then hits=hits+1 end
+   end
+   if hits>0 then
+    found.exact,found.named,found.hits=key==lowered,named,hits
+    matches[#matches+1]=found
+   end
   end
-  table.sort(matches,function(a,b)return a.score==b.score and a.name<b.name or a.score>b.score end)
+  table.sort(matches,function(a,b)
+   if a.exact~=b.exact then return a.exact end
+   if a.named~=b.named then return a.named>b.named end
+   if a.hits~=b.hits then return a.hits>b.hits end
+   return a.name<b.name
+  end)
   -- A word search answers what to call, compactly (14/11: searchTools("whatsapp") returned ~17 KB of
   -- full schemas - each twice, as `parameters` and inside `schema` - when the model needed names).
   -- `parameters` keeps its JSON-schema shape (type, properties, required) without the per-property
   -- prose; `select:` gives the whole schema.
   local function compact(schema)
+   -- Positional helpers like read_op have no named parameters. Encode {} rather than [].
+   if schema==nil then return setmetatable({},{__json_empty='object'}) end
    if type(schema)~='table' or type(schema.properties)~='table' then return schema end
    local props={}
    for key,value in pairs(schema.properties)do
@@ -1321,9 +1338,14 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
     -- so the argument and result references hold the same bytes on both paths (`output.store` hashes
     -- them, and the parity suite compares those hashes).
     for _,answer in ipairs(progress.answered or {})do
+     -- Plain decoding turns the empty parameter schema of a positional helper into [].
+     -- Preserve the shape when it occurs, or the journal hashes a different answer.
+     local text=answer.result_json or '{}'
+     local shaped=text:find('{}',1,true) and contract.parse(text)
+     local value=shaped and contract.materialize(shaped) or json.decode(text)
      attempts[#attempts+1]={id=answer.id,name=answer.name,target='global',admitted=false,ok=answer.ok==true,
       arguments=output.store(answer.args_json or '{}'),
-      result=output.store(json.encode(json.decode(answer.result_json or '{}')))}
+      result=output.store(json.encode(value))}
     end
     local step=progress.step or {}
     if step.kind=='aborted' then loop_error=tostring(step.reason)

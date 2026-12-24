@@ -101,8 +101,11 @@ check(visible('master',worker).run,'authorized coding-worker gets default')
 local bounded=tools.dispatch(memory,'codemode',{code='let fenced=false; try{ await tools.session_worktree({}); }catch(e){ fenced=/Direct call only/.test(String((e&&e.message)||e)); } return String(fenced);'},'master',worker)
 check(bounded.ok and bounded.value=='"true"','worker ceiling retained: the control plane is visible and still refuses: '..json.encode(bounded):sub(1,300))
 local discovery=tools.dispatch(memory,'codemode',{code='const r=await searchTools("read",{limit:8}); return r.some(t=>t.name==="read") && !r.some(t=>t.name==="integrate");'},'master',worker)
+-- Description hits (bash, edit, programResult) used to fill the page before read.
+local first=tools.dispatch(memory,'codemode',{code='const r=await searchTools("READ",{limit:1}); return r.length===1 && r[0].name==="read";'},'master',worker)
+check(first.ok and first.value=='true','exact tool name wins even with limit 1')
 -- The tool_search shape and a listing: both used to be refused (28/10).
-local shapes=tools.dispatch(memory,'codemode',{code='const a=await searchTools({query:"read",limit:3}); const b=await searchTools("*"); const c=await searchTools(""); const d=await searchTools({query:"*",limit:1,offset:1}); return JSON.stringify([Array.isArray(a)&&a.some(t=>t.name==="read"), b.length>0 && b.length<=50, JSON.stringify(c)===JSON.stringify(b), d.length===1 && d[0].name===b[1].name]);'},'master',worker)
+local shapes=tools.dispatch(memory,'codemode',{code='const a=await searchTools({query:"read",limit:3}); const b=await searchTools("*"); const c=await searchTools(""); const d=await searchTools({query:"*",limit:1,offset:1}); return JSON.stringify([Array.isArray(a)&&a[0]?.name==="read"&&a[1]?.name==="read_op", b.length>0 && b.length<=50, JSON.stringify(c)===JSON.stringify(b), d.length===1 && d[0].name===b[1].name]);'},'master',worker)
 check(shapes.ok and tostring(shapes.result or shapes.value or ''):find('[true,true,true,true]',1,true) or json.encode(shapes):find('[true,true,true,true]',1,true),'searchTools takes {query,limit} and lists the catalogue with "*" or "": '..json.encode(shapes):sub(1,400))
 check(discovery.ok and discovery.value=='true','worker guest-local discovery needs no facade or new delegation authority')
 local denied=tools.dispatch(memory,'codemode',{code='return await tools.grep({pattern:"x"});'},'master',worker)
