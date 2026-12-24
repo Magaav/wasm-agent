@@ -146,6 +146,20 @@ The refusal is a feature: the failure mode it replaces is a download that 404s h
 installer that download an asset for the wrong libc. The front door asks the channel question before any
 download, and answers it in the operator's words.
 
+### Optional macOS iTerm2 profile
+
+With a profile-enabled **macOS source build** and iTerm2, run `wa setup terminal --preview`
+from the installed `wa` to inspect the command, paths and colors. `wa setup terminal` installs
+WA Mono in `~/Library/Fonts`, the license and receipt under `~/Library/Application Support/wasm-agent`,
+and a single **WA** entry in `~/Library/Application Support/iTerm2/DynamicProfiles`. Reopen iTerm2
+and select **Profiles → WA**. This does not install iTerm2, edit existing profiles, switch the default,
+or change Terminal.app. Use bare `wa` in your usual shell for custom node homes and vaults.
+
+`wa doctor terminal` checks the files, not which face is drawing the active window. To remove the
+profile, run `wa setup terminal --undo`. Edited files are protected: save your changes separately
+and restore the installed bytes first. Undo and reapply after moving the executable or changing the
+bundled profile. These commands do not create a published Apple bundle.
+
 ## One vault per node
 
 The installer runs `wa vault ensure` on installation and update, including reruns. On older

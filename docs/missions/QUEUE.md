@@ -94,6 +94,7 @@ longer blocks `mission.sh start`).
 | Latest installer coverage | landed #460 ed3f52ea8 | Compare GitHub's Windows installer digest with the target checkout bytes; unknown metadata is not a measured gap. Main health green, 845 checks, 2 skipped. Not published. |
 | Lua-only host reuse | landed #461 dac5cb40e | Recompute cached manifest inputs before skipping a build. 121 focused checks, not published. |
 | Lua release record | landed #467 e49d13bc0dd7 | Read paths and blobs from the target commit; reject incomplete listings and damaged manifests. 35 manifest and 58 signing-fixture checks. |
+| [omni-mac](omni-mac.md) | verified with #511; ready for factory | Opt-in iTerm2 Dynamic Profile. Seven Linux-hosted tests; native Mac pending. |
 | Deploy verification | landed #463 6574fd41d | Preserve verifier exit status and diagnostic target. Main health green, 843 passed, 2 skipped; tmp-cleanliness passed alone. |
 | Deploy impact | landed #465 3d8720cee | Compare committed paths against compiled and shipped inputs before skipping a release or unpinned deploy. |
 | [omni-face](omni-face.md) | in progress | Portable single-cell glyphs and palette; no host installation |
