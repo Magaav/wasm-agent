@@ -1169,6 +1169,12 @@ end
 -- The host refuses AGAIN, by name, whatever it cannot draw (`host.opening_start`), so a wrong answer
 -- here costs a frame and never a broken screen.
 M.OPENING_COLUMNS, M.OPENING_ROWS = 60, 14
+-- Native Android only. Desktop windows, SSH and noninteractive output keep the existing layout.
+M.PHONE_COLUMNS = 34
+function M.phone_welcome(os_name, live, editor, width)
+  return os_name == "android" and live == true and editor == true
+    and width ~= nil and width < M.OPENING_COLUMNS
+end
 
 function M.opening(o)
   o = o or {}
@@ -1183,7 +1189,8 @@ function M.opening(o)
   if (getenv("NO_COLOR") or "") ~= "" then return false, "no_color" end
   if (getenv("TERM") or "") == "dumb" then return false, "dumb_terminal" end
   local columns, rows = tonumber(o.columns), tonumber(o.rows)
-  if columns and columns < M.OPENING_COLUMNS then return false, "too_small" end
+  local minimum = o.os == "android" and M.PHONE_COLUMNS or M.OPENING_COLUMNS
+  if columns and columns < minimum then return false, "too_small" end
   if rows and rows < M.OPENING_ROWS then return false, "too_small" end
   return true, "default"
 end
@@ -4524,6 +4531,14 @@ function M.banner(opts)
   local product = (opts.product and opts.product ~= "" and opts.product ~= "unknown") and opts.product or nil
   local label = (opts.version and opts.version ~= "" and opts.version ~= "unknown build") and opts.version or nil
   local welcome = paint(STAR, "matrix", live) .. " Welcome to " .. paint("wasm-agent", "bold", live) .. "!"
+  -- The same short block reaches the transcript and the opening. Reserve the normal
+  -- block for recovery and resumed sessions; never abbreviate a recovery instruction.
+  if opts.compact and live and not opts.continued and not opts.unfinished then
+    if product and visible_columns(welcome .. " v" .. product) <= M.PHONE_COLUMNS then
+      welcome = welcome .. paint(" v" .. product, "muted", live)
+    end
+    return table.concat({ divider, welcome, paint("/help  /login  /status", "muted", live) }, "\n")
+  end
   if product then welcome = welcome .. paint(" v" .. product, "muted", live) end
   -- A commit label is prefixed with `v` (`v6a7f613d`); a release tag (`node-<sha12>`) and a pin already carry
   -- their own word and are printed as they are.
