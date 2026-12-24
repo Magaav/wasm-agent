@@ -51,6 +51,47 @@ pass=0; failed=0
 ok()  { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad() { failed=$((failed+1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | tail -8 | sed 's/^/     /'; }
 
+# Keep manifest and checksum valid: only the client layout is incomplete.
+if python3 - "$ROOT/scripts/stage-windows-client.py" "$T" <<'WINDOWSVIEW'
+import hashlib, json, pathlib, runpy, sys, zipfile
+api = runpy.run_path(sys.argv[1])
+commit, version = 'a' * 40, '0.1.0-aaaaaaaaaaaa'
+view = ['ui/omni.js', 'ui/terminal/display.wasm', 'ui/terminal/profile.json',
+        'ui/terminal/WA-Mono-Regular.ttf', 'ui/terminal/LICENSE.txt']
+for i, missing in enumerate(['legacy', 'complete', 'import-only', *view]):
+    out = pathlib.Path(sys.argv[2]) / ('view-' + str(i))
+    out.mkdir()
+    files = dict.fromkeys(api['REQUIRED'], b'fixture')
+    files['ui/app.js'] = b'old page' if missing == 'legacy' else b'import("./omni.js")'
+    if missing not in ('legacy', 'import-only'):
+        files.update({p: b'asset' for p in view if p != missing})
+    records = [dict(path=p, bytes=len(b), sha256=hashlib.sha256(b).hexdigest()) for p, b in files.items()]
+    manifest = dict(schema=1, source_commit=commit, version=version, target='x86_64-pc-windows-gnu', files=records)
+    for phase in ('stage', 'check_client'):
+        archive = out / api['ASSET']
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.comment = api['binding'](commit, version)
+            for p, data in files.items():
+                z.writestr(p, data)
+            if phase == 'stage':
+                z.writestr('manifest.json', json.dumps(manifest))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        pathlib.Path(str(archive) + '.sha256').write_bytes(f'{digest}  {archive.name}\n'.encode())
+        try:
+            if phase == 'stage':
+                api['stage'](archive, commit, out / 'client', version, digest)
+            else:
+                api['check_client'](out, commit, version)
+        except ValueError as exc:
+            if missing in ('legacy', 'complete') or 'incomplete Windows terminal view' not in str(exc):
+                raise
+        else:
+            if missing not in ('legacy', 'complete'):
+                raise AssertionError(f'{phase} accepted {missing}')
+WINDOWSVIEW
+then ok 'Windows terminal view: complete or legacy only, before and after staging'
+else bad 'Windows terminal view archive validation'; fi
+
 # ---------------------------------------------------------------- the fake GitHub
 #
 # It reads and writes files, and that is the point: the publisher is held to the effect (the asset is ON the
