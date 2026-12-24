@@ -262,17 +262,29 @@ serialized, absent means no stdin. JS serialization and the usual Bash input lim
 const stages = [['python3', raw.emit], ['node', raw.reduce]];
 const h = await tools.pipeline(stages, {input: {n: 1024}, wait_s: 0});
 const r = h.state === 'pending'
-  ? tools.programResult(await wait(h.op, {nothrow: true})) : h;
+  ? await tools.programResult(await wait(h.op, {nothrow: true})) : h;
 if (!r.ok) throw Error(JSON.stringify([r.op, r.error, r.codes]));
 return r.value;
 ```
 
-Options: `input`, `maxBytes` (1–8192, default 8192), `wait_s`, `timeout_seconds`. For the
-object form of `tools.program` put options in that object. Pipelines take 1–6 stages. stdout
-streams between stages without a JS round trip. Final stdout must be one JSON value, including
-its whitespace within the byte limit. This is an acceptance bound, not an execution quota.
+Options: `input`, `maxBytes` (1–262144, default 24576), `wait_s`, `timeout_seconds`. For the
+object form of `tools.program` put options in that object. Pipelines take 1–6 stages. Intermediate
+stdout streams through pipes, not JS. Final stdout must be one JSON value; UTF-8 bytes include
+whitespace. This is an acceptance bound, not an execution quota.
+
+- **24 KiB by default.** A result that fits the Bash preview needs no additional reads.
+- **Up to 256 KiB with `maxBytes`.** For larger accepted results the helper reads the original
+  stdout in 24 KiB pages, verifies contiguous byte offsets and total length, and decodes split
+  UTF-8 characters before JSON parsing. This never reruns a command. Always `await tools.programResult`
+  on resume: inline receipts still decode synchronously, but paging is asynchronous. Return a
+  summary instead of sending the entire result to the model.
+- **Over the selected limit.** `ok:false, error:'limit'` includes `stdout` (a UTF-8 preview up to
+  4096 bytes or the selected limit if smaller), `stdout_bytes`, `has_more:true`, `op` and
+  `next_offset`, never `value`. Continue with `await read(r.op,{offset:r.next_offset,limit:24576})`.
+  Treat the preview as raw text, not parsed JSON. A preview may stop before a replacement character.
+
 Check `ok` and validate the value against the task. A nonzero exit (including a broken pipe),
-missing status trailer, clipped output or invalid JSON is not a value. On settlement `codes`
+missing status trailer, clipped stderr, incomplete recording or invalid JSON is not a value. On settlement `codes`
 gives the ordered stage exits when available, `stderr` is combined diagnostic text. The shell
 appends the exit vector and limit to stderr; raw `read` and `wait` see that trailer. Use
 `tools.programResult` only with the corresponding Bash receipt. As for `tools.bash`, command
