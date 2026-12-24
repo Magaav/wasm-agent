@@ -16,7 +16,9 @@
       "paths": [
         "assets/**"
       ],
-      "checks": []
+      "checks": [
+        "omni-terminal"
+      ]
     },
     {
       "id": "benchmarks",
@@ -2858,6 +2860,16 @@
       "checks": []
     },
     {
+      "id": "shell-test-omni-terminal",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-omni-terminal.mjs"
+      ],
+      "checks": [
+        "omni-terminal"
+      ]
+    },
+    {
       "id": "tests",
       "kind": "test",
       "paths": [
@@ -2965,6 +2977,7 @@
         "modules/**"
       ],
       "checks": [
+        "omni-terminal",
         "fast-row-environment",
         "scripts/test-anthropic-api-key.lua",
         "scripts/test-bash-answer-size.lua",
@@ -29354,6 +29367,7 @@
         "scripts/lib/windows-bash.ps1"
       ],
       "checks": [
+        "omni-terminal",
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
@@ -40038,6 +40052,7 @@
         "scripts/package-windows.ps1"
       ],
       "checks": [
+        "omni-terminal",
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
@@ -60778,6 +60793,7 @@
         "scripts/upgrade.sh"
       ],
       "checks": [
+        "omni-terminal",
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
@@ -64630,6 +64646,7 @@
         "w"
       ],
       "checks": [
+        "omni-terminal",
         "bootstrap-gate",
         "cli-help",
         "cli-leaves-no-supervisor",

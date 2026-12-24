@@ -28,7 +28,7 @@ bash scripts/check-disk-floor.sh
 # runtime state.
 while IFS= read -r variable; do
   case "$variable" in
-    WASM_AGENT_SKIP_UI_TESTS|WASM_AGENT_IN_TURN|WA_GATE_JOBS|WA_GATE_HOME_KEEP|WA_CHECK_JOBS) ;;
+    WASM_AGENT_SKIP_UI_TESTS|WASM_AGENT_SKIP_UI_BROWSER|WASM_AGENT_IN_TURN|WA_GATE_JOBS|WA_GATE_HOME_KEEP|WA_CHECK_JOBS) ;;
     WASM_AGENT_*|WA_*|OPENAI_*|OPENCODE_*|ANTHROPIC_*) unset "$variable" ;;
   esac
 done < <(compgen -e)
@@ -2537,6 +2537,33 @@ WA_SCRIPT=scripts/test-markdown.lua "$BIN" --db "$DB.markdown" | grep "markdown 
 # points lua/core/cli_view.lua's GLYPH table names, so a row that gains a glyph and a font that does not
 # is a failure here rather than a tofu box in a status line.
 gate_run node tests/test-wa-fonts.mjs
+gate_run node scripts/test-omni-terminal.mjs
+# Offline terminal proofs. Missing tools count as skips, never a failed build,
+# byte comparison or fixture. The web artifact is pinned on a Linux builder.
+if [ "$(uname -s)" = Linux ] && [ -d "$(rustc --print target-libdir --target wasm32-wasip1)" ]; then
+  gate_run bash scripts/build-ui.sh --check-terminal
+else
+  echo 'SKIP: terminal web byte comparison needs Linux and wasm32-wasip1'
+  SKIPPED=$((SKIPPED + 1))
+fi
+if [ -d "$(rustc --print target-libdir --target wasm32-wasip2)" ]; then
+  gate_run bash rust/wa-term-wasi/check.sh
+else
+  echo 'SKIP: native vs component terminal frames need wasm32-wasip2'
+  SKIPPED=$((SKIPPED + 1))
+fi
+# Installer fixtures use temporary profiles. They are not native device proof.
+case "$(uname -s)" in
+  Linux|Darwin) gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-host --bin wa mac_terminal::tests ;;
+  *) echo 'SKIP: macOS terminal profile fixtures need Unix'; SKIPPED=$((SKIPPED + 1)) ;;
+esac
+if command -v pwsh >/dev/null 2>&1; then
+  gate_run pwsh -NoProfile -NonInteractive -File scripts/test-first-run.ps1 -ClientOnly
+  gate_run pwsh -NoProfile -NonInteractive -File scripts/test-release-tools.ps1
+else
+  echo 'SKIP: Windows client and release fixtures need PowerShell Core'
+  SKIPPED=$((SKIPPED + 2))
+fi
 
 # What a run looks like while it is running. The renderer is where the CLI's whole
 # readable output is decided - a tool call's line, a failed call's line, and whether a
@@ -3403,10 +3430,20 @@ else
   SKIPPED=$((SKIPPED + 1))
 fi
 # The window's own harness drives a real headless browser, so it needs PowerShell and Edge or
-# Chrome. It is the only check that sees the page as rendered - and it used to sit outside this
+# Chrome. It sees the page as rendered and used to sit outside this
 # gate, so a green gate could say "ui tests ok" while it was failing. A machine that cannot run
 # it says so and counts the skip, rather than reporting a pass it did not earn.
 gate_phase_begin ui-browser
+# Independent of the PowerShell harness: the terminal fixture uses Node and a
+# private Chromium profile. Only the no-browser result is optional.
+if [ "${WASM_AGENT_SKIP_UI_BROWSER:-}" != 1 ]; then
+  gate_run node tests/test-omni-surface.mjs --if-available || {
+    rc=$?
+    [ "$rc" = 77 ] || exit "$rc"
+    echo 'SKIP: terminal surface needs Chromium'
+    SKIPPED=$((SKIPPED + 1))
+  }
+fi
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     if [ -f scripts/test-recovery-two-window.cjs ]; then
