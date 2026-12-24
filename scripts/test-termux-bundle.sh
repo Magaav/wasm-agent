@@ -69,6 +69,11 @@ make_bundle() { # <dir> [abi] [triple]
     case "$_a" in */*) mkdir -p "$_d/ui/${_a%/*}" ;; esac; printf 'asset %s\n' "$_a" > "$_d/ui/$_a"
   done
   printf 'license text\n' > "$_d/LICENSE"
+  mkdir -p "$_d/ui/terminal"
+  printf 'import("./omni.js");\n' >> "$_d/ui/app.js"
+  for _a in omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt; do
+    printf 'view %s\n' "$_a" > "$_d/ui/$_a"
+  done
   {
     printf 'source_commit=%s\n' "$bundle_commit"
     printf 'source_remote=%s\n' "$bundle_remote"
@@ -252,6 +257,21 @@ rm -f "$missing/ui/service-worker.js"
 expect_fail 'a bundle with a missing member is refused' 'bundle_incomplete' \
   "$missing" "$(bundle_sha "$missing")"
 
+missing_view=$work/bundle-missing-view
+make_bundle "$missing_view"
+rm -f "$missing_view/ui/terminal/display.wasm"
+expect_fail 'an advertised web renderer must be present' 'bundle_incomplete' \
+  "$missing_view" "$(bundle_sha "$missing_view")"
+
+# A layout with fonts but no web view predates this feature. Select it from
+# its own inventory, not from the layout of the installer reading it.
+prior=$work/prior-view
+mkdir -p "$prior/ui"
+printf 'old page\n' > "$prior/ui/app.js"
+printf 'asset  ui/fonts.css\n' > "$prior/installed.sha256"
+[ "$(rl_bundle_ui_assets "$prior")" = "$RL_UI_BASE $RL_UI_FONTS" ] || die 'legacy UI inventory changed'
+ok 'pre-view fonts inventory is still recognized'
+
 nomanifest=$work/bundle-nomanifest
 make_bundle "$nomanifest"
 nomanifest_sha=$(bundle_sha "$nomanifest")
@@ -296,6 +316,9 @@ expect_ok 'a verified bundle installs on a clean node' 'installed' "$bundle" "$g
 [ -f "$install/bin/release-lib.sh" ] || die 'the updater library was not installed'
 for _a in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
   [ -f "$install/ui/$_a" ] || die "UI asset $_a was not installed"
+done
+for _a in omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt; do
+  cmp "$bundle/ui/$_a" "$install/ui/$_a" || die "terminal view asset lost: $_a"
 done
 ok 'the installed closure is the whole bundle closure (runtime, launcher, updater, UI, LICENSE)'
 

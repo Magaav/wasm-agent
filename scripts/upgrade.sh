@@ -149,9 +149,27 @@ UI_FILES="index.html app.js components.js style.css render.wasm manifest.webmani
 # and every UI change since then was missing from the installed node while its own bundle carried them.
 UI_FONT_FILES="fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt"
 
+# Also read as data by the release packer and the install verifier.
+UI_VIEW_FILES="omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt"
+
+# Newer pages import a separate web renderer. Determine membership from the
+# candidate, not the installed UI (it might be newer than a rollback).
+ui_terminal_files() {
+  local dir=$1 asset
+  if [ ! -e "$dir/omni.js" ] && [ ! -e "$dir/terminal" ] &&
+     ! grep -Fq './omni.js' "$dir/app.js" 2>/dev/null; then return 0; fi
+  for asset in $UI_VIEW_FILES; do
+    if [ ! -s "$dir/$asset" ] || [ ! -f "$dir/$asset" ] || [ -L "$dir/$asset" ] || [ -L "$dir/terminal" ]; then
+      printf 'missing release UI asset: %s\n' "$asset" >&2
+      return 1
+    fi
+    printf '%s\n' "$asset"
+  done
+}
+
 # THE UI CLOSURE, in one place: every relative path this script installs, the assets listed above first and
-# then the faces. TWO answers, because a downgrade is a real move:
-#   recoverable - every file the release may ship (UI_FILES + UI_FONT_FILES): what the copy loop places and
+# then the faces and terminal view. TWO answers, because a downgrade is a real move:
+#   recoverable - every file the release may ship: what the copy loop places and
 #                 what a rollback restores from its .pre-upgrade backup;
 #   required    - UI_FILES only: an older release legitimately has no ui/fonts/, and refusing to install it
 #                 because a face is absent would make 'wa update --rollback' to such a release impossible.
@@ -159,7 +177,7 @@ ui_closure() {
   local asset
   for asset in $UI_FILES; do printf '%s\n' "$asset"; done
   case "${1:-recoverable}" in required) return 0 ;; esac
-  for asset in $UI_FONT_FILES; do printf '%s\n' "$asset"; done
+  for asset in $UI_FONT_FILES $UI_TERMINAL_FILES; do printf '%s\n' "$asset"; done
 }
 
 # ui_asset_present <relative path>: is this asset in the release being installed? A face the release does not
@@ -343,6 +361,8 @@ fi
 # checkout: use that checkout for UI assets and for a downgrade guard.
 SOURCE_ROOT="$(git -C "$(dirname "$NEW")" rev-parse --show-toplevel 2>/dev/null || true)"
 if [ -n "$SOURCE_ROOT" ] && [ -z "${WA_SOURCE_UI_DIR:-}" ] && [ -d "$SOURCE_ROOT/ui" ]; then SOURCE_UI="$SOURCE_ROOT/ui"; fi
+# Resolve the optional group before either direct copying or parts staging.
+UI_TERMINAL_FILES=$(ui_terminal_files "$SOURCE_UI") || exit 1
 # WHAT IS BEING INSTALLED IS THE CANDIDATE BINARY'S OWN COMMIT, NOT THE CHECKOUT'S HEAD.
 #
 # The ancestry question below is about bytes: "does what I am installing contain what is running?". The checkout
@@ -852,7 +872,7 @@ if [ -n "$SHIPPED_LIB" ]; then
   # by an install-relative path and says nothing rather than something false.
   if [ "${UI_DIR%/}" = "${INSTALL_DIR%/}/ui" ]; then
     for _ui in $UI_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
-    for _ui in $UI_FONT_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
+    for _ui in $UI_FONT_FILES $UI_TERMINAL_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
   fi
   for _parts in "${WA_UPGRADE_PARTS_DIR:-}" "$SOURCE_ROOT" "$ROOT"; do
     [ -n "$_parts" ] || continue

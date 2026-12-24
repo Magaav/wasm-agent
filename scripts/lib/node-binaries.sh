@@ -576,11 +576,11 @@ wa_node_parts_unpack() { # archive commit fresh-private-directory
     "${NODE_BIN:-node}" "${4:-$dest/scripts/lib/shipped-set.mjs}" --check "$dest"
 }
 
-# upgrade.sh adds these two literal lists outside the declaration. Read them
+# upgrade.sh adds literal UI lists (pre-view releases have only two). Read them
 # as data from the target revision; never source target shell on the signer.
 wa_node_parts_ui() {
   LC_ALL=C awk -F '"' '
-    /^UI_(FONT_)?FILES=/ {
+    /^UI_(FONT_|VIEW_)?FILES=/ {
       if (NF != 3 || $3 != "" || ++seen[$1] != 1 || !$2) exit 1
       n = split($2, names, " ")
       for (i = 1; i <= n; i++) {

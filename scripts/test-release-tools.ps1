@@ -13,6 +13,7 @@ function New-Fixture([string]$Name, [switch]$Legacy) {
   $assets = @(Get-WaReleaseFiles)
   if ($Legacy) {
     $assets = ($assets -cne 'scripts/lib/windows-bash.ps1' -cne 'wa-term.exe') -replace '^scripts/upgrade-managed\.ps1$', 'scripts/upgrade.sh'
+    $assets = @($assets | Where-Object { $_ -cne 'ui/omni.js' -and $_ -cnotlike 'ui/terminal/*' })
   }
   $records = @(foreach ($asset in $assets) {
     $path = Join-Path $folder $asset
@@ -74,6 +75,11 @@ try {
     $bytes = [IO.File]::ReadAllBytes($path); $bytes[0] = 88
     [IO.File]::WriteAllBytes($path, $bytes)
   } 'asset_hash_mismatch'
+  foreach ($member in @('ui/omni.js', 'ui/terminal/display.wasm', 'ui/terminal/profile.json',
+                         'ui/terminal/WA-Mono-Regular.ttf', 'ui/terminal/LICENSE.txt')) {
+    if ($files -cnotcontains $member) { throw "missing_view_inventory: $member" }
+  }
+  Reject 'missing-display-guest' { param($p); Remove-Item -LiteralPath (Join-Path $p 'ui/terminal/display.wasm') } 'does not exist'
   Reject 'truncated-file' {
     param($p); [IO.File]::WriteAllText((Join-Path $p 'ui/app.js'), 'x', $utf8)
   } 'asset_size_mismatch'

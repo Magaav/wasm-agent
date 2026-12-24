@@ -36,4 +36,39 @@ case "$out" in ok\ *) echo "ok   a commit that main moved past is still accepted
 git checkout -q --detach "$head"; printf 'dirty\n' >> file.txt
 out=$(prove "$T/work" "$head")
 case "$out" in *source_dirty*) echo "ok   a dirty tree is refused" ;; *) echo "FAIL dirty: $out"; fail=1 ;; esac
+
+# The expected commit decides the UI inventory, even when the checkout and
+# install contain files that the commit forgot. Never query a live node.
+mkdir -p "$T/bin" "$T/install" ui/fonts || exit 1
+printf '%s\n' '#!/bin/sh' 'echo '\''{"ok":true}'\''' > "$T/bin/curl"
+chmod +x "$T/bin/curl" || exit 1
+verify_ui() {
+  git add -f ui && git commit -qm "$1" || exit 1
+  printf 'commit=%s\n' "$(git rev-parse HEAD)" > "$T/install/installed.txt"
+  cp -R ui "$T/install/" || exit 1
+  PATH="$T/bin:$PATH" WA_DEPLOY_ROOT="$T/work" bash "$ROOT/scripts/verify-deployed.sh" \
+    --commit HEAD --install-dir "$T/install" > "$T/proof"
+}
+for file in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js \
+    icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf \
+    fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
+  echo "$file" > "ui/$file"
+done
+verify_ui pre-view || { cat "$T/proof"; exit 1; }
+mkdir ui/terminal || exit 1
+echo 'import("./omni.js")' >> ui/app.js
+for file in omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt; do
+  echo "$file" > "ui/$file"
+done
+verify_ui complete || { cat "$T/proof"; exit 1; }
+grep -Fq 'ok   ui/terminal/display.wasm == commit' "$T/proof" || exit 1
+rm ui/omni.js
+if verify_ui missing-module || ! grep -Fq 'FAIL ui/omni.js == commit' "$T/proof"; then
+  echo 'FAIL a newer installed module masked an incomplete release'; exit 1
+fi
+rm -r ui/terminal
+if verify_ui bare-import || ! grep -Fq 'FAIL ui/terminal/display.wasm == commit' "$T/proof"; then
+  echo 'FAIL an import without its assets looked like a pre-view release'; exit 1
+fi
+echo 'ok   verified old and complete UI layouts; rejected partial and import-only commits'
 exit "$fail"

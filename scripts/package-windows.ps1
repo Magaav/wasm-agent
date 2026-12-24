@@ -107,6 +107,8 @@ try {
   foreach ($asset in @('ui/index.html', 'ui/style.css', 'ui/fonts.css', 'ui/app.js', 'ui/components.js',
                        'ui/render.wasm', 'ui/manifest.webmanifest', 'ui/service-worker.js',
                        'ui/icon-192.png', 'ui/icon-512.png',
+                       'ui/omni.js', 'ui/terminal/display.wasm', 'ui/terminal/profile.json',
+                       'ui/terminal/WA-Mono-Regular.ttf', 'ui/terminal/LICENSE.txt',
                        'ui/fonts/waIcons-Regular.ttf', 'ui/fonts/JetBrainsMono-Regular.ttf',
                        'ui/fonts/JetBrainsMono-Bold.ttf', 'ui/fonts/OFL-JetBrainsMono.txt',
                        'ui/fonts/LICENSE-SymbolsNerdFont-MIT.txt',
