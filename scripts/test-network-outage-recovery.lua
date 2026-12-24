@@ -153,8 +153,14 @@ check(TOOL_RUNS == 1, 'the tool call already made is NOT re-run, got ' .. TOOL_R
 -- 4. The row said so while it waited: cause, provider, and when the next attempt comes.
 local waiting, back = nil, nil
 for _, e in ipairs(events) do
-  if e.type == 'status' and tostring(e.text):find('waiting for the network', 1, true) then waiting = e.text end
-  if e.type == 'status' and tostring(e.text):find('network back after', 1, true) then back = e.text end
+  if e.type == 'status' and tostring(e.text):find('waiting for the network', 1, true) then
+    waiting = e.text
+    check(e.provider_retry == 'attempt', 'the live view can update the retry in place')
+  end
+  if e.type == 'status' and tostring(e.text):find('network back after', 1, true) then
+    back = e.text
+    check(e.provider_retry == 'recovered', 'the recovery closes the same line')
+  end
 end
 check(waiting and waiting:find('unreachable', 1, true) and waiting:find('retry in', 1, true),
   'the waiting row names the unreachable provider and the next attempt: ' .. tostring(waiting))

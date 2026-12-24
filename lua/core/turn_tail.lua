@@ -44,8 +44,16 @@ function M.poll(view, session_id, state)
     local run_id = tonumber(payload.run_id) or tonumber(row.run_id)
     if run_id then state.run_id = run_id end
     if kind == "provider_retry" then
-      state.pauses = (state.pauses or 0) + 1
-      if view and view.event then view:event({ type = "status", text = M.pause_line(payload) }) end
+      local recovered = phase == "recovered"
+      if not recovered then state.pauses = (state.pauses or 0) + 1 end
+      -- A local or journaled round already streams its own, more detailed notices. Consume its
+      -- facts (including the cursor and cancellation id), but don't count them twice on screen.
+      if view and view.event and not (view.live_run_id and view.live_run_id == row.run_id) then
+        local seconds = math.floor(tonumber(payload.after_s) or 0)
+        view:event({ type = "status", provider_retry = recovered and "recovered" or "attempt",
+          text = recovered and string.format("network back after %dm%02ds", math.floor(seconds / 60), seconds % 60)
+            or M.pause_line(payload) })
+      end
     elseif kind == "model_call" and phase == "start" then
       state.calls = (state.calls or 0) + 1
       if view and view.event then view:event({ type = "status", text = "model" }) end

@@ -1519,6 +1519,7 @@ function METHODS:finish_line()
 end
 
 function METHODS:write(text, mark)
+  self.retry_count = nil -- Only a retry still at the end of the transcript can be rewritten.
   local count, only = trailing_newlines(text)
   if count then self.tail_nl = only and ((self.tail_nl or 0) + count) or count end
   -- Output - the transcript, a tool line, an answer - belongs in the region above the status and
@@ -1533,8 +1534,8 @@ function METHODS:write(text, mark)
     -- `mark` says what this write IS, not just what it says: "request" is the reader's own turn,
     -- which the host keeps pinned on the window's top row while its answer scrolls (Victor, 23/11
     -- 11:20Z). The plain layout ignores it, and so does a host that does not draw a transcript.
-    pcall(host.transcript_write, text, mark)
-    return
+    local ok, written = pcall(host.transcript_write, text, mark)
+    return ok and written ~= false
   end
   if self.screen then
     self:screen_on()
@@ -1603,7 +1604,7 @@ end
 function METHODS:line(text)
   self:clear()
   self:finish_line()
-  self:write(tostring(text or "") .. "\n")
+  return self:write(tostring(text or "") .. "\n")
 end
 
 -- The status line with its two moving parts left as tokens: `{m}` is the spinner mark and
@@ -2668,6 +2669,7 @@ function METHODS:accepted(text)
     self:open_frame()
     local called, adopted = pcall(host.transcript_adopt, text, rows)
     if called and adopted then
+      self.retry_count = nil
       self.tail_nl = 2
       if self.turn then self:paint(true) end
       return
@@ -3063,6 +3065,7 @@ function METHODS:delta_reset(answer)
 end
 
 function METHODS:run_started()
+  self.retry_count = nil
   self.reasoning_streamed = nil
   self:flow_end()
   self.runs = self.runs + 1
@@ -3885,6 +3888,26 @@ function METHODS:console_event(event)
   end
 end
 
+-- A model start repaints the ticker between attempts, but writes no chat. Keep updating the
+-- last retry until real output intervenes. A pipe (or a host without that row) still gets a line.
+local function status_notice(self, text, retry)
+  local function row(suffix)
+    local limit = retry and (self.limit - 2 - columns(suffix)) or self.limit
+    return paint("! " .. M.clip(text, limit) .. suffix, "yellow", self.live)
+  end
+  if retry and self.retry_count and self.screen and self:transcript() and host.transcript_rewrite then
+    local count = self.retry_count + 1
+    local suffix = retry == "attempt" and (" ×" .. count) or ""
+    self:open_frame()
+    local ok, replaced = pcall(host.transcript_rewrite, -1, row(suffix))
+    if ok and replaced then
+      self.retry_count = retry == "attempt" and count or nil
+      return
+    end
+  end
+  if self:line(row("")) and retry == "attempt" then self.retry_count = 1 end
+end
+
 function METHODS:event(event)
   local kind = event.type
   if kind == "reasoning" and event.chars and not event.complete then kind = "reasoning_delta" end
@@ -3952,12 +3975,13 @@ function METHODS:event(event)
       -- then takes a row of its own - after the text, never inside it.
       local saying = self.flow_kind == "say"
       self:flow_end()
-      self:line(paint("! " .. M.clip(text, self.limit), "yellow", self.live))
+      status_notice(self, text, event.provider_retry)
       -- The answer the notice interrupted is not over: the rest of it continues on the next
       -- row, as the same paragraph rather than a new one (no blank line, no second gap).
       if saying then self.flow_kind, self.flow_held = "say", 0 end
     end
   elseif kind == "round" then
+    self.live_run_id = event.run_id -- Don't replay this stream's retries from the ledger.
     local previous = self.round
     self.round = tonumber(event.n) or (self.round + 1)
     self.total_rounds = self.total_rounds + math.max(0, self.round - previous)
