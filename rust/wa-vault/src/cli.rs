@@ -706,7 +706,7 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
   recover --recovery-code     the same, with the recovery code
   lock                        drop this vault's keyring key (what a reboot does); refused
                               when no durable slot exists
-  slot list | slot add tpm2|host|passphrase|recovery|keyring | slot remove <id>
+  slot list | slot add tpm2|host|file|passphrase|recovery|keyring | slot remove <id>
   reinit --i-understand-the-old-entries-are-lost
                               only for a vault whose keyring key is lost with no other slot:
                               moves it aside (never deletes) and creates a fresh one
@@ -1068,6 +1068,7 @@ fn slot_command(options: &Flags) -> Result<(), String> {
             let request = match kind.as_str() {
                 "tpm2" => wa_keystore::SlotRequest::Tpm2,
                 "host" => wa_keystore::SlotRequest::Host,
+                "file" => wa_keystore::SlotRequest::File,
                 "keyring" => wa_keystore::SlotRequest::Keyring,
                 "recovery" => wa_keystore::SlotRequest::Recovery,
                 "passphrase" => wa_keystore::SlotRequest::Passphrase(read_secret(options, "new passphrase", true)?),
