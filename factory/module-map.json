@@ -30035,6 +30035,7 @@
         "features-registry",
         "install-front-door",
         "instructions",
+        "linux-channel",
         "lua-tree-manifest",
         "prompt-docs",
         "prove-environment",
