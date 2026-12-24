@@ -37,7 +37,10 @@ async function display() {
   const alloc = (n, align) => wasm.cabi_realloc(0, 0, align, n);
   return {
     begin(columns, rows) {
-      const header = ['\x1b[38;2;136;136;136m' + '─'.repeat(columns) + '\x1b[0m',
+      // Each header line is limited to 512 UTF-8 bytes. At three bytes per
+      // rule cell, 160 leaves room for both SGR sequences. Keep the full viewport.
+      const ruleColumns = Math.min(columns, 160);
+      const header = ['\x1b[38;2;136;136;136m' + '─'.repeat(ruleColumns) + '\x1b[0m',
         '\x1b[1;38;2;0;175;0m✻\x1b[0m Welcome to \x1b[1mwasm-agent\x1b[0m!'];
       const list = alloc(8 * header.length, 4);
       header.forEach((line, i) => {

@@ -105,4 +105,4 @@ longer blocks `mission.sh start`).
 | Windows terminal | landed #468 b732fdf54f40 | Timed raw input for idle opening, resize and Esc. 15 focused Linux tests and Windows x64 cross-check; native proof outstanding. |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |
 | [omni-tui](omni-tui.md) | landed #508 82890baf0 | Android compact opening; Omarchy desktop remains the reference. |
-| [omni-surface](omni-surface.md) | focused checks passed; face landed #511 | Opt-in WASM opening. Chromium passed on an isolated WA server. Requires omni-render; native clients pending. |
+| [omni-surface](omni-surface.md) | wide opening fixed; renderer landed #516 | Opt-in WASM opening. Chromium passed on an isolated WA server. Native clients pending. |

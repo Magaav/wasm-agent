@@ -124,10 +124,10 @@ try {
   `});
   const viewport = (width,height,mobile) => ask('Emulation.setDeviceMetricsOverride',
     {width,height,deviceScaleFactor:1,mobile});
-  for (const mode of ['stock','desktop','phone','reduced','missing','slow']) {
+  for (const mode of ['stock','desktop','wide','phone','reduced','missing','slow']) {
     fault = mode;
     const reduced = mode === 'reduced', phone = mode === 'phone' || reduced;
-    await viewport(phone ? 390 : 1120,phone ? 844 : 870,phone);
+    await viewport(phone ? 390 : mode === 'wide' ? 2560 : 1120,phone ? 844 : 870,phone);
     await ask('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:reduced?'reduce':'no-preference'}]});
     const url = base + (mode === 'stock' ? '' : '?surface=terminal&probe='+mode);
     await ask('Page.navigate',{url});
@@ -164,6 +164,7 @@ try {
       assert(!await evaluate('!!opening()'));
       continue;
     }
+    if (mode === 'wide') assert(await evaluate('shell().region.clientWidth >= 2188'));
     await until('ink > 0 && !!opening()');
     await until(`(() => {const c=opening(); if(!c)return false;
       const bytes=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
@@ -184,7 +185,7 @@ try {
   }
   assert(requests.includes('terminal/display.wasm'));
   assert.deepEqual(errors,[]);
-  console.log('omni surface: stock unchanged, guest pixels, desktop resize, phone input, reduced motion, missing guest and early input passed');
+  console.log('omni surface: stock unchanged, guest pixels, desktop and wide resize, phone input, reduced motion, missing guest and early input passed');
 } finally {
   clearTimeout(timer);
   server.close(); server.closeAllConnections();
