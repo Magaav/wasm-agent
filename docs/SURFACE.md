@@ -30,6 +30,11 @@ return scene
   Cursor reads run locally every ~16 ms. The small pointer layer moves separately; a layout
   refresh (~240 ms) or hover change can invalidate a full map. No per-frame model calls.
 - All presentations expire in `ms` (500–60000, default 8000). One at a time per desktop user.
+  `surface_busy` means another presenter holds the overlay. This refusal has `effect: none`;
+  it does not replace the previous scene or put `client:local` into an uncertain state. Wait for
+  expiry or cancel **your own previous** `op` and check it settled before starting another scene.
+  Keep the exact `op` string from the response. For a quick cue, use a short duration such as
+  `ms: 1200`. Use `spot` only when dimming is explicitly requested.
   `painted` means the first draw callback ran, **not** a compositor scanout or user acknowledgement.
   `first_ms` counts from presenter startup, not model/tool latency. `starting` means keep the op,
   **do not start again**. `await tools.surface({action:'status',op:scene.op})` returns the latest
