@@ -1,6 +1,7 @@
 // Disposable profile, loopback static files, fixture chat. Never run a node.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {existsSync, mkdtempSync, readFileSync, rmSync, statSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -13,6 +14,9 @@ const chrome = process.env.WA_CHROMIUM || ['/usr/bin/chromium', '/usr/bin/google
   ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)
     .flatMap(dir => [join(dir,'Microsoft/Edge/Application/msedge.exe'), join(dir,'Google/Chrome/Application/chrome.exe')])
 ].find(p => existsSync(p));
+// A release runner can count the absence of a browser separately. An invalid
+// override, launch error or assertion must still fail, as must a direct run.
+if (!chrome && process.argv.includes('--if-available')) process.exit(77);
 assert(chrome, 'Set WA_CHROMIUM to a Chromium executable');
 const requests = [];
 let fault = '', releaseGuest;
@@ -54,6 +58,10 @@ function terminate(error) {
   calls.clear();
 }
 child.on('error', terminate);
+// A browser which exits mid-command can close either CDP pipe. Reject the
+// outstanding call through the same finally block that removes the profile.
+child.stdio[3].on('error', terminate);
+child.stdio[4].on('error', terminate);
 child.on('exit', () => terminate(Error('browser exited')));
 function ask(method, params = {}) {
   if (child.exitCode !== null || child.signalCode) throw Error('browser closed');
@@ -93,6 +101,8 @@ async function until(expr) {
 }
 const timer = setTimeout(() => { terminate(Error('browser timeout')); child.kill(); },45000);
 try {
+  // Do not send CDP commands until the executable has actually started.
+  await once(child, 'spawn');
   const {targetId} = await ask('Target.createTarget',{url:'about:blank'});
   ({sessionId} = await ask('Target.attachToTarget',{targetId,flatten:true}));
   await ask('Page.enable'); await ask('Runtime.enable');
