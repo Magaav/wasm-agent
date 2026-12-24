@@ -13,7 +13,8 @@ use wa_term_proto as proto;
 
 use crate::scroll::bar::Bar;
 use crate::scroll::settings::Scrollbar;
-use crate::terminal_editor::{Action, Command, Editor, Panel};
+use crate::selection::Mouse;
+use crate::terminal_editor::{Action, Command, Editor, Panel, Response};
 use crate::transcript::Transcript;
 
 /// One terminal program's transcript, and the calls it answers.
@@ -186,7 +187,7 @@ impl Session {
             "panel_size" => {
                 let (width, rows) = (count(a, 0)?, count(a, 1)?);
                 match self.panel.as_mut() {
-                    Some(panel) => { panel.width = width; panel.rows = rows; }
+                    Some(panel) => panel.resize(width, rows),
                     None => return Err(proto::Failure::new(proto::code::BAD_MESSAGE, "no panel is open")),
                 }
                 json!(panel_state(self.panel.as_ref().expect("just sized")))
@@ -196,19 +197,28 @@ impl Session {
                 let Some(panel) = self.panel.as_mut() else {
                     return Err(proto::Failure::new(proto::code::BAD_MESSAGE, "no panel is open"))
                 };
-                panel.feed(byte);
-                json!(panel_state(self.panel.as_ref().expect("just fed")))
+                let copy = panel.take_copy(byte);
+                if copy.is_none() { panel.feed(byte); }
+                let mut reply = panel_state(panel);
+                if let Some(text) = copy { reply["copy"] = json!(text); }
+                reply
             }
-            // A press on the page, at a 1-based screen row: a row that copies something answers the page
-            // as its copy key does (`Panel::click`); any other press does nothing. The column is carried for
-            // the day a row has more than one target.
-            "panel_click" => {
-                let row = count(a, 0)?;
-                let Some(panel) = self.panel.as_mut() else {
-                    return Err(proto::Failure::new(proto::code::BAD_MESSAGE, "no panel is open"))
+            // A drag copies displayed text directly; only a stationary click can answer the
+            // page with its own copy action. The slash list lets unrelated gestures pass through.
+            "menu_mouse" => {
+                let (row, col) = (count(a, 1)?, count(a, 2)?);
+                let event = match text(a, 0)? {
+                    "press" => Mouse::Press(row, col), "drag" => Mouse::Drag(row, col),
+                    "release" => Mouse::Release(row, col), "motion" => Mouse::Motion(row, col),
+                    "up" => Mouse::WheelUp(row, col), "down" => Mouse::WheelDown(row, col),
+                    _ => return Err(proto::Failure::new(proto::code::BAD_MESSAGE, "unknown menu gesture")),
                 };
-                panel.click(row);
-                json!(panel_state(self.panel.as_ref().expect("just clicked")))
+                let (response, mut reply) = if let Some(panel) = self.panel.as_mut() {
+                    (panel.mouse(event), json!({ "panel": panel_state(panel) }))
+                } else { (self.editor.menu_mouse(event), json!({})) };
+                reply["handled"] = json!(!matches!(response, Response::Ignored));
+                if let Response::Copy(text) = response { reply["copy"] = json!(text); }
+                reply
             }
             "panel_escape" => {
                 let Some(panel) = self.panel.as_mut() else {
@@ -533,6 +543,26 @@ mod tests {
 
     fn call(method: &str, args: Value) -> proto::Call {
         parse_call(&json!({ "v": proto::PROTOCOL, "op": "call", "method": method, "args": args })).expect("a call")
+    }
+
+    #[test]
+    fn menu_mouse_copies_the_status_id_without_answering_and_ctrl_c_clears_it() {
+        let mut session = Session::new();
+        let id = "29ef47e8-a10b-4fde-90ca-d163d685e28a";
+        let spec = json!({"title":"Status", "lines":[format!("\x1b[31mSession  \x1b[0m{id}")]});
+        session.handle(&call("panel_open", json!([spec, 60, 24]))).unwrap();
+        // 1-based, including the panel's offset in the chat window.
+        let mouse = |kind, col| call("menu_mouse", json!([kind, 21, col]));
+        session.handle(&mouse("press", 10)).unwrap();
+        session.handle(&mouse("drag", 45)).unwrap();
+        assert!(session.panel.as_ref().unwrap().render().contains(&format!("\x1b[7m{id}")));
+        let answer = session.handle(&mouse("release", 45)).unwrap();
+        assert_eq!(answer["copy"], id);
+        assert_eq!(answer["panel"]["done"], false);
+        let key = call("panel_key", json!([3]));
+        assert_eq!(session.handle(&key).unwrap()["copy"], id);
+        assert_eq!(session.handle(&key).unwrap()["copy"], Value::Null);
+        assert!(session.handle(&call("panel_take", json!([]))).unwrap().is_null());
     }
 
     #[test]

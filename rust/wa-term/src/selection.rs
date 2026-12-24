@@ -135,6 +135,14 @@ pub fn text(rows: &[String], a: (usize, usize), b: (usize, usize), cols: usize) 
     lines.join("\n")
 }
 
+/// Reverse just the selected span of a plain row. Menus and chat measure and highlight the same cells.
+pub(crate) fn highlight(line: &str, row: usize, a: (usize, usize), b: (usize, usize), cols: usize) -> Option<String> {
+    let (start, end) = ordered(a, b);
+    let (from, to) = span(row, start, end, cols)?;
+    let (before, inside, after) = split_cells(&within(line, cols), from, to);
+    Some(format!("\x1b[0m{before}\x1b[7m{inside}\x1b[0m{after}"))
+}
+
 /// Redraw the selected rows with the selection in reverse video (the rest of each such row plain),
 /// inside the chat's columns only - what is highlighted is exactly what `text` copies, and the
 /// scrollbar's column is never painted by it. A row's `2K` does clear that column, so the caller puts
@@ -143,9 +151,9 @@ pub fn overlay(rows: &[String], a: (usize, usize), b: (usize, usize), cols: usiz
     let (start, end) = ordered(a, b);
     let mut frame = String::new();
     for row in start.0..=end.0.min(rows.len()) {
-        let (from, to) = span(row, start, end, cols).unwrap_or((0, 0));
-        let (before, inside, after) = split_cells(&within(&rows[row - 1], cols), from, to);
-        frame.push_str(&format!("\x1b[{row};1H\x1b[2K\x1b[0m{before}\x1b[7m{inside}\x1b[0m{after}"));
+        if let Some(line) = highlight(&rows[row - 1], row, start, end, cols) {
+            frame.push_str(&format!("\x1b[{row};1H\x1b[2K{line}"));
+        }
     }
     frame
 }

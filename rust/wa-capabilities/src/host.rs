@@ -4480,21 +4480,20 @@ fn clear_selection(state: &mut ConsoleInput) {
     }
 }
 
-/// One mouse report from the terminal. Ignored while a panel is open (it owns the screen's bottom).
+/// One mouse report from the terminal. Panels are modal, slash completions are not.
 fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
     use crate::screen::{Gesture, Pose};
     use crate::selection::Mouse;
-    // An open panel owns the screen's bottom, and here its mouse too: the panel is the PROGRAM'S (a wire
-    // handle, `screen::PanelState`), so which row a press is on - and what that row copies - is the
-    // program's answer (`panel_click`). A row that copies answers the page as its copy key does, and the
-    // host's panel loop hands that answer to the caller, which copies and says so on its own page
-    // (Victor 29/11: /sessions click-to-copy, /login's link in a copy fence). Every other report is ignored.
-    if state.panel.is_some() {
-        if let Mouse::Press(row, col) = event {
-            let after = state.transcript.panel_click(row, col);
-            state.panel = Some(after);
+    // The menu needs the entire gesture, including drags that leave its bounds. A press
+    // alone cannot distinguish selecting part of a label from clicking its copy target.
+    if state.panel.is_some() || state.editor.as_ref().is_some_and(|e| e.menu_rows() > 0) {
+        let reply = state.transcript.menu_mouse(event);
+        if let Some(panel) = reply.panel { state.panel = Some(panel); }
+        if let Some(text) = reply.copy { copy_text(state, &text); }
+        if state.panel.is_some() || reply.handled {
+            if matches!(event, Mouse::Press(..)) { clear_selection(state); state.box_drag = None; }
+            return;
         }
-        return;
     }
     let Some(editor) = state.editor.as_ref().filter(|editor| editor.row > 0) else { return };
     let (width, rows) = (editor.width, output_rows(None, editor));
@@ -4752,9 +4751,7 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
             // finds it there, and Ctrl+C still copies and clears as before.
             if matches!(event, Mouse::Release(..)) {
                 let text = crate::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
-                let _ = crate::tty::write(&crate::selection::osc52(&text));
-                let count = text.chars().count();
-                say(state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
+                copy_text(state, &text);
             }
             state.transcript.mark_dirty();
         }
@@ -4766,11 +4763,15 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
 fn copy_selection(state: &mut ConsoleInput) -> bool {
     let Some(selection) = state.selection.as_ref() else { return false };
     let text = crate::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
-    let _ = crate::tty::write(&crate::selection::osc52(&text));
-    let count = text.chars().count();
     clear_selection(state);
-    say(state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
+    copy_text(state, &text);
     true
+}
+
+fn copy_text(state: &mut ConsoleInput, text: &str) {
+    let _ = crate::tty::write(&crate::selection::osc52(text));
+    let count = text.chars().count();
+    say(state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
 }
 
 static CONSOLE_INPUT: OnceLock<(Mutex<ConsoleInput>, std::sync::Condvar)> = OnceLock::new();
@@ -5388,7 +5389,8 @@ fn console_reader() {
                     for event in mice { handle_mouse(&mut state, event); }
                     for &byte in &keys {
                         if state.panel.is_some() {
-                            let after = state.transcript.panel_key(byte);
+                            let (after, copy) = state.transcript.panel_key(byte);
+                            if let Some(text) = copy { copy_text(&mut state, &text); }
                             state.panel = Some(after);
                             continue;
                         }
@@ -6017,6 +6019,7 @@ pub extern "C-unwind" fn panel(l: *mut LuaState) -> c_int {
     let Some(spec) = spec else {
         state.host_panel = false;
         if state.panel.take().is_some() {
+            state.transcript.panel_close();
             let frame = layout_frame(&mut state);
             let _ = crate::tty::write(&frame);
         }
@@ -6200,12 +6203,13 @@ fn refresh_panel_limits(state: &mut ConsoleInput) {
     if state.panel.is_none() { state.panel_limits = None; state.panel_lines.clear(); return }
     // An open panel may span a new snapshot (including a login change).
     let template = state.status_snapshot.as_ref().unwrap_or(&spec);
-    let fresh = crate::limits::expand_rows(template, epoch_seconds() as u64);
+    let mut fresh = crate::limits::expand_rows(template, epoch_seconds() as u64);
     // What the panel is SHOWING is the yardstick, not the spec: the spec keeps its marker (it is the
     // template this repaint reads), so comparing with it would repaint once and then never again
     // once the drawn rows were stored over it.
     if fresh.get("lines") == Some(&Value::Array(state.panel_lines.clone())) { return }
     let Some((width, rows)) = state.editor.as_ref().map(|editor| (editor.width, editor.row + 1)) else { return };
+    fresh["refresh"] = json!(true); // same Status page: preserve the viewport and any drag
     state.panel = Some(state.transcript.panel_open(&fresh, width, rows));
     state.panel_lines = spec_lines(&fresh);
     let frame = layout_frame(state);

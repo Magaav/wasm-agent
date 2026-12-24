@@ -161,9 +161,10 @@ if (!HAVE_TMUX) {
 const {tmux} = tmuxSession('wa-sessions-switch');
 const SESSION = 'sw';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-// One mouse report, written to the pane as the terminal would send it (1-based column and row).
-const click = (col, row) => `\x1b[<0;${col};${row}M`;
+// SGR mouse gestures, including the release (1-based column and row).
+const click = (col, row) => `\x1b[<0;${col};${row}M\x1b[<0;${col};${row}m`;
 
+const drag = (start, end, row) => `\x1b[<0;${start};${row}M\x1b[<32;${end};${row}M\x1b[<0;${end};${row}m`;
 const screen = () => String(tmux(['capture-pane', '-p', '-t', SESSION]).stdout || '').replace(/\r/g, '');
 async function waitFor(predicate, label, timeout = 90000) {
   const deadline = Date.now() + timeout;
@@ -248,7 +249,7 @@ try {
   check('and a copy does not switch', switches_after === switches_before,
     'switch lines ' + switches_before + ' -> ' + switches_after);
   // ---- 6b. A CLICK ON A ROW COPIES ITS ID, ON THE PAGE (Victor 29/11, moved from bfad0cea1's "the mouse is the
-  // terminal's"). The page keeps mouse reports on; a press goes over the wire (`panel_click`) and a row that
+  // terminal's"). The page keeps mouse reports on; a click goes over the wire (`menu_mouse`) and a row that
   // copies answers the page as `c` does: the id goes out as OSC 52 (tmux keeps it in its buffer, set-clipboard
   // on above), the page itself says so, and nothing switches or closes.
   const mouseFlags = () => String(tmux(['display-message', '-p', '-t', SESSION,
@@ -259,6 +260,10 @@ try {
   const switches_click = (screen().match(/switched to/g) || []).length;
   tmux(['set-buffer', 'nothing copied yet']);
   const buffer = () => String(tmux(['show-buffer']).stdout || '');
+  const label = screen().split('\n')[row_here].indexOf('alpha') + 1;
+  tmux(['send-keys', '-t', SESSION, '-l', drag(label, label + 4, row_here + 1)]);
+  await waitFor(() => buffer() === 'alpha', 'the dragged label, not the row id', 15000);
+  check('dragging on a copy target copies only the displayed text', buffer() === 'alpha' && screen().includes('f filters'));
   tmux(['send-keys', '-t', SESSION, '-l', click(6, row_here + 1)]);
   try { await waitFor(() => (buffer() === ids.a ? true : null), 'the clicked id on the clipboard', 15000); } catch {}
   check('a click on a row copies that row\'s id (OSC 52)', buffer() === ids.a, 'buffer ' + JSON.stringify(buffer()) + ', wanted ' + ids.a);

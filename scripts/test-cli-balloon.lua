@@ -76,6 +76,15 @@ local providers = dofile("lua/core/provider_management.lua")
 
 -- ---------------------------------------------------------------- the component, and the keys
 
+-- Artificial report slices are one scrollable surface locally. Print and published
+-- views retain their page bounds, and actual menus still walk their links below.
+local report = balloon.paged("Status", {"Session  abc", "Resume", "Model", "Usage", "Cost"}, {per = 3})
+local shown
+balloon.flow(report, { open = function(spec) shown = spec; return {action = "cancel"} end })
+ok(shown.title == "Status" and #shown.lines == 5 and shown.lines[5] == "Cost" and #shown.options == 0,
+  "the panel scrolls through a whole report instead of opening Previous/Next menus")
+ok(#report == 2 and report[1].options[1].page == 2, "the original text pages are unchanged")
+
 ok(balloon.available(), "the host's panel is the component's renderer")
 ok(balloon.publishing(), "the host can hold a published balloon")
 ok(not balloon.interactive({ editor = true }), "an editor without a console is not interactive")

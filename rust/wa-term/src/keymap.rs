@@ -140,10 +140,10 @@ impl DraftAct {
 
 /// What a key does to the slash menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MenuAct { MovePrev, MoveNext, Complete, Run }
+pub enum MenuAct { MovePrev, MoveNext, PageUp, PageDown, Complete, Run }
 
 impl MenuAct {
-    pub const ALL: &'static [MenuAct] = &[MenuAct::MovePrev, MenuAct::MoveNext, MenuAct::Complete, MenuAct::Run];
+    pub const ALL: &'static [MenuAct] = &[MenuAct::MovePrev, MenuAct::MoveNext, MenuAct::PageUp, MenuAct::PageDown, MenuAct::Complete, MenuAct::Run];
 }
 
 /// What a key does to a block in the transcript (what Ctrl+Up reaches).
@@ -159,11 +159,11 @@ impl NavAct {
 
 /// What a key does to a panel page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PanelAct { Prev, Next, Back, Choose, Cancel, ChooseDigit, ChooseLetter, Backspace, ClearField, Copy }
+pub enum PanelAct { Prev, Next, PageUp, PageDown, Back, Choose, Cancel, ChooseDigit, ChooseLetter, Backspace, ClearField, Copy }
 
 impl PanelAct {
     pub const ALL: &'static [PanelAct] = &[
-        PanelAct::Prev, PanelAct::Next, PanelAct::Back, PanelAct::Choose, PanelAct::Cancel,
+        PanelAct::Prev, PanelAct::Next, PanelAct::PageUp, PanelAct::PageDown, PanelAct::Back, PanelAct::Choose, PanelAct::Cancel,
         PanelAct::ChooseDigit, PanelAct::ChooseLetter, PanelAct::Backspace, PanelAct::ClearField, PanelAct::Copy,
     ];
 }
@@ -427,6 +427,8 @@ pub const BINDINGS: &[Binding] = &[
     // ---- the slash menu --------------------------------------------------------------------
     m("The menu", "Up", Trigger::Seq(b"\x1b[A"), MenuAct::MovePrev, "the command above in the list"),
     m("The menu", "Down", Trigger::Seq(b"\x1b[B"), MenuAct::MoveNext, "the command below in the list"),
+    m("The menu", "PageUp", Trigger::Seq(b"\x1b[5~"), MenuAct::PageUp, "scroll up in the command list"),
+    m("The menu", "PageDown", Trigger::Seq(b"\x1b[6~"), MenuAct::PageDown, "scroll down in the command list"),
     m("The menu", "Tab", Trigger::Byte(b'\t'), MenuAct::Complete,
       "complete the selected command; one that takes arguments leaves the cursor after a space"),
     m("The menu", "Enter", Trigger::Byte(b'\r'), MenuAct::Run,
@@ -452,6 +454,8 @@ pub const BINDINGS: &[Binding] = &[
     p("Choosing", "Up", Trigger::Seq(b"\x1bOA"), PanelAct::Prev, "the same, in the terminal's application mode"),
     p("Choosing", "Down", Trigger::Seq(b"\x1b[B"), PanelAct::Next, "the option below"),
     p("Choosing", "Down", Trigger::Seq(b"\x1bOB"), PanelAct::Next, "the same, in the terminal's application mode"),
+    p("Scrolling", "PageUp", Trigger::Seq(b"\x1b[5~"), PanelAct::PageUp, "scroll up in the page"),
+    p("Scrolling", "PageDown", Trigger::Seq(b"\x1b[6~"), PanelAct::PageDown, "scroll down in the page"),
     p("Choosing", "1-9", Trigger::Digits, PanelAct::ChooseDigit, "choose that numbered option"),
     p("Choosing", "a letter the page names", Trigger::Letters, PanelAct::ChooseLetter,
       "the shortcut the page offers ([e] edits, [r] rejects); a page names its own"),
@@ -488,12 +492,12 @@ pub const BINDINGS: &[Binding] = &[
       "press a block's copy icon (⧉): copy that block's text"),
     g("Press", Pose::Press, Gesture::TranscriptSelection, "press the transcript: start a selection there"),
     g("Dragging", Pose::Drag, Gesture::SelectDrag,
-      "drag: select from where the press landed to the pointer (the draft, or the transcript)"),
+      "drag: select from where the press landed to the pointer (transcript, draft or menu)"),
     g("Dragging", Pose::Drag, Gesture::BarJump, "drag the thumb: scroll to where it is dragged"),
     g("Dragging", Pose::Release, Gesture::BarJump, "release the thumb: the view stays where it was dragged"),
     g("Dragging", Pose::Release, Gesture::SelectDrag,
-      "release: the selection stays, and Ctrl+C copies it"),
-    g("Scrolling", Pose::Wheel, Gesture::Wheel, "the wheel: one row of the chat per event, so one notch is a few lines (your terminal's scrollback multiplier: seven with the 7.0 in foot.ini); over an input box with more lines than it shows: the draft"),
+      "release: copy selected chat or menu text; Ctrl+C copies the selection again"),
+    g("Scrolling", Pose::Wheel, Gesture::Wheel, "the wheel: one row of the chat per event, so one notch is a few lines (your terminal's scrollback multiplier: seven with the 7.0 in foot.ini); over a menu or overflowing draft: scroll it instead"),
     g("Hovering", Pose::Motion, Gesture::Hover,
       "move the pointer: a row that answers a click brightens, and the bar's thumb thickens"),
 
@@ -501,7 +505,7 @@ pub const BINDINGS: &[Binding] = &[
     c("The run", "Ctrl+O", 0x0f, HostAct::Pin,
       "pin the focused block open (the draft has no Ctrl+O; the transcript's own Pin is the same act)"),
     c("A selection", "Ctrl+C", 3, HostAct::CopySelection,
-      "copy the text selected in the transcript, instead of interrupting the run"),
+      "copy selected text in the transcript or menu, instead of interrupting the run"),
     c("Leaving", "Esc", 0x1b, HostAct::Escape,
       "close the page over the box, leave the transcript's blocks, close the slash menu, or interrupt the run"),
 ];

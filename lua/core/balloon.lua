@@ -327,6 +327,9 @@ function M.paged(title, lines, opts)
     end
     pages[index] = page
   end
+  -- Keep the page links for print and bounded published snapshots. A local panel can
+  -- scroll the entire report; distinguish these slices from real navigation stacks.
+  if count > 1 then pages[1].report_title = tostring(title) end
   return pages
 end
 
@@ -395,6 +398,13 @@ function M.flow(pages, io)
   -- the reader was on so coming back lands there. `io.start` opens a page other than the root (`/mcp <key>`
   -- opens at that connector) - Back then closes, because there is nothing behind it on the stack.
   local start = math.max(1, tonumber(io.start) or 1)
+  if start == 1 and pages[1].report_title then
+    local report = M.page({ title = pages[1].report_title })
+    for _, part in ipairs(pages) do
+      for _, line in ipairs(part.lines) do report.lines[#report.lines + 1] = line end
+    end
+    pages = { report }
+  end
   local root = pages[start] or pages[1]
   local stack = { { index = pages[start] and start or 1, focus = root and root.selected or 1 } }
   local kept = pages

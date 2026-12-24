@@ -259,21 +259,20 @@ try {
   const started = tmux(['new-session', '-d', '-s', 'live', '-x', '100', '-y', '40', command]);
   if (started.status !== 0) throw new Error('tmux could not start the session: ' + started.stderr);
 
-  // The script has to be on screen WHILE the third call waits: that is the state that showed only the
-  // first line. `sleep 20` gives a wide window to read the frame in.
+  const tickedRows = text => text.split('\n').map((row, index) => (/\u2713 bash/.test(row) ? index + 1 : 0)).filter(Boolean);
+  // The script appears before any of its calls necessarily starts. Wait for the
+  // actual third call: two settled rows and one waiting row in the SAME frame.
+  // On a loaded machine a fixed three-second delay can still catch the first call.
   const deadline = Date.now() + 120000;
   let waiting = '';
   for (;;) {
     waiting = screen_rows('live');
-    // The moment this half is about: the script is on screen and the slow call has not answered.
-    if (waiting.includes('sleep 20') && !waiting.includes('Both commands ran')) break;
-    if (Date.now() > deadline) throw new Error('timed out waiting for the script to be drawn');
+    if (waiting.includes('Both commands ran') || Date.now() > deadline) {
+      throw new Error('missed the live third call before the run ended or timed out:\n' + waiting);
+    }
+    if (waiting.includes('sleep 20') && tickedRows(waiting).length === 2 && /\u23f3 bash/.test(waiting)) break;
     await sleep(100);
   }
-  // Long enough for the two quick calls to answer (the slow one sleeps 20s), short enough to read the
-  // block while it is still unfinished - the state that showed only the first line.
-  await sleep(3000);
-  waiting = screen_rows('live');
   fs.writeFileSync(path.join(WORK, 'pty-waiting.txt'), waiting);
   const lost = SCRIPT.split('\n').filter(line => !waiting.includes(line));
   check('in the interactive window the WHOLE script is drawn while a call waits', lost.length === 0,
@@ -294,7 +293,6 @@ try {
     await sleep(500);
     return screen_rows('live');
   };
-  const tickedRows = text => text.split('\n').map((row, index) => (/\u2713 bash/.test(row) ? index + 1 : 0)).filter(Boolean);
   check('a settled call is one row: its output is not drawn under it by default',
     tickedRows(waiting).length === 2 && !/\n\s*1\s*\n\s*2\s*\n\s*3\s*\n/.test(body(waiting)), waiting);
   const firstOpen = await click(tickedRows(waiting)[0]);
