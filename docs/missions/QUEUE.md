@@ -98,7 +98,7 @@ longer blocks `mission.sh start`).
 | Deploy impact | landed #465 3d8720cee | Compare committed paths against compiled and shipped inputs before skipping a release or unpinned deploy. |
 | [fh-signed-client](fh-signed-client.md) | landed #452 d824a91d1 (5bbd0fac4) | 82 channel checks incl. signed publisher-to-installer fixture, 35 Latest and 24 end-to-end checks; not published |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
-| [omni-render](omni-render.md) | focused checks passed | 304 native/WASI frames and delays, 4 snapshots, 286 native tests. Protocol v3 unchanged. |
+| [omni-render](omni-render.md) | rechecked after #513 timer failure | 304 native/WASI frames and delays, 4 snapshots, refused resize/restart, 286 native tests. Protocol v3 unchanged. |
 | Windows terminal | landed #468 b732fdf54f40 | Timed raw input for idle opening, resize and Esc. 15 focused Linux tests and Windows x64 cross-check; native proof outstanding. |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |
 | [omni-tui](omni-tui.md) | in progress | Android compact opening; Omarchy desktop remains the reference |

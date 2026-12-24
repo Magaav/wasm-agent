@@ -79,6 +79,16 @@ fn frames() -> wasmtime::Result<()> {
         let mut frames = 0;
         loop {
             if frames == 7 && start.columns != end.columns {
+                // A transient undersize or rejected restart must not consume a tick
+                // or replace the active opening. The native reference never saw them.
+                assert!(matches!(
+                    display.call_step(&mut store, size(33, 14))?,
+                    Err(Refusal::Size)
+                ));
+                assert!(matches!(
+                    display.call_begin(&mut store, end, seed + 1, &["x".repeat(513)])?,
+                    Err(Refusal::Text)
+                ));
                 current = end;
                 let resized = screen(end);
                 local.resize(resized.width, resized.height);
@@ -100,6 +110,10 @@ fn frames() -> wasmtime::Result<()> {
             assert!(frames < 200);
         }
         assert!(frames > 7);
+        assert!(matches!(
+            display.call_step(&mut store, current)?,
+            Err(Refusal::NoOpening)
+        ));
         count += frames;
     }
     let log = "\x1b[1;32mready\x1b[0m\n東京 · λ\n";
