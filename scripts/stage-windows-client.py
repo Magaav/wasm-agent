@@ -33,7 +33,17 @@ def members(package):
         if name.lower() in names:
             raise ValueError(f'duplicate archive member: {name}')
         names.add(name.lower())
-    return set(package.namelist())
+    paths = set(package.namelist())
+    # A partial view can have a consistent manifest and checksum. Require the
+    # whole payload on both sides of staging, but keep pre-view clients valid.
+    view = {'ui/omni.js', 'ui/terminal/display.wasm', 'ui/terminal/profile.json',
+            'ui/terminal/WA-Mono-Regular.ttf', 'ui/terminal/LICENSE.txt'}
+    if (any(p == 'ui/omni.js' or p.startswith('ui/terminal/') for p in names)
+            or ('ui/app.js' in paths and b'./omni.js' in package.read('ui/app.js'))):
+        for path in sorted(view | {'ui/app.js'}):
+            if path not in paths or not package.getinfo(path).file_size:
+                raise ValueError(f'incomplete Windows terminal view: {path}')
+    return paths
 
 
 def binding(commit, version):

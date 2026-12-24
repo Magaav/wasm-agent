@@ -208,16 +208,17 @@ mkdir "$REL"
 wa_node_parts_pack "$ROOT" "$REV" "$REL/$ASSET" || fail_hard 'parts packaging failed'
 wa_node_parts_pack "$ROOT" "$REV" "$W/again.tar" && cmp "$REL/$ASSET" "$W/again.tar" || fail_hard 'parts not reproducible'
 # Exercise the real installed stager, independently of the handoff stub below.
-# Read the two upgrade lists from Git, not from the archive under test.
+# Read the upgrade lists from Git, not from the archive under test.
 . "$ROOT/scripts/lib/shipped-manifest.sh"
 mkdir "$W/unpacked"
 wa_node_parts_unpack "$W/again.tar" "$REV" "$W/unpacked" "$ROOT/scripts/lib/shipped-set.mjs" || fail_hard unpack
-ui="$(git -C "$ROOT" show "$REV:scripts/upgrade.sh" | sed -nE 's/^UI_(FONT_)?FILES="(.*)"$/\2/p' | tr ' ' '\n' | sed 's,^,ui/,')"
+ui="$(git -C "$ROOT" show "$REV:scripts/upgrade.sh" | sed -nE 's/^UI_(FONT_|VIEW_)?FILES="(.*)"$/\2/p' | tr ' ' '\n' | sed 's,^,ui/,')"
 stage_release() {
   wa_shipped_stage_parts "$W/unpacked" "$W/stage-install" "$W/stage-config" node "$ui" "$W/staged"
 }
 stage_release >/dev/null || fail_hard 'real upgrade staging failed'
-for rel in ui/index.html ui/render.wasm ui/fonts/waIcons-Regular.ttf scripts/upgrade.sh; do
+for rel in ui/index.html ui/render.wasm ui/fonts/waIcons-Regular.ttf scripts/upgrade.sh \
+           ui/omni.js ui/terminal/display.wasm ui/terminal/profile.json ui/terminal/WA-Mono-Regular.ttf ui/terminal/LICENSE.txt; do
   git -C "$ROOT" show "$REV:$rel" | cmp - "$W/stage-install/$rel.ship.$$" || fail_hard "wrong staged bytes: $rel"
 done
 rm "$W/unpacked/ui/index.html"

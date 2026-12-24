@@ -69,6 +69,11 @@ make_source_tree() { # <dir>
   for _a in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
     case "$_a" in */*) mkdir -p "$_d/ui/${_a%/*}" ;; esac; printf 'asset %s\n' "$_a" > "$_d/ui/$_a"
   done
+  mkdir -p "$_d/ui/terminal"
+  printf 'import("./omni.js");\n' >> "$_d/ui/app.js"
+  for _a in omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt; do
+    printf 'view %s\n' "$_a" > "$_d/ui/$_a"
+  done
   printf 'license text\n' > "$_d/LICENSE"
   # The build writes rust/target; the source tree must ignore it or the updater's
   # 'source changed during build' guard fires on its own build output.

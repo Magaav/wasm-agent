@@ -34,7 +34,8 @@
 RL_UI_BASE='index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png'
 RL_UI_FONTS='fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt'
 
-RL_UI_ASSETS="$RL_UI_BASE $RL_UI_FONTS"
+RL_UI_VIEW='omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt'
+RL_UI_ASSETS="$RL_UI_BASE $RL_UI_FONTS $RL_UI_VIEW"
 
 # Only the built face and its companion data travel. No generator or donor fonts.
 RL_TERMINAL='WA-Mono-Regular.ttf colors.properties profile.json LICENSE.txt'
@@ -55,10 +56,15 @@ rl_terminal_present() {
 # V1 bundles predate bundled fonts. Select the layout from the pinned file
 # list, not presence on disk. Every advertised member must still verify.
 rl_bundle_ui_assets() {
+  printf '%s' "$RL_UI_BASE"
   if grep -Eq '  ui/fonts(\.css$|/)' "$1/installed.sha256"; then
-    printf '%s' "$RL_UI_ASSETS"
-  else
-    printf '%s' "$RL_UI_BASE"
+    printf ' %s' "$RL_UI_FONTS"
+  fi
+  # Earlier releases can carry fonts without an optional web view. A single
+  # advertised member or a page importing it requires the entire group.
+  if grep -Eq '  ui/(omni\.js$|terminal/)' "$1/installed.sha256" ||
+     { [ -f "$1/ui/app.js" ] && [ ! -L "$1/ui/app.js" ] && grep -Fq './omni.js' "$1/ui/app.js"; }; then
+    printf ' %s' "$RL_UI_VIEW"
   fi
 }
 
@@ -742,7 +748,8 @@ rl_bundle_verify() { # <bundle_dir>
     done
   fi
   for _rl_a in $(rl_bundle_ui_assets "$_rl_b"); do
-    [ -e "$_rl_b/ui/$_rl_a" ] || { rl_warn "bundle_incomplete: missing $_rl_b/ui/$_rl_a"; return 1; }
+    [ -f "$_rl_b/ui/$_rl_a" ] && [ ! -L "$_rl_b/ui/$_rl_a" ] && [ -s "$_rl_b/ui/$_rl_a" ] ||
+      { rl_warn "bundle_incomplete: missing $_rl_b/ui/$_rl_a"; return 1; }
   done
   _rl_claim_triple=$(rl_get "$_rl_b/bundle.manifest" target_triple)
   [ -n "$_rl_claim_triple" ] ||

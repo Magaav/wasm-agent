@@ -50,7 +50,18 @@ function Test-InstalledPackage([string]$Path) {
       if (!(Test-Path -LiteralPath (Join-Path $Path 'wa-term.exe'))) { $files = $files -cne 'wa-term.exe' }
     }
   }
-  Test-WaPackageInventory $Path $files
+  # A pre-view installation must match the entire prior inventory. Keeping
+  # even one view asset or a manifest record will fail the checks below.
+  if (!(Test-Path -LiteralPath (Join-Path $Path 'ui/omni.js'))) {
+    $files = @($files | Where-Object { $_ -cne 'ui/omni.js' -and $_ -cnotlike 'ui/terminal/*' })
+  }
+  $verified = Test-WaPackageInventory $Path $files
+  # Read only after the inventory has rejected links and verified the files.
+  if ($files -cnotcontains 'ui/omni.js' -and
+      (Select-String -LiteralPath (Join-Path $Path 'ui/app.js') -SimpleMatch -CaseSensitive -Quiet -Pattern './omni.js')) {
+    throw 'incomplete_terminal_view'
+  }
+  $verified
 }
 
 function Assert-Stopped {

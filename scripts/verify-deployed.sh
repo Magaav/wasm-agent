@@ -143,9 +143,16 @@ UI_FONT_FILES="fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/J
 if git -C "$REPO" cat-file -e "$EXPECTED_FULL:ui/fonts.css" 2>/dev/null; then
   UI_FILES="$UI_FILES $UI_FONT_FILES"
 fi
+# Read the candidate commit, not leftover files from a later installation.
+# An import still requires the view even if packaging dropped every member.
+if git -C "$REPO" cat-file -e "$EXPECTED_FULL:ui/omni.js" 2>/dev/null ||
+   git -C "$REPO" cat-file -e "$EXPECTED_FULL:ui/terminal" 2>/dev/null ||
+   git -C "$REPO" grep -qF './omni.js' "$EXPECTED_FULL" -- ui/app.js; then
+  UI_FILES="$UI_FILES omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt"
+fi
 UI_DIR="$INSTALL_DIR/ui"
 for asset in $UI_FILES; do
-  expected="$(git -C "$REPO" show "$EXPECTED_FULL:ui/$asset" 2>/dev/null | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | awk '{print $1}')"
+  expected="$(git -C "$REPO" show "$EXPECTED_FULL:ui/$asset" 2>/dev/null | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | awk '{print $1}')" || expected=""
   actual="$(sha "$UI_DIR/$asset")"
   [ -f "$UI_DIR/$asset" ] || actual="missing"
   if [ -n "$expected" ] && [ "$expected" = "$actual" ]; then
