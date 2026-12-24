@@ -103,10 +103,10 @@ add_code() {  # <module> <code> <branch>
   git_c add -A >/dev/null && git_c commit -q -m "$branch: one refusal code" || fail "$branch: commit"
   git_c checkout -q main || fail "cannot return to main"
 }
-module_a=lua/core/done_gate.lua
+module_a=lua/core/selfloop.lua
 module_b=lua/core/history_search.lua
 [ -f "$module_a" ] && [ -f "$module_b" ] || fail "the replay modules are gone from this tree: pick two reachable ones"
-grep -q "done_gate.lua" lua/core/refusal_codes.lua || fail "lua/core/done_gate.lua is not in the reachable closure any more"
+grep -q "selfloop.lua" lua/core/refusal_codes.lua || fail "lua/core/selfloop.lua is not in the reachable closure any more"
 grep -q "history_search.lua" lua/core/refusal_codes.lua || fail "lua/core/history_search.lua is not in the reachable closure any more"
 add_code "$module_a" replay_alpha replay/alpha
 add_code "$module_b" replay_beta replay/beta

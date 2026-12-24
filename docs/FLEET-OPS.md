@@ -112,7 +112,7 @@ sample may ask the declared or uniquely identified WhatsApp owner via one signed
 The remote node reports only its local WASI incident status, never runs, and does not forward.
 Only `warning` or `no_open_incident` from an available source is accepted; missing, refused or
 unreadable sources remain `unknown`. No attachment data or raw peer text is forwarded. An empty
-list is not an all-clear. `journal({view="runs"})` explicitly selects local turnfeed gate counts for the past 24
+list is not an all-clear. `journal({view="runs"})` explicitly selects the local count of run starts for the past 24
 hours (or `unknown` if unreadable), not run notes or transcripts. Neither view changes `wa turns`.
 
 ## 5. The shipped default guard (`lua/core/hooks_defaults.lua`)

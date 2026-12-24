@@ -115,7 +115,7 @@ do
   -- The names the mission fixes by hand. A classification that lost one of them would pass every other
   -- case here, so each is asserted by name rather than counted.
   for _, path in ipairs({ "lua/core/hooks.lua", "lua/core/path_guard.lua", "lua/core/canonical_guard.lua",
-    "lua/core/progress_guard.lua", "lua/core/codemode_policy.lua", "lua/core/done_gate.lua",
+    "lua/core/progress_guard.lua", "lua/core/codemode_policy.lua",
     "lua/core/release.lua", "lua/core/payload.lua", "lua/core/access.lua", "lua/core/binding.lua",
     "lua/core/vault.lua", "lua/core/land.lua", "lua/core/redact.lua", "lua/core/reload.lua" }) do
     ok(reload.class(path) == "guard", "a guard the mission names is a guard: " .. path)

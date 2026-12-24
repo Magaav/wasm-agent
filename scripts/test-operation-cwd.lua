@@ -145,9 +145,5 @@ local prompt_dir = agent.workdir(plain)
 check(norm(prompt_dir) == norm(run_dir), 'the prompt\'s workdir is the directory the commands run in: ' .. tostring(prompt_dir))
 local prompt_bound = agent.workdir(bound)
 check(norm(prompt_bound) == norm(tree_dir), 'and a bound worktree is what both answer: ' .. tostring(prompt_bound))
-local gate_row = dofile('lua/core/done_gate.lua')
-if type(gate_row.session_cwd) == 'function' then
-  check(norm(gate_row.session_cwd(plain)) == norm(run_dir), 'the done-gate check runs in the same tree: ' .. tostring(gate_row.session_cwd(plain)))
-end
 
 print('operation cwd ok (' .. checks .. ' checks)')

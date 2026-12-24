@@ -53,14 +53,14 @@ function M.read(args, scope)
       sources = {wasi = sample and 'available' or 'unknown'}, whatsapp_media_journal = sample,
       wasi_reason = not sample and 'incident_source_unavailable' or nil}
   elseif view == 'runs' and not scope.peer_call then
-    local turnfeed = dofile('lua/core/turnfeed.lua')
     local since = host.now() - 86400
-    local stats = turnfeed.gate_stats({ since = since })
-    if not stats.available then
+    local rows = dofile('lua/core/sql_answer.lua').run('sql_query',
+      [[SELECT COUNT(*) AS events FROM harness_events WHERE kind='run' AND phase='start' AND at>=?]], { since })
+    local events = rows and rows[1] and tonumber(rows[1].events)
+    if not events then
       return { view = view, status = 'unknown', reason = 'run_ledger_unavailable', since = since }
     end
-    return { view = view, status = 'available', since = since,
-      events = stats.events, state_changing_turns = stats.changed, done_checks = stats.called }
+    return { view = view, status = 'available', since = since, events = events }
   end
   return { error = 'journal_unknown_view', effect = 'none' }
 end

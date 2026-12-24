@@ -22,7 +22,9 @@ changed the environment and guideline text.
 2. **Every later request sends those bytes.** `agent.build_context` applies the record after building
    the prompt: the frozen system text and the frozen tool list replace the current ones. The tool list
    is the frozen one for the rest of the request too, so argument parsing, context estimates and the
-   `round` event describe what was actually sent.
+   `round` event describe what was actually sent. For older sessions the request view omits the
+   retired acceptance tool declaration and generated directives. Stored history stays intact;
+   the prefix guard checks the filtered bytes.
 3. **A change is delivered as an appended note.** When the current build differs, the difference is
    classified (`orchestration`, `skills`, `tools`, `policy`, `instructions`, `platform`, `keys`,
    `prompt`) and delivered **once** as a durable user-role row at the end of the conversation:

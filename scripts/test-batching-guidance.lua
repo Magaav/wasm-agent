@@ -22,7 +22,7 @@ check(prompt:find('When multiple tool actions are independent',1,true),'default 
 check(prompt:find('may overlap independent shell commands',1,true),'parallel shell line kept')
 check(prompt:find('leave anything that depends on a result for the next response',1,true),'dependent actions wait for the next response')
 check(not prompt:find('Batching candidate 1:',1,true) and not prompt:find('solver worktrees',1,true),'retired treatment text is gone')
--- change/done-gate-trial, item J (Victor, 19/11): the <turn> block reports HARNESS friction only.
+-- Victor, 19/11: the <turn> block reports HARNESS friction only.
 -- The model's complaints about its own process (it guessed before measuring, its probe measured nothing)
 -- are not harness reports. Principle 0, no classifier: the prompt asks for the right thing instead of a
 -- filter later guessing which complaint is which. Pinned as written, and the retired wording pinned as

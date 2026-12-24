@@ -300,36 +300,12 @@ M.shared = {
   schema("notes_read", "Read the plan/notes document you own for this session. `version` reads an archived version; `versions=true` lists recent archived versions. A write or compact archives the previous document, so nothing you wrote is lost.", {
     version = { type = "string", description = "Archived version id to read." },
     versions = { type = "boolean", description = "List recent archived versions instead of the current text." } }),
-  schema("notes_write", "Replace your session notes with `text` (the previous non-empty document is archived). Use it for the goal, done-criteria, what is verified, open questions and the next action, so a wake can resume without re-deriving the mission.", {
+  schema("notes_write", "Replace your session notes with `text` (the previous non-empty document is archived). Use it for the goal, success conditions, what is verified, open questions and the next action, so a wake can resume without re-deriving the mission.", {
     text = { type = "string", maxLength = 65536 } }, { "text" }),
   schema("notes_append", "Append a block to your session notes. Cheaper than rewriting a long plan for one fact; compact when it grows.", {
     text = { type = "string", maxLength = 65536 } }, { "text" }),
   schema("notes_compact", "Keep only the last `keep_lines` lines of your notes and archive the full previous document. The model decides what to drop; the archive is retrievable with notes_read {version}.", {
     keep_lines = { type = "integer", minimum = 1, maximum = 1000, description = "Lines to keep (default 40)." } }),
-  -- The done gate (docs/DONE-GATE.md): the acceptance checks the harness runs at each turn end.
-  schema("done_criteria", "The acceptance checks for the operator's request, next to their verbatim words. On a request that asks for a change in the world, `capture` BEFORE the first effect: a command check is run by the harness at every turn end, a written criterion is judged by a fresh verifier. While one fails the harness continues the run with the operator's words and the failing output; it does not end the turn. `add` records another check at any time. Removing or weakening a check needs the operator's own instruction, quoted verbatim from this session's transcript (`operator_quote`), because a check the model can quietly drop is not a check. `impossible` ends the turn on evidence: `reason` plus `probes` the harness reruns (each must meet its own expect/expect_exit now), or a quoted operator instruction to stop. `exempt` records why a request needs no state change. `status` reads the gate and its history.", {
-    action = { type = "string", enum = { "capture", "add", "remove", "weaken", "exempt", "impossible", "status" },
-      description = "capture: record the request's checks; add: one more; remove/weaken: operator words required; exempt: no state change requested; impossible: measured blocker; status: read." },
-    request = { type = "string", maxLength = 20000, description = "capture: the operator's words, verbatim (default: the newest user turn). A paraphrase is refused." },
-    checks = { type = "array", minItems = 1, maxItems = 24, items = { type = "object", properties = {
-      command = { type = "string", maxLength = 4000, description = "A command the harness runs in the session workdir; exit code must be 0 unless expect_exit says otherwise." },
-      expect = { type = "string", maxLength = 500, description = "Optional literal substring the output must contain." },
-      expect_exit = { type = "integer", minimum = -255, maximum = 255, description = "Required exit code (default 0)." },
-      text = { type = "string", maxLength = 2000, description = "A written criterion instead of a command; a fresh verifier judges it against the evidence." },
-      why = { type = "string", maxLength = 400, description = "What this proves." },
-      timeout_seconds = { type = "number", minimum = 1, maximum = 3600 } } },
-      description = "capture/add: the checks. A check is a command, or a written criterion." },
-    id = { type = "string", description = "remove/weaken: the check id from capture/status (default: every live check)." },
-    operator_quote = { type = "string", maxLength = 4000, description = "remove/weaken/impossible: the operator's instruction, verbatim, as it appears in a user turn of this session." },
-    reason = { type = "string", maxLength = 4000, description = "impossible: the named blocker." },
-    probes = { type = "array", minItems = 1, maxItems = 8, items = { type = "object", properties = {
-      command = { type = "string", maxLength = 4000 },
-      expect = { type = "string", maxLength = 500 },
-      expect_exit = { type = "integer", minimum = -255, maximum = 255 },
-      why = { type = "string", maxLength = 400 } }, required = { "command" } },
-      description = "impossible: commands the harness reruns to measure the blocker." },
-    why = { type = "string", maxLength = 1000, description = "exempt: why this request needs no change in the world." } },
-  { "action" }),
   schema("skill", "Find procedures by `query`, or load one skill's full instructions by `name` (not both). Load a matching skill before specialized work.", {
     name = { type = "string", description = "Exact skill name to load." },
     query = { type = "string", maxLength = 256, description = "Task keywords; * lists all visible metadata." },
@@ -477,7 +453,7 @@ M.shared = {
 
 -- Admin only: the pi-style environment tools.
 M.admin = {
-  schema('journal', 'Read approved WhatsApp storage warnings from the local or remote account node, or view="runs" for local aggregate run-journal gate counts over the last 24 hours. Reports unknown sources explicitly; never returns raw logs, notes or private identifiers.', {
+  schema('journal', 'Read approved WhatsApp storage warnings from the local or remote account node, or view="runs" for local run start counts over the last 24 hours. Reports unknown sources explicitly; never returns raw logs, notes or private identifiers.', {
     view = { type = 'string', enum = { 'incidents', 'runs' } },
   }, nil, { additionalProperties = false }),
   -- Master only: deleting is destructive, and memory is shared across roles, so a
@@ -729,7 +705,6 @@ M.tier_of = {
   mcp='mcp', web_search='mcp', web_read='mcp', services='mcp',
   remember = "memory", recall = "memory", memories = "memory", forget = "memory",
   notes_read = "memory", notes_write = "memory", notes_append = "memory", notes_compact = "memory",
-  done_criteria = "memory",
   wake = "sessions", subscribe = "sessions", wake_list = "sessions", wake_cancel = "sessions",
   skill = "skills",
   capabilities = "capabilities", tool_search='capabilities', tool_call='capabilities',
@@ -804,7 +779,6 @@ local CUES = {
   notes_write = "Replace your session notes (previous version archived)",
   notes_append = "Append to your session notes",
   notes_compact = "Keep the last lines of your notes and archive the rest",
-  done_criteria = "Record the acceptance checks a turn must pass, or close the gate on measured impossibility",
   wake = "Schedule your own next turn by time",
   subscribe = "Wake once on an event, failure or deadline",
   wake_list = "List your pending self-wakes",
@@ -2263,18 +2237,6 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if name == "notes_append" then return selfloop.notes_append(args, ctx) end
     return selfloop.notes_compact(args, ctx)
   end
-  -- The done gate (docs/DONE-GATE.md). Master/admin only: the acceptance checks for a request are the
-  -- operator's business, and the gate can run commands.
-  if name == "done_criteria" then
-    if not is_master(role) then return { error = "forbidden_for_role:" .. tostring(role) } end
-    -- Item 1 (change/done-gate-trial): the call is counted on the RUN that made it, at the one door
-    -- every path goes through - a direct call and a script's inner call share this dispatcher, so the
-    -- count cannot depend on which shape the model chose. The mark is a boolean on the gate state the
-    -- run already carries (agent.lua puts it on the dispatch ctx); the tool body never reads it.
-    if type(ctx) == "table" and type(ctx.gate) == "table" then ctx.gate.done_criteria_called = true end
-    return dofile("lua/core/done_gate.lua").tool(args, ctx)
-  end
-
   -- A guest's memory is its own: it writes and reads only `user:<id>`, never `global` (which a
   -- master's recall and runs read) and never another scope. The model picks `scope`; the role decides.
   local guest_scope = not is_master(role) and ("user:" .. tostring(user_id)) or nil

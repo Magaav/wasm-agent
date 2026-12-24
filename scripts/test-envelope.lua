@@ -11,6 +11,11 @@ local sid=session('empty');local ctx={session_id=sid,user_id='master',role='mast
 -- The run's own surface: without a context tools.all is the schema-only view (codemode whenever the
 -- setting is native), which capabilities and tool_call, run with this ctx, never see (29/10).
 local all=tools.all('master',ctx,memory);local bootstrap,mode=tools.envelope('master',ctx)
+for _,tool in ipairs(all)do assert(tool['function'].name~='done_criteria','retired acceptance tool in catalogue')end
+local retired=tools.dispatch(memory,'tool_call',{name='done_criteria',arguments={action='status'}},'master',ctx)
+check(retired.error and retired.error:find('tool_not_available',1,true)==1,'old acceptance tool is not callable')
+local found_tables=json.decode(host.sql_query("SELECT name FROM sqlite_master WHERE name IN ('done_gates','done_checks')",'[]'))
+check(not found_tables.error and #found_tables==0,'no acceptance-check tables created in a fresh ledger')
 check(mode=='progressive','empty session progressive')
 -- The lean set by name (13 since web_search/web_read joined it, 7703ce23; 14 with time, so the clock
 -- rule never names an undeclared tool), plus codemode only when this run admits it.
@@ -79,6 +84,7 @@ local without=agent.system_prompt('master',nil,nil,tools.envelope('master',ctx),
   {codemode=false,catalog=tools.all('master',ctx,memory),workdir='/work'})
 check(without:find('are called with tool_call(name, arguments)',1,true)~=nil
   and without:find('\n- memories: ',1,true)~=nil,'without code mode the on-demand index is still listed')
+check(not first:find('done_criteria',1,true) and not without:find('done_criteria',1,true),'no acceptance-tool instructions in either prompt')
 check(not first:find('web_search -',1,true),'no full optional tool index')
 local second=agent.new(sid,function()end,'master','master',''):build_context()[1].content
 check(first==second,'stable system before/after discovery')

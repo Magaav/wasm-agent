@@ -383,28 +383,8 @@ if #answer_rows == 1 then
   ok(got.block:find("<turn>", 1, true) == 1, "added: the journal row keeps the block itself as evidence")
 end
 
--- ---- #34: the done gate, through the rule agent.lua itself applies -----------------------------
--- `M.script_effect` is the function the dispatch loop calls at the codemode boundary, so these
--- drive the gate's own code. A local copy of the rule is how a test keeps passing while the loop
--- does something else, which is the defect this section replaces.
 local agent_lib = dofile("lua/core/agent.lua")
 local tools_lib = dofile("lua/core/tools.lua")
-ok(type(agent_lib.script_effect) == "function", "#34: agent.lua exposes the rule its loop applies")
-if type(agent_lib.script_effect) == "function" then
-  ok(agent_lib.script_effect({ ok = true, calls = { { name = "ls" }, { name = "grep" }, { name = "read" } } }) == false,
-    "#34: a script that only read is not an effect")
-  ok(agent_lib.script_effect({ ok = true, calls = { { name = "ls" }, { name = "write" } } }) == true,
-    "#34: a script that wrote is an effect")
-  ok(agent_lib.script_effect({ ok = true, calls = {} }) == false,
-    "#34: a script that called nothing changed nothing")
-  ok(agent_lib.script_effect({ ok = false, error = "codemode_close_failed" }) == true,
-    "#34: an unreadable answer is unknown, and unknown is an effect")
-  ok(agent_lib.script_effect(nil) == true, "#34: no result at all is unknown too, never a read")
-  -- The one fact that ties the rule to the loop: the loop asks THIS function.
-  ok(source_of("lua/core/agent.lua"):find("effect = M.script_effect(output)", 1, true) ~= nil,
-    "#34: the codemode branch of the dispatch loop answers with that function")
-end
-
 -- ---- #37: a pending call, through the real invoke path -----------------------------------------
 -- `codemode_pending.invoke` is what a script's call goes through; with wait_s 0 a call that cannot
 -- finish answers the handle the script actually receives. The work is cancelled before this block
@@ -476,30 +456,30 @@ local view_recorder = function()
 end
 local cli_view = dofile("lua/core/cli_view.lua")
 
--- ---- item 8: the done-gate notice is its own row, never glued onto other text ---------------
+-- ---- item 8: a status notice is its own row, never glued onto other text ---------------
 -- Measured on the view before the fix: a notice arriving while the answer was still a partial
--- line came out ABOVE that line, which was then reordered after it - the reader saw the gate
+-- line came out ABOVE that line, which was then reordered after it - the reader saw the
 -- answer first and its own notice inside the sentence. What is asserted is the row order.
 local rec8 = view_recorder()
 local view8 = cli_view.new({ out = rec8.out, live = false, now = function() return 5 end, limit = 80 })
 view8:run_started()
 view8:event({ type = "delta", text = "The answer is 42" })
-view8:event({ type = "status", text = "done gate: 1 recorded check(s) still failing - continuing" })
+view8:event({ type = "status", text = "recovery: retrying request" })
 view8:event({ type = "delta", text = " and more" })
 -- The run's end, because the tail of a streamed answer is written there (answered) - the
 -- order being asserted is the one the reader ends up with.
 view8:answered("")
 local drawn8 = rec8.text()
 local before = drawn8:find("The answer is 42", 1, true)
-local notice = drawn8:find("done gate: 1 recorded check(s)", 1, true)
+local notice = drawn8:find("recovery: retrying request", 1, true)
 local after = drawn8:find("and more", 1, true)
 ok(before ~= nil, "item 8: the interrupted text is written, not swallowed")
 ok(notice ~= nil, "item 8: the notice is written")
 ok(before and notice and before < notice, "item 8: the text comes first, the notice after it")
 ok(notice and after and notice < after, "item 8: and the rest of the text follows the notice")
-ok(drawn8:find("42done gate", 1, true) == nil and drawn8:find("and more! done gate", 1, true) == nil,
+ok(drawn8:find("42recovery", 1, true) == nil and drawn8:find("and more! recovery", 1, true) == nil,
   "item 8: the notice is never glued onto the words it interrupted")
-local notice_row = drawn8:match("([^\n]*)done gate: 1 recorded check")
+local notice_row = drawn8:match("([^\n]*)recovery: retrying request")
 ok(notice_row ~= nil and notice_row:gsub("^%s+", ""):sub(1, 2) == "! ",
   "item 8: the notice has a row of its own, opening with its own mark")
 
@@ -549,13 +529,7 @@ local more = captured(function()
 local tail = json.decode(more)
 eq(tail.notes, 1, "daily cursor returns the older note once")
 eq(tail.next_cursor, nil, "no cursor on the last page")
--- (c) an inner bash call is judged by the SAME rule as a direct one.
-ok(agent_lib.script_effect({ ok = true, calls = { { name = "bash", read_only = true } } }) == false,
-  "item 4: a read-only bash inside a script is not an effect, like the direct path")
-ok(agent_lib.script_effect({ ok = true, calls = { { name = "bash" } } }) == true,
-  "item 4: a bash call with no verdict is an effect - unknown is not yes")
-ok(agent_lib.script_effect({ ok = true, calls = { { name = "write", read_only = true } } }) == true,
-  "item 4: the read-only bit only speaks for bash/shell; any other name with it is unknown")
+-- (c) the change watcher distinguishes read-only bash commands.
 ok(agent_lib.command_effect("bash", { command = "git status" }) == false,
   "item 4: the direct path calls git status a read")
 ok(agent_lib.command_effect("bash", { command = "rm -rf /tmp/x" }) == true,

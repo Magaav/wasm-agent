@@ -967,11 +967,7 @@ local function start_call(s,call)
       live_settled(ctx,call.id,call.tool,result,success,live_ms,reference)
       -- The shape the SCRIPT saw, recorded once per change (lua/core/return_shapes.lua never raises).
       if success and connector_name(call.tool) then return_shapes.learn(call.tool,current['function'].parameters,value) end
-      -- Item 4 (round 3): a bash/shell call the DIRECT path would call a read (git status, rg, ls) is
-      -- marked here by the same function agent.lua uses for a direct bash call, so the done gate does not
-      -- count an explanation as an effect just because it ran inside a script. Only the one bit is
-      -- recorded, never the command text, and the field appears only when it is true, so every other
-      -- call record keeps the shape it had.
+      -- Retain the read-only marker on shell call records without exposing the command text.
       local read_only = nil
       if call.tool == "bash" or call.tool == "shell" then
         local command = type(params) == "table" and tostring(params.command or "") or ""

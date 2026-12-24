@@ -48,7 +48,7 @@ const result = buildResult({
   ].join('\n'),
   results: [
     ['pass', 'lua', 'scripts/test-hooks-component.lua', '0', '5832', '0', ''].join('\t'),
-    ['pass', 'lua', 'scripts/test-done-gate.lua', '0', '412', '0', ''].join('\t'),
+    ['pass', 'lua', 'scripts/test-turnfeed.lua', '0', '412', '0', ''].join('\t'),
     ['fail', 'lua', 'scripts/test-codemode-component.lua', '1', '1693', '0',
       'lua error: scripts/test-codemode-component.lua:18: the fence is not in the guest tool table'].join('\t'),
     ['fail', 'rust', 'rust wa-host', '101', '9000', '0', 'panicked at rust/wa-host/tests/vault_cli.rs:110'].join('\t'),

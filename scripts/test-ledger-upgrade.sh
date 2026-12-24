@@ -78,7 +78,7 @@ cat > "$HELP/upgrade.lua" <<'LUA'
 local json = dofile("lua/vendor/json.lua")
 local function decode(raw) if type(raw) == "string" then return json.decode(raw) end return raw end
 local function rows(sql) return decode(host.sql_query(sql, "[]")) end
-local SETUPS = { "selfloop", "enrollment", "agent_control", "done_gate", "event_ledger", "provider", "turn_journal" }
+local SETUPS = { "selfloop", "enrollment", "agent_control", "event_ledger", "provider", "turn_journal" }
 local function setup_all()
   local done = {}
   for _, name in ipairs(SETUPS) do
@@ -93,7 +93,7 @@ local function setup_all()
 end
 local selfloop = dofile("lua/core/selfloop.lua")
 -- THE LAZILY CREATED TABLES ARE THE UPGRADE TOO (Fable, 24/11): a serve does not create access_events,
--- access_requests, agent_control, done_checks, done_gates, ledger_events, provider_serving or turn_notes, so a row
+-- access_requests, agent_control, ledger_events, provider_serving or turn_notes, so a row
 -- that only calls selfloop.setup() never looks at them - and a missing column there is the same stall one table over.
 -- Every module's setup is called here, exactly as the subsystems call them on a real node.
 local created = setup_all()
@@ -134,7 +134,7 @@ LUA
 cat > "$HELP/fresh.lua" <<'LUA'
 local json = dofile("lua/vendor/json.lua")
 local function decode(raw) if type(raw) == "string" then return json.decode(raw) end return raw end
-local SETUPS = { "selfloop", "enrollment", "agent_control", "done_gate", "event_ledger", "provider", "turn_journal" }
+local SETUPS = { "selfloop", "enrollment", "agent_control", "event_ledger", "provider", "turn_journal" }
 local function setup_all()
   local done = {}
   for _, name in ipairs(SETUPS) do

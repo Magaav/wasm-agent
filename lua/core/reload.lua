@@ -15,7 +15,7 @@
 --   UI       reloadable. It draws, formats, lists, or runs a command's own view. A wrong one costs a
 --            frame and is undone by the next edit - which is why it may be replaced while a run streams.
 --   GUARD    never reloadable. The hooks engine, the path guard, the canonical-worktree guard, the
---            progress guard, the code-mode policy, the done gate, the release and payload signature
+--            progress guard, the code-mode policy, the release and payload signature
 --            checks, the access/binding policy, the vault, `wa land`, and this file. A guard that could
 --            be replaced from a reload source is a guard that can be replaced by whoever can write a
 --            file - so these are loaded from the node's OWN source (the binary's embedded tree, or the
@@ -148,7 +148,6 @@ local GUARD = {
   "lua/core/canonical_guard.lua",  -- the canonical-checkout guard
   "lua/core/progress_guard.lua",   -- no silent success
   "lua/core/codemode_policy.lua",  -- what a code-mode script may reach
-  "lua/core/done_gate.lua",        -- the done-criteria gate
   "lua/core/release.lua",          -- the release signature/version check
   "lua/core/payload.lua",          -- the payload signature check, and the source this file reads
   "lua/core/access.lua",           -- operator policy: who may reach this node

@@ -245,6 +245,13 @@ for _, mode in ipairs({ 'only', 'first' }) do
   check(ran_ok, mode .. ': a thread frozen in ' .. mode .. ' ACTS after the move: ' .. tostring(moved_reply))
   check(tostring(moved_reply):find('The command ran', 1, true) ~= nil, mode .. ': the turn answered')
 
+  local counts = json.decode(host.sql_query([[
+    SELECT SUM(kind='model_call' AND phase='start') AS requests,
+           SUM(kind IN ('done_gate','done_gate_turn','done_gate_unchecked')) AS gates
+    FROM harness_events WHERE session_id=?]], json.encode({ moved_sid })))[1]
+  check(steps == 2 and counts.requests == 2, mode .. ': just the tool call and answer, no verifier or retry')
+  check(counts.gates == 0, mode .. ': no gate events for the resumed turn')
+
   local tool_rows, note_rows, mode_rows = 0, 0, 0
   for _, row in ipairs(memory.session_messages(moved_sid) or {}) do
     if row.role == 'tool' then tool_rows = tool_rows + 1 end
@@ -264,6 +271,7 @@ for _, mode in ipairs({ 'only', 'first' }) do
   local after = prompt_cache.read({ session_id = moved_sid, user_id = who, role = 'master' })
   check(type(after) == 'table' and type(after.tools) == 'table' and #after.tools >= 1,
     mode .. ': the record now carries the native tool list (' .. tostring(after and #(after.tools or {})) .. ' tools)')
+  check(not after.system:find('done_criteria',1,true), mode .. ': no retired check directive after resuming a real prefix')
   check(after.raw_mode == 'native', mode .. ': and says the thread is native from now on')
 
   -- ---- 6. the note cannot come back (review r1, item 3) ------------------------------------------

@@ -105,7 +105,26 @@ M.state_hash=state_hash
 
 local function decode(record)
  local tools=json.decode(record.tools)
- return {system=record.system, system_sha256=sha(record.system),
+ -- Only scrub the generated stack and the code-mode suffix of a legacy request.
+ -- Identical lines in project instructions and the original record are still data.
+ local system=record.system
+ if system:find('done_criteria',1,true) then
+  system=system:gsub('<stack name="wasm%-agent">.-</stack>',function(stack)
+   return stack:gsub('\n%- done_criteria: [^\n]*',''):gsub('\n%- done_criteria\n','\n')
+     :gsub('\n%- When a request asks for a change in the world [^\n]*`done_criteria`[^\n]*','')
+  end,1)
+  local suffix=system:match('^.*</session>()')
+  if suffix then
+   system=system:sub(1,suffix-1)..system:sub(suffix):gsub(
+     '\nWhen a request asks for a change, record its acceptance checks with `done_criteria` before the first effect%.','',1)
+  end
+ end
+ if record.tools:find('done_criteria',1,true) then
+  for i=#tools,1,-1 do
+   if (tools[i]['function'] or {}).name=='done_criteria' then table.remove(tools,i) end
+  end
+ end
+ return {system=system, system_sha256=sha(system),
    tools=tools, tools_sha256=sha(json.encode(tools)),
    orchestration=record.orchestration==true, parts=record.parts or {},
    record=record, raw_value=record.raw_value, at=record.at,
