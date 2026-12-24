@@ -7671,6 +7671,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-mesh-legacy-roster",
+      "kind": "test",
+      "paths": [
+        "scripts/test-mesh-legacy-roster.lua"
+      ],
+      "checks": [
+        "scripts/test-mesh-legacy-roster.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-mesh-roster-admission",
       "kind": "test",
       "paths": [
