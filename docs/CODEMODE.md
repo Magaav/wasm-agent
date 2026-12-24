@@ -99,6 +99,8 @@ script's own line 1 is line 2 of the compiled source.
   reason names the command-line program the query means - with the path it lives at - when this machine
   has it installed (lua/core/cli_hints.lua, one PATH lookup at miss time): a turn that asks for
   "github" reads that gh runs through tools.bash instead of an empty list (22/11).
+  Keyword hits rank an exact name first (case-insensitive), then by how many terms match the name,
+  then by how many match either the name or description. Ties sort by name before applying the limit.
   The shape is documented where the model asks for it: `searchTools("select:searchTools")`.
   `describeTool(name)` survives only as a hidden compatibility alias for `searchTools("select:"..name)[0]`
   and is in no catalogue or guidance text.

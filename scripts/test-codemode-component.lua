@@ -187,6 +187,8 @@ local scripts = {
   { label = 'local JS helpers and aliases', code = 'return await searchTools("select:program,tools.pipeline,tools.programResult");' },
   { label = 'script-only Bash controls', code = 'return (await searchTools("select:bash"))[0].parameters;' },
   { label = 'a keyword search', code = 'const one = await searchTools("sessions"); return one.length;' },
+  { label = 'keyword name priority before truncation', code = 'return (await searchTools({query:"READ",limit:1})).map(t=>t.name);' },
+  { label = 'multiword keyword ranking', code = 'return (await searchTools("read output")).map(t=>t.name);' },
   -- A keyword search that matches nothing is answered by the NODE on both paths (logic.rs hands it back
   -- through Guest::Host): its reason names the command-line program the word means, which is a PATH
   -- lookup no sandbox can make. Compared here so the two loops cannot drift about it (22/11).
