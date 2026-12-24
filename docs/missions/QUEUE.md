@@ -99,3 +99,4 @@ longer blocks `mission.sh start`).
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Windows terminal | landed #468 b732fdf54f40 | Timed raw input for idle opening, resize and Esc. 15 focused Linux tests and Windows x64 cross-check; native proof outstanding. |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |
+| [omni-tui](omni-tui.md) | in progress | Android compact opening; Omarchy desktop remains the reference |

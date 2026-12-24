@@ -160,6 +160,18 @@ end
 local plays, why = asks()
 ok(plays == true and why == "default", "a terminal with an editor at 100x30 plays the opening by default")
 
+-- Android owns its narrower floor; a TERM string or the size alone must not change desktop behaviour.
+for _, width in ipairs({ 34, 42, 59, 60 }) do
+  ok(asks({ os = "android", columns = width, rows = 14 }), "phone opens at " .. width .. "x14")
+  ok(asks({ os = "linux", columns = width, rows = 14 }) == (width >= 60),
+    "desktop still requires 60 columns at " .. width .. "x14")
+end
+for _, dims in ipairs({ {33, 24}, {42, 13} }) do
+  local show, reason = asks({ os = "android", columns = dims[1], rows = dims[2] })
+  ok(not show and reason == "too_small", "phone still needs room for the box and title")
+end
+ok(not asks({ os = "android", columns = 42, resumed = true }), "phone resume is never animated")
+ok(not asks({ os = "android", columns = 42, getenv = env({ NO_COLOR = "1" }) }), "phone respects NO_COLOR")
 local never = {
   { "the setting says off", { getenv = env({ TERM = "xterm", WASM_AGENT_CLI_OPENING = "off" }) }, "setting" },
   { "NO_COLOR", { getenv = env({ TERM = "xterm", NO_COLOR = "1" }) }, "no_color" },
@@ -204,6 +216,25 @@ else
 -- The opening paints the welcome block EXACTLY as the view would, so the frame it hands over to is the
 -- frame behind it. That is `welcome_painted`: the same composition, with the rule expanded at the width
 -- the console has now (the marker is what the host's transcript expands at draw time).
+ok(view_lib.phone_welcome("android", true, true, 42), "compact banner on a phone")
+ok(not view_lib.phone_welcome("linux", true, true, 42), "a narrow desktop is not a phone")
+ok(not view_lib.phone_welcome("android", true, true, 60), "wide Android uses the full block")
+ok(not view_lib.phone_welcome("android", false, true, 42), "a pipe keeps its banner")
+ok(not view_lib.phone_welcome("android", true, false, 42), "no editor means no compact live banner")
+local phone = recorder()
+local small = view_lib.new({ out = phone.out, live = true, limit = 34 })
+small:welcome({ live = true, compact = true, product = "0.1.41", version = "0123456789ab",
+  notes = { "phone warning" }, database = "/a/long/path/memory.db", session = "the-session" })
+local compact = small:welcome_painted()
+ok(has(phone.text(), compact), "compact opening and transcript receive the identical welcome")
+ok(has(compact, MATRIX .. STAR) and has(visible(compact), "Welcome to wasm-agent! v0.1.41"), "phone keeps star and product")
+ok(has(compact, "phone warning") and has(compact, "/login") and has(compact, "/status"), "phone retains notes and navigation")
+ok(not has(compact, "memory.db") and not has(compact, "the-session"), "no wrapped path or UUID on the compact welcome")
+for line in visible(compact):gmatch("[^\n]+") do ok(utf8.len(line) <= 34, "compact welcome fits at the floor: " .. line) end
+local recovery = view_lib.banner({ compact = true, live = true, unfinished = "message", session = "abc" })
+ok(has(recovery, "wa resume --session abc"), "compact mode never hides a recovery instruction")
+local desktop = view_lib.banner({ live = true, version = "0123456789ab", session = "the-session", database = "memory.db" })
+ok(has(desktop, "memory.db") and has(desktop, "the-session") and has(desktop, "0123456789ab"), "desktop keeps the full block")
 local painted = recorder()
 local plain = view_lib.new({ out = painted.out, live = true, limit = 100 })
 plain:welcome({ live = true, limit = 100, product = "0.1.0", version = "23791f56", workspace = "/tmp",
