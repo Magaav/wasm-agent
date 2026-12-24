@@ -535,7 +535,7 @@ ensure_node_vault() (
   printf '%s\n' "$state" | awk -F '\t' '
     /^durable slots:/ { summaries++; if ($0 ~ /^durable slots: [1-9][0-9]* \(automatic: [0-9]+\)$/) positive=1 }
     /^slot / && $2 ~ /^(passphrase|recovery)$/ && $3 == "needs a human (wa vault unlock)" { usable=1 }
-    /^slot / && $2 ~ /^(tpm2|host)$/ && $3 == "automatic" { usable=1 }
+    /^slot / && $2 ~ /^(tpm2|host|file)$/ && $3 == "automatic" { usable=1 }
     END { exit !(summaries == 1 && positive && usable) }
   ' ||
     die 'vault_durable_slot_required: preserve this vault; inspect wa vault status before adding a recovery slot'

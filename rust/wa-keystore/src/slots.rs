@@ -13,10 +13,13 @@
 //! | `passphrase` | Argon2id of an operator passphrase | yes |
 //! | `recovery` | a 160-bit recovery code printed ONCE | yes |
 //! | `dpapi` | Windows DPAPI, user scope | no |
+//! | `file` | a random 256-bit key in the same 0600 slot file, ahead of the sealed root - portable to any
+//! OS and device (Termux/Android included); the OS account and the file mode are the boundary, so it is the
+//! weakest automatic slot and is only enrolled on `wa vault slot add file` | no |
 //!
-//! Open order: keyring, then the automatic durable slots, then the human ones (only when a passphrase or a
-//! recovery code was supplied). When the keyring slot fails and another slot opens, the keyring slot is
-//! re-seeded, so the next process takes the fast path again. Measured on avell (14/12): a keyring-only
+//! Open order: keyring, then the automatic durable slots (`dpapi`, `tpm2`, `host`, `file`), then the human
+//! ones (only when a passphrase or a recovery code was supplied). When the keyring slot fails and another
+//! slot opens, the keyring slot is re-seeded, so the next process takes the fast path again. Measured on avell (14/12): a keyring-only
 //! vault (`root-key.wrap`, 73 bytes, from 17/11) answered `sealed_blob_refused` to everyone after the
 //! 06:29 reboot, because the only key that could open it had lived in the wiped keyring.
 use std::path::Path;
@@ -38,12 +41,17 @@ const RECOVERY_BYTES: usize = 20;
 const RECOVERY_CHARS: usize = 36;
 /// `last_used` is rewritten at most this often: a manifest write per `wa vault` command is churn, not record.
 const LAST_USED_GRANULARITY: i64 = 3600;
+/// A `file` slot: the 256-bit wrapping key ahead of the sealed root in one 0600 file.
+const FILE_SLOT_KEY_LEN: usize = 32;
+/// The exact size of a `file` slot blob: its key plus one sealed root (`SEALED_ROOT_LEN`).
+const FILE_SLOT_LEN: usize = FILE_SLOT_KEY_LEN + crate::SEALED_ROOT_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotKind {
     Keyring,
     Tpm2,
     Host,
+    File,
     Passphrase,
     Recovery,
     Dpapi,
@@ -55,6 +63,7 @@ impl SlotKind {
             SlotKind::Keyring => "keyring",
             SlotKind::Tpm2 => "tpm2",
             SlotKind::Host => "host",
+            SlotKind::File => "file",
             SlotKind::Passphrase => "passphrase",
             SlotKind::Recovery => "recovery",
             SlotKind::Dpapi => "dpapi",
@@ -66,6 +75,7 @@ impl SlotKind {
             "keyring" => SlotKind::Keyring,
             "tpm2" => SlotKind::Tpm2,
             "host" => SlotKind::Host,
+            "file" => SlotKind::File,
             "passphrase" => SlotKind::Passphrase,
             "recovery" => SlotKind::Recovery,
             "dpapi" => SlotKind::Dpapi,
@@ -80,7 +90,7 @@ impl SlotKind {
 
     /// Opens with no human.
     pub fn automatic(&self) -> bool {
-        matches!(self, SlotKind::Keyring | SlotKind::Tpm2 | SlotKind::Host | SlotKind::Dpapi)
+        matches!(self, SlotKind::Keyring | SlotKind::Tpm2 | SlotKind::Host | SlotKind::File | SlotKind::Dpapi)
     }
 
     fn order(&self) -> u8 {
@@ -89,8 +99,9 @@ impl SlotKind {
             SlotKind::Dpapi => 1,
             SlotKind::Tpm2 => 2,
             SlotKind::Host => 3,
-            SlotKind::Passphrase => 4,
-            SlotKind::Recovery => 5,
+            SlotKind::File => 4,
+            SlotKind::Passphrase => 5,
+            SlotKind::Recovery => 6,
         }
     }
 
@@ -373,6 +384,7 @@ pub enum SlotRequest {
     Keyring,
     Tpm2,
     Host,
+    File,
     Passphrase(Zeroizing<String>),
     Recovery,
 }
@@ -383,6 +395,7 @@ impl SlotRequest {
             SlotRequest::Keyring => SlotKind::Keyring,
             SlotRequest::Tpm2 => SlotKind::Tpm2,
             SlotRequest::Host => SlotKind::Host,
+            SlotRequest::File => SlotKind::File,
             SlotRequest::Passphrase(_) => SlotKind::Passphrase,
             SlotRequest::Recovery => SlotKind::Recovery,
         }
@@ -564,6 +577,14 @@ impl Keystore {
                     Err("dpapi_unavailable".to_string())
                 }
             }
+            SlotKind::File => {
+                if blob.len() != FILE_SLOT_LEN {
+                    return Err("slot_file_corrupt".to_string());
+                }
+                let (key, sealed) = blob.split_at(FILE_SLOT_KEY_LEN);
+                let key: &[u8; 32] = key.try_into().map_err(|_| "slot_file_corrupt".to_string())?;
+                seal::open_with(key, KDF_DOMAIN, sealed).map_err(|_| "file_slot_refused".to_string())
+            }
             SlotKind::Passphrase | SlotKind::Recovery => Err("needs_a_human".to_string()),
         }
     }
@@ -634,6 +655,16 @@ impl Keystore {
                     .map_err(|reason| Error::bad(format!("slot_unavailable:{}: {reason}", kind.as_str())))?;
                 creds::encrypt(&self.creds_bin, kind, creds::ROOT_NAME, root.as_ref())
                     .map_err(|reason| Error::bad(format!("slot_unavailable:{}: {reason}", kind.as_str())))
+            }
+            SlotKind::File => {
+                let mut key = Zeroizing::new([0u8; 32]);
+                ring::rand::SystemRandom::new()
+                    .fill(key.as_mut())
+                    .map_err(|_| Error::bad("keystore_entropy_unavailable"))?;
+                let sealed = seal::seal_with(&key, KDF_DOMAIN, root.as_ref())?;
+                let mut blob = key.as_ref().to_vec();
+                blob.extend_from_slice(&sealed);
+                Ok(blob)
             }
             SlotKind::Passphrase | SlotKind::Recovery => {
                 let secret = secret.ok_or_else(|| Error::bad("keystore_passphrase_missing"))?;
@@ -990,7 +1021,7 @@ impl Keystore {
                             format!("automatic, but tpm2 is {tpm2}")
                         }
                     }
-                    SlotKind::Dpapi => "automatic".to_string(),
+                    SlotKind::Dpapi | SlotKind::File => "automatic".to_string(),
                     SlotKind::Passphrase | SlotKind::Recovery => "needs a human (wa vault unlock)".to_string(),
                 }
             };
