@@ -2271,6 +2271,7 @@ function METHODS:session_log()
 end
 
 function METHODS:paint(force)
+  if self.turn_hidden then return end
   -- The console draws every event as its own line, so a line rewritten in place has nothing
   -- to say and would fight it for the cursor.
   if self.console then return end
@@ -3060,6 +3061,27 @@ function METHODS:delta_reset(answer)
   elseif d and (answer or not d.hidden) and #d.buf > d.shown then self:flow("say", d.buf:sub(d.shown + 1)) end
   if answer then self.code_streamed = nil end
   self.dstream = nil
+end
+
+-- The clock and counters belong to the turn. Partial text and rewrite offsets
+-- belong to the old transcript tail: never flush them into the next session.
+function METHODS:pause_turn()
+  self:clear()
+  if self.editor and self.stdout and host.editor_status then pcall(host.editor_status, false) end
+  if self.pending then self:progress("finish"); self:tool_live("") end
+  self.pending, self.code, self.code_done = nil, nil, nil
+  self.run_stream, self.code_streamed, self.code_stream_rows = nil, nil, nil
+  self.flow_kind, self.flow_held, self.say_buf, self.say_partial, self.say_md = nil, 0, nil, nil, nil
+  self.commentary_open, self.dstream, self.reasoning_streamed, self.deltas = nil, nil, nil, 0
+  self.shown, self.shown_cols, self.phase = nil, 0, ""
+  self:model_spoke()
+end
+
+function METHODS:resume_turn()
+  if not self.turn then return end
+  if self.editor and self.stdout and host.editor_status then pcall(host.editor_status, true) end
+  self:paint(true)
+  self:live_footer()
 end
 
 function METHODS:run_started()
@@ -3885,6 +3907,24 @@ function METHODS:console_event(event)
   end
 end
 
+-- Count the real turn even when its transcript is hidden. Its checkpoints,
+-- stream fragments and output must never advance the session on screen.
+function METHODS:count_event(event)
+  if event.type == "round" then
+    local previous = self.round
+    self.round = tonumber(event.n) or (self.round + 1)
+    self.total_rounds = self.total_rounds + math.max(0, self.round - previous)
+    if self.turn then self.turn.rounds = self.round; self.turn.step_started = self.now() end
+  elseif event.type == "tool" and not event.quiet then
+    if self.turn then self.turn.tools = self.turn.tools + 1 end
+    self.session_tools = (self.session_tools or 0) + 1
+  elseif event.type == "usage" then
+    self.totals = event.total or self.totals
+    -- Context is the last call's prompt, not the session's running sum.
+    self.context = tonumber(event.prompt) or self.context
+  end
+end
+
 function METHODS:event(event)
   local kind = event.type
   if kind == "reasoning" and event.chars and not event.complete then kind = "reasoning_delta" end
@@ -3958,10 +3998,7 @@ function METHODS:event(event)
       if saying then self.flow_kind, self.flow_held = "say", 0 end
     end
   elseif kind == "round" then
-    local previous = self.round
-    self.round = tonumber(event.n) or (self.round + 1)
-    self.total_rounds = self.total_rounds + math.max(0, self.round - previous)
-    if self.turn then self.turn.rounds = self.round; self.turn.step_started = self.now() end
+    self:count_event(event)
     -- A round boundary is a new model call: the wait starts again.
     self:model_waiting()
     self:paint()
@@ -4022,8 +4059,7 @@ function METHODS:event(event)
     -- A routed call is phrased as the tool that runs (`Running bash`), not as `tool_call`.
     self.phase = self.pending.raw and "Running your script"
       or M.phase((M.target(self.pending.name, event.arguments)))
-    if self.turn then self.turn.tools = self.turn.tools + 1 end
-    self.session_tools = (self.session_tools or 0) + 1
+    self:count_event(event)
     self:paint(true)
     self:live_footer()
 -- A recorded file change, drawn as its own block (Victor 20/11). It arrives as an event of its
@@ -4213,10 +4249,7 @@ function METHODS:event(event)
     end
   elseif kind == "usage" then
     self:model_spoke()
-    self.totals = event.total or self.totals
-    -- The context in use is the last model call's prompt, measured by the provider;
-    -- `total.prompt` is the session's running sum and would grow without bound.
-    self.context = tonumber(event.prompt) or self.context
+    self:count_event(event)
     self:paint()
     self:live_footer()
   elseif kind == "compact" then
@@ -4389,6 +4422,24 @@ function M.stored_script_result(content)
     end
   end
   return result
+end
+
+-- A session switch reuses the transcript, not the in-flight renderer. Stored answers
+-- must close their own text without finishing the live turn, and historical tools
+-- must not start tickers, publish progress or add to this console's run counters.
+function METHODS:replay_switch(rows, opts)
+  local history = M.new({ register = false, out = self.out, stdout = self.stdout, live = self.live,
+    limit = self.limit, columns = self.columns_probe, rows = self.rows, now = self.now,
+    getenv = self.getenv, sync = self.sync, session_id = self.session_id })
+  history.screen, history.editor, history.editor_ready = self.screen, self.editor, self.editor_ready
+  history.console, history.context_started = self.console, self.context_started
+  local function skip() end
+  history.paint, history.live_footer, history.progress, history.tool_live = skip, skip, skip, skip
+  history.run_finished = function(v) v.pending = nil end
+  history:replay(rows, opts)
+  self.tail_nl = history.tail_nl
+  self.context_through, self.context_drawn = history.context_through, history.context_drawn
+  self.context_started, self.context_recovery = history.context_started, history.context_recovery
 end
 
 function METHODS:replay(rows, opts)
