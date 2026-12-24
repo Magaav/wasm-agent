@@ -575,28 +575,38 @@ fn ensure_serializes_create_and_reports_only_non_secret_boot_state() {
     let opts = wa_keystore::Options::new(&dir).with_protection(wa_keystore::Protection::PassphraseFile);
     assert_eq!(ensure(&opts, false).state, "missing");
     assert!(!dir.exists());
-    assert_eq!(ensure(&opts, true).state, "missing");
-    assert!(!dir.join(wa_keystore::ROOT_FILE).exists());
-    let supplied = opts.clone().with_passphrase(PASSPHRASE);
-    let lease = FileStore::exclusive(dir.clone()).unwrap();
+    // No automatic durable slot and no supplied passphrase: ensure makes a private passphrase file.
+    let fallback = ensure(&opts, true);
+    assert!(fallback.provisioned && fallback.verified && !fallback.automatic);
+    assert_eq!(fallback.action, "created");
+    assert_eq!(fallback.protection, Some("passphrase"));
+    assert!(dir.join(wa_keystore::PASSPHRASE_FILE).is_file());
+    let rerun = ensure(&opts, true);
+    assert_eq!(rerun.action, "none");
+    assert!(rerun.provisioned && rerun.verified);
+
+    let sdir = temp("ensure-supplied").join("vault");
+    let sopts = wa_keystore::Options::new(&sdir).with_protection(wa_keystore::Protection::PassphraseFile);
+    let supplied = sopts.clone().with_passphrase(PASSPHRASE);
+    let lease = FileStore::exclusive(sdir.clone()).unwrap();
     assert_eq!(ensure(&supplied, true).state, "vault_busy");
     drop(lease);
     let created = ensure(&supplied, true);
     assert!(created.provisioned && created.verified && !created.automatic);
     assert_eq!(created.action, "created");
-    let bytes = std::fs::read(dir.join(wa_keystore::ROOT_FILE)).unwrap();
+    let bytes = std::fs::read(sdir.join(wa_keystore::ROOT_FILE)).unwrap();
     let rerun = ensure(&supplied, true);
     assert_eq!(rerun.action, "none");
-    let locked = ensure(&opts, false);
+    let locked = ensure(&sopts, false);
     assert_eq!(locked.state, "owner_required");
     assert!(locked.provisioned && !locked.verified);
-    let refused = ensure(&opts.clone().with_passphrase(PLANTED), true);
+    let refused = ensure(&sopts.clone().with_passphrase(PLANTED), true);
     assert!(!refused.provisioned);
-    let report = serde_json::to_string(&[created, rerun, locked, refused]).unwrap();
+    let report = serde_json::to_string(&[fallback, rerun, locked, refused]).unwrap();
     for forbidden in [PLANTED, PASSPHRASE, dir.to_str().unwrap()] {
         assert!(!report.contains(forbidden));
     }
-    assert_eq!(std::fs::read(dir.join(wa_keystore::ROOT_FILE)).unwrap(), bytes);
+    assert_eq!(std::fs::read(sdir.join(wa_keystore::ROOT_FILE)).unwrap(), bytes);
 }
 
 #[test]
