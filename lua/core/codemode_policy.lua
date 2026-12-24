@@ -302,7 +302,9 @@ function M.prompt(catalog,opts)
  if bash then
   lines[#lines+1]='In run with local Bash: plain commands → tools.bash; small JSON → tools.program(stage, options); chains → tools.pipeline(stages, options).'
    ..' Stage: [runtime, source, ...stringArgs] (python3/node/bash), not argv. Pass data via options.input.'
-   ..' Final stdout: one JSON value ≤8192 bytes (UTF-8, whitespace included). Check result.ok before result.value.'
+   ..' Final stdout: one JSON value, 24 KiB default (UTF-8 incl. whitespace); options.maxBytes up to 256 KiB.'
+   ..' Check result.ok before result.value. On limit: stdout preview ≤4 KiB; continue via read(result.op,{offset:result.next_offset}).'
+   ..' Pending: await tools.programResult(await wait(result.op,{nothrow:true})); never replay.'
    ..(skill and ' Examples, errors & output pages: skill codemode-compose.' or '')
  end
  local index=M.connector_index(catalog);if index then lines[#lines+1]=index end

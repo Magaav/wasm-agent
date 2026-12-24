@@ -14,7 +14,7 @@ policy.pin(memory,'master',ctx)
 local last
 local function run(js,count)
   local r=tools.dispatch(memory,'codemode',{code='const v=await (async()=>{\n'..js..'\n})(); text(JSON.stringify(v));'},'master',ctx)
-  assert(r.ok and #(r.calls or {})==count and r.items[1].text,json.encode(r):sub(1,700))
+  assert(r.ok and #(r.calls or {})==count and r.items[1].text,json.encode({js=js:sub(1,130),error=r.error,message=r.message,code=r.code,count=#(r.calls or {})}):sub(1,900))
   last=r
   return json.decode(r.items[1].text)
 end
@@ -24,7 +24,8 @@ local function cue(opts) return policy.prompt({},opts) end
 assert(cue({grants=grants}):find('codemode-compose',1,true))
 local bash_only=cue({grants={grants[1]}})
 for _,part in ipairs({'tools.program(stage','tools.pipeline(stages','[runtime, source, ...stringArgs]',
-                      'options.input','8192 bytes','result.ok','result.value'})do
+                      'options.input','24 KiB','maxBytes','256 KiB','4 KiB','next_offset',
+                      'result.ok','result.value','await tools.programResult'})do
   assert(bash_only:find(part,1,true),'missing program guidance: '..part)
 end
 assert(not bash_only:find('codemode-compose',1,true))
@@ -39,7 +40,7 @@ assert(run([=[
  const word=await searchTools('tools.pipeline');
  const list=await searchTools('*',{limit:200});
  return names.every((n,i)=>typeof tools[n]==='function' && exact[i].name===n &&
-   exact[i].builtin && exact[i].callable && exact[i].code && exact[i].description.includes('8192') &&
+   exact[i].builtin && exact[i].callable && exact[i].code && ['24 KiB','256 KiB','next_offset'].every(s=>exact[i].description.includes(s)) &&
    qualified[i].name===n && list.filter(x=>x.name===n).length===1) && word.some(x=>x.name==='pipeline');
 ]=],0))
 assert(run([=[try{await tools.program(['bash','-c','cat']);}catch(e){return e.message.includes("['bash',source]")}]=],0))
@@ -62,20 +63,66 @@ assert(not invalid.ok and invalid.error=='json',json.encode(invalid))
 assert(invalid.hint:find('one final JSON value'))
 local too=run([=[return tools.program(['bash','echo 1234'],{maxBytes:4})]=],1)
 assert(not too.ok and too.error=='limit',json.encode(too))
-assert(too.hint:find('5 bytes exceeds 4'))
+assert(too.hint:find('5 bytes exceeds 4') and too.stdout=='1234' and too.stdout_bytes==5 and too.next_offset==4 and too.has_more)
 local refused=run([=[let n=0;for(const call of [()=>tools.pipeline([]),()=>tools.pipeline([['bash','echo 1'],['other','x']]),()=>tools.pipeline([['bash','cat']],{node:'remote'}),()=>tools.program({argv:['bash','-c']}),()=>tools.program(['bash','cat'],{input:NaN}),()=>tools.program(['bash','cat','\0']),()=>tools.program({argv:['bash','m'],files:{m:'1',n:'2'}})]){try{await call()}catch(e){n++}}return n;]=],0)
 assert(refused==7,refused)
 local exact=run([=[return tools.program(['bash','echo 1234'],{maxBytes:5})]=],1)
 assert(exact.ok and exact.value==1234,json.encode(exact))
 local truncated=run([=[return tools.program(['bash','printf "%30000s" 1'])]=],1)
 assert(not truncated.ok and not truncated.value,json.encode(truncated))
-assert(truncated.error=='incomplete' and truncated.hint:find('stdout'),json.encode(truncated))
+assert(truncated.error=='limit' and truncated.next_offset==4096 and truncated.stdout==string.rep(' ',4096))
+assert(truncated.has_more and truncated.stdout_bytes==30000 and truncated.codes[1]==0)
+assert(run([=[
+ for(const maxBytes of [0,1.2,262145]){
+   try{ await tools.program(['bash','echo 1'],{maxBytes}); return false; }
+   catch(e){ if(!e.message.includes('262144'))return false; }
+ }
+ return true;
+]=],0))
+-- Exactly one transport page succeeds; one additional byte of whitespace does not.
+assert(run([=[
+ const r=await tools.program(['bash',`printf '"%24574s"' x`]);
+ return r.ok && r.value===' '.repeat(24573)+'x';
+]=],1))
+assert(run([=[
+ const r=await tools.pipeline([['bash',`printf '"%4093s🍇%20477s"\n' x y`],['bash','cat']]);
+ if(r.ok||r.error!=='limit'||'value' in r||r.stdout_bytes!==24577||r.next_offset!==4094||!r.has_more)return false;
+ const page=await read(r.op,{offset:r.next_offset,limit:24576});
+ return !page.text_lossy && page.next_offset===24577 && r.stdout+page.content==='"'+' '.repeat(4092)+'x🍇'+' '.repeat(20476)+'y"\n';
+]=],1))
+-- A 4-byte sequence crosses the first page; all 11 pages must decode exactly, from one producer.
+local big=run([=[
+ const r=await tools.pipeline([['bash',`printf '"%24573s🍇%237565s"' x y`],['bash','cat']],{maxBytes:262144});
+ return r.ok ? {matches:r.value===' '.repeat(24572)+'x🍇'+' '.repeat(237564)+'y'} : r;
+]=],1)
+assert(big.matches,json.encode(big):sub(1,500))
+-- Dense multibyte text must fit the guest's compute budget as well as the byte budget.
+assert(run([=[
+ const r=await tools.program(['bash',`printf '"'; printf '%65535s' '' | tr ' ' x | sed 's/x/🍇/g'; printf '"'`],{maxBytes:262144});
+ return r.ok && r.value==='🍇'.repeat(65535);
+]=],1))
+assert(run([=[
+ const r=await tools.program(['bash',`printf '%262145s' 1`],{maxBytes:262144});
+ return !r.ok && r.error==='limit' && r.stdout_bytes===262145 && r.next_offset===4096 && !('value' in r);
+]=],1))
+assert(run([=[
+ const r=await tools.pipeline([['bash',`printf '%30000s' 1; exit 7`],['bash','cat']],{maxBytes:50000});
+ return !r.ok && r.error==='stage' && r.codes.join()==='7,0' && !('value' in r);
+]=],1))
+assert(run([=[
+ const r=await tools.program(['bash',`printf '%30000s' x`],{maxBytes:50000});
+ return !r.ok && r.error==='json' && !('value' in r);
+]=],1))
+assert(run([=[
+ const r=await tools.program(['bash',`printf '"%24575s\\377"' z`],{maxBytes:50000});
+ return !r.ok && r.error==='incomplete' && !('value' in r);
+]=],1))
 local clipped=run([=[return tools.program(['bash','printf "%30000s" x >&2; echo true'])]=],1)
 assert(clipped.error=='incomplete' and clipped.hint:find('stderr'),clipped.error)
 assert(not clipped.stderr:find('wa-pipe:',1,true) and clipped.stderr:sub(-1)=='x'
   and not clipped.codes and clipped.value==nil,'clipped stderr must not expose the wrapper or imply trusted exits')
 local raw_page=run('return await read('..json.encode(clipped.op)..',{stream:"stderr",offset:29998})',0)
-assert(raw_page.content:find('x\nwa-pipe:8192:1:0\n',1,true),'the original stream keeps its status trailer')
+assert(raw_page.content:find('x\nwa-pipe:24576:1:0\n',1,true),'the original stream keeps its status trailer')
 local warning=tools.dispatch(memory,'codemode',{
   code=[=[const r=await tools.program(['bash','echo warn >&2; echo 5']); return r.value;]=]
 },'master',ctx)
@@ -91,5 +138,14 @@ local h=run([=[return tools.pipeline([['bash','sleep .4; echo 42'],['bash','cat'
 assert(h.state=='pending' and h.op,json.encode(h))
 local resumed=run('const h='..json.encode(h)..'; return tools.programResult(await wait(h.op,{nothrow:true}));',0)
 assert(not resumed.ok and resumed.error=='limit' and resumed.op==h.op,json.encode(resumed))
+local large=run([=[return tools.program(['bash',`sleep .3; printf '"%51200s"' z`],{maxBytes:60000,wait_s:0})]=],1)
+assert(large.state=='pending' and large.op,json.encode(large))
+assert(run('const op='..json.encode(large.op)..[=[;
+ const receipt=await wait(op,{nothrow:true});
+ const r=await tools.programResult(receipt);
+ if(!r.ok||r.op!==op||r.value!==' '.repeat(51199)+'z')return false;
+ const changed=await tools.programResult({...receipt,stdout_bytes:receipt.stdout_bytes+1});
+ return !changed.ok && changed.error==='incomplete' && !('value' in changed);
+]=],0))
 assert(run('return (await pending()).count',0)==0)
-print('ok codemode-program: checked values, literal argv, all exits, refusals, bounded resume')
+print('ok codemode-program: prompt, discovery, literal argv, exits, 24/256 KiB JSON, UTF-8 paging, refusals and resume')

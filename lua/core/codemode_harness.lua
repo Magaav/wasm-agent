@@ -415,36 +415,78 @@ return {
     if(source===undefined){ return engine+' '+word('./'+argv[1])+' '+args; }
     return engine==='node'?'node -e '+source+' -- '+args:'python3 -c '+source+' '+args;
    }
+   const PROGRAM_PAGE=24*1024, PROGRAM_MAX=256*1024;
+   /* Bash keeps the first 8 KiB even when clipped. Stop before a lossy replacement or a split code point. */
+   function limitPreview(text,limit){
+    let offset=0,end=0;
+    const cap=Math.min(limit,4096);
+    for(const ch of text){
+     const size=utf8Bytes(ch);
+     if(ch==='\ufffd'||offset+size>cap){ break; }
+     offset+=size; end+=ch.length;
+    }
+    return {stdout:text.slice(0,end),next_offset:offset};
+   }
+   /* Start every page on a UTF-8 boundary. A split final character is read again from its first byte. */
+   async function recordedStdout(op,total){
+    const chunks=[];
+    for(let offset=0;offset<total;){
+     const limit=Math.min(PROGRAM_PAGE,total-offset);
+     const p=await helpers.read_op(op,{offset,limit});
+     if(!p||p.error||p.pending_output||p.op!==op||p.operation_id!==op||p.stream!=='stdout'||p.offset!==offset||p.next_offset!==offset+limit||p.available_bytes!==total){ throw Error('inconsistent stdout page'); }
+     if(typeof p.text_lossy!=='boolean'||typeof p.content!=='string'){ throw Error('missing stdout bytes'); }
+     let part=p.content;
+     if(p.text_lossy){
+      if(p.next_offset===total||!part.endsWith('\ufffd')){ throw Error('invalid UTF-8'); }
+      part=part.slice(0,-1);
+     }
+     const size=utf8Bytes(part);
+     if(p.text_lossy){
+      if(size<limit-3||size>=limit){ throw Error('invalid UTF-8 boundary'); }
+      /* A second replacement may be literal or invalid: verify the shorter prefix is lossless. */
+      if(part.includes('\ufffd')){
+       const clean=await helpers.read_op(op,{offset,limit:size});
+       if(clean.op!==op||clean.operation_id!==op||clean.stream!=='stdout'||clean.text_lossy!==false||clean.offset!==offset||clean.next_offset!==offset+size||clean.available_bytes!==total||clean.content!==part){ throw Error('lossy stdout'); }
+      }
+     }else if(size!==limit){ throw Error('short stdout page'); }
+     chunks.push(part); offset+=size;
+    }
+    return chunks.join('');
+   }
    /* Save $? and PIPESTATUS together. The terminal frame belongs to stderr, never the JSON stream. */
    function programResult(r){
     if(r.state==='pending'){ return {state:'pending',op:r.op}; }
     const out={ok:false,op:r.op||r.operation_id,node:r.node,code:r.code,stderr:r.stderr};
     const fail=(error,hint)=>({...out,error,hint});
-    const incomplete=[];
-    if(r.stdout_truncated||r.stdout_elided_bytes){ incomplete.push('stdout'); }
-    if(r.stderr_truncated||r.stderr_elided_bytes){ incomplete.push('stderr'); }
+    const incomplete=()=>fail('incomplete','stdout incomplete or lossy; read the original op, not a replay.');
     const frame=/\nwa-pipe:(\d+):(\d+):([0-9 ]+)\n$/.exec(r.stderr||'');
     /* The clipped preview keeps the tail. Hide the wrapper there too, but never trust its codes after clipping. */
     if(frame){ out.stderr=r.stderr.slice(0,frame.index); }
-    if(incomplete.includes('stderr')){ return fail('incomplete',incomplete.join(' and ')+' clipped; read the original op, not a replay.'); }
+    if(r.stderr_truncated||r.stderr_elided_bytes){ return fail('incomplete','stderr clipped; read the original op, not a replay.'); }
     if(!frame){ return fail(!r.output_complete?'incomplete':r.error||'missing_receipt','Inspect the recorded operation; no complete status frame. Do not replay.'); }
     const limit=Number(frame[1]); out.codes=frame[3].split(' ').map(Number);
-    if(limit<1||limit>8192||out.codes.length>6||out.codes.length!==Number(frame[2])||out.codes.some(c=>!Number.isInteger(c)||c<0||c>255)){ return fail('invalid_receipt'); }
-    if(incomplete.length||!r.output_complete||typeof r.stdout!=='string'||utf8Bytes(r.stdout)!==r.stdout_bytes){
-     return fail('incomplete',(incomplete.length?'stdout clipped':'output incomplete or lossy')+'; read the original op, not a replay.');
-    }
+    if(limit<1||limit>PROGRAM_MAX||out.codes.length>6||out.codes.length!==Number(frame[2])||out.codes.some(c=>!Number.isInteger(c)||c<0||c>255)){ return fail('invalid_receipt'); }
+    const total=r.stdout_bytes, clipped=r.stdout_truncated||r.stdout_elided_bytes;
+    if(!r.output_complete||typeof r.stdout!=='string'||!Number.isSafeInteger(total)||total<0||(!clipped&&utf8Bytes(r.stdout)!==total)){ return incomplete(); }
     if(r.code!==0||r.ok===false||r.success===false||out.codes.some(c=>c!==0)){
      const failed=out.codes.map((c,i)=>c?i+1:0).filter(Boolean);
      return fail('stage',(failed.length?'Failed stage(s) (1-based): '+failed.join(', '):'Bash failed')+'. Inspect codes and combined stderr; do not replay.');
     }
-    if(r.stdout_bytes>limit){ return fail('limit','stdout '+r.stdout_bytes+' bytes exceeds '+limit+'; read the original op or reduce upstream.'); }
-    try{ return {...out,ok:true,value:JSON.parse(r.stdout)}; }catch(e){ return fail('json','Expected one final JSON value on stdout. Inspect read(op); put logs on stderr.'); }
+    if(total>limit){
+     return {...fail('limit','stdout '+total+' bytes exceeds '+limit+'; continue with read(op,{offset:next_offset}). Do not replay.'),...limitPreview(r.stdout,limit),stdout_bytes:total,has_more:true};
+    }
+    function parse(text){
+     try{ return {...out,ok:true,value:JSON.parse(text)}; }catch(e){ return fail('json','Expected one final JSON value on stdout. Inspect read(op); put logs on stderr.'); }
+    }
+    if(!clipped){ return parse(r.stdout); }
+    if(total<=PROGRAM_PAGE||!out.op){ return incomplete(); }
+    return track('tools.programResult',recordedStdout(out.op,total).then(parse,incomplete));
    }
    function pipeline(steps,options={}){
     fields(options,['input','maxBytes','wait_s','timeout_seconds']);
-    const {input,maxBytes=8192,wait_s,timeout_seconds}=options;
+    const {input,maxBytes=PROGRAM_PAGE,wait_s,timeout_seconds}=options;
     if(!arrayIsArray(steps)||steps.length<1||steps.length>6){ throw new TypeError('expected 1 to 6 program stages'); }
-    if(!Number.isInteger(maxBytes)||maxBytes<1||maxBytes>8192){ throw new TypeError('maxBytes must be 1 to 8192'); }
+    if(!Number.isInteger(maxBytes)||maxBytes<1||maxBytes>PROGRAM_MAX){ throw new TypeError('maxBytes must be 1 to '+PROGRAM_MAX); }
     const line=Array.from(steps,stage).join(' | ');
     const command='test -n "${BASH_VERSION:-}" || exit 125\nset +e\nset -o pipefail || exit 125\n'+line+'\nwa_pipe=("$?" "${PIPESTATUS[@]}")\nprintf "\\nwa-pipe:'+maxBytes+':'+steps.length+':%s\\n" "${wa_pipe[*]:1}" >&2\nexit "${wa_pipe[0]}"';
     const args={command,nothrow:true};

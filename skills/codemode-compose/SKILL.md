@@ -17,7 +17,7 @@ const h = await tools.program(['python3', `import json,sys
 x=json.load(sys.stdin)
 print(json.dumps([x['label'],sum(n*n for n in x['nums'])]))`], {input});
 const r = h.state === 'pending'
-  ? tools.programResult(await wait(h.op,{nothrow:true})) : h;
+  ? await tools.programResult(await wait(h.op,{nothrow:true})) : h;
 if (!r.ok || r.value?.[0] !== input.label || r.value?.[1] !== 25)
   throw Error(JSON.stringify([r.op,r.error,r.codes]));
 return r.value;
@@ -32,7 +32,7 @@ const h = await tools.pipeline([
   ['bash','echo 42'], ['bash','cat; echo warn >&2; exit 7'], ['bash','cat']
 ], {wait_s:0});
 const r = h.state === 'pending'
-  ? tools.programResult(await wait(h.op,{nothrow:true})) : h;
+  ? await tools.programResult(await wait(h.op,{nothrow:true})) : h;
 return {op:r.op,ok:r.ok,error:r.error,codes:r.codes,stderr:r.stderr,hasValue:'value' in r};
 ```
 
@@ -48,12 +48,26 @@ const h = await tools.pipeline([
   ['python3', 'import sys; print(sum(map(int, sys.stdin)))']
 ], {wait_s:0});
 const r = h.state === 'pending'
-  ? tools.programResult(await wait(h.op,{nothrow:true})) : h;
+  ? await tools.programResult(await wait(h.op,{nothrow:true})) : h;
 if (!r.ok || r.value !== 338350) throw Error(JSON.stringify([r.op,r.error,r.codes]));
 return r.value;
 ```
 
-Final stdout: one JSON value, at most 8,192 bytes including whitespace. Intermediate pipes can carry more. `wait_s:0` can return either a pending or a finished receipt. Do not relaunch a pending or uncertain operation. Preserve its ID if admission or settlement fails.
+## Final JSON and overflow
+
+Final stdout: one JSON value, **24 KiB** (24576 UTF-8 bytes including whitespace) by default. Intermediate pipes can carry more. For a known larger result set `maxBytes` (1–262144, **256 KiB** maximum). The helper verifies and reassembles recorded pages in JS only when needed. Return a summary to the model:
+
+```js
+const h = await tools.program(['python3', 'import json; print(json.dumps(list(range(10000))))'], {maxBytes: 65536});
+const r = h.state === 'pending' ? await tools.programResult(await wait(h.op,{nothrow:true})) : h;
+if (r.error === 'limit') return {op:r.op, preview:r.stdout, bytes:r.stdout_bytes, next_offset:r.next_offset};
+if (!r.ok || !Array.isArray(r.value)) throw Error(JSON.stringify([r.op,r.error]));
+return {count:r.value.length, last:r.value.at(-1)};
+```
+
+On overflow, `ok:false, error:'limit'` has no `value`. `stdout` is only a text preview (up to 4 KiB, capped at `maxBytes`); `has_more` is true. For another page use `await read(r.op,{offset:r.next_offset,limit:24576})`. Never parse the preview as the whole result or rerun the command. Always `await tools.programResult` on resume: larger results may need asynchronous reads.
+
+`wait_s:0` can return either a pending or a finished receipt. Do not relaunch a pending or uncertain operation. Preserve its ID if admission or settlement fails.
 
 ## Recover the supervisor's recorded stdout
 
@@ -81,9 +95,8 @@ Observed 40,008 bytes, two pages, verified. `read(op,{offset,limit,stream})` or 
 
 ## One local chain, one operation
 
-For existing files and imports, use `tools.program(['python3', raw.source], {input})` for
-one program or `tools.pipeline` for up to six stages. Choose existing files for
-imports. Keep untrusted data in stdin, not source or command text.
+Use `tools.program(['python3', raw.source], {input})` for inline code or
+`tools.program({argv:['python3','report.py'],input})` for an existing script with imports. Keep untrusted data in stdin, not source or command text.
 
 ```js
 const h = await tools.pipeline([
@@ -94,9 +107,8 @@ if (!h.ok) throw Error(JSON.stringify([h.op, h.error, h.codes]));
 return h.value;
 ```
 
-Collect a pending job with `tools.programResult(await wait(op,{nothrow:true}))`.
-Check `ok` and the task-specific result. Final stdout: one JSON value, at most
-8192 bytes. Intermediate stdout is a pipe. Source and arguments are visible in
+Collect a pending job with `await tools.programResult(await wait(op,{nothrow:true}))`.
+Check `ok` and the task-specific result. Intermediate stdout is a pipe. Source and arguments are visible in
 the Bash command. Do not replay an effectful producer on failure: save a small
 verified checkpoint in `vars` and retry only the safe downstream part.
 

@@ -425,14 +425,15 @@ local function builtin_entries(catalog,execution)
  local bash,skill=compose(catalog,execution)
  if bash then
   local more=skill and ' See skill codemode-compose.' or ''
-  local contract=' One local Bash operation; final stdout: one JSON value ≤8192 bytes. Check ok before value.'..more
+  local result=' One JSON value on final stdout (24 KiB default, maxBytes up to 256 KiB). Check ok before value; on limit, stdout preview ≤4 KiB + next_offset.'..more
+  local contract=' One local Bash operation.'..result
   local stage=' Stage: [runtime,source,...stringArgs] (bash/python3/node), not argv. Pass data in input.'
   add{name='program',description='JS tools.program(stage, options?)'..contract..stage,
    code="return await tools.program(['bash','cat'],{input:{n:42}})"}
   add{name='pipeline',description='JS tools.pipeline(stages, options?) pipes 1–6 stages.'..contract..stage,
    code="return await tools.pipeline([['bash','echo 42'],['bash','cat']])"}
-  add{name='programResult',description='JS tools.programResult(receipt) decodes one local Bash helper result (JSON ≤8192 bytes); no new call. Keep pending op; never replay.'..more,
-   code='return tools.programResult(await wait(op,{nothrow:true}))'}
+  add{name='programResult',description='Await tools.programResult(receipt) on the matching Bash receipt. Reads recorded pages if needed; never replays.'..result,
+   code='return await tools.programResult(await wait(op,{nothrow:true}))'}
  end
  table.sort(entries,function(a,b)return a.name<b.name end)
  return entries
