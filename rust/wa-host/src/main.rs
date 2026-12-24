@@ -17,6 +17,8 @@ use rusqlite::Connection;
 mod build_info;
 mod dev;
 mod mesh_transport;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod mac_terminal;
 // `wa release verify` (rust/wa-host/src/release.rs): signed releases, checked before this node installs
 // any release asset. Dispatched before the interpreter for the same reason `wa vault` is - a node whose
 // tree is broken must still be able to answer whether a release it was handed is signed by a key it
@@ -345,6 +347,12 @@ fn main() {
             std::process::exit(2);
         }
         std::process::exit(build_info::contains_command(&asked));
+    }
+
+    // A profile preview must not create a node, open its DB or load env files.
+    #[cfg(target_os = "macos")]
+    if let Some(code) = mac_terminal::dispatch(&args) {
+        std::process::exit(code);
     }
 
     // A virgin home must still be absent at init and contain only the pending identity
