@@ -476,16 +476,27 @@ pub fn search_tools(catalogue: &Catalogue, params: &Value) -> (Value, bool) {
     }
     let lowered = query_text.to_lowercase();
     let terms: Vec<String> = lowered.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|term| !term.is_empty()).map(str::to_string).collect();
-    let score = |text: &str| terms.iter().filter(|term| text.contains(term.as_str())).count() as u32;
-    let mut matches: Vec<(u32, String, Value)> = Vec::new();
+    let mut matches = Vec::new();
     for name in &names {
         // The catalogue's entry, the fenced entry, or the loop's own: one object per name, however it
         // was found.
         let Some(value) = select_one(catalogue, name) else { continue };
-        let hay = format!("{name} {}", value.get("description").and_then(Value::as_str).unwrap_or_default()).to_lowercase();
-        let hit = score(&hay);
-        if hit > 0 {
-            matches.push((hit, name.clone(), value));
+        let key = name.to_lowercase();
+        let description = value.get("description").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+        let mut named = 0;
+        let mut hits = 0;
+        for term in &terms {
+            if key.contains(term.as_str()) {
+                named += 1;
+                hits += 1;
+            } else if description.contains(term.as_str()) {
+                hits += 1;
+            }
+        }
+        if hits > 0 {
+            // Match lua/core/codemode.lua: exact name, name hits, then total term coverage.
+            let rank = (key == lowered.trim(), named, hits);
+            matches.push((rank, name.clone(), value));
         }
     }
     matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -541,7 +552,9 @@ fn compact_match(value: &Value) -> Value {
     if let Some(name) = value.get("name") { out.insert("name".into(), name.clone()); }
     let first = value.get("description").and_then(Value::as_str).unwrap_or_default().split('\n').next().unwrap_or_default().to_string();
     out.insert("description".into(), Value::String(first));
-    if let Some(parameters) = value.get("parameters") { out.insert("parameters".into(), compact_parameters(parameters)); }
+    // Positional helpers like read_op have no named parameters, but keyword hits share one shape.
+    let parameters = value.get("parameters").map(compact_parameters).unwrap_or_else(|| json!({}));
+    out.insert("parameters".into(), parameters);
     if let Some(callable) = value.get("callable") { out.insert("callable".into(), callable.clone()); }
     if let Some(route) = value.get("route") { out.insert("route".into(), route.clone()); }
     Value::Object(out)
@@ -960,13 +973,34 @@ mod tests {
     }
 
     #[test]
-    fn a_keyword_search_ranks_a_name_hit_above_a_description_hit() {
-        let (value, ok) = search_tools(&catalogue(), &json!(["session"]));
+    fn a_keyword_search_ranks_names_before_descriptions_before_limiting() {
+        // Alphabetical ties used to put both `bash` and `bread` ahead of `read`.
+        let mut bash = fact("bash", true);
+        bash.schema["function"]["description"] = json!("Read the output of a command");
+        let mut read_op = fact("read_op", true);
+        read_op.schema["function"]["description"] = json!("Read one page of output");
+        let mut catalogue = plan(vec![bash, fact("bread", true), fact("read", true), read_op]).unwrap();
+        let mut helper = builtin("programResult");
+        helper.entry["description"] = json!("Reads recorded pages");
+        catalogue.builtins.push(helper);
+
+        let (value, ok) = search_tools(&catalogue, &json!([{"query":"READ", "limit":1}]));
         assert!(ok);
-        let rows = value.as_array().expect("a keyword search is a plain array");
-        assert_eq!(rows[0]["name"], "sessions");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["callable"], true);
+        assert_eq!(value[0]["name"], "read");
+        assert_eq!(value[0]["callable"], true);
+        assert_eq!(value.as_array().unwrap().len(), 1);
+
+        for (query, expected) in [
+            ("read", ["read", "bread", "read_op", "bash", "programResult"]),
+            // Same number of name hits: `output` in the description breaks the tie.
+            ("read output", ["read_op", "bread", "read", "bash", "programResult"]),
+        ] {
+            let (value, ok) = search_tools(&catalogue, &json!([query]));
+            assert!(ok);
+            let names: Vec<_> = value.as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap()).collect();
+            assert_eq!(names, expected, "{query}");
+            assert!(value.as_array().unwrap().iter().all(|row| row["parameters"].is_object()));
+        }
     }
 
     #[test]
