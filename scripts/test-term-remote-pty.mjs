@@ -228,15 +228,19 @@ async function run(name, extra) {
   type('draw the transcript');
   key(['Enter']);
   await waitFor(() => screen().includes(ANSWER + ' ' + (LINES - 1) + ' of the stream'), 'the last line of the answer in ' + name);
-  // The frame settles when the run ends: two captures in a row that agree, then the screen is it.
+  // Two equal captures can both precede [DONE]. Require the finished row and
+  // the first turn's totals in the same frame (as in test-pinned-request-pty).
   let previous = null;
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const now = screen();
-    if (previous === now) return perRun(rows(), name);
-    previous = now;
-    await sleep(250);
-  }
-  throw new Error('the screen of ' + name + ' never settled\n' + screen());
+  const settled = await waitFor(() => {
+    const frame = rows();
+    const finished = frame.some(row => row.trimStart().startsWith('›1·') && row.includes('Δ↑'));
+    const counted = frame[ROWS - 1]?.includes('1 Σ↑');
+    const now = frame.join('\n');
+    if (finished && counted && previous === now) return frame;
+    previous = finished && counted ? now : null;
+    return null;
+  }, 'the completed turn and settled footer in ' + name, 15000);
+  return perRun(settled, name);
 }
 function stop() {
   if (!started) return;
