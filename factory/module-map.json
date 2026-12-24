@@ -64837,6 +64837,17 @@
         "scripts/test-mesh-legacy-roster.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "wa-term-wasi",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/wa-term-wasi/**"
+      ],
+      "wit": [
+        "wit/term-view/"
+      ],
+      "checks": []
     }
   ]
 }

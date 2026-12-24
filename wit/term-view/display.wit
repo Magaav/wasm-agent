@@ -1,0 +1,27 @@
+package wa:term-view@0.1.0;
+
+/// The embedder owns the viewport, animation clock and keystrokes. One
+/// instance per surface. Frame text is VT output, never shell input or HTML.
+interface display {
+    record viewport { columns: u16, rows: u16 }
+    record frame { vt: string, hold-ms: u32 }
+    enum refusal { size, text, no-opening }
+
+    /// Start a fresh seeded opening. Returns its planned duration in ms.
+    // sync-export: bounded in-memory layout, no I/O or waiting on another task.
+    begin: func(size: viewport, seed: u64, header: list<string>) -> result<u32, refusal>;
+    /// Supply the current size on every tick. None means the sequence ended.
+    // sync-export: computes just one bounded frame; the caller schedules the next tick.
+    step: func(size: viewport) -> result<option<frame>, refusal>;
+    /// A key cancels the opening immediately. Its bytes belong to the caller.
+    // sync-export: drops the one in-memory opening, no external work.
+    cancel: func();
+    /// A fresh snapshot, not a list of terminal commands. Only SGR color and
+    /// style escapes are accepted in transcript text. Draft and footer are plain.
+    // sync-export: a bounded text-to-frame transform; no stream or backpressure to await.
+    paint: func(size: viewport, transcript: string, draft: string, footer: string) -> result<string, refusal>;
+}
+
+world renderer {
+    export display;
+}
