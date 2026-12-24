@@ -1,0 +1,110 @@
+-- No desktop or network required. Exercise the real catalogue, CodeMode
+-- argument contract, role/binding walls and receipts against a fake supervisor.
+local json=dofile('lua/vendor/json.lua')
+local contract=dofile('lua/core/json_contract.lua')
+local tools=dofile('lua/core/tools.lua')
+local surface=dofile('lua/core/surface.lua')
+local checks=0
+local function check(ok,label)
+  assert(ok,label)
+  checks=checks+1
+end
+local function send(a,ctx,role,memory)
+  return tools.dispatch(memory,'surface',a,role or 'master',ctx or {session_id='A'})
+end
+local params=assert(tools.parameters('surface','master'))
+check(tools.snippet('surface') and not tools.parameters('surface','guest'),'master discovery only')
+local inspect={action='inspect'}
+local text='literal <&> $(date) 🐦'
+local draw={action='draw',ms=2000,view={800,600},layers={
+  {kind='spot',at={250,300},radius=40,dim=.2},
+  {kind='arrow',at={95,120},to={225,225},draw=250},
+  {kind='circle',at={525,200},radius=40},
+  {kind='box',at={640,75},to={735,220}},
+  {kind='ink',points={{125,312},{350,230},{700,450}},width=5,color='#ff66bb',start=50,draw=250},
+  {kind='label',at={270,400},text=text,['end']=1700}}}
+for _,a in ipairs({inspect,draw,{action='targets'},{action='halo',ms=500},{action='cancel',op='op-1'}}) do
+  local node,why=contract.validate(params,json.encode(a))
+  check(node,why)
+  check(not surface.validate(a),a.action)
+end
+-- Use the same interpreter and GI imports as the shipped adapter. On a
+-- non-adapter host still exercise every contract and supervisor check below.
+if host.platform().os=='linux' then
+  local result=json.decode(host.exec('/usr/bin/python3 -I -B scripts/test-surface-wayland.py','',10))
+  if result.code==127 or (result.stdout or ''):find('surface_needs_gtk4_layer_shell_gi_cairo',1,true) then
+    print('SKIP Surface pixels: Python/GTK4 layer-shell GI bindings absent')
+  else
+    check(result.code==0 and (result.stdout or ''):find('surface Wayland ok',1,true),json.encode(result))
+    print(result.stdout)
+  end
+else
+  print('SKIP Surface pixels: not a Linux adapter host')
+end
+local launches,reads,cancels,waits=0,0,0,0
+local request
+local out=''
+local state='running'
+local os_name='linux'
+host.platform=function() return {os=os_name} end
+host.operation=function(verb,raw)
+  local a=json.decode(raw)
+  assert(a.owner=='surface:'..a.session and not a.node_scope)
+  if verb=='start' then
+    launches=launches+1
+    request=a
+    return json.encode({operation_id='op-1',state='accepted'})
+  end
+  if a.session~='A' then return json.encode({error='operation_not_yours'}) end
+  if verb=='wait' then waits=waits+1 end
+  if verb=='read' then
+    reads=reads+1
+    return json.encode({content=out})
+  end
+  if verb=='cancel' then cancels=cancels+1; state='cancelled' end
+  return json.encode({owner=a.id=='op-1' and 'surface:A' or 'A',state=state,
+    output_bytes=#out,ok=state=='completed',settled=state~='running'})
+end
+check(send(inspect,nil,'guest').error=='forbidden_for_role:guest','no guest')
+check(send(inspect,{peer_call=true,session_id='A'}).error=='surface_local_only','no peer')
+check(send(inspect,{subagent={allowed={surface=true}},session_id='A'}).error=='surface_local_only','no child')
+check(send(inspect,{}).error=='surface_session_required','no anonymous owner')
+local bound={session_workspace=function()return {required=true,state='allocated',worktree='/bound'} end}
+check(send(inspect,nil,nil,bound).error=='workspace_execution_context_unsupported','bound workspace')
+os_name='windows'
+check(send(inspect).error=='surface_unsupported_platform','unsupported host')
+os_name='linux'
+for _,a in ipairs({{action='halo',ms=60001},{action='targets',ms=1},{action='draw',layers={}},
+  {action='cancel',op='../op-1'},{action='status',op='op-1',ms=750},
+  {action='halo',ms=0/0},{action='halo',ms=false},{action='halo',monitor='HDMI'},
+  {action='inspect',layers={}},{action='draw',layers={draw.layers[1],draw.layers[1]}},
+  {action='draw',layers={draw.layers[3]},view={400,400}}}) do
+  check(surface.validate(a),'bad request')
+end
+for _,l in ipairs({{kind='path'},{kind='ink',points={{1,2},{1,2}}},
+  {kind='box',at={1,2},to={1,100}},{kind='spot',at={10,10},radius=10,dim=.99},
+  {kind='label',at={1,2},text='abc\n'},{kind='circle',at={10,20},radius=12,color='red'},
+  {kind='label',at={1,2},text='hi',font='typo'},{kind='ink',points={{1,2},{2,3}},start=1,draw=8000},
+  {kind='arrow',at={1,2},to={2,3},['end']=false}}) do
+  check(send({action='draw',layers={l}}).error=='surface_invalid','bad layer')
+end
+check(launches==0,'refusal before launch')
+local result=send(draw)
+check(result.state=='starting' and result.op=='op-1' and launches==1 and waits==12,'bounded, no false paint/retry')
+check(request.cwd=='/' and request.program=='/usr/bin/env' and not request.command and request.timeout_seconds==7,'fixed runner')
+check(json.decode(request.stdin).layers[6].text==text and not json.encode(request.args):find(text,1,true),'data only')
+check(request.args[#request.args]==dofile('lua/core/surface_wayland.lua'),'shipped presenter')
+local cancel={action='cancel',op=result.op}
+local before=reads
+check(send(cancel,{session_id='B'}).error=='operation_not_yours','another session')
+check(send({action='cancel',op='op-2'}).error=='surface_not_owned','unrelated bash')
+check(reads==before and cancels==0,'no unrelated reads or cancels')
+out='{"state":"painted","first_ms":30}\n{"state":"fin'
+local status={action='status',op=result.op}
+check(send(status).first_ms==30,'ignore partial last line')
+check(send(cancel).state=='cancelled' and cancels==1,'owned cancel')
+state='completed';out=out..'ished","paints":5}\n'
+check(send(status).paints==5 and send(cancel).settled and cancels==1,'expiry, no duplicate cancellation')
+state='failed';out='{"error":"surface_no_wayland_display"}\n'
+check(send(status).error=='surface_no_wayland_display','named failure')
+print('surface ok ('..checks..' checks)')

@@ -481,7 +481,7 @@ function M.run(argv)
   -- written, in order, when it ends. The screen left behind is therefore exactly the one a start
   -- without an opening writes. `cli_view.opening` is the policy (a resumed session, a message, a pipe,
   -- NO_COLOR, a small window, the setting); the host refuses again whatever it cannot draw.
-  local opening = cli_view.opening({ live = view.live, editor = input.editor,
+  local opening = cli_view.opening({ os = platform.os(), live = view.live, editor = input.editor,
     resumed = (resume_last or session_id ~= nil), message = prompt,
     columns = view.limit, rows = view.rows() })
   if opening and host.opening_start then
@@ -634,7 +634,11 @@ function M.run(argv)
     -- global nil when `notes = under_banner` was read, so the icons notice and the reload line never reached
     -- the banner since 486df971c - wa-term/tests/icons.rs, which runs only when wa-term changes, caught it.)
     local under_banner = {}
+    local compact = cli_view.phone_welcome(platform.os(), view.live, input.editor, view.limit)
     local icons_notice = cli_view.icons_notice()
+    if compact and icons_notice ~= "" then
+      icons_notice = "icons: " .. cli_view.icon_set() .. " · /icons"
+    end
     if icons_notice and icons_notice ~= "" then
       -- Once at start, and only while the font cannot be measured here (item 6, Victor 23/11): a container
       -- or an ssh session has no terminal in its ancestry, so wa says which glyphs it is drawing and the
@@ -648,7 +652,7 @@ function M.run(argv)
         .. ": the UI and commands come from " .. tostring(reload.root()), "warning", view.live)
     end
     view:welcome({
-      live = view.live,
+      live = view.live, compact = compact,
       -- The width the terminal has NOW, read through the view, whose own frames refresh it. The
       -- one-time cli_view.terminal_columns() that stood here was measured before the box existed and
       -- never again, which is the resize bug (Victor, 18/11).

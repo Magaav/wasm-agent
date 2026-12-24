@@ -217,6 +217,7 @@ install -m 755 "$root/scripts/termux/wa-update.sh" "$bundle/bin/wa-update" ||
   fail 'assemble_failed: bin/wa-update'
 install -m 644 "$root/scripts/termux/release-lib.sh" "$bundle/bin/release-lib.sh" ||
   fail 'assemble_failed: bin/release-lib.sh'
+rl_terminal_copy "$root/assets/terminal" "$bundle" || fail terminal_assets_missing
 for _a in $RL_UI_ASSETS; do
   case $_a in */*) mkdir -p -- "$bundle/ui/${_a%/*}" ;; esac
   install -m 644 "$root/ui/$_a" "$bundle/ui/$_a" || fail "ui_asset_missing: $root/ui/$_a"
@@ -235,6 +236,7 @@ ndk_source_sha1=${WA_ANDROID_NDK_SOURCE_SHA1:-unknown}
 {
   printf 'bundle_format=1\n'
   printf 'runtime_layout=mobile-vault-1\n'
+  printf 'terminal_profile=1\n'
   printf 'bundle_kind=cross-built-android\n'
   printf 'target_triple=%s\n' "$target_triple"
   printf 'elf_machine=%s\n' "$built_abi"
