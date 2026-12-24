@@ -129,7 +129,10 @@ local function printer(view)
     -- session_id is not touched until the turn ends), and its rows are drawn again from the ledger when the reader
     -- comes back. Drawing them over another session's thread is the bug this gate is.
     if view.on_turn_event then pcall(view.on_turn_event, event) end
-    if view.turn_hidden then return end
+    if view.turn_hidden then
+      pcall(view.count_event, view, ready)
+      return
+    end
     -- A rendering bug must not kill the run it is describing, and must not be silent
     -- either: the view says so once and the run keeps going.
     local handled, problem = pcall(view.event, view, ready)
@@ -1145,7 +1148,9 @@ function M.run(argv)
     -- settles `cancelled` and is never re-armed - settling it as a failure would re-arm a repeating wake
     -- for its cadence, under a cancel flag the CLI keeps set until the next submitted line: one failed
     -- turn and one error line per interval, 13/11). The line is a cancel, not a failure; the row is not.
-    if not ok then view:failed(redact.text(tostring(reply)), { self_wake = true }) else view:answered(reply) end
+    if view.turn_hidden and mid_turn.finish then mid_turn.finish(ok, reply)
+    elseif not ok then view:failed(redact.text(tostring(reply)), { self_wake = true })
+    else view:answered(reply) end
     if not ok and selfloop.cancelled_stop(reply) then selfloop.settle_interrupted(row)
     else selfloop.finish(row, ok, reply) end
     -- THE FOOTER IS REDRAWN ONCE THE ROW IS SETTLED (R4). The run's own end drew it while this wake was still
@@ -1385,7 +1390,7 @@ function M.run(argv)
     local hold = host.transcript_hold
     if hold then pcall(hold, true) end
     pcall(replay_context, target)
-    local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
+    local replayed, problem = pcall(view.replay_switch, view, rows, { skipped = skipped })
     if hold then pcall(hold, false) end
     if replayed and #rows > 0 then view:mark_drawn(rows[#rows].seq) end
     if not replayed then view:warn(redact.text("could not draw the thread: " .. tostring(problem))) end
@@ -1406,6 +1411,11 @@ function M.run(argv)
       return false, "session " .. target .. " is parked (wa session release " .. target .. ")"
     end
     local came_from = tostring(agent.session_id)
+    -- A followed run (or our own turn that ended off screen) no longer owns this editor.
+    if view.turn then
+      view:pause_turn()
+      view.turn = nil
+    end
     agent.session_id = target
     tail_state, last_caught = nil, nil
     provider.scope_session(target)
@@ -1434,9 +1444,6 @@ function M.run(argv)
   -- Esc stops only the turn ON SCREEN (turn-owns-its-session, item 5): the host raises the Esc interrupt only while the
   -- editor's status row is up (rust/wa-capabilities/src/host.rs, escape_interrupt), so the row goes away while another
   -- session is viewed and comes back with the turn's own session. Ctrl+C stays the hard stop it always was.
-  local function turn_status_row(on)
-    if view.editor and view.stdout and host.editor_status then pcall(host.editor_status, on) end
-  end
   mid_turn_switch = function(target)
     target = tostring(target or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if target == "" then return end
@@ -1446,10 +1453,10 @@ function M.run(argv)
       if not view.turn_hidden then return end
       view.turn_hidden = false
       mid_turn.viewing = nil
-      turn_status_row(true)
       print(cli_view.paint("  \u{2190} back to " .. redact.text(session_name(memory.session(target), target))
         .. "  " .. target:sub(1, 8) .. "\u{2026} - its turn is still running", "dim", view.live))
       replay_thread(target)
+      view:resume_turn()
       return
     end
     local session = memory.session(target)
@@ -1459,13 +1466,13 @@ function M.run(argv)
       print(cli_view.paint("  ! session " .. target .. " is parked (wa session release " .. target .. ")", "warning", view.live))
       return
     end
+    if not view.turn_hidden then view:pause_turn() end
     view.turn_hidden = true
     mid_turn.viewing = target
     print(cli_view.paint("  \u{2192} viewing " .. redact.text(session_name(session, target)) .. "  " .. target:sub(1, 8)
       .. "\u{2026} - the turn in " .. redact.text(session_name(memory.session(turn_session), turn_session))
       .. " keeps running and its answer stays there; what you send now runs here when it ends", "dim", view.live))
     replay_thread(target)
-    turn_status_row(false)
   end
   -- The turn ended while another session was on screen: its answer is in its own session (nothing of it was drawn
   -- here), and the REPL moves to the session on screen, already drawn.

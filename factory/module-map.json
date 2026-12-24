@@ -64617,6 +64617,7 @@
         "scripts/prepare-sentinel-private-install.py",
         "scripts/release-install.sh",
         "scripts/release/install.ps1",
+        "scripts/terminal-profile.ps1",
         "scripts/termux/adopt-existing.sh",
         "scripts/termux/bootstrap.sh",
         "scripts/termux/install-bundle.sh",
@@ -64836,6 +64837,17 @@
         "scripts/test-mesh-legacy-roster.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "wa-term-wasi",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/wa-term-wasi/**"
+      ],
+      "wit": [
+        "wit/term-view/"
+      ],
+      "checks": []
     }
   ]
 }

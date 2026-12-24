@@ -132,7 +132,9 @@ git -C "$REPO" diff --quiet --no-ext-diff "$COVER_SOURCE" "$COMMIT" -- \
   scripts/install.sh scripts/linux/bootstrap.sh scripts/install-windows.ps1 \
   scripts/publish-linux-channel.sh scripts/release-linux.sh \
   scripts/publish-windows.sh scripts/release-windows.sh scripts/stage-windows-client.py \
-  scripts/lib/windows-bash.ps1 scripts/release/install.ps1 scripts/lib/release-latest.sh
+  scripts/lib/windows-bash.ps1 scripts/release/install.ps1 scripts/lib/release-latest.sh \
+  scripts/terminal-profile.ps1 scripts/lib/release-package.ps1 scripts/release/wa.cmd \
+  scripts/lib/managed-guest.ps1 scripts/upgrade-managed.ps1 assets/terminal
 case $? in
   0) ;;
   1) say "not_lua_only: public installer/release wiring changed since $COVER_TAG, so the public clients must be cut"; exit 3 ;;

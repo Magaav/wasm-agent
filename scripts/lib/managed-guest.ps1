@@ -52,7 +52,7 @@ function Install-WaFonts([string]$Install, [string]$Config) {
   if (!(Test-Path -LiteralPath $program -PathType Leaf)) { return }
   $previous = $env:WASM_AGENT_HOME
   $env:WASM_AGENT_HOME = Split-Path $Config -Parent
-  try { & $program setup fonts 2>&1 | ForEach-Object { Write-Output $_ } }
+  try { & $program setup fonts --register-only 2>&1 | ForEach-Object { Write-Output $_ } }
   finally {
     if ($null -eq $previous) { Remove-Item Env:WASM_AGENT_HOME -ErrorAction SilentlyContinue }
     else { $env:WASM_AGENT_HOME = $previous }

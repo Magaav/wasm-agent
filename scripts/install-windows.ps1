@@ -281,13 +281,14 @@ function Expand-WaVerifiedArchive([string]$Zip, [string]$Destination) {
     $seen = @{}
     foreach ($entry in $archive.Entries) {
       $name = $entry.FullName
-      if ($name -cnotmatch '^(wa(-term|-operations-supervisor|-window)?\.exe|WebView2Loader\.dll|LICENSE|scripts/lib/windows-bash\.ps1|ui/([a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+)$' -or
+      if ($name -cnotmatch '^(wa(-term|-operations-supervisor|-window)?\.exe|WebView2Loader\.dll|LICENSE|scripts/lib/windows-bash\.ps1|scripts/terminal-profile\.ps1|assets/terminal/(WA-Mono-Regular\.ttf|profile\.json|LICENSE\.txt)|ui/([a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+)$' -or
           $name -match '\.(/|$)' -or $seen.ContainsKey($name)) { throw "unexpected_client_member: $name" }
       $seen[$name] = $true
     }
   } finally { $archive.Dispose() }
   [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Destination)
-  foreach ($member in @('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe', 'WebView2Loader.dll', 'LICENSE', 'ui/index.html', 'scripts/lib/windows-bash.ps1')) {
+  foreach ($member in @('wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe', 'WebView2Loader.dll', 'LICENSE', 'ui/index.html', 'scripts/lib/windows-bash.ps1',
+                        'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt', 'scripts/terminal-profile.ps1')) {
     $file = Get-Item -LiteralPath (Join-Path $Destination $member) -ErrorAction SilentlyContinue
     if (!$file -or $file.PSIsContainer -or !$file.Length) { throw "Missing or empty release member: $member" }
   }
@@ -465,7 +466,7 @@ if not exist "%WASM_AGENT_HOME%\.wasm-agent\node.key" goto missing
 if not exist "%WASM_AGENT_HOME%\.wasm-agent\node.role" goto missing
 set "WASM_AGENT_NODE_ROLE=guest"
 set "PATH=%~dp0;%~dp0..;%PATH%"
-if /I "%~1"=="setup" if /I not "%~2"=="fonts" goto setup
+if /I "%~1"=="setup" if /I not "%~2"=="fonts" if /I not "%~2"=="terminal" goto setup
 "%~dp0..\wa.exe" %*
 exit /b %ERRORLEVEL%
 :setup
@@ -579,13 +580,14 @@ try {
   if (Test-Path -LiteralPath $waFonts) {
     $previousHome = $env:WASM_AGENT_HOME
     if ($Guest) { $env:WASM_AGENT_HOME = $guestHome } else { Remove-Item Env:WASM_AGENT_HOME -ErrorAction SilentlyContinue }
-    try { & $waFonts setup fonts 2>&1 | ForEach-Object { Write-Output $_ } }
+    try { & $waFonts setup fonts --register-only 2>&1 | ForEach-Object { Write-Output $_ } }
     catch { Write-Warning "wa setup fonts failed: $($_.Exception.Message)" }
     finally {
       if ($null -eq $previousHome) { Remove-Item Env:WASM_AGENT_HOME -ErrorAction SilentlyContinue }
       else { $env:WASM_AGENT_HOME = $previousHome }
     }
   }
+  Write-Output 'Optional Windows Terminal profile (WA only): wa setup terminal --preview. Check: wa doctor terminal.'
   if ($unchanged) { Write-Output 'Client already matches the verified release; no swap or new backup.' }
   if ($Guest) {
     $entry = Join-Path $commandDir 'wa.cmd'

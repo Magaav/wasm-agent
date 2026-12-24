@@ -13,6 +13,157 @@ fail() {
   exit 1
 }
 
+# Termux reads one font and one palette for the whole app. This is an
+# explicit operation, never a side effect of bare wa, install, or update.
+terminal_profile() (
+  umask 077
+  [ "$#" -le 1 ] || fail terminal_usage
+  mode=${1---apply}
+  case "$mode" in --preview|--apply|--undo|--doctor) ;; *) fail terminal_usage ;; esac
+  case "$HOME" in /*) ;; *) fail terminal_home_required ;; esac
+  dir=$HOME/.termux
+  state=$dir/.wa-profile-v1
+  src=$install_root/terminal
+  for path in "$dir" "$state"; do
+    [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -d "$path" ]; } || fail "terminal_unsafe_path: $path"
+  done
+  files='font.ttf colors.properties'
+  backup_inventory() (
+    cd "$1" || exit 1
+    for entry in $files; do
+      if [ -f "original-$entry" ]; then
+        [ ! -e "absent-$entry" ] && sha256sum "original-$entry" || exit 1
+      else
+        [ -f "absent-$entry" ] && sha256sum "absent-$entry" || exit 1
+      fi
+      sha256sum "$entry" || exit 1
+    done
+  )
+  for name in $files; do
+    for path in "$dir/$name" "$state/$name" "$state/original-$name" "$state/absent-$name"; do
+      [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || fail "terminal_unsafe_path: $path"
+    done
+  done
+  if [ "$mode" != --undo ]; then
+    for name in WA-Mono-Regular.ttf colors.properties LICENSE.txt profile.json; do
+      path=$src/$name
+      [ ! -L "$path" ] && [ -f "$path" ] && [ -s "$path" ] || fail "terminal_asset_missing: $name; update the Termux bundle"
+    done
+  fi
+  if [ "$mode" = --preview ]; then
+    printf 'WA Mono + Tokyo Night for ALL Termux sessions. Back up and replace:\n  %s/font.ttf\n  %s/colors.properties\n' "$dir" "$dir"
+    printf '%s\n' 'No changes made. Apply: wa setup terminal. Restore: wa setup terminal --undo.'
+    exit 0
+  fi
+  if [ "$mode" = --doctor ]; then
+    printf '%s\n' 'Profile: WA Mono + Tokyo Night (Termux app-wide)'
+    if [ -f "$dir/font.ttf" ] && cmp -s "$src/WA-Mono-Regular.ttf" "$dir/font.ttf" &&
+       [ -f "$dir/colors.properties" ] && cmp -s "$src/colors.properties" "$dir/colors.properties"; then
+      printf '%s\n' 'Files: match. Loaded face: unverified; reload Termux settings.'
+    else
+      printf '%s\n' 'Files: different or absent. Run wa setup terminal --preview.'
+    fi
+    if [ -d "$state" ]; then printf '%s\n' 'Backup: present'; else printf '%s\n' 'Backup: none'; fi
+    printf 'Size (rows columns): %s\n' "$(stty size 2>/dev/null || printf unknown)"
+    printf '%s\n' 'Opening: needs a fresh interactive chat, editor, color and at least 34 columns x 14 rows.'
+    exit 0
+  fi
+  if [ "$mode" = --undo ] && [ ! -d "$state" ]; then printf '%s\n' 'No WA terminal backup.'; exit 0; fi
+  mkdir -p -- "$dir"
+  lock=$dir/.wa-profile-lock
+  mkdir -- "$lock" || fail terminal_profile_locked
+  work=
+  changed=
+  finish_profile() {
+    rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    # A failed second rename (or removal) must not leave half a theme.
+    # Keep the persistent backup usable even if rollback itself fails.
+    for entry in $changed; do
+      if [ -f "$work/before-$entry" ]; then
+        mv -fT -- "$work/before-$entry" "$dir/$entry" && continue
+      else
+        rm -f -- "$dir/$entry" && continue
+      fi
+      printf 'termux: terminal_rollback_failed: %s; recovery files: %s\n' "$entry" "$work" >&2
+      rmdir -- "$lock"
+      exit 1
+    done
+    if [ -n "$work" ]; then rm -rf -- "$work"; fi
+    rmdir -- "$lock"
+    exit "$rc"
+  }
+  trap finish_profile EXIT
+  trap 'exit 1' HUP INT TERM
+  work=$(mktemp -d "$dir/.wa-stage.XXXXXXXX")
+  if [ ! -d "$state" ]; then
+    [ "$mode" = --apply ] || fail terminal_backup_missing
+    mkdir "$work/backup"
+    for name in $files; do
+      if [ -f "$dir/$name" ]; then
+        cp -p -- "$dir/$name" "$work/backup/original-$name"
+      else
+        : > "$work/backup/absent-$name"
+      fi
+    done
+    cp -- "$src/WA-Mono-Regular.ttf" "$work/backup/font.ttf"
+    cp -- "$src/colors.properties" "$work/backup/colors.properties"
+    backup_inventory "$work/backup" > "$work/backup/checksums" || fail terminal_backup_failed
+    # Publish the complete backup before the first replacement. On interruption
+    # either the exact original or WA's version is safe to retry or undo.
+    mv -T -- "$work/backup" "$state"
+  fi
+  [ -f "$state/checksums" ] && [ ! -L "$state/checksums" ] &&
+    backup_inventory "$state" > "$work/checksums" && cmp -s "$state/checksums" "$work/checksums" || fail terminal_backup_damaged
+  for name in $files; do
+    [ -s "$state/$name" ] || fail terminal_backup_incomplete
+    if [ -f "$state/original-$name" ]; then
+      [ ! -e "$state/absent-$name" ] || fail terminal_backup_incomplete
+      if cmp -s "$dir/$name" "$state/original-$name"; then continue; fi
+    else
+      [ -f "$state/absent-$name" ] || fail terminal_backup_incomplete
+      if [ ! -e "$dir/$name" ]; then continue; fi
+    fi
+    cmp -s "$dir/$name" "$state/$name" || fail "terminal_user_edit: $dir/$name; keep your edits; backup in $state"
+  done
+  if [ "$mode" = --apply ]; then
+    cmp -s "$src/WA-Mono-Regular.ttf" "$state/font.ttf" && cmp -s "$src/colors.properties" "$state/colors.properties" ||
+      fail 'terminal_profile_changed: undo the previous profile first'
+  fi
+  # Prepare both changes before the first rename. The files on entry may
+  # differ from the original backup on a retry or undo.
+  pending=
+  for name in $files; do
+    source=$state/$name
+    if [ "$mode" = --undo ]; then source=$state/original-$name; fi
+    if [ -f "$source" ]; then
+      if cmp -s "$source" "$dir/$name"; then continue; fi
+      cp -p -- "$source" "$work/$name"
+    elif [ ! -f "$dir/$name" ]; then
+      continue
+    fi
+    if [ -f "$dir/$name" ]; then cp -p -- "$dir/$name" "$work/before-$name"; fi
+    pending="$pending $name"
+  done
+  for name in $pending; do
+    if [ -f "$work/$name" ]; then
+      mv -fT -- "$work/$name" "$dir/$name"
+    else
+      rm -f -- "$dir/$name"
+    fi
+    changed="$name $changed"
+  done
+  if [ "$mode" = --undo ]; then mv -T -- "$state" "$work/restored"; fi
+  changed=
+  if [ "$mode" = --undo ]; then
+    printf '%s\n' 'Restored original Termux files.'
+  else
+    printf '%s\n' 'WA Mono + Tokyo Night installed. Restore with wa setup terminal --undo.'
+  fi
+  printf '%s\n' 'Run termux-reload-settings to reload all Termux sessions. Inspect icons with /icons in wa.'
+)
+
 config_value() {
   key=$1
   [ -f "$config/env" ] || return 0
@@ -313,13 +464,15 @@ shift
 case "$command" in
   vault) mobile_vault "$@" ;;
   mobile) mobile "$@" ;;
-  setup) setup "$@" ;;
-  doctor) doctor "$@" ;;
+  setup) if [ "${1:-}" = terminal ]; then shift; terminal_profile "$@"; else setup "$@"; fi ;;
+  doctor) if [ "${1:-}" = terminal ]; then shift; [ "$#" -eq 0 ] || fail terminal_usage; terminal_profile --doctor; else doctor "$@"; fi ;;
+
   update) update "$@" ;;
   ui) open_ui "$@" ;;
   help|--help|-h)
     printf '%s\n' 'Termux preview: wa (terminal chat) | wa setup | wa doctor | wa ui [--port N] [--no-open] | wa update [--check|--rollback]'
     printf '%s\n' 'wa vault --help | wa mobile status|storage|battery|notify TEXT|speak TEXT|vibrate|boot enable|check|disable'
+    printf '%s\n' 'wa setup terminal [--preview|--undo] | wa doctor terminal'
     printf '%s\n' 'All other commands are passed to the native wasm-agent CLI.'
     ;;
   *) need_runtime; need_executable; exec "$native" "$command" "$@" ;;

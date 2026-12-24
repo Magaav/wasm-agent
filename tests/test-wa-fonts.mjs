@@ -324,6 +324,70 @@ check('a bundle that names a font file also creates its directory on the way in'
           const ps = read('scripts/install.ps1');
           assert.match(ps, /New-Item -ItemType Directory -Force -Path \$targetDir/); });
 
+// Termux loads ONE face. A host font that fills a hole must not make this green.
+check('portable terminal profile uses a distinct family and preserves desktop text metrics', () => {
+  const profile = JSON.parse(read('assets/terminal/profile.json'));
+  assert.equal(profile.schema, 'wa-terminal/1');
+  assert.equal(profile.family, 'WA Mono');
+  assert.equal(profile.face, 'WA-Mono-Regular.ttf');
+  assert.equal(profile.ansi.length, 16);
+  const colors = ['background=' + profile.background, 'foreground=' + profile.foreground,
+    'cursor=' + profile.cursor, ...profile.ansi.map((hex, i) => 'color' + i + '=' + hex)];
+  assert.equal(read('assets/terminal/colors.properties'), colors.join('\n') + '\n');
+  for (const hex of [...profile.ansi, profile.foreground, profile.background, profile.cursor,
+                     profile.selectionForeground, profile.selectionBackground]) assert.match(hex, /^#[a-f0-9]{6}$/);
+  const portable = readFont(path.join(ROOT, 'assets', 'terminal', profile.face));
+  const base = readFont(path.join(FONTS, 'JetBrainsMono-Regular.ttf'));
+  assert.equal(portable.namesById[1], profile.family);
+  assert.ok(portable.isFixedPitch);
+  for (const key of ['unitsPerEm', 'ascent', 'descent', 'lineGap']) assert.equal(portable[key], base[key]);
+  for (const [cp, glyph] of base.cmap) {
+    const destination = portable.cmap.get(cp);
+    assert.ok(destination, `lost U+${cp.toString(16)}`);
+    assert.equal(portable.advances[destination], base.advances[glyph]);
+    assert.deepEqual(portable.bbox(destination), base.bbox(glyph));
+  }
+  const notice = read('assets/terminal/LICENSE.txt');
+  for (const owner of ['JetBrains Mono Project', 'Renzhi Li', 'Adobe', 'The Noto Project', 'Ryan L McIntyre']) {
+    assert.ok(notice.includes(owner), 'missing attribution: ' + owner);
+  }
+});
+
+check('the phone face alone covers the rain, opening, spinner and WA icon cells', () => {
+  const portable = readFont(path.join(ROOT, 'assets', 'terminal', 'WA-Mono-Regular.ttf'));
+  const opening = read('rust/wa-term/src/opening.rs');
+  const alphabet = opening.match(/pub const ALIEN: [^=]+ = \[([^\]]+)\];/)[1];
+  const points = new Set([...alphabet.matchAll(/\\u\{([0-9a-f]+)\}/g)].map(m => parseInt(m[1], 16)));
+  assert.equal(points.size, 26);
+  const range = opening.match(/pool\.extend\('\\u\{([0-9a-f]+)\}'\.\.='\\u\{([0-9a-f]+)\}'\)/);
+  const from = parseInt(range[1], 16), to = parseInt(range[2], 16);
+  assert.equal(to - from + 1, 56);
+  for (let cp = from; cp <= to; cp++) points.add(cp);
+  const spinner = read('lua/core/cli_view.lua').match(/local SPINNER = \{([^}]+)\}/)[1];
+  const raw = [...spinner.matchAll(/\\(\d{3})/g)].map(m => Number(m[1]));
+  const marks = new Set(Buffer.from(raw).toString('utf8'));
+  assert.equal(marks.size, 10);
+  for (const c of [...marks, ...'0123456789✻⏺⎿⧉❯✓✗─█░▒▓●']) points.add(c.codePointAt(0));
+  for (const cp of glyphs.values()) points.add(cp);
+  for (const cp of points) {
+    const glyph = portable.cmap.get(cp), label = 'U+' + cp.toString(16);
+    assert.ok(glyph, 'missing ' + label);
+    assert.equal(portable.advances[glyph], ADV_EM, label + ' advance');
+    const box = portable.bbox(glyph);
+    assert.ok(box && box.xMax > box.xMin && box.yMax > box.yMin, label + ' outline');
+    if (cp >= 0xf0000) {
+      assert.ok(box.xMin >= LEFT_BEARING - 1 && box.xMax <= ADV_EM - RIGHT_BEARING + 1, label + ' bearing');
+    }
+  }
+  const base = readFont(path.join(FONTS, 'JetBrainsMono-Regular.ttf'));
+  for (const [cp, glyph] of portable.cmap) {
+    if (base.cmap.has(cp)) continue;
+    const box = portable.bbox(glyph);
+    assert.ok(box.xMin >= 0 && box.xMax <= ADV_EM && box.yMin >= portable.descent && box.yMax <= portable.ascent,
+      'ink outside cell U+' + cp.toString(16));
+  }
+});
+
 const failed = checks.filter(row => !row.ok);
 for (const row of checks) if (!row.ok) console.log('FAIL ' + row.name + ': ' + row.why);
 console.log('wa fonts ok (' + checks.length + ' checks, ' + failed.length + ' failed, 0 skipped; '

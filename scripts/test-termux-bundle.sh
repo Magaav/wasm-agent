@@ -68,6 +68,7 @@ make_bundle() { # <dir> [abi] [triple]
   for _a in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
     case "$_a" in */*) mkdir -p "$_d/ui/${_a%/*}" ;; esac; printf 'asset %s\n' "$_a" > "$_d/ui/$_a"
   done
+  rl_terminal_copy "$root/assets/terminal" "$_d" || die 'terminal asset assembly failed'
   printf 'license text\n' > "$_d/LICENSE"
   mkdir -p "$_d/ui/terminal"
   printf 'import("./omni.js");\n' >> "$_d/ui/app.js"
@@ -244,6 +245,15 @@ make_bundle "$modified"
 printf 'tampered\n' >> "$modified/ui/app.js"
 expect_fail 'a modified member is refused' 'bundle_modified' "$modified" "$(bundle_sha "$modified")"
 
+make_bundle "$work/no-profile-face"
+rm "$work/no-profile-face/terminal/WA-Mono-Regular.ttf"
+expect_fail 'advertised terminal face must be present' 'bundle_incomplete' \
+  "$work/no-profile-face" "$(bundle_sha "$work/no-profile-face")"
+make_bundle "$work/profile-tampered"
+printf 'color0=#000000\n' >> "$work/profile-tampered/terminal/colors.properties"
+expect_fail 'modified palette fails bundle verification' 'bundle_modified' \
+  "$work/profile-tampered" "$(bundle_sha "$work/profile-tampered")"
+
 truncated=$work/bundle-truncated
 make_bundle "$truncated"
 head -c 12 "$truncated/wa" > "$truncated/wa.part"
@@ -313,6 +323,9 @@ expect_ok 'a verified bundle installs on a clean node' 'installed' "$bundle" "$g
 [ -f "$install/wa" ] || die 'the runtime was not installed'
 [ -f "$install/bin/wa" ] || die 'the launcher was not installed'
 [ -f "$install/bin/wa-update" ] || die 'the updater was not installed'
+for member in $RL_TERMINAL; do
+  cmp "$root/assets/terminal/$member" "$install/terminal/$member" || die "profile member lost: $member"
+done
 [ -f "$install/bin/release-lib.sh" ] || die 'the updater library was not installed'
 for _a in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
   [ -f "$install/ui/$_a" ] || die "UI asset $_a was not installed"

@@ -260,6 +260,14 @@ Type `wa` to open terminal chat (`/exit` returns to Termux). `wa ui` starts the 
 interface. For configuration and diagnostics use `wa setup` and `wa doctor`. If an older
 installation prints help instead of opening chat, rerun the install command above.
 
+On bundles whose `wa help` lists `setup terminal`, `wa doctor terminal` compares the local
+files with the shipped profile. `wa setup terminal --preview` changes nothing. Opt in with
+`wa setup terminal` to back up `~/.termux/{font.ttf,colors.properties}` and use WA Mono and
+Tokyo Night **in every Termux session**. Run `termux-reload-settings` after applying or
+restoring. `wa setup terminal --undo` restores the original files and refuses to discard
+subsequent edits. Installation and updates alone do not change the Termux theme. Check
+`/icons` in chat after reload; use `/icons wa` only if the profile is loaded.
+
 New Android bundles include the local `wa vault` CLI and the terminal and operation
 helpers. Check `wa vault status`; run `wa vault init` interactively and keep the recovery
 code offline. The launcher prompts for a passphrase on the terminal, not at boot.

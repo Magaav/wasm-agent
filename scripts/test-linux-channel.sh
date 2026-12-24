@@ -140,7 +140,9 @@ digest=$(python3 - "$path" "${WINDOWS_COMMIT_OVERRIDE:-$4}" "$6" "${FAKE_GH_FAIL
 import hashlib, json, pathlib, sys, zipfile
 path, commit, version, fault = pathlib.Path(sys.argv[1]), *sys.argv[2:]
 names = ['wa.exe', 'wa-term.exe', 'wa-operations-supervisor.exe', 'wa-window.exe',
-         'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE']
+         'WebView2Loader.dll', 'ui/index.html', 'scripts/lib/windows-bash.ps1', 'LICENSE',
+         'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt', 'scripts/terminal-profile.ps1']
+if fault == 'missing_terminal_face': names.remove('assets/terminal/WA-Mono-Regular.ttf')
 with zipfile.ZipFile(path, 'w') as package:
     records = []
     for name in names:
@@ -452,7 +454,7 @@ check_cut() (
     && sha256sum "${client_files[@]}" "${archives[@]}" | LC_ALL=C sort -k2 | cmp - SHA256SUMS \
     && sha256sum -c wa-windows-x64.zip.sha256 >/dev/null
 )
-for fault in candidate wrong_target bad_member duplicate_record duplicate_member receipt_swap duplicate_receipt \
+for fault in candidate wrong_target missing_terminal_face bad_member duplicate_record duplicate_member receipt_swap duplicate_receipt \
              tag orphan_tag unknown_release missing_client corrupt_client partial_api duplicate_api moved_tag ok; do
   release="$FAKE_GH_STATE/$EXPECTED_TAG"
   rm -rf "$release" "$release.commit" "$FAKE_GH_STATE/latest" "$mutations"
