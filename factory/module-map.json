@@ -16,7 +16,9 @@
       "paths": [
         "assets/**"
       ],
-      "checks": []
+      "checks": [
+        "omni-terminal"
+      ]
     },
     {
       "id": "benchmarks",
@@ -2858,6 +2860,16 @@
       "checks": []
     },
     {
+      "id": "shell-test-omni-terminal",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-omni-terminal.mjs"
+      ],
+      "checks": [
+        "omni-terminal"
+      ]
+    },
+    {
       "id": "tests",
       "kind": "test",
       "paths": [
@@ -2965,6 +2977,7 @@
         "modules/**"
       ],
       "checks": [
+        "omni-terminal",
         "fast-row-environment",
         "scripts/test-anthropic-api-key.lua",
         "scripts/test-bash-answer-size.lua",
@@ -29354,6 +29367,7 @@
         "scripts/lib/windows-bash.ps1"
       ],
       "checks": [
+        "omni-terminal",
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
@@ -30021,6 +30035,7 @@
         "features-registry",
         "install-front-door",
         "instructions",
+        "linux-channel",
         "lua-tree-manifest",
         "prompt-docs",
         "prove-environment",
@@ -40038,6 +40053,7 @@
         "scripts/package-windows.ps1"
       ],
       "checks": [
+        "omni-terminal",
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
@@ -60778,6 +60794,7 @@
         "scripts/upgrade.sh"
       ],
       "checks": [
+        "omni-terminal",
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
@@ -64617,6 +64634,7 @@
         "scripts/prepare-sentinel-private-install.py",
         "scripts/release-install.sh",
         "scripts/release/install.ps1",
+        "scripts/terminal-profile.ps1",
         "scripts/termux/adopt-existing.sh",
         "scripts/termux/bootstrap.sh",
         "scripts/termux/install-bundle.sh",
@@ -64629,6 +64647,7 @@
         "w"
       ],
       "checks": [
+        "omni-terminal",
         "bootstrap-gate",
         "cli-help",
         "cli-leaves-no-supervisor",
@@ -64793,6 +64812,60 @@
         "whatsapp-go-retired"
       ],
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+    },
+    {
+      "id": "lua-core-surface",
+      "kind": "lua",
+      "paths": [
+        "lua/core/surface.lua"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ]
+    },
+    {
+      "id": "lua-core-surface-wayland",
+      "kind": "lua",
+      "paths": [
+        "lua/core/surface_wayland.lua"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ]
+    },
+    {
+      "id": "row-surface",
+      "kind": "test",
+      "paths": [
+        "scripts/test-surface.lua",
+        "scripts/test-surface-wayland.py"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ],
+      "note": "One Lua row, including offscreen renderer checks on GTK adapter hosts."
+    },
+    {
+      "id": "row-mesh-legacy-roster",
+      "kind": "test",
+      "paths": [
+        "scripts/test-mesh-legacy-roster.lua"
+      ],
+      "checks": [
+        "scripts/test-mesh-legacy-roster.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "wa-term-wasi",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/wa-term-wasi/**"
+      ],
+      "wit": [
+        "wit/term-view/"
+      ],
+      "checks": []
     }
   ]
 }

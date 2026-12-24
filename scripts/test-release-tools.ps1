@@ -7,17 +7,23 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $utf8 = New-Object Text.UTF8Encoding($false)
 $checks = 0
 
-function New-Fixture([string]$Name, [switch]$Legacy) {
+function New-Fixture([string]$Name, [switch]$Legacy, [switch]$ImportOnly) {
   $folder = Join-Path $work $Name
   New-Item -ItemType Directory -Path $folder | Out-Null
   $assets = @(Get-WaReleaseFiles)
   if ($Legacy) {
+    $assets = @($assets | Where-Object { $_ -cne 'scripts/terminal-profile.ps1' -and $_ -cnotlike 'assets/terminal/*' })
     $assets = ($assets -cne 'scripts/lib/windows-bash.ps1' -cne 'wa-term.exe') -replace '^scripts/upgrade-managed\.ps1$', 'scripts/upgrade.sh'
+  }
+  if ($Legacy -or $ImportOnly) {
+    $assets = @($assets | Where-Object { $_ -cne 'ui/omni.js' -and $_ -cnotlike 'ui/terminal/*' })
   }
   $records = @(foreach ($asset in $assets) {
     $path = Join-Path $folder $asset
     New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
-    if (!$Legacy -and $asset -like 'scripts/*.ps1' -and $asset -ne 'scripts/first-run.ps1') {
+    if ($ImportOnly -and $asset -ceq 'ui/app.js') {
+      [IO.File]::WriteAllText($path, 'import("./omni.js")', $utf8)
+    } elseif (!$Legacy -and $asset -like 'scripts/*.ps1' -and $asset -ne 'scripts/first-run.ps1') {
       Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot) $asset) -Destination $path
     } else {
       [IO.File]::WriteAllText($path, "synthetic fixture: $Name $asset`n", $utf8)
@@ -74,10 +80,16 @@ try {
     $bytes = [IO.File]::ReadAllBytes($path); $bytes[0] = 88
     [IO.File]::WriteAllBytes($path, $bytes)
   } 'asset_hash_mismatch'
+  foreach ($member in @('ui/omni.js', 'ui/terminal/display.wasm', 'ui/terminal/profile.json',
+                         'ui/terminal/WA-Mono-Regular.ttf', 'ui/terminal/LICENSE.txt')) {
+    if ($files -cnotcontains $member) { throw "missing_view_inventory: $member" }
+  }
+  Reject 'missing-display-guest' { param($p); Remove-Item -LiteralPath (Join-Path $p 'ui/terminal/display.wasm') } 'does not exist'
   Reject 'truncated-file' {
     param($p); [IO.File]::WriteAllText((Join-Path $p 'ui/app.js'), 'x', $utf8)
   } 'asset_size_mismatch'
   Reject 'missing-asset' { param($p); Remove-Item -LiteralPath (Join-Path $p 'WebView2Loader.dll') } 'does not exist'
+  Reject 'missing-terminal-font' { param($p); Remove-Item -LiteralPath (Join-Path $p 'assets/terminal/WA-Mono-Regular.ttf') } 'does not exist'
   Reject 'unexpected-config' {
     param($p); [IO.File]::WriteAllText((Join-Path $p 'env'), 'not-a-real-secret', $utf8)
   } 'unexpected_asset'
@@ -126,7 +138,7 @@ try {
 
   # Run only the packaged maintenance script and its actual helpers; no native binaries.
   $root = Join-Path $work 'Local AppData'
-  $installed = New-Fixture 'Local AppData/wasm-agent-service' -Legacy
+  $installed = New-Fixture 'Local AppData/wasm-agent-service' -ImportOnly
   $homeDir = Join-Path $root 'wasm-agent-service-data'
   $private = Join-Path $homeDir '.wasm-agent'
   $cli = Join-Path $root 'wasm-agent-service-cli'
@@ -181,6 +193,13 @@ try {
   }
   Push-Location $work
   try {
+    # The prior manifest and all file hashes match, but the page needs the missing view.
+    $response = 'cancel'
+    Refuse-Upgrade 'incomplete_terminal_view'
+    [IO.Directory]::Move($installed, (Join-Path $work 'import-only'))
+    $installed = New-Fixture 'Local AppData/wasm-agent-service' -Legacy
+    $oldProgram = Snapshot $installed
+    $response = 'UPGRADE'
     [IO.File]::WriteAllText($envFile, "WASM_AGENT_NODE_ROLE=master`nWASM_AGENT_MANAGED=1`n")
     Refuse-Upgrade 'managed_guest_required'
     [IO.File]::WriteAllText($envFile, "WASM_AGENT_NODE_ROLE=guest`nWASM_AGENT_MANAGED=1`n")

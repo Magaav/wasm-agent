@@ -106,7 +106,8 @@ function snapshotWithIdentity(root,install,manifest,environment,identity) {
  // these serves 404s and cannot install its own fonts. The declaration is read from upgrade.sh exactly as
  // UI_FILES is - the closure is still the INSTALLER's own answer, and the exact-set rule below is unchanged.
  const declaredFonts=/^UI_FONT_FILES="([^"]+)"$/m.exec(upgradeScript);
- const uiFiles=[...declared[1].split(/\s+/),...(declaredFonts?declaredFonts[1].split(/\s+/):[])].sort();
+ const declaredView=/^UI_VIEW_FILES="([^"]+)"$/m.exec(upgradeScript);
+ const uiFiles=[declared,declaredFonts,declaredView].filter(Boolean).flatMap(list=>list[1].split(/\s+/)).sort();
  if(uiFiles.some(n=>!UI_ASSET_NAME.test(n))||!uiFiles.includes('index.html')||files(path.join(install,'ui')).some(n=>!uiFiles.includes(n)&&!uiFiles.some(asset=>n===asset+'.pre-upgrade'))||digest(path.join(root,'ui'),uiFiles)!==digest(path.join(install,'ui'),uiFiles))throw Error('ui_mismatch');
  const scriptFiles=manifest || files(path.join(install,'scripts')).filter(n=>fs.existsSync(path.join(root,'scripts',n))&&fs.statSync(path.join(root,'scripts',n)).isFile());
  for(const name of ['deploy.sh','upgrade.sh','verify-install.sh','lib/service-target.sh','sentinel-install-proof.mjs','sentinel-return-prepare.sh'])if(!scriptFiles.includes(name))throw Error('required_script_missing:'+name);

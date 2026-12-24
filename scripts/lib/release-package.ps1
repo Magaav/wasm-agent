@@ -6,13 +6,16 @@ function Get-WaReleaseFiles {
     'wa.exe', 'wa-operations-supervisor.exe', 'wa-term.exe', 'wa-window.exe', 'wa-sentinel.exe', 'WebView2Loader.dll',
     'ui/index.html', 'ui/style.css', 'ui/app.js', 'ui/components.js', 'ui/render.wasm',
     'ui/manifest.webmanifest', 'ui/service-worker.js', 'ui/icon-192.png', 'ui/icon-512.png',
+    'ui/omni.js', 'ui/terminal/display.wasm', 'ui/terminal/profile.json',
+    'ui/terminal/WA-Mono-Regular.ttf', 'ui/terminal/LICENSE.txt',
     'ui/fonts.css', 'ui/fonts/waIcons-Regular.ttf', 'ui/fonts/JetBrainsMono-Regular.ttf',
     'ui/fonts/JetBrainsMono-Bold.ttf', 'ui/fonts/OFL-JetBrainsMono.txt',
     'ui/fonts/LICENSE-SymbolsNerdFont-MIT.txt',
     'scripts/upgrade-managed.ps1', 'LICENSE', 'README.md', 'AGENTS.runtime.md',
     'bin/wa.cmd', 'scripts/first-run.ps1', 'scripts/lib/first-run.ps1',
     'scripts/lib/release-package.ps1', 'scripts/lib/managed-guest.ps1',
-    'scripts/lib/windows-bash.ps1', 'install.ps1'
+    'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt',
+    'scripts/terminal-profile.ps1', 'scripts/lib/windows-bash.ps1', 'install.ps1'
   )
 }
 

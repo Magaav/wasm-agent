@@ -226,10 +226,19 @@ free_port() {
 echo "--- 1. a release WITH the faces: they reach the installed ui/, fonts.css first and the faces beside it ---"
 RELEASE="$WORK/release-with-fonts"
 make_release "$RELEASE" new yes
+# A release opts in by importing the module, not by the existence of a file
+# that might have gone missing during packaging.
+view='omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt'
+mkdir "$RELEASE/ui/terminal"
+printf 'import("./omni.js");\n' >> "$RELEASE/ui/app.js"
+for item in $view; do printf 'view %s\n' "$item" > "$RELEASE/ui/$item"; done
 INST="$(install_for with-fonts)"
 OUT="$(run_upgrade "$INST" "$RELEASE")"
 printf '%s\n' "$OUT" | sed 's/^/    /'
 if [ -f "$INST/ui/fonts.css" ]; then ok "the installed ui/ carries fonts.css"; else bad "the installed ui/ has no fonts.css (the page loads it): $OUT"; fi
+for item in $view; do
+  if cmp -s "$RELEASE/ui/$item" "$INST/ui/$item"; then ok "installed ui/$item"; else bad "missing or changed ui/$item"; fi
+done
 faces_present=0
 for face in waIcons-Regular.ttf JetBrainsMono-Regular.ttf JetBrainsMono-Bold.ttf OFL-JetBrainsMono.txt LICENSE-SymbolsNerdFont-MIT.txt; do
   [ -f "$INST/ui/fonts/$face" ] && faces_present=$((faces_present + 1))
@@ -274,8 +283,28 @@ else
   bad "the older release's index.html did not reach the installed ui/: $OUT3"
 fi
 
-rm -rf "$WORK"
-trap - EXIT
+echo '--- 4. a partial terminal view must not replace a working UI ---'
+for item in terminal/display.wasm terminal/LICENSE.txt all; do
+  BROKEN="$WORK/broken-${item##*/}"
+  cp -R "$RELEASE" "$BROKEN"
+  if [ "$item" = all ]; then
+    rm -rf "$BROKEN/ui/terminal" "$BROKEN/ui/omni.js"
+    missing=omni.js
+  else
+    rm "$BROKEN/ui/$item"
+    missing=$item
+  fi
+  BEFORE="$(install_for "incomplete-${item##*/}")"
+  if WHY="$(run_upgrade "$BEFORE" "$BROKEN")"; then
+    bad "accepted terminal view missing $item"
+  elif [[ $WHY == *"missing release UI asset: $missing"* ]] && [[ $(cat "$BEFORE/ui/index.html") == 'old index' ]]; then
+    ok "missing $item refused before the UI swap"
+  else
+    bad "wrong refusal or changed UI for $item: $WHY"
+  fi
+done
+
+# Leave the EXIT trap armed so it can reap the scratch listeners on success too.
 if [ "$failed" -eq 0 ]; then echo "ui fonts install: ok ($checks checks)"; exit 0; fi
 echo "ui fonts install: FAILED ($checks checks, $failed failed)"
 exit 1

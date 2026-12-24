@@ -54,6 +54,7 @@ function check(name, condition, detail = '') {
 // ---- the fixture: every completion answers at once, and counts what it served --------------------
 const KEY = 'sk-sessions-switch-fixture-key';
 let completions = 0;
+let release;
 // One held completion (the third: two turns have already run above it): the turn that is still running
 // while the reader switches away.
 const HOLD_MS = 9000;
@@ -62,8 +63,9 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     const index = completions;
     completions += 1;
+    const headers = () => res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
     const answer = () => {
-      res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
+      if (!res.headersSent) headers();
       res.write('data: ' + JSON.stringify({id: 's', choices: [{index: 0, delta: {role: 'assistant', content: 'answer ' + index}, finish_reason: null}]}) + '\n\n');
       res.write('data: ' + JSON.stringify({id: 's', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]}) + '\n\n');
       res.write('data: [DONE]\n\n');
@@ -71,7 +73,13 @@ const server = http.createServer((req, res) => {
     };
     // The third answer is HELD: that is the turn a switch happens in the middle of.
     if (index === 2) setTimeout(answer, HOLD_MS);
-    else answer();
+    else if (index === 3) {
+      // Keep delivering events (the interpreter handles switches between them).
+      headers();
+      const pulse = setInterval(() => res.write('data: ' + JSON.stringify({id:'s', choices:[{index:0,
+        delta:{reasoning_content:' thinking'}, finish_reason:null}]}) + '\n\n'), 150);
+      release = () => { clearInterval(pulse); release = null; answer(); };
+    } else answer();
   });
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -394,11 +402,58 @@ try {
   await waitFor(() => screen().includes(ids.b), 'the actual session id after switching', 10000);
   check('Enter opens the selected live session without submitting a prompt', completions === 3);
 
-  check('the fixture served every model call', completions >= 3, 'completions=' + completions);
+  // Both sessions are running. Leave beta scrolled up: Fleet does not submit a
+  // draft, so the regular Enter path's jump to the latest output cannot help.
+  const send = (...keys) => tmux(['send-keys', '-t', SESSION, ...keys]);
+  const runRow = () => screen().trimEnd().split('\n').at(-5) || '';
+  const elapsed = () => Number(runRow().match(/·(\d+)s Δ↑/)?.[1]);
+  send('/session ' + ids.a, 'Enter');
+  await waitFor(() => screen().includes('switched to alpha renamed'), 'alpha for round trip', 10000);
+  const beforeTrip = counts();
+  send('keep working', 'Enter');
+  await waitFor(() => release && elapsed() >= 1, 'the original run clock', 15000);
+  const openFleet = async name => {
+    send('Left');
+    await waitFor(() => screen().includes('This session') && screen().includes(name) &&
+      screen().includes('2 running'), 'Fleet: ' + name, 8000);
+  };
+  await openFleet('beta');
+  send('Down', 'Enter');
+  await waitFor(() => screen().includes('viewing beta') && runRow().includes('continued here'), 'live beta', 8000);
+  check('beta history did not finish alpha or inherit its timer', !screen().split('viewing beta').pop().includes('Δ↑'));
+  send('-l', '\x1b[<64;8;10M');
+  await waitFor(() => screen().includes('more lines'), 'wheel scroll in beta', 5000);
+  const scrolled = screen();
+  await openFleet('alpha renamed');
+  send('Escape');
+  await waitFor(() => screen() === scrolled, 'cancel preserves scrollback', 5000);
+  check('canceling Fleet keeps the scrolled position', true);
+  await openFleet('alpha renamed');
+  send('Down', 'Enter');
+  await waitFor(() => screen().includes('its turn is still running') && runRow().includes('Δ↑'),
+    'latest alpha output and live status, not a frozen beta viewport', 8000);
+  const returned = elapsed();
+  check('the same run timer returns above the composer', returned >= 1, runRow());
+  await waitFor(() => elapsed() > returned, 'the returned timer keeps ticking', 5000);
+  send('-l', '\x1b[<64;8;10M');
+  await waitFor(() => screen().includes('more lines'), 'wheel scroll after return', 5000);
+  const top = () => screen().split('\n').slice(1, 12).join('\n');
+  const wheel = top();
+  send('PageUp');
+  await waitFor(() => top() !== wheel, 'Page Up after wheel scroll', 5000);
+  check('wheel and Page Up work back in alpha', true);
+  send('draft-check');
+  await waitFor(() => screen().includes('draft-check'), 'typing after Fleet return', 5000);
+  check('the draft remains interactive during the original run', completions === 4 && !!release);
+  release();
+  await waitFor(() => counts()[0].count === beforeTrip[0].count + 2, 'alpha stores the answer', 10000);
+  check('the round trip left beta untouched', counts()[1].count === beforeTrip[1].count);
+  check('the fixture served every model call', completions === 4, 'completions=' + completions);
   check('the provider key is in no file the session wrote', !spawnSync('grep', ['-rlF', KEY, WORK], {encoding: 'utf8'}).stdout);
 } catch (error) {
   check('the run completed without an exception', false, error && error.message);
 } finally {
+  if (release) release();
   if (started) tmux(['kill-session', '-t', SESSION]);
   server.close();
   const kept = process.env.KEEP ? WORK : null;

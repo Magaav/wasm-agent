@@ -3159,7 +3159,7 @@ function M:run_body(text, images)
       -- milliseconds and read as if nothing had been retried at all. The wait is said in the run, so a
       -- reader sees the retry happening instead of only its outcome.
       local wait_ms = provider.response_timeout_backoff_ms(response_attempt)
-      self.emit({ type = "status", text = string.format(
+      self.emit({ type = "status", provider_retry = "attempt", text = string.format(
         "provider did not start a response in time - retrying in %ds (%d/%d)",
         math.floor(wait_ms / 1000), response_attempt, response_retries) })
       telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{
@@ -3356,7 +3356,7 @@ function M:run_body(text, images)
       local counted = uncapped
         and string.format("%d, no limit - it waits until the wait stops helping, Esc stops the run)", transient_attempt)
         or string.format("%d/%d)", transient_attempt, transient_limit)
-      self.emit({ type = "status", text = connection_lost
+      self.emit({ type = "status", provider_retry = "attempt", text = connection_lost
         and (link_unbounded
           and string.format("waiting for the network · %s unreachable · retry in %ds (%s",
             provider_name, math.max(1, math.floor(wait_ms / 1000 + 0.5)), counted)
@@ -3476,7 +3476,7 @@ function M:run_body(text, images)
     -- as the first attempt never left, and a line claiming an outage would be noise.
     if ok and link_down_since and (host.now() - link_down_since) >= 1 then
       local seconds = math.max(0, math.floor(host.now() - link_down_since))
-      self.emit({ type = "status", text = string.format("network back after %dm%02ds",
+      self.emit({ type = "status", provider_retry = "recovered", text = string.format("network back after %dm%02ds",
         math.floor(seconds / 60), seconds % 60) })
       telemetry.event(self.session_id,self.run_id,"","provider_retry","recovered",{after_s=seconds})
       link_down_since = nil
@@ -3770,7 +3770,7 @@ function M:run_body(text, images)
         self.stream_cuts=self.stream_cuts+1
         local wait_ms=provider.stream_cut_backoff_ms(self.stream_cuts)
         local partial=provider.visible_text(result.content or "")
-        self.emit({type="status",text=string.format(
+        self.emit({type="status",provider_retry="attempt",text=string.format(
           "the provider cut the reply mid-stream - asking it to continue in %ds (%d/%d); no partial tool call was run",
           math.floor(wait_ms/1000),self.stream_cuts,provider.stream_cut_retries())})
         telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{

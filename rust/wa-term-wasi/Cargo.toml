@@ -1,0 +1,28 @@
+[package]
+name = "wa-term-wasi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A display library for an embedder, not an installed CLI or service component.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wa-term = { path = "../wa-term" }
+wit-bindgen = "0.63"
+
+# Only the native parity harness needs a Wasmtime engine. Never linked into
+# the guest or the native terminal.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
+wasmtime-wasi = { version = "50", default-features = false, features = ["p2"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = "s"
+strip = true

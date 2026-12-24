@@ -68,7 +68,13 @@ make_bundle() { # <dir> [abi] [triple]
   for _a in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
     case "$_a" in */*) mkdir -p "$_d/ui/${_a%/*}" ;; esac; printf 'asset %s\n' "$_a" > "$_d/ui/$_a"
   done
+  rl_terminal_copy "$root/assets/terminal" "$_d" || die 'terminal asset assembly failed'
   printf 'license text\n' > "$_d/LICENSE"
+  mkdir -p "$_d/ui/terminal"
+  printf 'import("./omni.js");\n' >> "$_d/ui/app.js"
+  for _a in omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt; do
+    printf 'view %s\n' "$_a" > "$_d/ui/$_a"
+  done
   {
     printf 'source_commit=%s\n' "$bundle_commit"
     printf 'source_remote=%s\n' "$bundle_remote"
@@ -239,6 +245,15 @@ make_bundle "$modified"
 printf 'tampered\n' >> "$modified/ui/app.js"
 expect_fail 'a modified member is refused' 'bundle_modified' "$modified" "$(bundle_sha "$modified")"
 
+make_bundle "$work/no-profile-face"
+rm "$work/no-profile-face/terminal/WA-Mono-Regular.ttf"
+expect_fail 'advertised terminal face must be present' 'bundle_incomplete' \
+  "$work/no-profile-face" "$(bundle_sha "$work/no-profile-face")"
+make_bundle "$work/profile-tampered"
+printf 'color0=#000000\n' >> "$work/profile-tampered/terminal/colors.properties"
+expect_fail 'modified palette fails bundle verification' 'bundle_modified' \
+  "$work/profile-tampered" "$(bundle_sha "$work/profile-tampered")"
+
 truncated=$work/bundle-truncated
 make_bundle "$truncated"
 head -c 12 "$truncated/wa" > "$truncated/wa.part"
@@ -251,6 +266,21 @@ make_bundle "$missing"
 rm -f "$missing/ui/service-worker.js"
 expect_fail 'a bundle with a missing member is refused' 'bundle_incomplete' \
   "$missing" "$(bundle_sha "$missing")"
+
+missing_view=$work/bundle-missing-view
+make_bundle "$missing_view"
+rm -f "$missing_view/ui/terminal/display.wasm"
+expect_fail 'an advertised web renderer must be present' 'bundle_incomplete' \
+  "$missing_view" "$(bundle_sha "$missing_view")"
+
+# A layout with fonts but no web view predates this feature. Select it from
+# its own inventory, not from the layout of the installer reading it.
+prior=$work/prior-view
+mkdir -p "$prior/ui"
+printf 'old page\n' > "$prior/ui/app.js"
+printf 'asset  ui/fonts.css\n' > "$prior/installed.sha256"
+[ "$(rl_bundle_ui_assets "$prior")" = "$RL_UI_BASE $RL_UI_FONTS" ] || die 'legacy UI inventory changed'
+ok 'pre-view fonts inventory is still recognized'
 
 nomanifest=$work/bundle-nomanifest
 make_bundle "$nomanifest"
@@ -293,9 +323,15 @@ expect_ok 'a verified bundle installs on a clean node' 'installed' "$bundle" "$g
 [ -f "$install/wa" ] || die 'the runtime was not installed'
 [ -f "$install/bin/wa" ] || die 'the launcher was not installed'
 [ -f "$install/bin/wa-update" ] || die 'the updater was not installed'
+for member in $RL_TERMINAL; do
+  cmp "$root/assets/terminal/$member" "$install/terminal/$member" || die "profile member lost: $member"
+done
 [ -f "$install/bin/release-lib.sh" ] || die 'the updater library was not installed'
 for _a in index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt; do
   [ -f "$install/ui/$_a" ] || die "UI asset $_a was not installed"
+done
+for _a in omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt; do
+  cmp "$bundle/ui/$_a" "$install/ui/$_a" || die "terminal view asset lost: $_a"
 done
 ok 'the installed closure is the whole bundle closure (runtime, launcher, updater, UI, LICENSE)'
 

@@ -38,6 +38,11 @@ function Assert-GuestLayout {
 function Test-InstalledPackage([string]$Path) {
   # Only the old side may have the shell stub, pre-MinGit or pre-renderer inventory.
   $files = @(Get-WaReleaseFiles)
+  # Only a complete pre-profile inventory is a valid predecessor. The full
+  # manifest and file hashes below still reject a partial or damaged profile.
+  if (!(Test-Path -LiteralPath (Join-Path $Path 'scripts/terminal-profile.ps1'))) {
+    $files = @($files | Where-Object { $_ -cne 'scripts/terminal-profile.ps1' -and $_ -cnotlike 'assets/terminal/*' })
+  }
   if (Test-Path -LiteralPath (Join-Path $Path 'scripts/upgrade.sh')) {
     $files = $files -replace '^scripts/upgrade-managed\.ps1$', 'scripts/upgrade.sh'
     if (!(Test-Path -LiteralPath (Join-Path $Path 'scripts/lib/windows-bash.ps1'))) {
@@ -45,7 +50,18 @@ function Test-InstalledPackage([string]$Path) {
       if (!(Test-Path -LiteralPath (Join-Path $Path 'wa-term.exe'))) { $files = $files -cne 'wa-term.exe' }
     }
   }
-  Test-WaPackageInventory $Path $files
+  # A pre-view installation must match the entire prior inventory. Keeping
+  # even one view asset or a manifest record will fail the checks below.
+  if (!(Test-Path -LiteralPath (Join-Path $Path 'ui/omni.js'))) {
+    $files = @($files | Where-Object { $_ -cne 'ui/omni.js' -and $_ -cnotlike 'ui/terminal/*' })
+  }
+  $verified = Test-WaPackageInventory $Path $files
+  # Read only after the inventory has rejected links and verified the files.
+  if ($files -cnotcontains 'ui/omni.js' -and
+      (Select-String -LiteralPath (Join-Path $Path 'ui/app.js') -SimpleMatch -CaseSensitive -Quiet -Pattern './omni.js')) {
+    throw 'incomplete_terminal_view'
+  }
+  $verified
 }
 
 function Assert-Stopped {

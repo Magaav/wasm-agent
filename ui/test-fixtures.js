@@ -439,7 +439,7 @@ window.fetch = function (input, init) {
   // node by accident is how this harness queued real runs. API routes are where a run is spent, so they
   // must be stubbed. Static assets cost nothing and one of them is a real file the checks need (the wasm
   // markdown renderer), so those may be fetched. A route that genuinely needs the live node asks by name.
-  const isStaticAsset = /\.(wasm|css|js|png|jpg|svg|woff2?|ico)$/.test(path);
+  const isStaticAsset = path === 'terminal/profile.json' || /\.(wasm|css|js|png|jpg|svg|woff2?|ico)$/.test(path);
   if ((window.__fixtures.__allowReal || isStaticAsset) && realFetch) return realFetch(input, init);
   return Promise.reject(new Error("no fixture for " + url + " - the harness does not reach the real node"));
 };

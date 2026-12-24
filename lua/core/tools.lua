@@ -547,6 +547,7 @@ M.admin = {
   -- fighting the debug endpoint, falling back to PowerShell one-liners mangled by
   -- the shell, and briefly overwriting the installed app.js to instrument it.
   -- None of that was needed - the UI is a page this node serves.
+  dofile('lua/core/surface.lua').schema(schema),
   schema("client", "Act on the user's machine at their request: screenshot, mouse, keyboard, a shell on their machine, and a browser (Chrome DevTools). Workspace-bound sessions cannot invoke client, including status; inspect tool_search/capabilities execution metadata first. After a runtime client failure ask `status`; after a workspace refusal do not retry client/status. Use `browser` to browse (target: open/read/list/eval/close/activate/quit) and `cdp` only as the low-level escape hatch. This is not how to inspect the wasm-agent UI - that is a page this node serves, so fetch it or load it in a headless browser.", {
     action = { type = "string", enum = { "screenshot", "frame", "click", "move", "type", "key", "shell", "status", "browser", "cdp" } },
     x = { type = "integer" }, y = { type = "integer" },
@@ -812,6 +813,7 @@ local CUES = {
   grep = "Find lines matching literal text",
   graph = "Retrieve symbol source, trace relationships, or audit patch impact",
   diagnose = "Run a fixed read/grep check sequence once",
+  surface = "Draw click-through desktop overlays: strokes, arrows, spotlight masks, cursor halo or live control hints",
   client = "Act on the user's machine: screen, mouse, keyboard, browser",
   shell = "Run a shell command on the client machine",
   wave_autoflush = "Control coordinator acceptance and durable wave-end installation obligation",
@@ -1302,7 +1304,7 @@ local function target_identity(path)
   return platform.os()=='windows' and path:lower() or path
 end
 
-local WORKSPACE_UNSUPPORTED={shell=true,client=true,[AT]=true,spell_run=true}
+local WORKSPACE_UNSUPPORTED={shell=true,client=true,surface=true,[AT]=true,spell_run=true}
 local WORKSPACE_FIXED={write=true,edit=true,bash=true,codemode=true}
 local function workspace_effectful(name,args)
   return WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name]
@@ -2050,9 +2052,13 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if args.action=="reconcile" then return resources.reconcile(args) end
     return {error="unknown_resource_action"}
   end
+  if name=="surface" and (ctx.peer_call or ctx.subagent) then
+    return {error="surface_local_only",effect="none"}
+  end
+  local presenting=name=="surface" and (args.action=="draw" or args.action=="halo" or args.action=="targets")
   local observing=name=="client" and OBSERVING_CLIENT_ACTIONS[args.action or ""]
   local client_bound_spell=name=="spell_run" and spellslib.needs_client(args.name)
-  if ctx.run_id and not observing and (name=="client" or name=="shell" or client_bound_spell) then
+  if ctx.run_id and not observing and (presenting or name=="client" or name=="shell" or client_bound_spell) then
     local claimed=resources.claim(ctx,{"client:local"})
     if not claimed.ok then claimed=reuse_own_client_claim(ctx,claimed) end
     if not claimed.ok then return claimed end
@@ -2782,6 +2788,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return {error=err or 'graph_error'}
     end
     return result
+  elseif name == "surface" then
+    return dofile("lua/core/surface.lua").call(args,ctx)
   elseif name == "client" then
     local ok, raw = pcall(host.client, args.action or "", json.encode(args))
     if not ok then return { error = tostring(raw) } end

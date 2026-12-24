@@ -2504,6 +2504,8 @@ check fast-rows bash scripts/test-fast-rows.sh
 # It ran only in the nightly gate (scripts/test.sh), and main drifted to 19 unassigned paths and an unknown kind
 # between 11/12 and 14/12 - each one a path that silently made every proof a whole-suite run. Seconds; a core check.
 check module-map node scripts/test-module-map.mjs
+# Run the browser adapter and the shipped reactor without Chromium, Rust or a live WA node.
+check omni-terminal node scripts/test-omni-terminal.mjs
 # THE STOP AT THE FIRST RED (plan step 5): the switch's three helpers, read out of this file, plus the wiring that puts
 # them in run_lua's path and arms them only at the prove door. It does not run a batch - that needs a binary.
 check fast-stop-first bash scripts/test-fast-stop-first.sh

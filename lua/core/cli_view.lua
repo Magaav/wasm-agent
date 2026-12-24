@@ -1169,6 +1169,12 @@ end
 -- The host refuses AGAIN, by name, whatever it cannot draw (`host.opening_start`), so a wrong answer
 -- here costs a frame and never a broken screen.
 M.OPENING_COLUMNS, M.OPENING_ROWS = 60, 14
+-- Native Android only. Desktop windows, SSH and noninteractive output keep the existing layout.
+M.PHONE_COLUMNS = 34
+function M.phone_welcome(os_name, live, editor, width)
+  return os_name == "android" and live == true and editor == true
+    and width ~= nil and width < M.OPENING_COLUMNS
+end
 
 function M.opening(o)
   o = o or {}
@@ -1183,7 +1189,8 @@ function M.opening(o)
   if (getenv("NO_COLOR") or "") ~= "" then return false, "no_color" end
   if (getenv("TERM") or "") == "dumb" then return false, "dumb_terminal" end
   local columns, rows = tonumber(o.columns), tonumber(o.rows)
-  if columns and columns < M.OPENING_COLUMNS then return false, "too_small" end
+  local minimum = o.os == "android" and M.PHONE_COLUMNS or M.OPENING_COLUMNS
+  if columns and columns < minimum then return false, "too_small" end
   if rows and rows < M.OPENING_ROWS then return false, "too_small" end
   return true, "default"
 end
@@ -1519,6 +1526,7 @@ function METHODS:finish_line()
 end
 
 function METHODS:write(text, mark)
+  self.retry_count = nil -- Only a retry still at the end of the transcript can be rewritten.
   local count, only = trailing_newlines(text)
   if count then self.tail_nl = only and ((self.tail_nl or 0) + count) or count end
   -- Output - the transcript, a tool line, an answer - belongs in the region above the status and
@@ -1533,8 +1541,8 @@ function METHODS:write(text, mark)
     -- `mark` says what this write IS, not just what it says: "request" is the reader's own turn,
     -- which the host keeps pinned on the window's top row while its answer scrolls (Victor, 23/11
     -- 11:20Z). The plain layout ignores it, and so does a host that does not draw a transcript.
-    pcall(host.transcript_write, text, mark)
-    return
+    local ok, written = pcall(host.transcript_write, text, mark)
+    return ok and written ~= false
   end
   if self.screen then
     self:screen_on()
@@ -1603,7 +1611,7 @@ end
 function METHODS:line(text)
   self:clear()
   self:finish_line()
-  self:write(tostring(text or "") .. "\n")
+  return self:write(tostring(text or "") .. "\n")
 end
 
 -- The status line with its two moving parts left as tokens: `{m}` is the spinner mark and
@@ -2271,6 +2279,7 @@ function METHODS:session_log()
 end
 
 function METHODS:paint(force)
+  if self.turn_hidden then return end
   -- The console draws every event as its own line, so a line rewritten in place has nothing
   -- to say and would fight it for the cursor.
   if self.console then return end
@@ -2668,6 +2677,7 @@ function METHODS:accepted(text)
     self:open_frame()
     local called, adopted = pcall(host.transcript_adopt, text, rows)
     if called and adopted then
+      self.retry_count = nil
       self.tail_nl = 2
       if self.turn then self:paint(true) end
       return
@@ -3062,7 +3072,29 @@ function METHODS:delta_reset(answer)
   self.dstream = nil
 end
 
+-- The clock and counters belong to the turn. Partial text and rewrite offsets
+-- belong to the old transcript tail: never flush them into the next session.
+function METHODS:pause_turn()
+  self:clear()
+  if self.editor and self.stdout and host.editor_status then pcall(host.editor_status, false) end
+  if self.pending then self:progress("finish"); self:tool_live("") end
+  self.pending, self.code, self.code_done = nil, nil, nil
+  self.run_stream, self.code_streamed, self.code_stream_rows = nil, nil, nil
+  self.flow_kind, self.flow_held, self.say_buf, self.say_partial, self.say_md = nil, 0, nil, nil, nil
+  self.commentary_open, self.dstream, self.reasoning_streamed, self.deltas = nil, nil, nil, 0
+  self.shown, self.shown_cols, self.phase = nil, 0, ""
+  self:model_spoke()
+end
+
+function METHODS:resume_turn()
+  if not self.turn then return end
+  if self.editor and self.stdout and host.editor_status then pcall(host.editor_status, true) end
+  self:paint(true)
+  self:live_footer()
+end
+
 function METHODS:run_started()
+  self.retry_count = nil
   self.reasoning_streamed = nil
   self:flow_end()
   self.runs = self.runs + 1
@@ -3885,6 +3917,45 @@ function METHODS:console_event(event)
   end
 end
 
+-- Count the real turn even when its transcript is hidden. Its checkpoints,
+-- stream fragments and output must never advance the session on screen.
+function METHODS:count_event(event)
+  if event.type == "round" then
+    self.live_run_id = event.run_id -- Don't replay this stream's retries from the ledger.
+    local previous = self.round
+    self.round = tonumber(event.n) or (self.round + 1)
+    self.total_rounds = self.total_rounds + math.max(0, self.round - previous)
+    if self.turn then self.turn.rounds = self.round; self.turn.step_started = self.now() end
+  elseif event.type == "tool" and not event.quiet then
+    if self.turn then self.turn.tools = self.turn.tools + 1 end
+    self.session_tools = (self.session_tools or 0) + 1
+  elseif event.type == "usage" then
+    self.totals = event.total or self.totals
+    -- Context is the last call's prompt, not the session's running sum.
+    self.context = tonumber(event.prompt) or self.context
+  end
+end
+
+-- A model start repaints the ticker between attempts, but writes no chat. Keep updating the
+-- last retry until real output intervenes. A pipe (or a host without that row) still gets a line.
+local function status_notice(self, text, retry)
+  local function row(suffix)
+    local limit = retry and (self.limit - 2 - columns(suffix)) or self.limit
+    return paint("! " .. M.clip(text, limit) .. suffix, "yellow", self.live)
+  end
+  if retry and self.retry_count and self.screen and self:transcript() and host.transcript_rewrite then
+    local count = self.retry_count + 1
+    local suffix = retry == "attempt" and (" ×" .. count) or ""
+    self:open_frame()
+    local ok, replaced = pcall(host.transcript_rewrite, -1, row(suffix))
+    if ok and replaced then
+      self.retry_count = retry == "attempt" and count or nil
+      return
+    end
+  end
+  if self:line(row("")) and retry == "attempt" then self.retry_count = 1 end
+end
+
 function METHODS:event(event)
   local kind = event.type
   if kind == "reasoning" and event.chars and not event.complete then kind = "reasoning_delta" end
@@ -3952,16 +4023,13 @@ function METHODS:event(event)
       -- then takes a row of its own - after the text, never inside it.
       local saying = self.flow_kind == "say"
       self:flow_end()
-      self:line(paint("! " .. M.clip(text, self.limit), "yellow", self.live))
+      status_notice(self, text, event.provider_retry)
       -- The answer the notice interrupted is not over: the rest of it continues on the next
       -- row, as the same paragraph rather than a new one (no blank line, no second gap).
       if saying then self.flow_kind, self.flow_held = "say", 0 end
     end
   elseif kind == "round" then
-    local previous = self.round
-    self.round = tonumber(event.n) or (self.round + 1)
-    self.total_rounds = self.total_rounds + math.max(0, self.round - previous)
-    if self.turn then self.turn.rounds = self.round; self.turn.step_started = self.now() end
+    self:count_event(event)
     -- A round boundary is a new model call: the wait starts again.
     self:model_waiting()
     self:paint()
@@ -4022,8 +4090,7 @@ function METHODS:event(event)
     -- A routed call is phrased as the tool that runs (`Running bash`), not as `tool_call`.
     self.phase = self.pending.raw and "Running your script"
       or M.phase((M.target(self.pending.name, event.arguments)))
-    if self.turn then self.turn.tools = self.turn.tools + 1 end
-    self.session_tools = (self.session_tools or 0) + 1
+    self:count_event(event)
     self:paint(true)
     self:live_footer()
 -- A recorded file change, drawn as its own block (Victor 20/11). It arrives as an event of its
@@ -4213,10 +4280,7 @@ function METHODS:event(event)
     end
   elseif kind == "usage" then
     self:model_spoke()
-    self.totals = event.total or self.totals
-    -- The context in use is the last model call's prompt, measured by the provider;
-    -- `total.prompt` is the session's running sum and would grow without bound.
-    self.context = tonumber(event.prompt) or self.context
+    self:count_event(event)
     self:paint()
     self:live_footer()
   elseif kind == "compact" then
@@ -4391,6 +4455,24 @@ function M.stored_script_result(content)
   return result
 end
 
+-- A session switch reuses the transcript, not the in-flight renderer. Stored answers
+-- must close their own text without finishing the live turn, and historical tools
+-- must not start tickers, publish progress or add to this console's run counters.
+function METHODS:replay_switch(rows, opts)
+  local history = M.new({ register = false, out = self.out, stdout = self.stdout, live = self.live,
+    limit = self.limit, columns = self.columns_probe, rows = self.rows, now = self.now,
+    getenv = self.getenv, sync = self.sync, session_id = self.session_id })
+  history.screen, history.editor, history.editor_ready = self.screen, self.editor, self.editor_ready
+  history.console, history.context_started = self.console, self.context_started
+  local function skip() end
+  history.paint, history.live_footer, history.progress, history.tool_live = skip, skip, skip, skip
+  history.run_finished = function(v) v.pending = nil end
+  history:replay(rows, opts)
+  self.tail_nl = history.tail_nl
+  self.context_through, self.context_drawn = history.context_through, history.context_drawn
+  self.context_started, self.context_recovery = history.context_started, history.context_recovery
+end
+
 function METHODS:replay(rows, opts)
   -- ONE RENDERER (Victor 27/11, restart-redraws-with-the-current-tui). A stored transcript is drawn by
   -- FEEDING THE SAME EVENTS a live turn emits - reasoning as thinking, commentary as commentary, a tool
@@ -4524,6 +4606,14 @@ function M.banner(opts)
   local product = (opts.product and opts.product ~= "" and opts.product ~= "unknown") and opts.product or nil
   local label = (opts.version and opts.version ~= "" and opts.version ~= "unknown build") and opts.version or nil
   local welcome = paint(STAR, "matrix", live) .. " Welcome to " .. paint("wasm-agent", "bold", live) .. "!"
+  -- The same short block reaches the transcript and the opening. Reserve the normal
+  -- block for recovery and resumed sessions; never abbreviate a recovery instruction.
+  if opts.compact and live and not opts.continued and not opts.unfinished then
+    if product and visible_columns(welcome .. " v" .. product) <= M.PHONE_COLUMNS then
+      welcome = welcome .. paint(" v" .. product, "muted", live)
+    end
+    return table.concat({ divider, welcome, paint("/help  /login  /status", "muted", live) }, "\n")
+  end
   if product then welcome = welcome .. paint(" v" .. product, "muted", live) end
   -- A commit label is prefixed with `v` (`v6a7f613d`); a release tag (`node-<sha12>`) and a pin already carry
   -- their own word and are printed as they are.

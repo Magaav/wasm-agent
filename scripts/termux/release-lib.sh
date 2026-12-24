@@ -34,15 +34,37 @@
 RL_UI_BASE='index.html style.css app.js components.js render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png'
 RL_UI_FONTS='fonts.css fonts/waIcons-Regular.ttf fonts/JetBrainsMono-Regular.ttf fonts/JetBrainsMono-Bold.ttf fonts/OFL-JetBrainsMono.txt fonts/LICENSE-SymbolsNerdFont-MIT.txt'
 
-RL_UI_ASSETS="$RL_UI_BASE $RL_UI_FONTS"
+RL_UI_VIEW='omni.js terminal/display.wasm terminal/profile.json terminal/WA-Mono-Regular.ttf terminal/LICENSE.txt'
+RL_UI_ASSETS="$RL_UI_BASE $RL_UI_FONTS $RL_UI_VIEW"
+
+# Only the built face and its companion data travel. No generator or donor fonts.
+RL_TERMINAL='WA-Mono-Regular.ttf colors.properties profile.json LICENSE.txt'
+rl_terminal_copy() (
+  mkdir -p -- "$2/terminal" || exit 1
+  for asset in $RL_TERMINAL; do
+    [ -s "$1/$asset" ] && [ -f "$1/$asset" ] && [ ! -L "$1/$asset" ] &&
+      install -m 644 "$1/$asset" "$2/terminal/$asset" || exit 1
+  done
+)
+
+# The manifest selects the layout, not the presence of a file on disk. Older
+# verified releases without this profile remain valid rollback material.
+rl_terminal_present() {
+  [ "$(rl_get "$1/bundle.manifest" terminal_profile)" = 1 ] || grep -q '  terminal/' "$1/installed.sha256"
+}
 
 # V1 bundles predate bundled fonts. Select the layout from the pinned file
 # list, not presence on disk. Every advertised member must still verify.
 rl_bundle_ui_assets() {
+  printf '%s' "$RL_UI_BASE"
   if grep -Eq '  ui/fonts(\.css$|/)' "$1/installed.sha256"; then
-    printf '%s' "$RL_UI_ASSETS"
-  else
-    printf '%s' "$RL_UI_BASE"
+    printf ' %s' "$RL_UI_FONTS"
+  fi
+  # Earlier releases can carry fonts without an optional web view. A single
+  # advertised member or a page importing it requires the entire group.
+  if grep -Eq '  ui/(omni\.js$|terminal/)' "$1/installed.sha256" ||
+     { [ -f "$1/ui/app.js" ] && [ ! -L "$1/ui/app.js" ] && grep -Fq './omni.js' "$1/ui/app.js"; }; then
+    printf ' %s' "$RL_UI_VIEW"
   fi
 }
 
@@ -630,6 +652,7 @@ rl_assemble() { # <src_root> <bin> <dest> <commit> <remote> <previous> <installe
     rl_fail 'assemble_failed: bin/wa-update'
   install -m 644 "$_rl_src/scripts/termux/release-lib.sh" "$_rl_dest/bin/release-lib.sh" ||
     rl_fail 'assemble_failed: bin/release-lib.sh'
+  rl_terminal_copy "$_rl_src/assets/terminal" "$_rl_dest" || rl_fail terminal_assets_missing
   for _rl_a in $RL_UI_ASSETS; do
     case $_rl_a in */*) mkdir -p -- "$_rl_dest/ui/${_rl_a%/*}" ;; esac
     install -m 644 "$_rl_src/ui/$_rl_a" "$_rl_dest/ui/$_rl_a" ||
@@ -718,8 +741,15 @@ rl_bundle_verify() { # <bundle_dir>
                 installed.txt LICENSE ui/index.html; do
     [ -e "$_rl_b/$_rl_f" ] || { rl_warn "bundle_incomplete: missing $_rl_b/$_rl_f"; return 1; }
   done
+  if rl_terminal_present "$_rl_b"; then
+    for _rl_a in $RL_TERMINAL; do
+      [ -f "$_rl_b/terminal/$_rl_a" ] && [ ! -L "$_rl_b/terminal/$_rl_a" ] && [ -s "$_rl_b/terminal/$_rl_a" ] ||
+        { rl_warn "bundle_incomplete: terminal/$_rl_a"; return 1; }
+    done
+  fi
   for _rl_a in $(rl_bundle_ui_assets "$_rl_b"); do
-    [ -e "$_rl_b/ui/$_rl_a" ] || { rl_warn "bundle_incomplete: missing $_rl_b/ui/$_rl_a"; return 1; }
+    [ -f "$_rl_b/ui/$_rl_a" ] && [ ! -L "$_rl_b/ui/$_rl_a" ] && [ -s "$_rl_b/ui/$_rl_a" ] ||
+      { rl_warn "bundle_incomplete: missing $_rl_b/ui/$_rl_a"; return 1; }
   done
   _rl_claim_triple=$(rl_get "$_rl_b/bundle.manifest" target_triple)
   [ -n "$_rl_claim_triple" ] ||
@@ -1365,6 +1395,9 @@ rl_bundle_install() { # <bundle_dir> <manifest_sha256> <stage_dir>
     rbi_fail 'assemble_failed: bin/wa-update'
   install -m 644 "$_rbi_bundle/bin/release-lib.sh" "$_rbi_stage/bin/release-lib.sh" ||
     rbi_fail 'assemble_failed: bin/release-lib.sh'
+  if rl_terminal_present "$_rbi_bundle"; then
+    rl_terminal_copy "$_rbi_bundle/terminal" "$_rbi_stage" || rbi_fail terminal_assets_missing
+  fi
   for _rbi_a in $(rl_bundle_ui_assets "$_rbi_bundle"); do
     case $_rbi_a in */*) mkdir -p -- "$_rbi_stage/ui/${_rbi_a%/*}" ;; esac
     install -m 644 "$_rbi_bundle/ui/$_rbi_a" "$_rbi_stage/ui/$_rbi_a" || rbi_fail "assemble_failed: ui/$_rbi_a"

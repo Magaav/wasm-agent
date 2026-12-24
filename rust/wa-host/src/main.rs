@@ -17,6 +17,8 @@ use rusqlite::Connection;
 mod build_info;
 mod dev;
 mod mesh_transport;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod mac_terminal;
 // `wa release verify` (rust/wa-host/src/release.rs): signed releases, checked before this node installs
 // any release asset. Dispatched before the interpreter for the same reason `wa vault` is - a node whose
 // tree is broken must still be able to answer whether a release it was handed is signed by a key it
@@ -327,9 +329,72 @@ fn quiet_when_the_reader_leaves() {
     }));
 }
 
+// The packaged Windows CLI, guest shim and managed launcher meet here. A
+// preview must not initialize the node or read its provider configuration.
+#[cfg(any(windows, test))]
+fn terminal_profile_mode(args: &[String]) -> Option<&'static str> {
+    let [verb, target, rest @ ..] = args else { return None };
+    if target != "terminal" {
+        return None;
+    }
+    match (verb.as_str(), rest) {
+        ("doctor", []) => Some("Doctor"),
+        ("setup", []) => Some("Apply"),
+        ("setup", [flag]) if flag == "--preview" => Some("Preview"),
+        ("setup", [flag]) if flag == "--undo" => Some("Undo"),
+        ("setup" | "doctor", _) => Some("Usage"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn run_terminal_profile(mode: &str) -> i32 {
+    if mode == "Usage" {
+        eprintln!("usage: wa setup terminal [--preview|--undo] | wa doctor terminal");
+        return 2;
+    }
+    let Some(script) = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("scripts/terminal-profile.ps1")))
+        .filter(|p| p.is_file()) else {
+        eprintln!("terminal_profile_missing: update the Windows package; bare wa is still available");
+        return 1;
+    };
+    let Some(root) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).filter(|p| p.is_absolute()) else {
+        eprintln!("terminal_profile: SystemRoot unavailable");
+        return 1;
+    };
+    match std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(script).args(["-Mode", mode]).status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => { eprintln!("terminal_profile: {error}"); 1 }
+    }
+}
+
+#[test]
+fn windows_terminal_profile_routes_only_exact_actions() {
+    let route = |s: &str| terminal_profile_mode(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    for (args, expected) in [
+        ("setup terminal", "Apply"), ("doctor terminal", "Doctor"),
+        ("setup terminal --undo", "Undo"), ("setup terminal --preview", "Preview"),
+        ("setup terminal --preview extra", "Usage"), ("doctor terminal --undo", "Usage"),
+        ("setup terminal --bad", "Usage"),
+    ] {
+        assert_eq!(route(args), Some(expected));
+    }
+    for args in ["", "setup", "setup fonts", "doctor", "chat terminal"] {
+        assert_eq!(route(args), None);
+    }
+}
+
 fn main() {
     quiet_when_the_reader_leaves();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if let Some(mode) = terminal_profile_mode(&args) {
+        std::process::exit(run_terminal_profile(mode));
+    }
     // The binary answering for itself, before anything else can fail: `--build-info` is what every install
     // path writes its record from, and `--contains` is what a deploy asks the running binary before it
     // replaces it. Both must work on a node whose home, env file, database or Lua tree is broken - a
@@ -345,6 +410,12 @@ fn main() {
             std::process::exit(2);
         }
         std::process::exit(build_info::contains_command(&asked));
+    }
+
+    // A profile preview must not create a node, open its DB or load env files.
+    #[cfg(target_os = "macos")]
+    if let Some(code) = mac_terminal::dispatch(&args) {
+        std::process::exit(code);
     }
 
     // A virgin home must still be absent at init and contain only the pending identity
