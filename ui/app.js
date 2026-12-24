@@ -9901,6 +9901,16 @@ const openingView = !!viewMode() && !inspectWindow;
 if (!openingView) {
   sync("boot");
   setTimeout(openFromQuery, 400);
+  // A presentation choice for this window only. Never gate chat on a font or a guest.
+  if (!inspectWindow && new URLSearchParams(location.search).get("surface") === "terminal") {
+    const interaction = new AbortController();
+    for (const type of ["keydown", "input", "pointerdown", "wheel", "pagehide"]) {
+      window.addEventListener(type, () => interaction.abort(), {capture:true, passive:true, signal:interaction.signal});
+    }
+    import("./omni.js").then(({mount}) => mount(chatShell, interaction))
+      .catch(error => console.warn("Terminal presentation unavailable; using chat:", error))
+      .finally(() => interaction.abort());
+  }
   // One release check per load, after the first paint rather than in front of it - the same shape as
   // Pi's startup version check, which is started and not awaited. It draws the row and the badge only
   // when this node is actually behind, and never turns a failed check into a visible fault.

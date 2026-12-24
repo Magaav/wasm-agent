@@ -1,0 +1,11 @@
+# Omni surface — real wa-term frames for the existing WA client
+
+Add an opt-in presentation using the same Rust display guest, WA Mono and Tokyo Night in the WA web app on desktop and phone. Keep chat, input, identity, permissions and transport with the existing client. No shell, remote-code loader or replay. Cancel on input without swallowing it, resize, support reduced motion and readable fallback. Existing native TTY and default UI must not change. Prove a real guest in an isolated Chromium with fixture chat. Depends on omni-render and omni-face before submission. No live config edits, deployment, restarts, or publication.
+
+## Using and checking the surface
+
+On a build containing the optional assets, add `?surface=terminal` to the WA chat URL (or `&surface=terminal` alongside existing parameters). Remove it to use stock chat. This is not a shell. It uses the normal chat shell's editable input, conversation, permissions and accessibility tree. Only the opening is drawn on a temporary canvas; the chat and composer use the local WA Mono face and palette. Reduced motion, interaction, an existing draft or insufficient space skips the opening. A missing guest leaves the composer usable.
+
+- `bash scripts/build-ui.sh --terminal` builds the `wasm32-wasip1` reactor from the same WIT guest tested as a `wasm32-wasip2` component. `--check-terminal` rebuilds and compares the reactor, face, profile and license without writing to the UI. It requires cached dependencies and the installed target. The default Markdown build is separate.
+- `node tests/test-omni-surface.mjs` runs a fixture conversation in an isolated Chromium profile over loopback. Use `WA_CHROMIUM` for a nonstandard browser path. Stock chat fetched no terminal assets. The opt-in view painted real pixels, retargeted during desktop resize, preserved the first phone input and showed no opening under reduced motion, a missing guest or typing before the guest arrived.
+- Linux checkouts with different names produced identical guest bytes after source path normalization. Windows `scripts/test-ui.ps1`, native macOS and Android clients, actual installed bundles and live-node conversations were not exercised here. No native terminal behavior changes.
