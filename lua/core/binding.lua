@@ -665,6 +665,9 @@ local function mesh_admitted_call(preadm, body, headers)
   return seal_relayed_reply(reply, a.node_id) or out
 end
 
+-- Forward declaration: `mesh_relayed_call`'s legacy fallback routes a `roster` call to this one
+-- (defined below), the call the pins, not a roster, authorize.
+local roster_call
 local function mesh_relayed_call(headers, body)
   if tostring(headers['x-wa-mesh'] or '')~='1' then return nil end
   if type(host.mesh_call)~='function' then return nil end
@@ -701,6 +704,13 @@ local function mesh_relayed_call(headers, body)
   if decoded.error=='mesh_legacy' then
     -- No verified roster on this node yet: today's pins decide, with the caller's own request.
     local inner=inner_lowered(decoded.inner_headers)
+    -- `wa fleet push-roster` is the one call that installs the roster, so the pins admit it through
+    -- `roster_call`; `wa_node_call`'s managed capability list has no `roster` and answered
+    -- `capability_not_granted` to a master's push (measured on bound-node, 24/12).
+    local asked_roster=decode(decoded.inner_body or '')
+    if type(asked_roster)=='table' and asked_roster.capability=='roster' then
+      return roster_call(decoded.inner_body or tostring(body or ''),inner)
+    end
     return wa_node_call(decoded.inner_body or tostring(body or ''),inner['x-wa-node'] or '',
       inner['x-wa-pub'] or '',inner['x-wa-ts'] or '',inner['x-wa-sig'] or '')
   end
@@ -713,7 +723,7 @@ end
 
 -- `wa fleet push-roster`, answered over the relay by a node this node ALREADY accepts under today's
 -- binding. Everything is checked before a single file is written; the fleet private key never travels.
-local function roster_call(body, headers)
+roster_call = function(body, headers)
   local ok,request=pcall(json.decode,body or '')
   if not ok or type(request)~='table' then return json.encode({error='bad_request'}) end
   local from=headers['x-wa-node'] or ''

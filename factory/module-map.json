@@ -64793,6 +64793,49 @@
         "whatsapp-go-retired"
       ],
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+    },
+    {
+      "id": "lua-core-surface",
+      "kind": "lua",
+      "paths": [
+        "lua/core/surface.lua"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ]
+    },
+    {
+      "id": "lua-core-surface-wayland",
+      "kind": "lua",
+      "paths": [
+        "lua/core/surface_wayland.lua"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ]
+    },
+    {
+      "id": "row-surface",
+      "kind": "test",
+      "paths": [
+        "scripts/test-surface.lua",
+        "scripts/test-surface-wayland.py"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ],
+      "note": "One Lua row, including offscreen renderer checks on GTK adapter hosts."
+    },
+    {
+      "id": "row-mesh-legacy-roster",
+      "kind": "test",
+      "paths": [
+        "scripts/test-mesh-legacy-roster.lua"
+      ],
+      "checks": [
+        "scripts/test-mesh-legacy-roster.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }
