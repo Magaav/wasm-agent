@@ -4,7 +4,7 @@ Keep the Omarchy desktop unchanged. Exercise the actual web display artifact, th
 
 ## Release evidence and limits
 
-`node scripts/test-omni-terminal.mjs` runs the checked-in reactor through the real browser adapter, with an in-memory viewport and clock. The fast selector and the module map must each select it for changes to the adapter, payload, native data, installer inventories and driver. It doesn't test pixels or OS installation.
+`node scripts/test-omni-terminal.mjs` runs the checked-in reactor through the real browser adapter, with an in-memory viewport and clock, including the maximum 240-column width. The fast selector and the module map must each select it for changes to the adapter, payload, native data, installer inventories and driver. It doesn't test pixels or OS installation.
 
 On an equipped release host, `scripts/test.sh` also runs the offline Linux byte comparison (`bash scripts/build-ui.sh --check-terminal`), native/WASI parity (`bash rust/wa-term-wasi/check.sh`), Unix-hosted macOS profile tests, PowerShell client and upgrade fixtures, and `node tests/test-omni-surface.mjs --if-available`. Only absent browser discovery returns 77; an explicit broken executable or failed assertion is an error. A direct browser run without that flag requires Chromium. Existing Termux and guarded upgrade fixtures stay in their own rows.
 

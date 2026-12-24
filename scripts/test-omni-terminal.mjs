@@ -105,6 +105,7 @@ async function exercise(cols, rows, mode) {
 }
 await exercise(34, 14, 'phone');
 await exercise(100, 32, 'resize');
+await exercise(240, 40, 'wide');
 await exercise(34, 14, 'cancel');
 await exercise(100, 32, 'reduced');
-console.log('omni-terminal ok: real reactor, phone, resize, input cancellation, reduced motion, profiles and inventories');
+console.log('omni-terminal ok: real reactor, phone, resize, 240 columns, input cancellation, reduced motion, profiles and inventories');

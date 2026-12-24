@@ -83,7 +83,7 @@ longer blocks `mission.sh start`).
 | [fh-exact-target](fh-exact-target.md) | landed #449 d0cb4719e (1,003 focused checks) | P0: never drop an exact deploy target |
 | [fh-windows-guest](fh-windows-guest.md) | landed #452 d824a91d1 (e16d107c0) | 73 client, 9 Bash, 17 tool checks in Linux PowerShell; native proof outstanding |
 | Factory dependency closure | landed #450 ec93ead81 | require verified components before node publication |
-| [omni-gate](omni-gate.md) | focused checks passed; requires all platform and bundle inputs | Check real renderer behavior, profile bytes, installer inventories and Windows ZIP test selection. |
+| [omni-gate](omni-gate.md) | awaits wide surface and bundle | Check real renderer through 240 columns, profile bytes, installer inventories and Windows ZIP test selection. |
 | Retry reporting | landed #450 ec93ead81 | preserve prior stops; report step sum and elapsed separately |
 | Factory status | landed #451 b0b5ccb91, replay matched | gate 296 s; published 668 s; cut 1524 s; local healthy 49 s; settled 64 s |
 | [fh-cut-state](fh-cut-state.md) | landed #454 3d1673ed1 | #453 reverted for queue ancestry, corrected in #454. 3,996 focused checks including 19 queue checks. Original replay: 71 projected journals with stubbed probes (0/29 unfinished counted as released). |
