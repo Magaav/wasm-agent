@@ -104,4 +104,5 @@ longer blocks `mission.sh start`).
 | [omni-render](omni-render.md) | rechecked after #513 timer failure | 304 native/WASI frames and delays, 4 snapshots, refused resize/restart, 286 native tests. Protocol v3 unchanged. |
 | Windows terminal | landed #468 b732fdf54f40 | Timed raw input for idle opening, resize and Esc. 15 focused Linux tests and Windows x64 cross-check; native proof outstanding. |
 | Native test loop | 0/10, test guest offline | clean Windows guests, legacy migration, benchmarks, iteration |
-| [omni-tui](omni-tui.md) | in progress | Android compact opening; Omarchy desktop remains the reference |
+| [omni-tui](omni-tui.md) | landed #508 82890baf0 | Android compact opening; Omarchy desktop remains the reference. |
+| [omni-surface](omni-surface.md) | wide opening fixed; renderer landed #516 | Opt-in WASM opening. Chromium passed on an isolated WA server. Native clients pending. |
