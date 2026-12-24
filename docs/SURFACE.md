@@ -33,8 +33,10 @@ return scene
   `painted` means the first draw callback ran, **not** a compositor scanout or user acknowledgement.
   `first_ms` counts from presenter startup, not model/tool latency. `starting` means keep the op,
   **do not start again**. `await tools.surface({action:'status',op:scene.op})` returns the latest
-  report and settlement; `cancel` takes the same op in the same session. `finished` reports
-  local elapsed time, paints and aggregate counters, not a trace of pointer positions.
+  report and settlement; `cancel` takes the same op in the same session. Surface remembers
+  the last 128 launch IDs per session, including inspections. A shared task owner does not
+  authorize access to a different tool's operation. `finished` reports local elapsed time,
+  paints and aggregate counters, not a trace of pointer positions.
 
 ## Adapter and failure boundary
 
