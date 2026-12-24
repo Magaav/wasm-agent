@@ -1,5 +1,5 @@
 """Offscreen checks for the shipped GTK adapter (with its normal GI dependencies)."""
-import os
+import contextlib, io, json, os, socket
 from pathlib import Path
 
 # Load the same fixed presenter, not a copy. No compositor or IPC, even in a live login.
@@ -8,6 +8,29 @@ source = (Path(__file__).resolve().parents[1] / 'lua/core/surface_wayland.lua').
 player = {'__name__': 'offscreen'}
 exec(source.split('return [==[\n', 1)[1].rsplit(']==]', 1)[0], player)
 cairo = player['cairo']
+
+# Use a private abstract socket. Never contend for the user's real overlay.
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as held:
+    held.bind('')
+    addr = held.getsockname()
+    assert player['reserve']('inspect', addr) is None
+    with contextlib.redirect_stdout(io.StringIO()) as reply:
+        try:
+            player['reserve']('draw', addr)
+        except SystemExit as stopped:
+            assert stopped.code == 1
+        else:
+            raise AssertionError('overlapping draws must not be admitted')
+    denied = json.loads(reply.getvalue())
+    assert denied['error'] == 'surface_busy' and denied['effect'] == 'none'
+with player['reserve']('draw', addr):
+    pass
+with contextlib.redirect_stdout(io.StringIO()) as reply:
+    try:
+        player['fail']('callback_failed')
+    except SystemExit:
+        pass
+assert 'effect' not in json.loads(reply.getvalue())
 
 
 def image(size):

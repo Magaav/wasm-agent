@@ -1,7 +1,7 @@
 -- Trusted GTK4 adapter, packaged in the Lua tree. Scene data is stdin, never source.
 return [==[
 # One process owns one overlay. Only the validated JSON document arrives on stdin.
-import json, math, os, socket, sys, time
+import errno, json, math, os, socket, sys, time
 from pathlib import Path
 
 now = time.monotonic
@@ -10,12 +10,34 @@ boot = now()
 def emit(**fields):
     print(json.dumps(fields), flush=True)
 
-def fail(error):
-    emit(error=f'surface_{error}')
+def fail(error,**fields):
+    emit(error=f'surface_{error}',**fields)
     sys.exit(1)
 
+def refuse(error,**fields):
+    # Only before presenting a window: the desktop was never changed.
+    fail(error,effect='none',**fields)
+
+def reserve(action,address):
+    if action=='inspect':
+        return None
+    lock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    try:
+        lock.bind(address)
+    except OSError as exc:
+        lock.close()
+        if exc.errno==errno.EADDRINUSE:
+            refuse('busy',detail='One overlay is already active. Wait for expiry or cancel your own previous Surface op.')
+        refuse('lock_unavailable')
+    return lock
+
 if not os.getenv('WAYLAND_DISPLAY'):
-    fail('no_wayland_display')
+    refuse('no_wayland_display')
+if __name__=='__main__':
+    # Refuse overlap before importing GTK or querying the compositor. Keep the
+    # socket through cleanup; process exit releases it even on cancellation.
+    request=json.load(sys.stdin)
+    lock=reserve(request['action'],'\0wa-surface-'+str(os.getuid()))
 try:
     import gi, cairo
     gi.require_foreign('cairo')
@@ -23,7 +45,7 @@ try:
     gi.require_version('Gtk', '4.0')
     from gi.repository import Gtk4LayerShell as L, Gtk, Gdk, GLib
 except (ImportError, ValueError, OSError):
-    fail('needs_gtk4_layer_shell_gi_cairo')
+    refuse('needs_gtk4_layer_shell_gi_cairo')
 
 signature = os.getenv('HYPRLAND_INSTANCE_SIGNATURE')
 
@@ -277,10 +299,10 @@ def run(a):
     Gtk.init()
     display=Gdk.Display.get_default()
     if not display or not L.is_supported():
-        fail('layer_shell_unavailable')
+        refuse('layer_shell_unavailable')
     monitors=outputs(display)
     if not monitors:
-        fail('no_output')
+        refuse('no_output')
     geom={n:geometry(m) for n,m in monitors.items()}
     focus=next(iter(monitors)) if len(monitors)==1 else None
     if signature:
@@ -293,21 +315,16 @@ def run(a):
     if action=='draw':
         name=a.get('monitor',focus)
         if name not in monitors:
-            fail('unknown_monitor' if name else 'monitor_required')
+            refuse('unknown_monitor' if name else 'monitor_required')
         monitors={name:monitors[name]}
         if 'view' not in a:
             w,h=geom[name][1]
             for item in a['layers']:
                 pts=item.get('points',[])+[item[k] for k in ('at','to') if k in item]
                 if any(x>w or y>h for x,y in pts):
-                    fail('outside_monitor')
+                    refuse('outside_monitor')
     elif not signature:
-        fail('needs_hyprland')
-    lock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-    try:
-        lock.bind('\0wa-surface-'+str(os.getuid()))
-    except OSError:
-        fail('busy')
+        refuse('needs_hyprland')
     css=Gtk.CssProvider()
     css.load_from_data(b'window {background:transparent;border:none;box-shadow:none;}')
     Gtk.StyleContext.add_provider_for_display(display,css,800)
@@ -318,7 +335,7 @@ def run(a):
     targets=action=='targets'
     data=snapshot() if targets else {}
     if targets and data.keys()!=monitors.keys():
-        fail('output_mismatch')
+        refuse('output_mismatch')
 
     def count():
         return {n:len(v['map'][0]) for n,v in views.items()}
@@ -352,7 +369,7 @@ def run(a):
             v['dot'],v['ring']=make(mon,76)
             v['ring'].set_draw_func(draw,v,True)
     if targets and not any(count().values()):
-        fail('no_known_targets')
+        refuse('no_known_targets')
 
     last=None
     def cursor():
@@ -457,7 +474,7 @@ def run(a):
 
 if __name__=='__main__':
     try:
-        run(json.load(sys.stdin))
+        run(request)
     except Exception:
         fail('desktop_unavailable')
 ]==]

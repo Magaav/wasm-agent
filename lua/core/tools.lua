@@ -3618,6 +3618,13 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
   -- branding the run's claims for it would take the client away from the run that had
   -- simply mistyped something.
   local no_effect = type(result)=="table" and result.effect=="none"
+  -- A rejected local Surface launch never presented a window. Its parent
+  -- CodeMode dispatch shares ctx but returns a script error, not the tool's
+  -- no-effect receipt. Undo only this launch's increment, never prior effects
+  -- or claims. An unknown result (including a post-paint failure) stays held.
+  if ok and no_effect and name=="surface" and node==nil and ctx.resource_effect_generation==generation+1 then
+    ctx.resource_effect_generation=generation
+  end
   if (ctx.resource_effect_generation or 0)>generation and not no_effect and (not ok or type(result)~="table" or result.error
       or result.ok==false or result.cancelled or result.cleanup=="unknown"
       or (result.code and result.code~=0) or result.state=="running" or result.state=="unknown") then

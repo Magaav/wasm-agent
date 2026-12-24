@@ -131,4 +131,30 @@ check(last.state=='inspected' and send({action='status',op=last.op}).settled,'ne
 check(send({action='status',op='op-3'}).state=='inspected','oldest retained receipt')
 check(send(status).error=='surface_not_owned','oldest receipt evicted')
 check(send({action='status',op='op-2'}).error=='surface_not_owned','failed launch not registered')
+-- Exercise the nested dispatcher with the claim on the same context as CodeMode.
+-- A rejected draw must not make the outer call treat the client as uncertain.
+local claimed,uncertain=false,false
+local ctx={session_id='A',user_id='master',run_id='run-a',codemode_nested=true,resource_effect_generation=7}
+local originalResource=host.resource
+host.resource=function(verb,raw)
+  local a=json.decode(raw)
+  if verb=='claim' then
+    assert(a.keys[1]=='client:local' and a.run=='run-a')
+    claimed=true
+    if uncertain then return '{"error":"resource_busy"}' end
+  elseif verb=='uncertain' then uncertain=true
+  else error('unexpected resource action '..verb) end
+  return '{"ok":true}'
+end
+state='failed';out='{"error":"surface_busy","effect":"none"}\n'
+local busy=send(draw,ctx)
+check(claimed and busy.error=='surface_busy' and busy.effect=='none','overlap is an explicit no-effect refusal')
+check(not uncertain and ctx.resource_effect_generation==7,'no new effect leaks to CodeMode; prior effects still count')
+state='running';out='{"state":"painted","first_ms":23}\n'
+check(send(draw,ctx).state=='painted' and ctx.resource_effect_generation==8,'same run can present after overlap ends')
+state='failed';out='{"state":"painted"}\n{"error":"surface_callback_failed"}\n'
+check(send(draw,ctx).error=='surface_callback_failed' and uncertain,'unknown effects remain guarded')
+local started=launches
+check(send(draw,ctx).error=='resource_busy' and launches==started,'uncertain claim still refuses before launch')
+host.resource=originalResource
 print('surface ok ('..checks..' checks)')
