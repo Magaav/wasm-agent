@@ -96,6 +96,7 @@ longer blocks `mission.sh start`).
 | Lua release record | landed #467 e49d13bc0dd7 | Read paths and blobs from the target commit; reject incomplete listings and damaged manifests. 35 manifest and 58 signing-fixture checks. |
 | Deploy verification | landed #463 6574fd41d | Preserve verifier exit status and diagnostic target. Main health green, 843 passed, 2 skipped; tmp-cleanliness passed alone. |
 | Deploy impact | landed #465 3d8720cee | Compare committed paths against compiled and shipped inputs before skipping a release or unpinned deploy. |
+| [omni-face](omni-face.md) | in progress | Portable single-cell glyphs and palette; no host installation |
 | [fh-signed-client](fh-signed-client.md) | landed #452 d824a91d1 (5bbd0fac4) | 82 channel checks incl. signed publisher-to-installer fixture, 35 Latest and 24 end-to-end checks; not published |
 | Delivery record, differential release and deploy | pending | operation evidence, fault injection, impact selection, latency |
 | Windows terminal | landed #468 b732fdf54f40 | Timed raw input for idle opening, resize and Esc. 15 focused Linux tests and Windows x64 cross-check; native proof outstanding. |
