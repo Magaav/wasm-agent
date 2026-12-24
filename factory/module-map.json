@@ -3916,6 +3916,17 @@
       "checks": []
     },
     {
+      "id": "wa-term-wasi",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/wa-term-wasi/**"
+      ],
+      "wit": [
+        "wit/terminal/"
+      ],
+      "checks": []
+    },
+    {
       "id": "wa-text",
       "kind": "native",
       "paths": [
