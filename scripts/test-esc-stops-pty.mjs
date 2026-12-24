@@ -705,11 +705,11 @@ function ledgerStop(ledger, escAtMs) {
         + " AND at >= " + Number(interrupt.at) + " ORDER BY at ASC LIMIT 1");
     // THE WORK STOPPING, not the run settling: a tool call the stop cut short writes its own end with
     // cancelled=true the moment it returns - the shell reaped, the peer released - and everything the run
-    // does after that (transcript flush, audit flush, the done-gate note) is the harness settling, which may
+    // does after that (transcript flush, audit flush) is the harness settling, which may
     // wait on a busy ledger for seconds. Main-health 24/11 (e832e152) was red on this row with the bash leg
     // over the cap: the number charged the ledger's patience to the stop.
     // The run writes a run|stopped row the moment it comes back out of its body with the cancel
-    // (lua/core/agent.lua), BEFORE the failure record, the transcript flush and the done-gate note: that
+    // (lua/core/agent.lua), BEFORE the failure record, the transcript flush and the audit flush: that
     // stamp is the stop, and run|end - written after all of that - is the settlement. Older builds write no
     // stopped row, so the tool call the stop cut short (tool|end with cancelled) is the next best stamp.
     // BY STAMP, NOT BY SEQ: the interrupt row is WRITTEN when the cancelled run comes back to chat.lua, so

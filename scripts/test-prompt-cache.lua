@@ -85,6 +85,22 @@ local function last_message(index)
 end
 local function request_count() return #requests end
 
+-- A legacy prefix must not resurrect the retired tool, even when it was declared directly.
+do
+  local cue='- done_criteria: record checks'
+  local rule='- When a request asks for a change in the world (fix), use `done_criteria` first'
+  local directive='When a request asks for a change, record its acceptance checks with `done_criteria` before the first effect.'
+  local head='<stack name="wasm-agent">\n<tools mode="full">\n- read'
+  local middle='\n</tools>\n<guidelines>\n- keep this'
+  local tail='\n</guidelines>\n</stack>\n<project>\n'..cue..'\n'..rule..'\n'..directive..'\n</project>\n<session>\n</session>'
+  local prior=head..'\n'..cue..middle..'\n'..rule..tail..'\n'..directive
+  local record={system=prior,tools=json.encode({{['function']={name='done_criteria'}},{['function']={name='read'}}})}
+  local view=prompt_cache.decode(record)
+  ok(view.system==head..middle..tail and record.system==prior,'old request omits obsolete guidance without editing history')
+  ok(#view.tools==1 and view.tools[1]['function'].name=='read','old request omits only the retired tool')
+  ok(prompt_cache.guard(view,{{role='system',content=view.system}},view.tools)==nil,'filtered prefix passes the guard')
+end
+
 -- ---- session A: progressive envelope, the default -----------------------------------------------------
 local sid=memory.start_session('','prompt cache fixture',{user_id='master'})
 local ctx={session_id=sid,user_id='master',role='master'}

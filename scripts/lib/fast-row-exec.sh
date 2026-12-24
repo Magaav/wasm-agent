@@ -115,8 +115,8 @@ lua_run() { # <script> <home>
   # (`lua/core/provider.lua`) -> `vault.base` -> `vault.status` (`lua/core/vault.lua`, a GET
   # `<url>/status`) - a real HTTP request inside a row whose own header promises "no node, no network".
   # Three rows failed because of it and went green with these variables removed and nothing else
-  # changed: test-vault-routing (1 of 6), test-context-usage (line 23: "no actual summary, and no
-  # attempted request, at threshold equality") and test-done-gate (20 of 58). A row that needs a vault
+  # changed: including test-vault-routing (1 of 6) and test-context-usage (line 23: "no actual summary, and no
+  # attempted request, at threshold equality"). A row that needs a vault
   # sets its own (`scripts/test-vault-routing.lua` points WASM_AGENT_VAULT_URL at a stub it starts).
   # The whole credential lane goes, not just the URL: the per-route override and the local store are two
   # more ways for a test to read the machine it happens to run on.

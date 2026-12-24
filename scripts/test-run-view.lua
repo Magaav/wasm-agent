@@ -8,7 +8,6 @@ local json = dofile('lua/vendor/json.lua')
 local memory = dofile('lua/core/memory.lua'); memory.setup()
 local tools = dofile('lua/core/tools.lua')
 local output = dofile('lua/core/tool_output.lua')
-local agent = dofile('lua/core/agent.lua')
 local checks = 0
 local function check(value, label) if not value then error('FAIL: ' .. label, 2) end checks = checks + 1 end
 local sid = memory.start_session('', 'run view fixture', { user_id = 'master' })
@@ -48,13 +47,9 @@ check(output.is_script('run') and output.is_script('codemode') and not output.is
 local bash = { stdout = 'x', stderr = '', code = 0, attempts = {}, summary = 's' }
 check(output.project('bash', bash) == json.encode(bash) or json.decode(output.project('bash', bash)).attempts ~= nil, 'a bash result is not read as a script result')
 
--- 5. The done gate's effect rule reads the same predicate: a read-only script under the name run is
---    judged by what its calls did (M.script_effect), like one under the name codemode.
+-- 5. The script receipt keeps the read-only bit for shell commands.
 local reading = run('const r = await tools.bash({command: "ls /"}); return r.stdout.length;')
-check(agent.script_effect(reading) == false, 'a script whose one call is a read-only shell command changed nothing')
-local source = assert(host.read_file('lua/core/agent.lua'))
-check(source:find('if tool_output.is_script(function_.name) then', 1, true), 'the loop asks tool_output.is_script, not a literal name')
-check(not source:find('function_.name == "codemode"', 1, true), 'no literal codemode name is left in the loop\'s effect rule')
+check(reading.calls[1].read_only == true, 'the read-only shell command is marked on the script receipt')
 
 print(json.encode({ ok = true, checks = checks }))
 print('run-view ok (' .. checks .. ' checks)')

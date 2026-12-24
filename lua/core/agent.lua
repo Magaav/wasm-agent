@@ -26,7 +26,6 @@ local json_contract = dofile("lua/core/json_contract.lua")
 local refusal = dofile("lua/core/refusal.lua")
 local selfloop = dofile("lua/core/selfloop.lua")
 local hooks = dofile("lua/core/hooks.lua")
-local done_gate = dofile("lua/core/done_gate.lua")
 local progress_guard = dofile("lua/core/progress_guard.lua")
 local run_failure = dofile("lua/core/run_failure.lua")
 -- A tool result is a fact the harness produces (18/11, session 100c54ab): the detector that keeps a
@@ -256,7 +255,7 @@ local function generic_sections(role, declared, available)
     local subscribe = ref("subscribe")
     local wait_for = subscribe and (subscribe .. " for events or " .. wake .. " for time") or wake
     s.work = s.work .. "\n- Long missions: you own the loop. Be proactive toward the user's goal. "
-      .. "A completed step is not a completed mission. Record the goal, done-criteria and next action with "
+      .. "A completed step is not a completed mission. Record the goal, success conditions and next action with "
       .. notes_write .. ". Re-read them on each [self-wake]. After every result or wake, take the next "
       .. "authorized action without waiting for another user message. When waiting on external work, use "
       .. wait_for .. " with clear continuation instructions, preferring events to polling. Continue until the "
@@ -571,7 +570,7 @@ end
 -- NOTHING before the first prompt. No ledger read before the first prompt"). The caller that builds the prompt
 -- already holds the session row (agent.lua:1425, memory.session - SELECT *, so worktree and run_cwd travel with
 -- it), so this answers from THAT row and makes no query of its own. The ledger is still the one answer when no
--- row is passed (a tool path, a done-gate check, a row in a test): the query happens there, not here.
+-- row is passed (a tool path or a row in a test): the query happens there, not here.
 local run_dirs, run_dirs_owed = {}, {}
 
 function M.workdir(session_id, session)
@@ -858,18 +857,6 @@ local function guidelines_for(tool_list, envelope_mode)
   end
   if have.read or have.write or have.edit then
     add("Show file paths clearly when working with files")
-  end
-  -- The operator's rule for a "do X" request: the acceptance checks are recorded with the words, and
-  -- the harness runs them at every turn end. It is stated once, as a way to work, because it is not a
-  -- reminder about the current turn - the loop below enforces it either way (lua/core/done_gate.lua).
-  if have.done_criteria then
-    add("When a request asks for a change in the world (fix, build, send, deploy, land, clean - not a "
-      .. "question or an explanation), record its acceptance checks with `done_criteria` before the "
-      .. "first effect: a command the harness can run, or a criterion a fresh verifier can judge. The "
-      .. "harness runs them at every turn end and continues the run while one fails, so a check you "
-      .. "cannot make pass is a check you should not record. A check can only be removed with the "
-      .. "operator's own words quoted from the transcript; a measured impossibility (a probe the "
-      .. "harness can rerun) ends the turn instead of finishing it")
   end
   return list
 end
@@ -1238,40 +1225,11 @@ local function install_stream_forwarder(agent)
   agent.run_code_streams = calls
 end
 
--- Item #34, the rule itself: what a code-mode result CHANGED, judged by the calls it recorded. A
--- script that only read (`return await tools.ls({path:"."})`, a `git status`) is not an effect and
--- does not arm the done gate; one that wrote, started an operation or sent anything is. An answer
--- whose calls cannot be read is not silently a read: unknown counts as an effect, because a gate
--- that opens on a result nobody could read is the failure this item exists to close. It is one
--- exported function so `scripts/test-turn-signal.lua` drives THIS rule, not a copy of it.
--- Item 4 (round 3): ONE rule for "did this bash command change anything", used by the direct path
--- and by a script's inner bash call. Unknown is not yes: a call with no readable command is an effect.
+-- Shared shell classification for the change watcher.
 function M.command_effect(name, args)
   if name ~= "bash" and name ~= "shell" then return tools.has_effect(name, args) end
   local command = type(args) == "table" and tostring(args.command or "") or ""
   return command ~= "" and not dofile("lua/core/orchestration_mode.lua").read_only_command(command)
-end
-
-function M.script_effect(output)
-  if type(output) ~= "table" then return true end
-  local calls = output.calls
-  if type(calls) ~= "table" or #calls == 0 then
-    -- A script that called nothing changed nothing, unless its own result is unreadable.
-    return not (output.ok == true)
-  end
-  for _, inner in ipairs(calls) do
-    local name = type(inner) == "table" and tostring(inner.name or "") or ""
-    if name == "" then return true end
-    if type(inner) == "table" and inner.read_only == true then
-      -- The call record's own verdict, computed at the boundary with M.command_effect - the same
-      -- function the direct path uses. Only bash/shell can carry it; any other name with the bit set
-      -- is a record this rule does not understand, and unknown is an effect.
-      if name ~= "bash" and name ~= "shell" then return true end
-    elseif tools.has_effect(name, nil) then
-      return true
-    end
-  end
-  return false
 end
 
 function M.new(session_id, on_event, role, user, node, opts)
@@ -2233,16 +2191,6 @@ function M:run(text, images)
   -- all: the session failed silently from then on, which is the exact class of stop this mission
   -- exists to remove. Cleared per run, so two failed turns leave two rows.
   self.failure=nil
-  -- Review r2, item 1 (change/done-gate-trial): this run's gate is created at the START of the run, so
-  -- the counted record written at the end always has THIS run's gate. It used to be created inside
-  -- run_body, past the first provider call: a run that threw before that point left the PREVIOUS run's
-  -- latched gate on self, and the end-of-run write was then either skipped (the old gate had already
-  -- latched) or attributed to the wrong turn. Assigning here replaces any stale gate on every path,
-  -- before anything that can throw.
-  self.gate = done_gate.new({ session_id = self.session_id, owner = self.user, request = text,
-    disabled = (self.subagent and true or false)
-      or (self.role ~= "master" and self.role ~= "admin") })
-  self.gate.effects = 0
   self.run_origin=(json.decode(host.runtime_info()) or {}).run_origin
   local resource_ctx={session_id=self.session_id,user_id=self.user,run_id=self.run_id,subagent=self.subagent}
   local claimed=resources.begin(resource_ctx)
@@ -2383,17 +2331,6 @@ function M:run(text, images)
     known=boundary~=nil,partial=false,pending=false,compactions=0}
   return self:run_body(text,images)
   end)
-  -- Review r1, fix 1 (change/done-gate-trial): the run has ENDED here, on every path - an answer, an
-  -- abort, an error, a guard stop. This is the one place the counted record is written, so the state it
-  -- names is the state the run left behind: a Stop-hook continuation that changed something after the
-  -- first candidate answer is counted as the change it was, and a run that ended with no candidate at
-  -- all is counted instead of vanishing. done_gate.note_turn latches, so a re-entered run is ONE turn.
-  if self.gate and not self.gate.disabled then
-    pcall(function()
-      self.gate.effected = (self.gate.effects or 0) > 0 or not changeset.empty(self.changes)
-      done_gate.note_turn(self.gate, { run_id = self.run_id })
-    end)
-  end
   -- The directory this run decided on, recorded now that the run has ended (see M.flush_run_directory: the start
   -- path must not wait for a busy ledger).
   pcall(M.flush_run_directory, self.session_id)
@@ -2444,7 +2381,7 @@ function M:run(text, images)
     ok,result=false,"resource_release_failed: "..json.encode(released)
   end
   -- THE MOMENT THE RUN STOPPED WORKING (main-health 24/11, e832e152). Everything below this line is the
-  -- harness SETTLING - the failure record, the transcript flush, the audit flush, the done-gate note - and a
+  -- harness SETTLING - the failure record, the transcript flush, the audit flush - and a
   -- busy ledger can hold that for seconds (lua/core/telemetry.lua measures a 20 s ledger wait under a
   -- competing writer). The stop the reader pressed for ended HERE, when the cancelled run came back out of
   -- run_body with every tool and every read already let go; stamping it apart from the settlement is what
@@ -3012,71 +2949,8 @@ function M:run_body(text, images)
   -- rounds that changed nothing, never on a count. An operator who wants a ceiling sets
   -- WASM_AGENT_MAX_TOOL_ROUNDS, and the guard honours it as the explicit exception it is.
 
-  -- The done gate (lua/core/done_gate.lua). A "do X" request gets its acceptance checks recorded next
-  -- to the operator's words, and at every turn end the harness runs them. A failing check re-enters
-  -- this same loop with the verbatim request and the failing output instead of letting the turn end on
-  -- a natural break point; a passing gate, a measured impossibility, operator input or a stall (the
-  -- same failing output N times with no state change) ends it. No round is counted and nothing here
-  -- asks the model to try harder: the message it sends is the machine's own output.
-  -- Review r2, item 1: this run's gate was created at the START of the run (M:run), so a run that throws
-  -- before this line still has its own gate when the counted record is written at the end. Read it; never
-  -- build a second one here.
-  -- Review r1, fix 1 (change/done-gate-trial): the ONE counted record of this run is written at the END
-  -- of the run, not at the first candidate answer. Recording at turn end froze the answer of a moment
-  -- that a Stop-hook continuation could still change, and a run that ended with no candidate at all
-  -- (abort, error, progress-guard stop) recorded nothing. The gate is kept on the run for that one write.
-  local gate = self.gate
-  local function gate_changes()
-    local summary = changeset.summary(self.changes)
-    if not summary then return "", {} end
-    local lines = {}
-    for _, file in ipairs(summary.files or {}) do
-      lines[#lines + 1] = tostring(file.path) .. "+" .. tostring(file.added) .. "-" .. tostring(file.removed)
-    end
-    table.sort(lines)
-    return host.sha256(table.concat(lines, "\n")), lines
-  end
-  -- The turn-end gate, called with the candidate answer. Returns the message that continues the run,
-  -- or nil to let the turn end. The verifier is a fresh one-shot request: it sees the request, the
-  -- criteria and the evidence, never this run's reasoning, and it cannot answer the task.
-  local function gate_turn_end(candidate)
-    if gate.disabled then return nil, { action = "disabled" } end
-    gate.called_tools = (self.run_counts.tool_calls or 0) > 0
-    gate.effected = (gate.effects or 0) > 0 or not changeset.empty(self.changes)
-    local changes_digest, changed_files = gate_changes()
-    local evidence = table.concat({
-      "The working agent's candidate answer to this turn:", "", tostring(candidate or ""), "",
-      "Files it changed in this run:",
-      #changed_files > 0 and table.concat(changed_files, "\n") or "(none)", "",
-      "Tool calls this run made: " .. tostring(self.run_counts.tool_calls or 0),
-    }, "\n")
-    local message, outcome = done_gate.turn_end(gate, {
-      cwd = M.workdir(self.session_id),
-      changes = changes_digest,
-      message_id = reply_message_id,
-      evidence = evidence,
-      emit = function(event) self.emit(event) end,
-      verify = function(prompt)
-        local result = provider.complete_with(self:summary_model(), {
-          { role = "system", content = done_gate.VERIFIER_SYSTEM },
-          { role = "user", content = prompt },
-        }, nil, false, { cache = false, session_id = self.session_id, run_id = self.run_id,
-          kind = "done_gate_verifier", max_output = 1500 })
-        return type(result) == "table" and tostring(result.content or "") or ""
-      end,
-    })
-    outcome = outcome or { action = "none" }
-    outcome.changes = changes_digest
-    if outcome.action ~= "none" and outcome.action ~= "no_tools" then
-      telemetry.event(self.session_id, self.run_id, "", "done_gate", outcome.action,
-        { gate_id = outcome.gate_id, failing = outcome.failing, total = outcome.total,
-          repeats = outcome.repeats, unjudged = outcome.unjudged })
-    end
-    return message, outcome
-  end
   -- The progress guard is the loop's own stop, and it is facts, not a count: a repeated decision, or
-  -- rounds that changed nothing. It stops a runaway loop the done gate cannot see (the gate speaks
-  -- about the request, this speaks about the loop), and the caller writes a notes checkpoint first.
+  -- rounds that changed nothing. The caller writes a notes checkpoint first.
   local guard = progress_guard.new()
   -- Loaded once, not once per round: the marker is read from the filesystem at each boundary by the module,
   -- but the module itself is compiled once for the run.
@@ -4197,26 +4071,9 @@ function M:run_body(text, images)
         end
         -- The final assistant message is recorded once, after the loop, with the
         -- message's trace. Recording it here as well would duplicate it in context.
-        --
-        -- The done gate runs on the candidate, before the Stop hook: a turn whose recorded acceptance
-        -- checks still fail is not a candidate to stop at. Operator input wins over it (the pending
-        -- check just below), and the gate is silent when the run recorded nothing and the request was
-        -- not a request to change something.
         local steering_waiting = steering.pending(self.user,self.session_id,self.steering_run_id)
-        local gate_message, gate_outcome = nil, { action = "none" }
-        if not steering_waiting then gate_message, gate_outcome = gate_turn_end(reply) end
         if steering_waiting then
           reply='' -- A late continuation invalidates this candidate, not its retained queue receipt.
-        elseif gate_message then
-          -- The re-entry is a durable row, not only a transient message: a reader who opens this
-          -- session later must see why the run continued past its own stop, and a quote from this row
-          -- must never count as the operator's words (`phase = done_gate` is what marks it).
-          local notice_seq = record_turn(self, { role = "user", content = gate_message, phase = "done_gate" })
-          messages[#messages+1]=context_message(gate_message, 'done_gate', notice_seq)
-          reply=''
-          self.emit({type='status',text=string.format(
-            'done gate: %d recorded check(s) still failing - continuing',
-            tonumber(gate_outcome.failing) or 0)})
         else
           -- `Stop`: the candidate is identified. A hook may ask the run to continue (Claude Code's
           -- Stop semantics); the count is bounded, so a hook that always says "keep going" cannot
@@ -4286,10 +4143,6 @@ function M:run_body(text, images)
       self_wake = self.self_wake or nil,
       run_id = self.run_id, subagent = self.subagent, run_origin=self.run_origin, changes = self.changes, codemode_policy=self.codemode_policy,
       change_queue = self.change_queue,
-      -- Item 1 (change/done-gate-trial): the gate state this run's tool calls may mark, so a
-      -- done_criteria call is counted from the door every call goes through (tools.dispatch), whether
-      -- the model called it directly or from inside a script.
-      gate = gate,
       model_call = true, reviewed_paths = self.reviewed_paths,
       commit_audits = self.commit_audits, audit_step = self.audit_step,
       model = self.model, reasoning = (provider.reasoning(self.model) or {}).selected,
@@ -4536,18 +4389,6 @@ function M:run_body(text, images)
       if type(dispatch_ctx)=="table" then dispatch_ctx.execution_timing=nil end
       local tool_images=take_tool_images(function_.name,output)
       local ok_tool = tool_output.outcome(function_.name,output)
-      -- What the done gate counts as an effect: something outside this run may have changed. A read-only
-      -- tool, or a bash command an operator could have asked for as a read (`git status`, `rg`, `ls`), is
-      -- not one - that distinction is what keeps an explanation request ungated.
-      if ok_tool and not gate.disabled then
-        local effect = M.command_effect(function_.name, args)
-        if tool_output.is_script(function_.name) then
-          -- Item #34: a script is a script. What it CHANGED is what its own calls did - the rule is
-          -- `M.script_effect`, one function, so the gate and the test that pins it read the same code.
-          effect = M.script_effect(output)
-        end
-        if effect then gate.effects = gate.effects + 1 end
-      end
       if ok_tool and function_.name=="read" and type(args.path)=="string" then
         self.reviewed_paths[args.path]=true
       end

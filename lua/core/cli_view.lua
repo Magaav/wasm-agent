@@ -3943,7 +3943,7 @@ function METHODS:event(event)
       -- Compaction, recovery, a guard, a storage failure: not a phase, and worth a line
       -- of its own - these are exactly the events that used to be invisible here.
       --
-      -- Item 8: a notice is never GLUED onto other text. A done-gate notice arrives at a
+      -- Item 8: a notice is never GLUED onto other text. A status notice can arrive at a
       -- turn end, while the candidate answer is still a partial line held in the stream
       -- buffer (say_buf): drawn where it arrived, the notice came out ABOVE the sentence it
       -- was interrupting and with that sentence reordered after it (measured 19/11: the

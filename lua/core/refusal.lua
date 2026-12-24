@@ -660,14 +660,6 @@ local CODES={
  -- start in a session that may not delegate. The site sets its own message naming the session type.
  subagent_not_allowed={message='subagent: not allowed - this session may not start a child ({origin}).',
   fix='subagents are allowed in master sessions with /orchestration on; do the work in this session.'},
- done_gate_missing={message='this run has no done-gate, so the step that needs one cannot be checked ({origin}).',
-  fix='open the gate first (`done_gate` action `request` with the checks this run must pass).'},
- done_gate_checks_required={message='a done-gate needs at least one check and the call carried none ({origin}).',
-  fix='send `{action:"request",checks:[{...}]}`: one entry per thing this run must prove.'},
- done_check_not_found={message='no check with that id exists on this gate ({origin}).',
-  fix='read the gate (`done_gate` action `status`) and use one of the ids it lists.'},
- done_gate_unknown_action={message='`done_gate` has no such action ({origin}).',
-  fix='{available_sentence}'},
  hook_raised={message='a configured hook raised instead of answering ({origin}).',
   fix='read `detail` for the hook\'s own error and fix the hook; the call it was watching is reported with the verdict.'},
  hook_engine_fallback={message='the hook engine could not run and fell back to its own default ({origin}).',
@@ -856,10 +848,6 @@ local CODES={
 
  codemode_protocol_unknown_step={message='the code-mode loop received a step it does not understand, so it stopped the script ({origin}).',
   fix='report this: a step that is neither a host global, a finished script nor a call is a protocol mismatch between the loop and the sandbox.'},
- done_gate_checks_exist={message='this gate already carries its checks, so a second set was refused ({origin}).',
-  fix='read the gate (`done_gate` action `status`) and add or replace a single check instead of the whole set.'},
- done_gate_request_missing={message='no done-gate request exists for this run, so there is nothing to check against ({origin}).',
-  fix='open the gate first: `{action:"request",checks:[...]}` with the things this run must prove.'},
  parked={message='the workspace is parked: its work is saved on a branch and the tree is not live ({origin}).',
   fix='unpark the workspace to work in it again; a parked tree is never written through.'},
  released={message='the workspace was already released, so there is nothing left to act on ({origin}).',
@@ -880,7 +868,7 @@ local CODES={
   fix='read the detail: it is the sandbox own error. The script did not finish, and the loop reports the calls it never admitted; a sandbox failure is the node state, not an argument to change.'},
 }
 -- The argument a family's code names: the last word of the code once its own marker is removed, so
--- `done_check_id_required` names `id`, `calls_array_required` names `array`, and `unknown_spell` names
+-- `session_id_required` names `id`, `calls_array_required` names `array`, and `unknown_spell` names
 -- the KIND (`spell`) rather than a field. Nothing is invented: the word comes from the code.
 local FAMILY_MARKERS={'required','invalid','unsupported','unavailable','failed','changed','unreadable',
  'mismatch','conflict','exclusive','refused','budget','unknown'}
@@ -1143,7 +1131,7 @@ function M.build(code,fields,ctx)
  local family
  for _,candidate in ipairs(FAMILIES) do if head:match(candidate.pattern) then family=candidate break end end
  -- The argument a family names: the last word of the part of the code before its marker, so
- -- `done_check_id_required` says `id` and `calls_array_required` says `array`. Without this a family
+ -- `session_id_required` says `id` and `calls_array_required` says `array`. Without this a family
  -- would say "needs ``", which is the empty answer this module exists to remove - hence the guard: an
  -- unfilled field falls back to the code itself, never to an empty pair of backticks.
  if vars.field=='' and family then

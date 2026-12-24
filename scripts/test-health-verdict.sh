@@ -81,10 +81,10 @@ case "$out" in "$SHORT 410/425 green (214s)") ;; *) fail "a green tip did not pr
 
 # 2) RED: one line naming the rows.
 cat > "$work/red.json" <<'JSON'
-{"sha":"deadbeefdeadbeef","counts":{"passed":408,"checks":425},"failed":[{"row":"test-done-gate"},{"row":"test-cli-notice"}]}
+{"sha":"deadbeefdeadbeef","counts":{"passed":408,"checks":425},"failed":[{"row":"test-turnfeed"},{"row":"test-cli-notice"}]}
 JSON
 out=$(line 0 300 "$work/empty.out" "$work/red.json")
-case "$out" in *"MAIN RED (408/425): test-cli-notice test-done-gate"*) ;; *) fail "a red tip did not name its rows: [$out]" ;; esac
+case "$out" in *"MAIN RED (408/425): test-cli-notice test-turnfeed"*) ;; *) fail "a red tip did not name its rows: [$out]" ;; esac
 
 # 2b) THE CASE THAT BIT US (28/11): the suite runs to the end, finds rows red, and EXITS rc=1. That is a verdict.
 # MEASURED at d96264a3: ten rows red at load 16, and the line said "NO VERDICT rc=1" instead of MAIN RED with the rows.
