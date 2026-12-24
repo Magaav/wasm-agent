@@ -1,4 +1,4 @@
--- No desktop, network or child required. Exercise the real catalogue, CodeMode
+-- No desktop or network required. Exercise the real catalogue, CodeMode
 -- argument contract, role/binding walls and receipts against a fake supervisor.
 local json=dofile('lua/vendor/json.lua')
 local contract=dofile('lua/core/json_contract.lua')
@@ -27,6 +27,19 @@ for _,a in ipairs({inspect,draw,{action='targets'},{action='halo',ms=500},{actio
   local node,why=contract.validate(params,json.encode(a))
   check(node,why)
   check(not surface.validate(a),a.action)
+end
+-- Use the same interpreter and GI imports as the shipped adapter. On a
+-- non-adapter host still exercise every contract and supervisor check below.
+if host.platform().os=='linux' then
+  local result=json.decode(host.exec('/usr/bin/python3 -I -B scripts/test-surface-wayland.py','',10))
+  if result.code==127 or (result.stdout or ''):find('surface_needs_gtk4_layer_shell_gi_cairo',1,true) then
+    print('SKIP Surface pixels: Python/GTK4 layer-shell GI bindings absent')
+  else
+    check(result.code==0 and (result.stdout or ''):find('surface Wayland ok',1,true),json.encode(result))
+    print(result.stdout)
+  end
+else
+  print('SKIP Surface pixels: not a Linux adapter host')
 end
 local launches,reads,cancels,waits=0,0,0,0
 local request
