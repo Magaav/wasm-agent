@@ -67,4 +67,36 @@ do
   local _, later = table.concat(buf):gsub("Focusing on code", "")
   check(later == 2, "a later standalone heading is not suppressed")
 end
+do
+  local buf, clock = {}, 100
+  local v = dofile("lua/core/cli_view.lua").new({out=function(s) buf[#buf+1]=s end, live=false,
+    now=function() return clock end, register=false})
+  local send = chat._printer(v)
+  v:run_started()
+  send({type="round", n=1})
+  local turn = v.turn
+  v:pause_turn()
+  v.turn_hidden = true
+  local before = #buf
+  clock = 125
+  send({type="round", n=2})
+  send({type="tool", name="bash"})
+  send({type="usage", total={prompt=200,completion=42}, prompt=180})
+  send({type="checkpoint", seq=99})
+  send({type="commentary", text="hidden commentary"})
+  check(#buf == before and v.last_seq ~= 99, "hidden events neither draw nor advance the displayed session")
+  local history = {{role="user", content="other question"}, {role="assistant",content="other answer"},
+    {role="assistant",tool_calls={{name="bash",arguments={command="pwd"}}}},
+    {role="tool",name="bash",content='{"code":0,"stdout":"other result"}'}}
+  v:replay_switch(history)
+  v.turn_hidden = false
+  v:replay_switch({{role="assistant",content="earlier answer"}})
+  v:resume_turn()
+  check(v.turn == turn and turn.started == 100 and turn.step_started == 125 and turn.rounds == 2,
+    "return restores the live run and step clocks, not a fresh run")
+  check(turn.tools == 1 and v.session_tools == 1 and v.context == 180 and v.totals.completion == 42,
+    "only live usage and tools count across the switch")
+  check(table.concat(buf):find("other answer",1,true) and table.concat(buf):find("other result",1,true),
+    "stored answers and tools still draw")
+end
 print("chat printer ok (" .. checks .. " checks)")

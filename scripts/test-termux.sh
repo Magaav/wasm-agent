@@ -45,6 +45,84 @@ case "$(uname -s)" in
   *) [[ "$mode" == 600 ]] ;;
 esac
 
+# The terminal profile is app-wide: no implicit changes, no overwriting a
+# user edit on rerun/undo, no following links, and no provider configuration.
+profile=$HOME/.termux
+backup=$profile/.wa-profile-v1
+terminal() { sh "$install/bin/wa" setup terminal "$@"; }
+refuse_terminal() {
+  local expected=$1; shift
+  if terminal "$@" > "$work/refused" 2>&1; then echo "unexpected terminal success: $*" >&2; exit 1; fi
+  grep -Fq "$expected" "$work/refused"
+}
+refuse_terminal terminal_asset_missing
+cp -R "$root/assets/terminal" "$install/terminal"
+[[ $(terminal --preview) == *'ALL Termux sessions'* ]]
+[[ $(sh "$install/bin/wa" doctor terminal) == *'different or absent'* ]]
+[[ ! -e $profile ]]
+refuse_terminal terminal_usage --oops
+mkdir "$profile"
+printf 'reader font\n' > "$profile/font.ttf"
+cp "$profile/font.ttf" "$work/original"
+cp "$HOME/.wasm-agent/env" "$work/provider"
+# A failed second rename cannot leave only the new face in place.
+export REAL_MV=$(command -v mv)
+cat > "$prefix/bin/mv" <<'EOF'
+#!/usr/bin/env sh
+for arg do
+  if [ "$arg" = "$HOME/.termux/colors.properties" ]; then
+    echo 'injected rename failure' >&2
+    exit 1
+  fi
+done
+exec "$REAL_MV" "$@"
+EOF
+chmod +x "$prefix/bin/mv"
+refuse_terminal 'injected rename failure'
+"$REAL_MV" "$prefix/bin/mv" "$work/fail-mv"
+cmp "$profile/font.ttf" "$work/original"
+[[ ! -e $profile/colors.properties && ! -e $profile/.wa-profile-lock ]]
+terminal >/dev/null
+cmp "$profile/font.ttf" "$install/terminal/WA-Mono-Regular.ttf"
+cmp "$profile/colors.properties" "$install/terminal/colors.properties"
+[[ $(sh "$install/bin/wa" doctor terminal) == *'Files: match'* ]]
+terminal >/dev/null
+cmp "$backup/original-font.ttf" "$work/original"
+printf 'reader edit\n' >> "$profile/colors.properties"
+refuse_terminal terminal_user_edit
+refuse_terminal terminal_user_edit --undo
+cmp "$profile/font.ttf" "$install/terminal/WA-Mono-Regular.ttf"
+grep -q 'reader edit' "$profile/colors.properties"
+cp "$install/terminal/colors.properties" "$profile/colors.properties"
+cp "$backup/original-font.ttf" "$work/backup-copy"
+printf 'broken backup\n' >> "$backup/original-font.ttf"
+refuse_terminal terminal_backup_damaged --undo
+cp "$work/backup-copy" "$backup/original-font.ttf"
+terminal --undo >/dev/null
+cmp "$profile/font.ttf" "$work/original"
+[[ ! -e $backup && ! -e $profile/colors.properties ]]
+if [[ $permission_skip == 0 ]]; then
+  mv "$profile/font.ttf" "$work/outside"
+  ln -s "$work/outside" "$profile/font.ttf"
+  refuse_terminal terminal_unsafe_path
+  cmp "$work/original" "$work/outside"
+  rm "$profile/font.ttf"
+fi
+printf 'foreground=#123456\n' > "$profile/colors.properties"
+terminal >/dev/null
+mv "$install/terminal" "$work/offline"
+"$REAL_MV" "$work/fail-mv" "$prefix/bin/mv"
+refuse_terminal 'injected rename failure' --undo
+rm "$prefix/bin/mv"
+cmp "$profile/font.ttf" "$work/offline/WA-Mono-Regular.ttf"
+cmp "$profile/colors.properties" "$work/offline/colors.properties"
+[[ -d $backup && ! -e $profile/.wa-profile-lock ]]
+terminal --undo >/dev/null
+[[ $(cat "$profile/colors.properties") == 'foreground=#123456' ]]
+mv "$work/offline" "$install/terminal"
+cmp "$work/provider" "$HOME/.wasm-agent/env"
+echo 'termux terminal profile: preview, apply, edit protection, damaged backup, rollback on apply/undo and restore ok'
+
 ui_output=$(sh "$install/bin/wa" ui --no-open --port 18899)
 [[ "$ui_output" == *'native:serve --port 18899 --client-port 18900'* ]]
 bash -n "$root/scripts/install-termux.sh"
