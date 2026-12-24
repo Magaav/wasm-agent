@@ -2,8 +2,11 @@
 //! Only static labels may cross the log / health boundary. Never forward a path,
 //! a manifest field, a systemd diagnostic, or a keystore error verbatim.
 use crate::store::{FileStore, LOCK_FILE};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::io::Write;
 use std::path::Path;
-use wa_keystore::{Durability, Keystore, Options, SlotKind, MANIFEST_FILE, ROOT_FILE};
+use wa_keystore::{Durability, Keystore, Options, SlotKind, MANIFEST_FILE, PASSPHRASE_FILE, ROOT_FILE};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Report {
@@ -93,6 +96,47 @@ pub(crate) fn check_path(dir: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn fallback_passphrase(dir: &Path) -> Result<Zeroizing<String>, &'static str> {
+    let path = dir.join(PASSPHRASE_FILE);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed.to_string()));
+        }
+        return Err("vault_passphrase_invalid");
+    }
+    let mut bytes = [0u8; 32];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| "vault_passphrase_failed")?;
+    let value = Zeroizing::new(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut file = open.open(&path).map_err(|_| "vault_passphrase_failed")?;
+    file.write_all(value.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "vault_passphrase_failed")?;
+    Ok(value)
+}
+
+fn resolved_options(options: &Options, dir: &Path) -> Options {
+    if options.passphrase.is_some() {
+        return options.clone();
+    }
+    match std::fs::read_to_string(dir.join(PASSPHRASE_FILE)) {
+        Ok(text) if !text.trim().is_empty() => {
+            let mut found = options.clone();
+            found.passphrase = Some(Zeroizing::new(text.trim().to_string()));
+            found
+        }
+        _ => options.clone(),
+    }
+}
+
 pub fn ensure(options: &Options, repair: bool) -> Report {
     run(options, repair).unwrap_or_else(|state| Report::pending(state, INSPECT))
 }
@@ -124,17 +168,21 @@ fn run(options: &Options, repair: bool) -> Result<Report, &'static str> {
         if !repair {
             return Ok(missing);
         }
-        let mut store = Keystore::open(options).map_err(|_| INVALID)?;
+        let mut store = Keystore::open(&resolved_options(options, dir)).map_err(|_| INVALID)?;
         if let Err(error) = store.ensure_root() {
-            return match error.reason().split(':').next() {
+            match error.reason().split(':').next() {
                 Some("vault_creation_refused_no_durable_slot" | "keystore_passphrase_missing") => {
-                    Ok(missing)
+                    let passphrase = fallback_passphrase(dir)?;
+                    let mut supplied = options.clone();
+                    supplied.passphrase = Some(passphrase);
+                    let mut store = Keystore::open(&supplied).map_err(|_| INVALID)?;
+                    store.ensure_root().map_err(|_| "vault_creation_failed")?;
                 }
-                _ => Err("vault_creation_failed"),
-            };
+                _ => return Err("vault_creation_failed"),
+            }
         }
     }
-    match Keystore::ensure_durable(options, repair).map_err(|_| "vault_durable_unverified")? {
+    match Keystore::ensure_durable(&resolved_options(options, dir), repair).map_err(|_| "vault_durable_unverified")? {
         Durability::Verified(kind) => Ok(Report::verified(
             kind,
             if present { "none" } else { "created" },

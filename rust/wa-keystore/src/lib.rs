@@ -43,6 +43,8 @@ mod dpapi;
 
 /// File the wrapped root key lives in, under the keystore directory.
 pub const ROOT_FILE: &str = "root-key.wrap";
+/// Private passphrase file written by `wa vault ensure` when no automatic durable slot exists.
+pub const PASSPHRASE_FILE: &str = "passphrase";
 /// Domain string mixed into every subkey derivation, so a key sealed here cannot be confused with a
 /// key sealed by a future format under the same root.
 const KDF_DOMAIN: &[u8] = b"wa-keystore-v1";
@@ -200,6 +202,14 @@ impl Options {
         if let Ok(passphrase) = std::env::var("WASM_AGENT_VAULT_PASSPHRASE") {
             if !passphrase.is_empty() {
                 options.passphrase = Some(Zeroizing::new(passphrase));
+            }
+        }
+        if options.passphrase.is_none() {
+            if let Ok(text) = std::fs::read_to_string(options.dir.join(PASSPHRASE_FILE)) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    options.passphrase = Some(Zeroizing::new(trimmed.to_string()));
+                }
             }
         }
         options.scratch_root = std::env::var_os("WA_TEST_VAULT_ROOT").map(PathBuf::from);
