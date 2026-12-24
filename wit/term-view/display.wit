@@ -1,4 +1,4 @@
-package wa:terminal@0.1.0;
+package wa:term-view@0.1.0;
 
 /// The embedder owns the viewport, animation clock and keystrokes. One
 /// instance per surface. Frame text is VT output, never shell input or HTML.

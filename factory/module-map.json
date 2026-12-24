@@ -3922,7 +3922,7 @@
         "rust/wa-term-wasi/**"
       ],
       "wit": [
-        "wit/terminal/"
+        "wit/term-view/"
       ],
       "checks": []
     },

@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use wa_term::{opening::Opening, terminal_editor::Editor, transcript::Transcript};
 
-wit_bindgen::generate!({ path: "../../wit/terminal", world: "renderer" });
-use exports::wa::terminal::display::{Frame, Guest, Refusal, Viewport};
+wit_bindgen::generate!({ path: "../../wit/term-view", world: "renderer" });
+use exports::wa::term_view::display::{Frame, Guest, Refusal, Viewport};
 
 thread_local! {
     static OPENING: RefCell<Option<Opening>> = const { RefCell::new(None) };

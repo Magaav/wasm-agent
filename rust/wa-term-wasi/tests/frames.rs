@@ -6,8 +6,8 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-wasmtime::component::bindgen!({path: "../../wit/terminal", world: "renderer"});
-use exports::wa::terminal::display::{Refusal, Viewport};
+wasmtime::component::bindgen!({path: "../../wit/term-view", world: "renderer"});
+use exports::wa::term_view::display::{Refusal, Viewport};
 
 struct Host {
     wasi: WasiCtx,
@@ -52,7 +52,7 @@ fn frames() -> wasmtime::Result<()> {
     );
     store.limiter(|host| &mut host.limits);
     let instance = Renderer::instantiate(&mut store, &component, &linker)?;
-    let display = instance.wa_terminal_display();
+    let display = instance.wa_term_view_display();
     let header = [
         "───────────────────────────────".to_owned(),
         "\x1b[38;2;158;206;106m✦\x1b[0m wasm-agent · 東京".into(),
