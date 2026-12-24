@@ -755,6 +755,21 @@ eq(record.terminals[1].action, "edited", "and the terminal it edited")
 ok(#ran.lines >= 1, "the run says what it did")
 ok(tostring(ran.lines[1]):find("wa setup fonts: foot", 1, true) ~= nil, "in one line naming the terminal: " .. tostring(ran.lines[1]))
 
+-- Automatic Windows registration must not edit terminal defaults, even when
+-- the face probe wants an edit. It must preserve a previous explicit undo.
+do
+  local before = read(command_config)
+  local registration = font_setup.run({
+    home = command_home, source_dir = command_bundle, font_dir = command_fonts,
+    run = fake_run, draws = function() return false end, terminals = command_terminals,
+    register_only = true,
+  })
+  ok(registration.ok, "register-only completed")
+  eq(registration.terminals[1].action, "left alone", "registration does not configure terminals")
+  eq(read(command_config), before, "registration preserves the exact settings")
+  eq(font_setup.read_record().terminals[1].backup, record.terminals[1].backup, "registration keeps undo")
+end
+
 -- WA_NO_FONT_SETUP skips the whole thing BEFORE any write. ONE case, with the opt-out set: an earlier
 -- version of this test ran the command a second time here without it, which re-edited the fixture and
 -- overwrote the backup with already-edited bytes - and --undo then faithfully restored the wrong thing.

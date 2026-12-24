@@ -1,0 +1,3 @@
+# Omni Windows — explicit Windows Terminal profile
+
+Keep existing Windows guest and managed isolation, launchers and identity. Add an opt-in WA-only Windows Terminal fragment targeting the correct launcher, using WA Mono and the versioned profile without editing settings.json or replacing defaults. Support preview, doctor, safe undo, idempotency, an unstyled fallback and packaging in both the native candidate and the signed Latest client. Cover error, edit and rerun paths in disposable PowerShell fixtures plus the offline channel test. Depends on the omni-face assets before submission. Do not touch the operator desktop, publish, restart, or deploy. Report native Windows and real release evidence separately from fixtures.

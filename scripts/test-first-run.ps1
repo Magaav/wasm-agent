@@ -90,6 +90,117 @@ function Test-PublishedClient([byte[]]$Installer) {
   Check ($requests.Count -eq 1 -and !(Test-Path -LiteralPath "$out-missing-signature")) 'cached ZIP cannot authorize unsigned installation'
 }
 
+# Actual script and profile; all paths are disposable. Never invoke a launcher
+# or access HKCU, even on a native Windows test runner.
+function Test-TerminalProfile {
+  . (Join-Path $PSScriptRoot 'terminal-profile.ps1')
+  $reg = @{ path=$null; fail=$false; writes=0 }
+  function Get-WaTerminalFontRegistration { return $reg.path }
+  function Set-WaTerminalFontRegistration([string]$Path) {
+    if ($reg.fail) { throw 'fixture_registration_failed' }
+    $reg.path = $Path; $reg.writes++
+  }
+  function Remove-WaTerminalFontRegistration([string]$Path) {
+    if ($reg.path -cne $Path) { throw 'unexpected_registry_removal' }
+    $reg.path = $null
+  }
+  $localRoot = Join-Path $work 'Local & App Data'
+  $bin = Join-Path $localRoot 'WA-Client/bin'
+  $marker = Join-Path $bin '.wa-client'
+  $settings = Join-Path $localRoot 'Microsoft/Windows Terminal/settings.json'
+  $fragment = Join-Path $localRoot 'Microsoft/Windows Terminal/Fragments/wasm-agent/wa.json'
+  $receipt = Join-Path $localRoot 'wasm-agent-terminal/ownership.json'
+  $font = Join-Path $localRoot 'Microsoft/Windows/Fonts/WA-Mono-Regular.ttf'
+  $assets = Join-Path $bin 'assets/terminal'
+  [void][IO.Directory]::CreateDirectory($assets)
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($settings))
+  [IO.File]::WriteAllText($settings,'// my settings')
+  [IO.File]::WriteAllText((Join-Path $bin 'wa.exe'),'fixture')
+  foreach ($file in 'profile.json','WA-Mono-Regular.ttf') {
+    [IO.File]::Copy((Join-Path $PSScriptRoot "../assets/terminal/$file"), (Join-Path $assets $file))
+  }
+  function Run-Profile($Action) { Invoke-WaTerminal $Action $bin $localRoot $work }
+  [IO.File]::WriteAllText($marker,('standalone-v2 v1.0.0 ' + ('a'*64)))
+  Check ((Run-Profile Preview).Contains((Join-Path $bin 'wa.exe'))) 'standalone uses installed exe'
+  [IO.File]::WriteAllText($marker,'guest')
+  Refuse { Run-Profile Apply } 'terminal_invalid_client_marker'
+  [IO.File]::WriteAllText($marker,('guest-v2 v1.0.0 ' + ('a'*64)))
+  Refuse { Run-Profile Apply } 'terminal_launcher_missing'
+  Write-WaClientShim $bin
+  $shim = Join-Path $bin 'cli/wa.cmd'
+  Check ([IO.File]::ReadAllText($shim).Contains('not "%~2"=="terminal"')) 'generated guest forwards terminal setup'
+  Check ((Run-Profile Preview).Contains($shim) -and (Run-Profile Doctor).Contains('not installed')) 'guest preview and doctor select shim'
+  Check (![IO.File]::Exists($receipt) -and ![IO.File]::Exists($font) -and ![IO.File]::Exists($fragment) -and !$reg.writes) 'preview and doctor read only'
+  $sourceFace = Join-Path $assets 'WA-Mono-Regular.ttf'
+  $originalFace = [IO.File]::ReadAllBytes($sourceFace)
+  [IO.File]::WriteAllText($sourceFace,'not a font')
+  Refuse { Run-Profile Apply } 'terminal_invalid_face'
+  [IO.File]::WriteAllBytes($sourceFace,$originalFace)
+  # Hold the same lock from another thread; no sleeps or timing assumptions.
+  $id = Get-WaTerminalDigest ([Text.Encoding]::UTF8.GetBytes($localRoot.ToUpperInvariant()))
+  $lock = [Threading.Mutex]::new($true,"wa-terminal-$id")
+  $worker = [PowerShell]::Create()
+  try {
+    [void]$worker.AddScript({
+      param($scriptFile,$localRoot,$work,$bin)
+      . $scriptFile
+      function Invoke-WaTerminalLocked { throw 'fixture_lock_bypassed' }
+      try { Invoke-WaTerminal Apply $bin $localRoot $work } catch { $_.Exception.Message }
+    }.ToString())
+    [void]$worker.AddArgument((Join-Path $PSScriptRoot 'terminal-profile.ps1')).AddArgument($localRoot).AddArgument($work).AddArgument($bin)
+    $job = $worker.BeginInvoke()
+    Check (($worker.EndInvoke($job) -join '') -ceq 'terminal_busy') 'competing command refuses before touching files or registry'
+  } finally { $lock.ReleaseMutex(); $lock.Dispose(); $worker.Dispose() }
+  $reg.fail = $true
+  Refuse { Run-Profile Apply } 'fixture_registration_failed'
+  Check (![IO.File]::Exists($font) -and ![IO.File]::Exists($fragment) -and ![IO.File]::Exists($receipt)) 'failed registration rolls back'
+  $reg.fail = $false
+  [void](Run-Profile Apply)
+  $bytes = [IO.File]::ReadAllText($fragment)
+  $data = $bytes | ConvertFrom-Json
+  $entry = $data.profiles[0]; $scheme = $data.schemes[0]
+  Check ($entry.commandline.EndsWith(('/d /v:off /s /c ""' + $shim + '""'))) 'cmd path preserves spaces and metacharacters'
+  Check ($data.profiles.Count -eq 1 -and $entry.font.face -ceq 'WA Mono' -and $entry.cursorShape -ceq 'filledBox' -and $entry.padding -ceq '14') 'one dedicated WA profile, face, cursor and padding'
+  Check ($scheme.name -ceq $entry.colorScheme -and $scheme.background -ceq '#1a1b26' -and $scheme.purple -ceq '#ad8ee6' -and $scheme.brightWhite -ceq '#c0caf5') 'Windows Terminal uses the shared palette'
+  Check ($reg.path -ceq $font -and (Get-FileHash -LiteralPath $font).Hash -eq (Get-FileHash -LiteralPath (Join-Path $assets 'WA-Mono-Regular.ttf')).Hash) 'WA Mono registered from package bytes'
+  Check ((Run-Profile Apply).Contains(': installed;') -and $reg.writes -eq 1 -and (Run-Profile Doctor).Contains(': installed;')) 'apply idempotent, doctor checks receipt'
+  [IO.File]::AppendAllText($fragment,' ')
+  Refuse { Run-Profile Undo } 'terminal_edited'
+  Refuse { Run-Profile Apply } 'terminal_edited'
+  Check ([IO.File]::ReadAllText($fragment) -ceq ($bytes + ' ') -and $reg.path -ceq $font) 'edited profile preserved'
+  [IO.File]::WriteAllText($fragment,$bytes)
+  $reg.path = 'another font'
+  Refuse { Run-Profile Undo } 'terminal_edited'
+  $reg.path = $font
+  [IO.File]::AppendAllText($font,'modified')
+  Refuse { Run-Profile Undo } 'terminal_edited'
+  Check ([IO.File]::Exists($fragment) -and [IO.File]::Exists($receipt)) 'font edit prevents partial undo'
+  [IO.File]::WriteAllBytes($font,$originalFace)
+  [IO.File]::Delete($fragment)
+  Check ((Run-Profile Doctor).Contains('incomplete')) 'detect interrupted install before fragment publication'
+  Refuse { Run-Profile Apply } 'terminal_incomplete'
+  [IO.File]::Delete($shim)
+  [void](Run-Profile Undo)
+  Check ((Run-Profile Undo).Contains('not installed') -and !$reg.path -and ![IO.File]::Exists($font) -and ![IO.File]::Exists($fragment)) 'undo works twice even if launcher removed'
+  [IO.File]::WriteAllText($fragment,$bytes)
+  Refuse { Run-Profile Undo } 'terminal_conflict'
+  Refuse { Run-Profile Apply } 'terminal_conflict'
+  Check ([IO.File]::ReadAllText($fragment) -ceq $bytes -and [IO.File]::ReadAllText($settings) -ceq '// my settings') 'unowned fragment and settings.json left untouched'
+  $managed = Join-Path $localRoot 'wasm-agent-service'
+  $entrypoint = Join-Path $managed 'bin/wa.cmd'
+  $managedShim = Join-Path $localRoot 'wasm-agent-service-cli/wa.cmd'
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($entrypoint))
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($managedShim))
+  [IO.File]::WriteAllText($entrypoint,'fixture')
+  Refuse { Get-WaTerminalLauncher $managed $localRoot } 'terminal_managed_shim_required'
+  $commandLine = '"' + $entrypoint + '" %*'
+  [IO.File]::WriteAllText($managedShim,$commandLine)
+  Refuse { Get-WaTerminalLauncher $managed $localRoot } 'terminal_managed_shim_mismatch'
+  $homeLine = 'set "WASM_AGENT_HOME=' + (Join-Path $localRoot 'wasm-agent-service-data') + '"'
+  [IO.File]::WriteAllLines($managedShim, [string[]]@($homeLine,$commandLine))
+  Check ((Get-WaTerminalLauncher $managed $localRoot) -ceq $managedShim) 'managed profile preserves the isolated home through original shim'
+}
+
 # Parse just the functions; never run the installer, download, execute a ZIP
 # member or change PATH. Also runs under pwsh on non-Windows (-ClientOnly).
 function Test-Client {
@@ -153,6 +264,7 @@ function Test-Client {
     }
   }
   Test-ClientVault
+  Test-TerminalProfile
   $docs = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../docs/INSTALL.md'))
   $line = [regex]::Match($docs,'(?m)^powershell.exe -NoProfile -Command "(.+ -Guest)"').Groups[1].Value
   $pin = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'install-windows.ps1')).Hash
@@ -315,7 +427,8 @@ function Test-Client {
   $out = Join-Path $work 'out'
   $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
   try {
-    foreach ($member in 'wa.exe','wa-term.exe','wa-window.exe','wa-operations-supervisor.exe','WebView2Loader.dll','LICENSE','ui/index.html','scripts/lib/windows-bash.ps1') {
+    foreach ($member in 'wa.exe','wa-term.exe','wa-window.exe','wa-operations-supervisor.exe','WebView2Loader.dll','LICENSE','ui/index.html','scripts/lib/windows-bash.ps1',
+                         'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt', 'scripts/terminal-profile.ps1') {
       $stream = $archive.CreateEntry($member).Open()
       try { $stream.WriteByte(1) } finally { $stream.Dispose() }
     }
@@ -337,6 +450,9 @@ function Test-Client {
   Refuse { Assert-WaClientUpdate $bin $release } 'invalid_client_marker'
   Expand-WaVerifiedArchive $zip $out
   Check (Test-Path -LiteralPath (Join-Path $out 'wa-term.exe')) 'valid fixture includes native terminal'
+  foreach ($asset in 'assets/terminal/WA-Mono-Regular.ttf', 'assets/terminal/profile.json', 'assets/terminal/LICENSE.txt', 'scripts/terminal-profile.ps1') {
+    Check (Test-Path -LiteralPath (Join-Path $out $asset) -PathType Leaf) "terminal payload extracted: $asset"
+  }
   # An on-disk download is an optimization, never a trust anchor.
   $cacheRoot = Join-Path $work 'cache test'
   $tmp = Join-Path $cacheRoot 'staging'

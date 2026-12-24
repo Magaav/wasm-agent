@@ -7156,7 +7156,18 @@ pub extern "C-unwind" fn input_commands(l: *mut LuaState) -> c_int {
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let ok = if state.editor.is_some() {
-        if let Some(id) = arg_string(l, 2) { state.displayed_session = id; }
+        if let Some(id) = arg_string(l, 2) {
+            if state.displayed_session != id {
+                // Fleet queues a switch without the editor's Enter (which normally follows
+                // the bottom). A frozen offset, focus or selection still refers to the OLD
+                // thread. Release it only when Lua accepts the switch, not on open/cancel.
+                clear_selection(&mut state);
+                state.transcript.bar_release();
+                state.transcript.sync();
+                state.nav = false;
+                state.displayed_session = id;
+            }
+        }
         set_editor(&mut state, crate::screen::EditorSetup { commands: Some(commands), ..Default::default() });
         true
     } else { false };

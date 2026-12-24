@@ -9,7 +9,6 @@ edition = "2021"
 [dependencies]
 # Cell widths and the link/path detector, one owner (29/11).
 wa-text = { path = "../wa-text" }
-wa-host-support = { path = "../wa-host-support" }
 # The row's *decision* (parsers, tail, stall rule, row text) for a long tool call: a leaf with one
 # dependency, shared with `wa-capabilities` (which feeds it the operation's tail) and pinned against
 # the Lua and window renderers by the same wording.
@@ -21,4 +20,7 @@ base64 = "0.23"
 wa-term-proto = { path = "../wa-term-proto" }
 
 [target.'cfg(unix)'.dependencies]
+# Only the native Unix raw-mode stderr redirect resolves the node home.
+# WASI and Windows render without that function or the host's vendored Lua.
+wa-host-support = { path = "../wa-host-support" }
 libc = "0.2"
