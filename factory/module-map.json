@@ -15734,6 +15734,7 @@
         "block-resize-pty",
         "body-stall-replay-pty",
         "chat-start-pty",
+        "scripts/test-child-stalls.lua",
         "cli-help",
         "cli-leaves-no-supervisor",
         "cli-scripted",
@@ -64878,6 +64879,17 @@
         "wit/term-view/"
       ],
       "checks": []
+    },
+    {
+      "id": "row-child-stalls",
+      "kind": "test",
+      "paths": [
+        "scripts/test-child-stalls.lua"
+      ],
+      "checks": [
+        "scripts/test-child-stalls.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }
