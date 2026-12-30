@@ -488,4 +488,4 @@ pub unsafe extern "C" fn wa_vault_broker_v1(
 #[cfg(feature = "go-chat")]
 mod chat;
 #[cfg(feature = "go-chat")]
-pub(crate) use chat::go_chat;
+pub(crate) use chat::{forward,go_chat};

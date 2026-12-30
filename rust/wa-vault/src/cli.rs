@@ -54,6 +54,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "status" => status_command(&options),
         #[cfg(feature = "go-chat")]
         "go-chat" => crate::broker::go_chat(|| open_vault(&options), &operator_actor()),
+        #[cfg(feature = "go-chat")]
+        "go-forward" => crate::broker::forward(open_vault(&options)?, &operator_actor()),
         "broker" => {
             if !options.has("--stdio") || !options.positional.is_empty() {
                 return Err("broker_stdio_required".into());

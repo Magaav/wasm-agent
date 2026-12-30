@@ -14,18 +14,22 @@ fn credential(state: &Value) -> Result<&str, String> {
     text(&state["values"], "opencode-go.key")
 }
 
-fn turn(
+fn request(
     mut vault: Vault,
     actor: &Actor,
-    history: &[Value],
+    mut body: Value,
+    expected: Option<&str>,
     session: &str,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     let (entry, state) = operator_state(&vault)?;
     if entry != LOCAL {
         return Err("go_chat_requires_standalone".into());
     }
     let key = credential(&state)?;
-    let mut body = json!({"model": MODEL, "messages": history, "stream": false});
+    if expected.is_some_and(|g| state["meta"]["opencode-go"]["generation"] != g) {
+        return Err("go_stale_generation".into());
+    }
+    let stream = body["stream"] == true;
     let secrets: Vec<_> = state["values"]
         .as_object()
         .ok_or("broker_values")?
@@ -103,6 +107,27 @@ fn turn(
             .join(",");
         return Err(format!("go_chat_http_{status}:{kind}"));
     }
+    if stream {
+        use std::io::Read;
+        let mut input = io::BufReader::new(response.body_mut().as_reader().take(32 << 20));
+        let mut line = String::new();
+        let mut out = io::stdout().lock();
+        while input.read_line(&mut line).map_err(|_| "go_stream_read")? > 0 {
+            if let Some(data) = line.trim_end().strip_prefix("data:") {
+                if data.trim() == "[DONE]" {
+                    writeln!(out, "data: [DONE]\n").map_err(|_| "go_stream_write")?;
+                    return Ok(Value::Null);
+                }
+                let mut event: Value = serde_json::from_str(data).map_err(|_| "go_stream_json")?;
+                scrub(&mut event, &secrets, false)?;
+                writeln!(out, "data: {event}\n")
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "go_stream_write")?;
+            }
+            line.clear();
+        }
+        return Err("go_stream_incomplete".into());
+    }
     let mut result: Value = response
         .body_mut()
         .with_config()
@@ -110,7 +135,30 @@ fn turn(
         .read_json()
         .map_err(|_| "go_chat_response")?;
     scrub(&mut result, &secrets, false)?;
-    text(&result["choices"][0]["message"], "content").map(str::to_owned)
+    Ok(result)
+}
+
+pub(crate) fn forward(vault: Vault, actor: &Actor) -> Result<(), String> {
+    use std::io::Read;
+    let req: Value = serde_json::from_reader(io::stdin().lock().take((LIMIT + 1) as u64))
+        .map_err(|_| "go_request")?;
+    let session = text(&req, "session")?;
+    if session.len() > 128
+        || !session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+    {
+        return Err("go_session".into());
+    }
+    let body = req["body"].clone();
+    if !body["messages"].is_array() || !body["model"].is_string() {
+        return Err("go_request".into());
+    }
+    let result = request(vault, actor, body, Some(text(&req, "generation")?), session)?;
+    if !result.is_null() {
+        writeln!(io::stdout(), "{result}").map_err(|_| "go_output")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn go_chat(
@@ -134,7 +182,14 @@ pub(crate) fn go_chat(
             continue;
         }
         history.push(json!({"role":"user", "content":prompt}));
-        let answer = turn(open()?, actor, &history, &session)?;
+        let result = request(
+            open()?,
+            actor,
+            json!({"model":MODEL,"messages":history,"stream":false}),
+            None,
+            &session,
+        )?;
+        let answer = text(&result["choices"][0]["message"], "content")?;
         let clean: String = answer
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
