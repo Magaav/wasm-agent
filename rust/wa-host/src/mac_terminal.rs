@@ -176,10 +176,14 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn run(action: Action, home: &Path, exe: &Path, isolated: bool) -> io::Result<String> {
-    if !home.is_absolute() || !home.is_dir() || home.parent().is_none() {
+    if !home.is_absolute() || !home.is_dir() {
         return Err(io::Error::other("invalid user home"));
     }
     let home = home.canonicalize()?;
+    // A non-root spelling (including a symlink) can resolve to system /Library's parent.
+    if home.parent().is_none() {
+        return Err(io::Error::other("invalid user home"));
+    }
     let lock = File::open(&home)?;
     lock.try_lock()
         .map_err(|_| io::Error::other("profile busy or home locking unavailable"))?;
@@ -355,6 +359,15 @@ mod tests {
         for bad in ["wa", "/a/\"b", "/a/$HOME", "/a/\nwhere", "/a/\\escape"] {
             assert!(profile(Path::new(bad)).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_home_resolving_to_root() {
+        let h = Scratch::new();
+        let alias = h.0.join("alias");
+        symlink("/", &alias).unwrap();
+        let err = run(Action::Preview, &alias, Path::new(COMMAND), false).unwrap_err();
+        assert_eq!(err.to_string(), "invalid user home");
     }
 
     #[test]
