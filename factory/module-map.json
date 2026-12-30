@@ -2873,6 +2873,7 @@
       "id": "tests",
       "kind": "test",
       "paths": [
+        "scripts/tui-evidence.mjs",
         "tests/**"
       ],
       "checks": [
