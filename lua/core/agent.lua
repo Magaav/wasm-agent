@@ -4199,7 +4199,7 @@ function M:run_body(text, images)
       -- including a child run's remaining budget, so the trace reports the same limit it enforces.
       local emitted = { type = "tool", call_id = call.id, name = function_.name, arguments = args }
       if self.subagent and type(args)=="table" and args.action=="await" then
-        emitted.wait_ms=tonumber(args.wait_ms) or (tonumber(args.timeout_seconds) or 0)*1000
+        emitted.wait_ms=tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000
       end
       if function_.name == "bash" or function_.name == "shell" then
         if host.exec_timeout then

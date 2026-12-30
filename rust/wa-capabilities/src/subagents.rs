@@ -547,6 +547,15 @@ fn manager() -> &'static Manager {
             inner.rows = session_row::Sink::from_env();
         }
         manager.recover();
+        let inner=Arc::downgrade(&manager.inner);
+        if let Err(error)=std::thread::Builder::new().name("child-health".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let Some(inner)=inner.upgrade() else {break};
+            let mut tasks=inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for task in tasks.values_mut().filter(|t| t.state=="running" && !t.settled) {
+                if let Some(h)=task.execution.as_mut() { h.observe(h.now()); }
+            }
+        }) { eprintln!("[subagents] observation unavailable: {error}"); }
         manager
     })
 }
@@ -1109,6 +1118,7 @@ impl Manager {
                 // the state are the facts a watcher needs; no prompt, no transcript, no credential.
                 live.push(json!({
                     "subagent_id": task.id,
+                    "execution": task.execution.as_ref().filter(|_| task.state=="running").map(|h| h.view()),
                     "session_id": task.session_id,
                     "parent_session_id": task.parent_session_id,
                     "profile": task.profile,
