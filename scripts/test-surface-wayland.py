@@ -58,6 +58,31 @@ assert not frame([ink], 0)[0]
 _, stroke = frame([ink], 250)
 assert pixel(stroke, 175, 150) and not pixel(stroke, 250, 150)
 assert pixel(frame([ink], 500)[1], 250, 150)
+# Same scene, original clock. Check atomic rejection and cumulative capacity.
+append = player['append_circles']
+size = (400, 300)
+active = dict(action='draw', view=[800,600], ms=900, layers=[ink])
+circle = dict(kind='circle', at=[600,400], radius=40)
+for bad in [None, [], [circle]*64, [circle, None], [dict(circle, kind='spot')],
+            [dict(circle, ms=9000)], [dict(circle, command='no')],
+            [dict(circle, at=[801,0])], [dict(circle, at=[False,1])],
+            [dict(circle, radius=float('nan'))], [dict(circle, radius=801)]]:
+    assert not append(active, size, 600, bad)
+    assert active['layers'] == [ink]
+assert not append(dict(active, action='halo'), size, 600, [circle])
+assert not append(dict(action='draw', layers=[ink]), size, 600, [circle])
+assert not append(active, size, 900, [circle])
+assert append(active, size, 600, [circle])
+circle['at'][0] = 0
+for t in (599, 600, 899, 900):
+    canvas = image(size)
+    player['scene'](cairo.Context(canvas), size, active, t)
+    assert pixel(canvas, 250, 150) == (t < 900)
+    assert pixel(canvas, 320, 200) == (600 <= t < 900)
+assert append(active, size, 899, [circle]*62)
+assert not append(active, size, 899, [circle])
+assert len(active['layers']) == 64
+
 for x, y in [(0, 0), (1599, 899), (400, 230)]:
     left, top, u, v = player['placement'](x, y, 1600, 900)
     assert left + u == x and top + v == y and 0 <= left <= 1524 and 0 <= top <= 824
