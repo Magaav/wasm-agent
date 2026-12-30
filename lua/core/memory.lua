@@ -1414,6 +1414,16 @@ function M.rename_session(session_id, title)
   return true
 end
 
+-- One indexed first-turn lookup per requested session, in one host call.
+function M.first_user_lines(ids)
+  local lines = {}
+  if #ids == 0 then return lines end
+  local sql = "SELECT s.id, (SELECT content FROM messages WHERE session_id=s.id AND role='user' " ..
+    "ORDER BY seq ASC LIMIT 1) AS content FROM sessions s WHERE s.id IN (?" .. string.rep(",?", #ids - 1) .. ")"
+  for _, row in ipairs(query(sql, ids) or {}) do lines[row.id] = row.content end
+  return lines
+end
+
 -- The FIRST thing a person said in a thread, for the lists that name an unnamed session by it
 -- (/sessions): one row, the newest query the store has an index for. A thread with no user turn yet is
 -- "" - the caller decides what to show instead.
