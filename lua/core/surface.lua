@@ -2,7 +2,7 @@
 -- See docs/SURFACE.md. The presenter, not the model, owns the frame clock.
 local M = {}
 local json = dofile('lua/vendor/json.lua')
-local actions = { 'inspect', 'draw', 'halo', 'targets', 'status', 'cancel' }
+local actions = { 'inspect', 'draw', 'halo', 'targets', 'status', 'cancel', 'circles' }
 local kinds = { 'ink', 'arrow', 'circle', 'box', 'spot', 'label' }
 local function pair(lo, hi)
   return {type='array',minItems=2,maxItems=2,items={type='number',minimum=lo,maximum=hi}}
@@ -10,7 +10,7 @@ end
 local fields = {
   action={type='string',enum=actions},
   ms={type='integer',minimum=500,maximum=60000,description='Auto-clear after this many ms (default 8000).'},
-  op={type='string',description='Only for status/cancel: the returned Surface op in this session.'},
+  op={type='string',description='Only for circles/status/cancel: the returned Surface op in this session.'},
   monitor={type='string',description='Draw only: connector from inspect. Default: focused output (or sole output).'},
   view=pair(64,16384),
   layers={type='array',minItems=1,maxItems=64,items={type='object',required={'kind'},additionalProperties=false,properties={
@@ -23,7 +23,7 @@ local fields = {
 }
 fields.view.description='Draw coordinates [width,height], top-left origin, scaled to one monitor. Default: logical pixels.'
 function M.schema(schema)
-  return schema('surface', 'Show temporary, click-through visual guidance on this local desktop at the user’s request. inspect lists outputs and support. halo follows the pointer; targets adds live hover hints (Hyprland layout estimates, not recognition). draw takes layers: ink points:[[x,y],...]; arrow/box at:[x,y] to:[x,y]; circle/spot at + radius; label at + text. One spot dims the background (visual only, NOT redaction). Optional color #RRGGBB, stroke width, start/end ms, draw ms for progressive ink/arrow. Returns after first paint or a pending start; status/cancel by op. No capture or input.', fields, {'action'})
+  return schema('surface', 'Show temporary, click-through visual guidance on this local desktop at the user’s request. inspect lists outputs and support. halo follows the pointer; targets adds live hover hints (Hyprland layout estimates, not recognition). draw takes layers: ink points:[[x,y],...]; arrow/box at:[x,y] to:[x,y]; circle/spot at + radius; label at + text. One spot dims the background (visual only, NOT redaction). Optional color #RRGGBB, stroke width, start/end ms, draw ms for progressive ink/arrow. Returns after first paint or a pending start; status/cancel by op. circles appends layers (only kind:circle, at, radius) to a live draw op; queued, not painted. No capture or input.', fields, {'action'})
 end
 
 local function range(n, lo, hi)
@@ -87,8 +87,16 @@ end
 
 function M.validate(a)
   local action=a.action
-  if action=='status' or action=='cancel' then
-    if not only(a,{action=true,op=true}) or type(a.op)~='string' or #a.op>128 or not a.op:match('^op%-%w[%w%-]*$') then return 'op' end
+  if action=='status' or action=='cancel' or action=='circles' then
+    if not only(a,{action=true,op=true,layers=action=='circles'}) or type(a.op)~='string' or #a.op>128 or not a.op:match('^op%-%w[%w%-]*$') then return 'op' end
+    if action=='circles' then
+      if not list(a.layers,1,63) then return 'layers' end
+      for i,l in ipairs(a.layers) do
+        if type(l)~='table' or l.kind~='circle' or not only(l,{kind=true,at=true,radius=true})
+          or check_layer(l,{16384,16384},8000) then return 'layers['..i..']' end
+      end
+      if #json.encode(a.layers)>8192 then return 'layers' end
+    end
     return
   end
   if action=='inspect' then
@@ -118,25 +126,26 @@ end
 
 -- The runner checks the session. Its task owner is run:<id> inside a turn,
 -- shared with bash, and replaces our owner hint. Keep the last 128 Surface
--- launch IDs per session (no scene data), across turns and Lua workers. One
+-- launch IDs per session (plus channel draw bounds and lifetime), across turns and Lua workers. One
 -- atomic append so concurrent inspections cannot lose each other's receipts.
 local function receipts(session) return 'surface.ops.v1:'..session end
-local function remember(session,id)
+local function remember(session,id,draw)
+  local item=json.encode(draw and {id=id,ms=draw.ms or 8000,view=draw.view or {16384,16384}} or id)
   local ok,raw=pcall(host.sql_exec,[[
-    INSERT INTO meta(key,value) VALUES(?,json_array(?))
+    INSERT INTO meta(key,value) VALUES(?,json_array(json(?)))
     ON CONFLICT(key) DO UPDATE SET value=json_insert(
       CASE WHEN json_array_length(value)>=128 THEN json_remove(value,'$[0]') ELSE value END,
-      '$[#]',?)]],json.encode({receipts(session),id,id}))
+      '$[#]',json(?))]],json.encode({receipts(session),item,item}))
   local decoded,row=pcall(json.decode,ok and raw or '')
   return decoded and type(row)=='table' and row.ok==true and row.changes==1
 end
 
 local function issued(session,id)
   local ok,raw=pcall(host.sql_query,[[
-    SELECT 1 AS found FROM meta, json_each(meta.value) AS op
-    WHERE meta.key=? AND op.value=? LIMIT 1]],json.encode({receipts(session),id}))
+    SELECT op.type AS kind, op.value AS receipt FROM meta, json_each(meta.value) AS op
+    WHERE meta.key=? AND CASE WHEN op.type='object' THEN json_extract(op.value,'$.id') ELSE op.value END=? LIMIT 1]],json.encode({receipts(session),id}))
   local decoded,rows=pcall(json.decode,ok and raw or '')
-  return decoded and type(rows)=='table' and rows[1] and rows[1].found==1
+  return decoded and type(rows)=='table' and rows[1]
 end
 
 local function call(action,args,session)
@@ -148,6 +157,33 @@ local function call(action,args,session)
     if decoded and type(v)=='table' then return v end
   end
   return {error='surface_operation_unavailable'}
+end
+
+local function queue(a,session)
+  local id=a.op
+  local function refuse(error) return {error=error,op=id,effect='none'} end
+  local row=issued(session,id)
+  if not row or row.kind~='object' then return refuse('surface_not_owned') end
+  local ok,r=pcall(json.decode,row.receipt)
+  if not ok or type(r)~='table' or r.id~=id or not millis(r.ms,500,60000)
+    or not list(r.view,2,2) or not range(r.view[1],64,16384) or not range(r.view[2],64,16384) then
+    return refuse('surface_not_owned')
+  end
+  for _,l in ipairs(a.layers) do
+    if check_layer(l,r.view,r.ms) then return refuse('surface_invalid') end
+  end
+  local state=call('status',{id=id},session)
+  if state.error then return refuse(state.error) end
+  if state.session~=session or state.operation_id~=id then return refuse('surface_not_owned') end
+  -- The supervisor rechecks both deadlines and cancellation atomically with send.
+  if state.settled~=false or state.state~='running' or not range(state.elapsed_ms,0,r.ms)
+    or state.elapsed_ms>=r.ms or state.overdue or state.remaining_ms==0 then return refuse('surface_closed') end
+  local result=call('surface_circles',{id=id,layers=a.layers},session)
+  if result.error=='surface_closed' or result.error=='surface_invalid_circles' then return refuse(result.error) end
+  if result.error or result.queued~=true or result.operation_id~=id then
+    return {op=id,error=result.error or 'surface_delivery_unknown'}
+  end
+  return {op=id,queued=true}
 end
 
 local function observe(id,session,action)
@@ -189,6 +225,7 @@ function M.call(a,ctx)
   if type(session)~='string' or session=='' then return {error='surface_session_required',effect='none'} end
   if dofile('lua/core/platform.lua').os()~='linux' then return {error='surface_unsupported_platform',effect='none'} end
   if not host.operation then return {error='surface_operation_unavailable',effect='none'} end
+  if a.action=='circles' then return queue(a,session) end
   if a.op then return observe(a.op,session,a.action) end
   -- No shell, path lookup, user Python environment, or desktop files. Only the
   -- fixed presenter sees these process-local GTK settings. No runtime downloads.
@@ -197,9 +234,15 @@ function M.call(a,ctx)
     'GDK_BACKEND=wayland','GSK_RENDERER=cairo','GTK_A11Y=none','/usr/bin/python3','-I','-B','-c',source},
     cwd='/',stdin=json.encode(a),timeout_seconds=5+math.ceil((a.ms or 8000)/1000),background=false}
   local launched=call(a.action=='draw' and 'surface_start' or 'start',request,session)
+  local draw=a.action=='draw' and a
+  -- Only an explicit pre-launch refusal permits the original static draw path.
+  if draw and launched.error=='unknown_operation_action' and not launched.operation_id then
+    draw=nil
+    launched=call('start',request,session)
+  end
   local id=launched.operation_id
   if not id then return {error=launched.error or 'surface_start_failed'} end
-  if not remember(session,id) then
+  if not remember(session,id,draw) then
     -- This is the supervisor's fresh launch ID, never a caller-supplied op.
     local stopped=call('cancel',{id=id},session)
     return {error='surface_operation_unavailable',detail='could not record Surface launch',

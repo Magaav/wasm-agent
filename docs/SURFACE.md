@@ -23,6 +23,11 @@ return scene
   This is a visual cue, **not** a privacy mask or redaction. Labels are literal plain text.
   All layers accept `color`, `start` and `end` (ms from the local start). `draw` on an arrow
   or stroke is its reveal duration. Up to 64 layers, 512 points per stroke, 2048 points total.
+- `await tools.surface({action:'circles',op:scene.op,layers:[{kind:'circle',at:[100,90],radius:20}]})`
+  appends circles to your running draw in the same session and coordinate system. Each layer
+  requires exactly kind, at and radius. This shares the original layer budget and expiry.
+  Success is only `{op,queued:true}`; never infer paint or replay an uncertain update.
+  Older supervisors explicitly rejecting the launch verb get static draw only.
 - `halo`: follow the pointer across outputs. `targets`: also show estimated control hints
   with hover feedback. These are layout templates for the Omarchy 26px bar, Chromium toolbar
   and foot, **not** visual recognition, actual button state, or page contents. They can be wrong
