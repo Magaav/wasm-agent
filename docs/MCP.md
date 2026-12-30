@@ -5,6 +5,25 @@ pattern (explicit discovery/registration/lifecycle), not its packages, runtime o
 auth. Reference: MCP 2025-11-25; negotiated versions also include 2025-06-18 and
 2024-11-05. This is tools interoperability, not a claim of greater task speed.
 
+## Concurrent writes (local registry connectors)
+
+By default a write owns the connector for its run. Only when the server supports
+concurrent requests and the effects are independent, a local operator can replace
+its policy in chat, for example `/mcp sample lanes create_note=1 edit_note=1 post_event=2`.
+Use exact server tool names, not the namespaced aliases. Confirm at the terminal.
+`/mcp sample lanes off` restores exclusive writes. This is not a read grant.
+
+* Lanes 1–8 group **writes**, not sessions or accounts. Different runs may own
+  distinct lanes at once. Same-lane conflicts still return `resource_busy`;
+  unlisted writes conflict with every lane. Reads retain their existing policy.
+* Policies are local to the registry row and probed schema. A replacement policy
+  cannot overlap another run's previous generation. Replacing the definition
+  drops the policy. Never configure lanes across mixed host versions sharing a
+  resource store: upgrade all writers first, and drain claims before downgrade.
+* A lane is a durable run claim, not a shared transport. Timeouts do not retry
+  writes. Resolve uncertain claims through the usual evidenced reconciliation.
+  App-specific facades and other nodes are outside this local scheduler.
+
 ## Transport and authority
 
 `scripts/mcp-client-core.mjs` supports newline JSON-RPC stdio and Streamable HTTP

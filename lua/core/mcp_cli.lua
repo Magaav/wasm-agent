@@ -210,6 +210,38 @@ function M.run(argument, opts)
     return answer
   end
 
+  -- Local terminal only. Capture the revision BEFORE asking: a replacement cannot
+  -- inherit approval given to the previous connector. No tool argument sets a lane.
+  local lane_id, spec = rest:match('^(%S+)%s+lanes%s+(.+)$')
+  if lane_id then
+    local function refuse(code)
+      emit('  '..code); return {ok=false,error=code,effect='none'}
+    end
+    if not (io and io.ask) or ctx.model or ctx.peer or ctx.subagent or (ctx.role~='master' and ctx.role~='admin') then
+      return refuse('mcp_lanes_need_operator')
+    end
+    local lanes={}
+    if spec~='off' then
+      for item in spec:gmatch('%S+') do
+        local name,lane=item:match('^([%w_.-]+)=([1-8])$')
+        if not name or lanes[name] then return refuse('usage: /mcp <id> lanes tool=1 other=2 | off') end
+        lanes[name]=lane
+      end
+    end
+    local mcp=dofile('lua/core/mcp.lua')
+    local snapshot=mcp.summary(lane_id)
+    if not snapshot.ok then return refuse(snapshot.error) end
+    local expected='lanes '..lane_id
+    local page=balloon.page({title='Replace write lanes: '..lane_id,lines={spec,
+      'Different lanes can write concurrently. Unlisted writes remain exclusive.',
+      'Confirm only independent operations. Type '..expected},input='text',placeholder=expected})
+    if io.ask(page)~=expected then return refuse('mcp_lanes_cancelled') end
+    local answer=mcp.control({action='lanes',id=lane_id,lanes=lanes,expected_revision=snapshot.revision},
+      {role=ctx.role,person=true,lanes_confirmed=true})
+    if not answer.ok then return refuse(answer.error) end
+    emit('  '..lane_id..' write lanes: '..spec); return answer
+  end
+
   -- `/mcp add <name> <url | program ...>`: put, probe, approve and turn on, through the one owner (`mcp.add`). Three
   -- words at least, so `/mcp add on` still reaches a connector whose key is `add`.
   if rest:match('^add%s+%S+%s+%S+') then

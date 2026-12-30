@@ -436,7 +436,7 @@ impl Store {
         }
         let run = field(args, "run")?;
         let principal = field(args, "principal")?;
-        if action == "claim" {
+        if action == "claim" || action == "mcp_lane" {
             let session = field(args, "session")?;
             let keys = args["keys"].as_array().ok_or("keys_required")?;
             if keys.is_empty() || keys.len() > 64 {
@@ -450,6 +450,18 @@ impl Store {
                         .ok_or_else(|| "invalid_resource_key".to_string())
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // A separate verb fails closed on hosts predating lane admission. The policy
+            // generation is part of the fence, not an invitation to bypass older owners.
+            if action == "mcp_lane" {
+                let parts: Vec<_> = keys[0].split(':').collect();
+                if keys.len() != 1 || parts.len() != 4 || parts[0] != "mcp" || parts[1].is_empty()
+                    || parts[2].len() != 64 || !parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+                    || !matches!(parts[3], "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8") {
+                    return Err("invalid_mcp_lane".into());
+                }
+            } else if keys.iter().any(|k| k.starts_with("mcp:") && k.matches(':').count() > 1) {
+                return Err("invalid_mcp_lane".into());
+            }
             // Liveness is read before the transaction borrows the connection: `state.live` is this
             // process's own set of runs, and a snapshot of it is the evidence the reclaim decision
             // needs (a run that starts inside this very call is inserted after the commit anyway).
@@ -459,6 +471,23 @@ impl Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(err)?;
             for key in &keys {
+                if let Some(rest) = key.strip_prefix("mcp:") {
+                    let root = format!("mcp:{}", rest.split(':').next().unwrap());
+                    let generation = key.rsplit_once(':').unwrap().0;
+                    // Check ancestors, incompatible generations and descendants under
+                    // the same IMMEDIATE transaction as insertion. Exact keys below.
+                    let mut stmt = tx.prepare("SELECT key,principal,session,run,boot,uncertain FROM claims WHERE key=?1 OR instr(key,?1||':')=1").map_err(err)?;
+                    for found in stmt.query_map([&root], row).map_err(err)? {
+                        let held = found.map_err(err)?;
+                        let other = field(&held, "key")?;
+                        if other == *key || (action == "mcp_lane" && other.rsplit_once(':').map(|p| p.0) == Some(generation)) {
+                            continue;
+                        }
+                        if held["principal"] != principal || held["run"] != run || held["boot"] != self.boot || held["uncertain"] == true {
+                            return Ok(json!({"ok":false,"error":"resource_busy","claim":held}));
+                        }
+                    }
+                }
                 let archived:Option<String>=tx.query_row("SELECT evidence FROM history WHERE action='operator_risk_quarantine' AND json_extract(claim,'$.key')=? ORDER BY id DESC LIMIT 1",[key],|r|r.get(0)).optional().map_err(err)?;
                 if let Some(raw)=archived {
                     let receipt:Value=serde_json::from_str(&raw).map_err(err)?;
@@ -779,6 +808,36 @@ fn registered_inspect(args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mcp_lane_conflicts_are_atomic_across_stores() {
+        let root = std::env::temp_dir().join(format!("wa-lanes-{}", crate::host::new_uuid()));
+        let a = Store::open(&root).unwrap();
+        let b = Store::open(&root).unwrap();
+        let request = |run: &str, key: &str| json!({"principal":"p","session":run,"run":run,"keys":[key]});
+        let lane = |gen: &str, n: u8| format!("mcp:sample:{}:{n}", gen.repeat(64));
+        let first = request("a", &lane("a",1));
+        let second = request("b", &lane("a",2));
+        let all = request("c", "mcp:sample");
+        assert_eq!(a.control("mcp_lane", &first).unwrap()["ok"], true);
+        assert_eq!(b.control("mcp_lane", &second).unwrap()["ok"], true);
+        assert_eq!(b.control("mcp_lane", &request("c", &lane("a",1))).unwrap()["error"], "resource_busy");
+        assert_eq!(b.control("mcp_lane", &request("c", &lane("b",3))).unwrap()["error"], "resource_busy");
+        assert_eq!(b.control("claim", &all).unwrap()["error"], "resource_busy");
+        a.control("finish", &first).unwrap();
+        b.control("finish", &second).unwrap();
+        assert_eq!(b.control("claim", &all).unwrap()["ok"], true);
+        assert_eq!(a.control("mcp_lane", &first).unwrap()["error"], "resource_busy");
+        b.control("finish", &all).unwrap();
+        assert_eq!(a.control("mcp_lane", &first).unwrap()["ok"], true);
+        a.control("uncertain", &first).unwrap();
+        drop(a);
+        assert_eq!(b.control("claim", &all).unwrap()["error"], "resource_busy");
+        assert_eq!(b.control("mcp_lane", &request("c", &lane("a",1))).unwrap()["error"], "resource_busy");
+        assert_eq!(b.control("mcp_lane", &second).unwrap()["ok"], true);
+        drop(b);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn dead_unreferenced_leases_are_collected_and_live_ones_kept() {
         let root=std::env::temp_dir().join(format!("wa-lease-gc-{}",crate::host::new_uuid()));

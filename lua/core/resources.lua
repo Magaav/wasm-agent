@@ -17,6 +17,11 @@ function M.claim(ctx,keys)
   local args=owner(ctx); args.keys=keys
   return call("claim",args)
 end
+-- Old hosts reject this verb rather than admitting a lane as an unrelated key.
+function M.mcp_lane(ctx,key)
+  local args=owner(ctx); args.keys={key}
+  return call('mcp_lane',args)
+end
 -- A RUN THAT CANNOT HAVE ITS SESSION BECAUSE ANOTHER RUN IS WORKING IT (r7c, 24/11).
 --
 -- MEASURED on the live node: a resume wake's completion was handed a node-thread, could not take its session's

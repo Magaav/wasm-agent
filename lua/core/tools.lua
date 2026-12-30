@@ -2184,12 +2184,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   end
   if name:sub(1,4)=='mcp_' then
     if not is_master(role) then return {error='forbidden_for_role:'..role} end
-    local id,row,tool=mcp.resolve_tool(name)
-    if not id then return {error='mcp_tool_not_approved',effect='none'} end
-    if row.definition.tools[tool.name]=='write' and ctx.run_id then
-      local claimed=resources.claim(ctx,{'mcp:'..id});if not claimed.ok then return claimed end
-      ctx.resource_effect_generation=(ctx.resource_effect_generation or 0)+1
-    end
+    -- Admission and execution must use the very same registry snapshot (mcp.call).
     ctx.cwd=session_cwd(memory,ctx);return mcp.call(name,args,ctx)
   end
   if name == "node_update" then
