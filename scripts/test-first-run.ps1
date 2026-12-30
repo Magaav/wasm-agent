@@ -135,6 +135,13 @@ function Test-TerminalProfile {
   $originalFace = [IO.File]::ReadAllBytes($sourceFace)
   [IO.File]::WriteAllText($sourceFace,'not a font')
   Refuse { Run-Profile Apply } 'terminal_invalid_face'
+  # Keep the real directory but strip every table payload.
+  $directorySize = 12 + 16 * (256 * $originalFace[4] + $originalFace[5])
+  [IO.File]::WriteAllBytes($sourceFace,$originalFace[0..($directorySize-1)])
+  foreach ($profileMode in 'Doctor','Preview','Apply') {
+    Refuse { Run-Profile $profileMode } 'terminal_invalid_face'
+  }
+  Check (![IO.File]::Exists($receipt) -and ![IO.File]::Exists($font) -and ![IO.File]::Exists($fragment) -and !$reg.writes) 'truncated tables refused before publication'
   [IO.File]::WriteAllBytes($sourceFace,$originalFace)
   # Hold the same lock from another thread; no sleeps or timing assumptions.
   $id = Get-WaTerminalDigest ([Text.Encoding]::UTF8.GetBytes($localRoot.ToUpperInvariant()))
