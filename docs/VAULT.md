@@ -289,6 +289,13 @@ On a standalone node, `provider list` starts empty and the first verified import
 This stores credentials for provider commands, not a change to the chat route.
 A hosted broker takes precedence and does not inherit standalone credentials.
 
+Optional standalone text chat: build `wa-vault` with `--features go-chat`, then run
+`wa-vault go-chat --dir <vault-directory>` after importing OpenCode Go. One line per
+turn, `/exit` to quit. Conversation history is in memory only. This uses DeepSeek
+V4.1 Flash at the fixed OpenCode Go endpoint, not the agent or its tools. On static
+musl builds without DNS, `WA_GO_RESOLVED_IP` can supply the system-resolved address
+for opencode.ai; TLS still verifies that hostname.
+
 Hosted provider credentials live in the single Rust vault under `broker/v1`; the trusted HTTP adapter
 reaches that owner through `wa vault broker --stdio` (or `WA_VAULT_OWNER_LIB` when a cdylib is
 installed) and never keeps its own key files. Any live node in the signed roster (guests included)

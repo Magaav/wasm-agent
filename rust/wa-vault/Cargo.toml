@@ -32,7 +32,11 @@ description = "The vault as a component: per-entry XChaCha20-Poly1305 secrets, b
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+go-chat = ["dep:ureq"]
+
 [dependencies]
+ureq = { version = "3", features = ["json"], optional = true }
 regex = "1"
 curve25519-dalek = "4.1"
 ml-kem = { version = "=0.3.8", features = ["zeroize", "hazmat"] }
