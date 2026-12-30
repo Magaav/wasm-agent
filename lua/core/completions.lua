@@ -247,11 +247,81 @@ local function deferred_detail(row,error)
   return detail=='' and note or (detail..' | '..note)
 end
 
-local function deliver(row,boot)
+-- A separate namespace keeps an incident from claiming or hiding a settlement.
+local function enabled() return host.getenv('WASM_AGENT_CHILD_STALLED')=='1' end
+local function incident(row,result)
+  local h=result.execution
+  if not enabled() or result.state~='running' or result.settled or type(h)~='table'
+      or h.health~='stalled' or not h.generation or not h.episode then return end
+  local key='incident:'..json.encode({row.target_id,h.generation,h.episode})
+  if query("SELECT 1 FROM child_completions WHERE child_id=?",{key})[1] then return end
+  local packet=json.encode({child=row.target_id,generation=h.generation,episode=h.episode})
+  exec([[INSERT OR IGNORE INTO child_completions(child_id,target_id,owner,parent_session,state,packet)
+    VALUES(?,'child_stalled',?,?,'stall_pending',?)]],{key,row.owner,row.parent_session,packet})
+end
+
+-- A single UPDATE assigns each occurrence to exactly one immutable batch. Repair
+-- a crash between assignment and insertion before admitting any more batches.
+local function batches()
+  for _,r in ipairs(query([[SELECT DISTINCT owner,parent_session FROM child_completions
+    WHERE state='stall_pending' LIMIT 32]])) do
+    exec([[UPDATE child_completions SET state='bundled',run_id=? WHERE rowid IN
+      (SELECT rowid FROM child_completions WHERE state='stall_pending' AND owner=? AND parent_session=? ORDER BY rowid LIMIT 32)]],
+      {'stall:'..host.uuid(),r.owner,r.parent_session})
+  end
+  exec([[INSERT OR IGNORE INTO child_completions(child_id,target_id,owner,parent_session,state,detail)
+    SELECT DISTINCT run_id,'child_stalled',owner,parent_session,'ready','child_stalled'
+    FROM child_completions i WHERE state='bundled' AND NOT EXISTS
+    (SELECT 1 FROM child_completions b WHERE b.child_id=i.run_id)]])
+end
+
+-- Export only routing and lifecycle, never errors, packet contents or child text.
+function M.stall_facts()
+  if not enabled() then return end
+  return query([[SELECT parent_session,state,run_id,detail='parent_blocked' AS parent_blocked
+    FROM child_completions WHERE target_id='child_stalled'
+    AND state IN ('ready','dispatching','accepted','running','unknown') ORDER BY rowid DESC LIMIT 32]])
+end
+
+local function live_batch(row,user,api)
+  if not enabled() then return {} end
+  local live={}
+  for _,member in ipairs(query([[SELECT packet FROM child_completions WHERE state='bundled' AND run_id=?]],{row.child_id})) do
+    local key=json.decode(member.packet)
+    local result=api.control({action='status',id=key.child},{user_id=row.owner,role=user.role,session_id=row.parent_session})
+    local h=result.execution
+    if result.subagent_id==key.child and result.state=='running' and not result.settled and type(h)=='table'
+        and h.health=='stalled' and h.episode==key.episode and h.generation==key.generation then
+      live[#live+1]={child=key.child,generation=h.generation,episode=h.episode,step=h.step,phase=h.phase,
+        elapsed_ms=h.elapsed_ms,progress_age_ms=h.progress_age_ms,heartbeat_age_ms=h.heartbeat_age_ms,
+        heartbeat_expected=h.heartbeat_expected,retry_count=h.retry_count,cause=h.cause}
+    end
+  end
+  return live
+end
+local function blocked(session)
+  return dofile('lua/core/selfloop.lua').paused(session) or dofile('lua/core/deploy_pause.lua').claim_state(session)=='held'
+end
+
+local function deliver(row,boot,api)
   local user=users.find(row.owner)
   if not user or not users.is_master(user.role) then
     exec("UPDATE child_completions SET state='blocked',detail='authority revoked' WHERE child_id=?",{row.child_id})
     return
+  end
+  local stall=row.target_id=='child_stalled'
+  if stall then
+    if #live_batch(row,user,api)==0 then
+      exec("UPDATE child_completions SET state='skipped',detail='inactive episode' WHERE child_id=? AND state='ready'",{row.child_id})
+      return
+    end
+    if blocked(row.parent_session) then
+      if row.detail~='parent_blocked' then
+        exec("UPDATE child_completions SET detail='parent_blocked' WHERE child_id=? AND state='ready'",{row.child_id})
+        host.log('child_stalled parent_blocked '..row.parent_session..' '..row.child_id)
+      end
+      return
+    end
   end
   -- Claimed before anything is handed over: the compare-and-set on the row's state is what makes a
   -- second tick (or a second interpreter) unable to dispatch one settlement twice.
@@ -261,7 +331,7 @@ local function deliver(row,boot)
   -- `delivered_at` with the same compare-and-set an await or a result uses. A settlement an await already handed back
   -- is not announced again; a notice that was claimed and then deferred (capacity, a deploy) finds its own claim.
   -- A child with no session row (a peer's, a record older than the rows) has nothing to claim and is delivered as before.
-  do
+  if not stall then
     local ok,won,child=pcall(function() return subagent().claim_delivery(tostring(row.target_id or ''),'notice') end)
     if ok and child and not won and child.delivered_via~='notice' then
       exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='dispatching'",
@@ -387,6 +457,7 @@ local function settle(row,api,boot)
     -- A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A SETTLEMENT. It is owed its own run back, and the parent is
     -- owed the completion that run will produce - so the row stays `watching` and this pass hands the run back
     -- (give_back, above). Anything else is still "not settled yet", exactly as before.
+    incident(row,result)
     if result.subagent_id and result.state=='paused' then give_back(row, api, result, user) end
     return
   end
@@ -485,13 +556,14 @@ function M.tick(api)
   -- retried on the next tick instead of waiting for the cursor to come round to its rowid again -
   -- which is exactly where a settlement wake would otherwise sit behind unrelated traffic.
   for _,row in ipairs(query("SELECT rowid AS cursor,* FROM child_completions WHERE state='ready' ORDER BY rowid LIMIT 32")) do
-    deliver(row,boot)
+    deliver(row,boot,api)
   end
   local page=query("SELECT rowid AS cursor,* FROM child_completions WHERE state IN ('watching','ready') AND rowid>? ORDER BY rowid LIMIT 32",{scan_after})
   scan_after=#page==32 and page[#page].cursor or 0
   for _,row in ipairs(page) do
-    if row.state=='ready' then deliver(row,boot) else settle(row,api,boot) end
+    if row.state=='ready' then deliver(row,boot,api) else settle(row,api,boot) end
   end
+  if enabled() then batches() end
 end
 -- Called only by the native internal work item, never through an HTTP route.
 function wa_completion_run(raw)
@@ -523,7 +595,18 @@ function wa_completion_run(raw)
     exec("UPDATE child_completions SET state='blocked',detail='authority or parent changed' WHERE child_id=?",{row.child_id})
     return json.encode({error='completion_forbidden'})
   end
-  exec("UPDATE child_completions SET state='running' WHERE child_id=?",{row.child_id})
+  local stall_prompt
+  if row.target_id=='child_stalled' then
+    local live=live_batch(row,user,subagent())
+    if #live==0 or blocked(row.parent_session) then
+      exec("UPDATE child_completions SET state=? WHERE child_id=? AND state IN ('accepted','dispatching')",
+        {#live==0 and 'skipped' or 'ready',row.child_id})
+      return json.encode({not_started=true})
+    end
+    stall_prompt='[child_stalled] Nonterminal observation. Children may still be working. No authorization to cancel, redispatch or expand scope. Inspect status before acting. '..json.encode(live)
+  end
+  local won=exec("UPDATE child_completions SET state='running' WHERE child_id=? AND state IN ('accepted','dispatching')",{row.child_id})
+  if won.changes~=1 then return json.encode({error='completion_not_admitted'}) end
   -- The packet rides the wake body; the row is the fallback for a wake queued before this existed.
   local packet=tostring(args.packet or '')
   if packet=='' then packet=tostring(row.packet or '') end
@@ -545,7 +628,7 @@ function wa_completion_run(raw)
     ..'. Evaluation packet, assembled from its receipt when it settled - state, session, model, duration, usage and cost, and the artifact facts of its own checkout. Measured values only: anything absent says so rather than reading as a clean zero: '..packet
     ..'. Deploy verdict (measured once at settlement against the shipped set, scripts/deploy-shipped.json): '..deploy_line
     ..'. Inspect its result and bounded original session evidence before accepting work. This is an automated status notification, not a human request or authorization to merge, deploy, expand permissions or start unrelated work. Continue only the already authorized task; report failures and uncertainty. Do not create recursive feedback work.'
-  local ok,result=pcall(bot.run,bot,prompt)
+  local ok,result=pcall(bot.run,bot,stall_prompt or prompt)
   -- A TURN THE NODE REFUSED IS NOT A DELIVERY (23/11). MEASURED: the run gate answers a waiting deploy with a
   -- sentence and `turn_refused` set (`lua/core/agent.lua`), `pcall` succeeds, and this path recorded the row as
   -- `delivered` with that sentence as a note - so the reminder the child earned was gone, on the one path whose

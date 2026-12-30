@@ -2,6 +2,7 @@
 local json=dofile('lua/vendor/json.lua')
 local paths=dofile('lua/core/paths.lua')
 local platform=dofile('lua/core/platform.lua')
+local resources=dofile('lua/core/resources.lua')
 local read_sessions=dofile('lua/core/mcp_session.lua')
 local authority=dofile('lua/core/authority.lua')
 local M={KEY='mcp.extensions.v1'}
@@ -1559,7 +1560,7 @@ function M.inventory()
   -- kernel inject the entry it names (M.names_vault). Carried here so /mcp can say which state a connector
   -- that names vault entries is in; absent for every definition that names none.
   servers[#servers+1]={id=id,name=row.definition.name or id,definition=definition,enabled=row.enabled==true,revision=row.revision,
-   probe=probe,probe_stale=row.probe_stale,last_call=last_call,session_mode='read-reuse/write-request',observed_status=observed,
+   write_lanes=row.write_policy and row.write_policy.lanes,probe=probe,probe_stale=row.probe_stale,last_call=last_call,session_mode='read-reuse/write-request',observed_status=observed,
    vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil,
    -- Who created it ('model' or 'person'; no record is a person's): what a model's remove is decided on.
    created_by=M.creator(row),created_peer=M.creator(row)=='peer' and row.created_peer or nil,
@@ -1695,6 +1696,28 @@ function M.control(args,ctx)
   end)
  end
  local row=store.servers[args.id];if not row then return fail('unknown_mcp_server') end
+ -- Node-local policy only: never part of a definition, share or discovery response.
+ if action=='lanes' then
+  if not is_person(ctx) or ctx.model or ctx.peer or ctx.lanes_confirmed~=true then return fail('mcp_lanes_need_operator') end
+  if type(args.lanes)~='table' then return fail('invalid_mcp_lanes') end
+  local policy
+  if next(args.lanes) then
+   if not (row.enabled and row.probe and row.probe.ok and row.probe.schema_hash) or row.probe_stale then return fail('mcp_probe_required') end
+   local lanes={}
+   for name,lane in pairs(args.lanes) do
+    if type(name)~='string' or row.definition.tools[name]~='write' or type(lane)~='string' or not lane:match('^[1-8]$') then
+     return fail('invalid_mcp_lane')
+    end
+    lanes[name]=lane
+   end
+   policy={lanes=lanes,schema=row.probe.schema_hash,generation=host.sha256(host.uuid())}
+  end
+  return mutate(raw,function(current)
+   local target=current.servers[args.id]
+   target.write_policy=policy;target.revision=(target.revision or 0)+1
+   return {ok=true,id=args.id,lanes=args.lanes}
+  end)
+ end
  if action=='remove' then
   -- REMOVE FOLLOWS THE SAME OWNERSHIP AS OVERWRITE (Fable D+, fail closed): a person any row, a peer its own, anything
   -- else only a model's. Checked first, so the caller reads why and nothing about the row moves.
@@ -2094,6 +2117,16 @@ function M.call(name,args,ctx)
  -- Defence in depth: enable already refuses an unapproved vault connector, so a row that reaches here was
  -- approved by an operator - unless the registry was written before this gate existed. Then it refuses.
  local unapproved=vault_gate(row,ctx,id);if unapproved then return unapproved end
+ if row.definition.tools[tool.name]=='write' and ctx and ctx.run_id then
+  local policy=row.write_policy
+  local lane=policy and not row.probe_stale and policy.schema==row.probe.schema_hash and policy.lanes[tool.name]
+  local key='mcp:'..id
+  local claimed
+  if lane then claimed=resources.mcp_lane(ctx,key..':'..policy.generation..':'..lane)
+  else claimed=resources.claim(ctx,{key}) end
+  if not claimed.ok then return claimed end
+  ctx.resource_effect_generation=(ctx.resource_effect_generation or 0)+1
+ end
  local options={action='call',server=row.definition,tool=tool.name,schema_hash=row.probe.schema_hash}
  -- The approval the kernel re-checks (docs/VAULT.md): the STORED digest, never one recomputed here, so an
  -- edit between this check and the launch is still caught by the bytes on disk.

@@ -2234,6 +2234,8 @@ function wa_orchestrator_tick()
       error = tostring(facts):sub(1, 200) } })
   end
   facts.known = true
+  local stalls_ok,stalls=pcall(completions.stall_facts)
+  if stalls_ok then facts.child_stalled=stalls end
   return json.encode({ wakes = facts })
 end
 

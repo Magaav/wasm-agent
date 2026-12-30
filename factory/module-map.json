@@ -2873,6 +2873,7 @@
       "id": "tests",
       "kind": "test",
       "paths": [
+        "scripts/tui-evidence.mjs",
         "tests/**"
       ],
       "checks": [
@@ -7483,6 +7484,17 @@
       ],
       "checks": [
         "scripts/test-mcp-recovery.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-mcp-lanes",
+      "kind": "test",
+      "paths": [
+        "scripts/test-mcp-lanes.lua"
+      ],
+      "checks": [
+        "scripts/test-mcp-lanes.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -15723,6 +15735,7 @@
         "block-resize-pty",
         "body-stall-replay-pty",
         "chat-start-pty",
+        "scripts/test-child-stalls.lua",
         "cli-help",
         "cli-leaves-no-supervisor",
         "cli-scripted",
@@ -64867,6 +64880,17 @@
         "wit/term-view/"
       ],
       "checks": []
+    },
+    {
+      "id": "row-child-stalls",
+      "kind": "test",
+      "paths": [
+        "scripts/test-child-stalls.lua"
+      ],
+      "checks": [
+        "scripts/test-child-stalls.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }
