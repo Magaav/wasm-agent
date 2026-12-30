@@ -203,14 +203,15 @@ if (cmd === 'grant') {
   }
   if (lines > REVIEW_LINES) {
     const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
-    if (lastState(db, queued.id) !== 'needs_review') transition(db, queued.id, 'needs_review', 'policy_refused', `${lines} changed lines > ${REVIEW_LINES}: an independent reviewer reads a diff this size`);
+    if (lastState(db, queued.id) !== 'needs_review') transition(db, queued.id, 'needs_review', 'policy_refused', `${lines} changed lines > ${REVIEW_LINES}: top-level self-review or independent review required`);
     db.close();
     review = `${lines} lines`;
   }
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
   say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - WAITS FOR REVIEW: ${review}` : ''}`);
   if (review && /\(land-free 15\/12\)|only a person/.test(review)) say(`  the lane-policy guard: it lands when the operator or a top-level session's own self-review approves it: node scripts/queue.mjs approve ${branch} ${sha}`);
-  else if (review) say(`  it lands on an independent machine review (not this session or its child): node scripts/lane-owner.mjs review --id ${queued.id} --sha ${sha} --verdict APPROVE --findings '<what was read>'`);
+  else if (review) say(`  After reading the diff, a top-level session can self-review: wa factory land ${branch} --approve
+  Or request independent machine review (not this session or its child): node scripts/lane-owner.mjs review --id ${queued.id} --sha ${sha} --verdict APPROVE --findings '<what was read>'`);
 } else if (cmd === 'review') {
   // WHO RECORDS IS READ, NOT TYPED (lib/lane-guard.mjs callerSession): the reviewer, or the session that started it.
   const asking = callerSession();

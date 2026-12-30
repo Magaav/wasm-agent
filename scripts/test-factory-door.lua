@@ -244,6 +244,14 @@ do
   check(has(table.concat(a.facts, "\n"), "scripts/upgrade.sh"), "with why it waits")
   check(not did(ran, "approve"), "and nothing is approved that was not asked for")
   check(not has(table.concat(a.facts, "\n"), "tip = "), "a tip that is not a clean merge of main says nothing about one")
+  do
+    local size = { review[1], { "queue.mjs' show 8", 0, json.encode({ transitions = {
+      { state = "needs_review", evidence = "507 changed lines > 400: an independent reviewer reads a diff this size" } } }) } }
+    local fake, calls = world(size)
+    local held = door.land(fake, { branch = "change/x" })
+    check(has(table.concat(held.facts, "\n"), "top-level session can self-review: wa factory land change/x --approve")
+      and not did(calls, "approve"), "size gate explains self-review without approving")
+  end
   -- THE TIP IS THE REVIEWED COMMIT + A MERGE OF MAIN (factory-boring item 9, 14/12): the prompt says so.
   local P1, P2 = ("1"):rep(40), ("2"):rep(40)
   F = world({ { "merge-tree --write-tree", 0, P1 .. " " .. P2 }, review[1], review[2], review[3] })

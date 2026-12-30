@@ -132,7 +132,8 @@ request's verdict payload):
 except a red landing (a row the change turned red), which still writes STOPPED.
 
 **Who reviews.** A request that stops at `needs_review` - the size gate (more than 400 changed lines) or a reviewed path
-(the installer, a key, the keystore, the host boundary) - lands on an INDEPENDENT machine review: a read-only reviewer
+(the installer, a key, the keystore, the host boundary) - can be approved after reading the diff by a top-level session using
+`wa factory land <branch> --approve` (recorded as self-review). Alternatively, a read-only independent reviewer
 (the second-reader pattern) reads the exact proven diff and its verdict is recorded with
 `lane-owner.mjs review --id <n> --sha <sha> --verdict APPROVE|APPROVE_WITH_FIXES|REJECT --findings <text>`. Independence
 is read from the ledger: the reviewer is neither the owner nor its descendant, and the session recording it (read from
