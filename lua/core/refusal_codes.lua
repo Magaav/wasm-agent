@@ -271,7 +271,6 @@ return {
   ['mcp_management_forbidden_for_subagent']='tools.lua',
   ['mcp_result_settlement_unverified']='mcp_session.lua',
   ['mcp_script_directory_unbound']='federation.lua, mcp.lua',
-  ['mcp_tool_not_approved']='tools.lua',
   ['mcp_vault_plain_http']='mcp.lua',
   ['mcp_vault_token_missing']='mcp.lua',
   ['mcp_vault_unset']='mcp.lua',
