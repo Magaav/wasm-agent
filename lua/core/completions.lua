@@ -252,7 +252,7 @@ local function enabled() return host.getenv('WASM_AGENT_CHILD_STALLED')=='1' end
 local function incident(row,result)
   local h=result.execution
   if not enabled() or result.state~='running' or result.settled or type(h)~='table'
-      or h.health~='stalled' or not h.generation or not h.episode or h.episode>3 then return end
+      or h.health~='stalled' or not h.generation or not h.episode then return end
   local key='incident:'..json.encode({row.target_id,h.generation,h.episode})
   if query("SELECT 1 FROM child_completions WHERE child_id=?",{key})[1] then return end
   local packet=json.encode({child=row.target_id,generation=h.generation,episode=h.episode})

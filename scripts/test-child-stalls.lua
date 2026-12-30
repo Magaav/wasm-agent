@@ -40,5 +40,14 @@ health['child-1'].health='stalled';health['child-1'].episode=3
 c.tick(api);c.tick(api);assert(#wakes==3)
 host.sql_exec("UPDATE child_completions SET boot='previous' WHERE state='accepted'",'[]')
 c.tick(api);wa_completion_run(wakes[3]);assert(#wakes==3 and #prompts==1)
+-- Recovery must rearm alerts even after three episodes in the same generation.
+for episode=4,5 do
+  health['child-1'].health='healthy';c.tick(api)
+  health['child-1'].health='stalled';health['child-1'].episode=episode
+  c.tick(api);c.tick(api);c.tick(api)
+  assert(#wakes==episode,'missing or duplicate wake for episode '..episode)
+  wa_completion_run(wakes[episode]);c.tick(api);c.tick(api)
+  assert(#prompts==episode-2 and #wakes==episode,'duplicate or lost episode '..episode)
+end
 assert(c.status('child-1','owner').state=='watching')
 print('child stalls: 20 batched, holds, stale suppression, rearm, ambiguous restart, completion isolation ok')

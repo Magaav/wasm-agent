@@ -36,7 +36,8 @@ state, run id, parent_blocked) and wakes.published_age_ms. A parent held by a ru
 pause or park stays ready; a queued or stuck turn stays accepted/running. Inspect
 the parent before intervening; never replay an unknown wake. The child_completions
 ledger retains incident: keys per child/generation/episode and stall: batch rows.
-At most 32 incidents per batch, first three episodes per generation. Across restart
+Each batch holds at most 32 incidents. Each episode can notify once; recovery
+rearms notification without a lifetime cap on the child. Across restart
 only unclaimed work is eligible after live validation. Interrupted handoffs become
 unknown. Missing live proof suppresses delivery, including on boot replacement.
 Tests use a real scratch ledger and simulated scheduler, not a live model or rollout.
