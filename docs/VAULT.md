@@ -284,7 +284,12 @@ button for it yet.)
 
 ## Provider credential sharing (on demand, per key)
 
-Provider credentials live in the single Rust vault under `broker/v1`; the trusted HTTP adapter
+On a standalone node, `provider list` starts empty and the first verified import creates
+`broker/providers-v1` in the same vault. No broker setup or extra prompt is needed.
+This stores credentials for provider commands, not a change to the chat route.
+A hosted broker takes precedence and does not inherit standalone credentials.
+
+Hosted provider credentials live in the single Rust vault under `broker/v1`; the trusted HTTP adapter
 reaches that owner through `wa vault broker --stdio` (or `WA_VAULT_OWNER_LIB` when a cdylib is
 installed) and never keeps its own key files. Any live node in the signed roster (guests included)
 may be a source or recipient once its ML-KEM-768 key is pinned (`wa vault fleet pq-key` /

@@ -9,14 +9,15 @@ use std::{path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 
 const STATE: &str = "broker/v1";
+const LOCAL: &str = "broker/providers-v1";
 const SIGNER: &str = "broker/release-signing";
 const MCP_STORE: &str = "_mcp";
 const LIMIT: usize = 4 << 20;
 
-// Old binaries know nothing of guard(). They must not be able to reveal either
+// Old binaries know nothing of guard(). They must not be able to reveal any
 // entry using the ordinary secret domain, even when pointed at a new document.
 pub(super) fn domain(name: &str) -> &'static str {
-    if matches!(name, STATE | SIGNER) {
+    if matches!(name, STATE | LOCAL | SIGNER) {
         "vault-broker-v1"
     } else {
         crate::ENTRY_DOMAIN
@@ -24,7 +25,7 @@ pub(super) fn domain(name: &str) -> &'static str {
 }
 
 pub(super) fn guard(name: &str) -> crate::Result<()> {
-    if matches!(name, STATE | SIGNER) {
+    if matches!(name, STATE | LOCAL | SIGNER) {
         return bad("vault_broker_reserved");
     }
     Ok(())
@@ -135,15 +136,24 @@ fn mcp_upstream(text: &str) -> Result<String, String> {
     Ok(format!("{}://{}{}", scheme, authority, path.trim_end_matches('/')))
 }
 
-fn operator_state(vault: &Vault) -> Result<(u32, Value), String> {
-    let entry = vault.doc.entries.get(STATE).ok_or_else(|| "broker_missing".to_string())?;
-    let version = entry.meta.version;
-    let bytes = vault.unseal(STATE, entry)?;
+// A node receiving a share need not host the HTTP broker. Never mint an admin
+// identity for it, or treat a missing snapshot beside a signer as a new vault.
+fn operator_state(vault: &Vault) -> Result<(&'static str, Value), String> {
+    let name = if vault.get_meta(STATE).is_some() || vault.get_meta(SIGNER).is_some() {
+        STATE
+    } else {
+        LOCAL
+    };
+    if name == LOCAL && vault.get_meta(LOCAL).is_none() {
+        return Ok((LOCAL, json!({"meta": {}, "values": {}})));
+    }
+    let entry = vault.doc.entries.get(name).ok_or_else(|| "broker_missing".to_string())?;
+    let bytes = vault.unseal(name, entry)?;
     let state = serde_json::from_slice(&bytes).map_err(|_| "broker_corrupt".to_string())?;
-    Ok((version, state))
+    Ok((name, state))
 }
 
-fn save_operator_state(vault: &mut Vault, state: Value, actor: &Actor) -> Result<(), String> {
+fn save_operator_state(vault: &mut Vault, name: &str, state: Value, actor: &Actor) -> Result<(), String> {
     if vault.get_meta(SIGNER).is_some() || !state["meta"]["release-signing"].is_null() {
         if hex::encode(&vault.public_key(SIGNER)?)
             != text(&state["meta"]["release-signing"], "public_key")?
@@ -155,12 +165,12 @@ fn save_operator_state(vault: &mut Vault, state: Value, actor: &Actor) -> Result
     if bytes.len() > LIMIT {
         return Err("broker_size".into());
     }
-    let meta = vault.stage_entry(STATE, Kind::Secret, &bytes, actor)?;
+    let meta = vault.stage_entry(name, Kind::Secret, &bytes, actor)?;
     let version = meta.version;
-    if let Some(entry) = vault.doc.entries.get_mut(STATE) {
+    if let Some(entry) = vault.doc.entries.get_mut(name) {
         entry.versions.retain(|v| v.version == version);
     }
-    vault.commit("broker-provider-import", actor, STATE, version, "ok")?;
+    vault.commit("broker-provider-import", actor, name, version, "ok")?;
     Ok(())
 }
 
@@ -242,7 +252,7 @@ pub fn provider_share(
     serde_json::to_value(bundle).map_err(|_| "bundle_encode".to_string())
 }
 
-/// Verify and import a provider share bundle into this vault's broker state. Never prints values.
+/// Verify and import a provider share bundle into this vault. Never prints values.
 pub fn provider_import(
     vault: &mut Vault,
     roster: &Roster,
@@ -256,7 +266,7 @@ pub fn provider_import(
     let payload: Value = serde_json::from_slice(&plain).map_err(|_| "bundle_tampered:payload".to_string())?;
     let selector = payload["selector"].as_str().ok_or_else(|| "bundle_tampered:selector".to_string())?;
     let value = payload["value"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| "bundle_tampered:value".to_string())?;
-    let (_, mut state) = operator_state(vault)?;
+    let (snapshot, mut state) = operator_state(vault)?;
     let last = state["meta"]["_provider_imports"][selector].as_i64().unwrap_or(-1);
     if last >= bundle.at {
         return Err(format!("provider_share_superseded:{selector} (already imported at {last})"));
@@ -300,9 +310,9 @@ pub fn provider_import(
         _ => return Err("bundle_unreadable:kind".into()),
     }
     state["meta"]["_provider_imports"][selector] = json!(bundle.at);
-    save_operator_state(vault, state, actor)?;
+    save_operator_state(vault, snapshot, state, actor)?;
     vault.note("provider-import", actor, &format!("{selector}<{}", bundle.from), 0, "ok")?;
-    Ok(format!("{selector}: imported from {} into this vault's broker state", bundle.from))
+    Ok(format!("{selector}: imported from {} into this vault", bundle.from))
 }
 
 pub fn dispatch(req: Value) -> Result<Value, String> {

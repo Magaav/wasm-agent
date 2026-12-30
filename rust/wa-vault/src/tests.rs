@@ -99,7 +99,7 @@ fn component(name: &str) -> Actor {
 fn broker_entries_are_not_ordinary_secrets_even_to_an_older_reader() {
     let dir = temp("broker-domain");
     let mut vault = open(&dir, Policy::default(), Arc::new(TestClock::new(1)), 0);
-    for (name, kind) in [("broker/v1", Kind::Secret), ("broker/release-signing", Kind::Ed25519)] {
+    for (name, kind) in [("broker/providers-v1", Kind::Secret), ("broker/v1", Kind::Secret), ("broker/release-signing", Kind::Ed25519)] {
         let value = [7u8; 32];
         vault.stage_entry(name, kind, &value, &Actor::Kernel).unwrap();
         let sealed = crate::hex::decode(&vault.doc.entries[name].live().unwrap().sealed).unwrap();

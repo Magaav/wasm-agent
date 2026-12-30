@@ -1009,6 +1009,27 @@ mod tests {
         Pair { sender, receiver, from, to, a, b }
     }
 
+    #[test]
+    fn first_provider_share_needs_no_hosted_broker() {
+        let mut pair = pair("provider-first");
+        let actor = Actor::Kernel;
+        let payload = serde_json::json!({"kind":"provider", "provider":"opencode-go",
+            "selector":"opencode-go", "value":PLANTED});
+        let bundle = provider_seal(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a),
+            "opencode-go", "openclaw", &serde_json::to_vec(&payload).unwrap(), &actor, 42).unwrap();
+        let text = serde_json::to_string(&bundle).unwrap();
+        let import = |v: &mut Vault| crate::broker::provider_import(v, &pair.to,
+            NodeKey::from_seed(pair.b), &text, "avell", &actor, 43);
+        assert!(crate::broker::provider_list(&pair.receiver).unwrap().iter().all(|p| p["present"] == false));
+        assert!(pair.receiver.get_meta("broker/providers-v1").is_none());
+        import(&mut pair.receiver).unwrap();
+        let list = crate::broker::provider_list(&pair.receiver).unwrap();
+        assert!(list.iter().any(|p| p["name"] == "opencode-go" && p["present"] == true));
+        assert!(!serde_json::to_string(&list).unwrap().contains(PLANTED));
+        assert!(pair.receiver.get_meta("broker/v1").is_none());
+        assert!(import(&mut pair.receiver).unwrap_err().starts_with("provider_share_superseded"));
+    }
+
     fn share_now(pair: &mut Pair, at: i64) -> Bundle {
         share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, at, &mut |_| Ok(())).unwrap().0
     }
