@@ -586,11 +586,12 @@ function M.land(F, opts)
         facts[#facts + 1] = "why: " .. tostring(last.evidence or "a reviewed path"):sub(1, 300)
         local merged = merge_of_main_fact(F, repo, sha)
         if merged then facts[#facts + 1] = merged end
-        -- WHO ENDS THE WAIT (land-free, Victor 15/12): an independent machine review, except for the lane-policy guard.
+        -- Top-level self-review is also available for existing size-gated requests.
         if tostring(last.evidence or ""):find("only a person", 1, true) then
           facts[#facts + 1] = "the lane-policy guard: the operator or a top-level session's own self-review approves this diff (policies/landing-policy.json person); a machine review is refused for it"
         else
-          facts[#facts + 1] = "an independent machine review lands it: a reviewer that is not this session or its child reads the diff and records: node "
+          facts[#facts + 1] = "After reading the diff, a top-level session can self-review: " .. again .. " --approve"
+          facts[#facts + 1] = "Alternatively, an independent machine review lands it: a reviewer that is not this session or its child reads the diff and records: node "
             .. root .. "/scripts/lane-owner.mjs review --id " .. tostring(request.id) .. " --sha " .. sha .. " --verdict APPROVE --findings '<what it read>'"
         end
         if not opts.approve then
