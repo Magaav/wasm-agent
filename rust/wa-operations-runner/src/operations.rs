@@ -1462,6 +1462,24 @@ pub fn control(action: &str, args: &Value, shell: &(String, String)) -> Result<V
     }
     let id = args["id"].as_str().unwrap_or("");
     let caller = Caller::from(args);
+    #[cfg(target_os = "linux")]
+    let surface_start = action == "surface_start";
+    #[cfg(target_os = "linux")]
+    let action = if surface_start || action == "surface_circles" {
+        if caller.node || caller.session.is_empty() || caller.owner != format!("surface:{}", caller.session) {
+            return Err("surface_session_required".into());
+        }
+        if surface_start {
+            if args.get("vault_env").is_some() || args.get("command").is_some() || args["cwd"] != "/" {
+                return Err("surface_presenter_required".into());
+            }
+            "start"
+        } else {
+            if owned(&caller, id)?.is_none() { return Ok(caller.refusal(id)); }
+            manager().surface_circles(id, &caller.session, &args["layers"]).map_err(|e| e.to_string())?;
+            return Ok(json!({"operation_id":id,"queued":true}));
+        }
+    } else { action };
     let result = match action {
         "start" => {
             if args.get("replay_of").is_some(){return Err("operation_replay_forbidden: inspect original and make a separately authorized decision".into());}
@@ -1566,9 +1584,14 @@ pub fn control(action: &str, args: &Value, shell: &(String, String)) -> Result<V
             if admitted.session.is_empty() {
                 admitted.session = args["session"].as_str().unwrap_or("").to_string();
             }
-            let id = manager()
-                .start(admitted)
-                .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            let started = if surface_start {
+                if admitted.session != caller.session { return Err("surface_session_mismatch".into()); }
+                manager().start_surface(admitted)
+            } else { manager().start(admitted) };
+            #[cfg(not(target_os = "linux"))]
+            let started = manager().start(admitted);
+            let id = started.map_err(|e| e.to_string())?;
             // The files were hashed BEFORE this spawn and the child opens them after it: a rewrite that
             // lands in that window is caught by neither hash alone. The same bytes are hashed again now,
             // and a mismatch kills the operation instead of returning its result (this round's fourth

@@ -23,6 +23,11 @@ return scene
   This is a visual cue, **not** a privacy mask or redaction. Labels are literal plain text.
   All layers accept `color`, `start` and `end` (ms from the local start). `draw` on an arrow
   or stroke is its reveal duration. Up to 64 layers, 512 points per stroke, 2048 points total.
+- `await tools.surface({action:'circles',op:scene.op,layers:[{kind:'circle',at:[100,90],radius:20}]})`
+  appends circles to your running draw in the same session and coordinate system. Each layer
+  requires exactly kind, at and radius. This shares the original layer budget and expiry.
+  Success is only `{op,queued:true}`; never infer paint or replay an uncertain update.
+  Older supervisors explicitly rejecting the launch verb get static draw only.
 - `halo`: follow the pointer across outputs. `targets`: also show estimated control hints
   with hover feedback. These are layout templates for the Omarchy 26px bar, Chromium toolbar
   and foot, **not** visual recognition, actual button state, or page contents. They can be wrong
@@ -64,3 +69,20 @@ checks actual Cairo pixels, hover geometry and timing offscreen. To check live, 
 show a brief `halo` and `targets`,
 check focus and layer removal on cancellation and timeout. Test click-through only on a private
 headless compositor with a synthetic window; compare baseline, during and after pixels.
+
+### Internal Linux presenter channel (not a tool)
+
+Only draw uses host.operation('surface_start', json.encode(request)) with the
+fixed shipped argv and initial scene on stdin. From the trusted Surface Lua
+handler, after checking the session receipt, use its existing helper:
+
+    call('surface_circles', {id=op, layers={{kind='circle',at={10,20},radius=5}}}, session)
+
+This stamps session and owner='surface:'..session. The supervisor checks owned()
+and the live session; node scope is not accepted. A reply with queued=true and
+operation_id means one datagram queued, **not** paint. Never replay an uncertain
+send. The shared 64-layer limit includes the initial scene; each packet is at
+most 8192 bytes. Delivery stops at cancellation or the earlier of the operation
+deadline and scene duration measured conservatively from admission. The renderer
+also validates actual bounds and expiry on its original clock. Restart loses the
+channel. Ship the matching presenter and supervisor together: argv is pinned.

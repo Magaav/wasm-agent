@@ -2055,7 +2055,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   if name=="surface" and (ctx.peer_call or ctx.subagent) then
     return {error="surface_local_only",effect="none"}
   end
-  local presenting=name=="surface" and (args.action=="draw" or args.action=="halo" or args.action=="targets")
+  local presenting=name=="surface" and (args.action=="circles" or args.action=="draw" or args.action=="halo" or args.action=="targets")
   local observing=name=="client" and OBSERVING_CLIENT_ACTIONS[args.action or ""]
   local client_bound_spell=name=="spell_run" and spellslib.needs_client(args.name)
   if ctx.run_id and not observing and (presenting or name=="client" or name=="shell" or client_bound_spell) then

@@ -85,7 +85,7 @@ pub struct Process {
 #[cfg(unix)]
 impl Process {
     pub fn owned_id(&self)->Option<u32>{Some(self.child.id())}
-    pub fn spawn(spec: &Spec) -> io::Result<Self> {
+    pub fn spawn(spec: &Spec, #[cfg(target_os="linux")] receiver: Option<std::os::unix::net::UnixDatagram>) -> io::Result<Self> {
         use std::os::unix::{io::AsRawFd, process::CommandExt};
         use std::process::{Command, Stdio};
         let mut command = Command::new(&spec.program);
@@ -128,6 +128,20 @@ impl Process {
         // prompt fails at once with its own words ("sudo: a terminal is required ..."). A command that
         // needs the reader's terminal is run by the CLI's `!` mode, which hands the terminal over
         // (`host.terminal_run`). setsid() cannot fail here: a freshly forked child leads no group yet.
+        #[cfg(target_os="linux")]
+        if let Some(socket) = receiver.as_ref() {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd();
+            if fd < 3 { return Err(io::Error::other("surface_invalid_fd")); }
+            command.env("WA_SURFACE_FD", fd.to_string());
+            // Clear CLOEXEC only after fork, never in the multithreaded supervisor.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 { return Err(io::Error::last_os_error()); }
+                    Ok(())
+                });
+            }
+        }
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0 { return Err(io::Error::last_os_error()); }

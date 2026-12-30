@@ -44,6 +44,8 @@ end
 -- WA_SCRIPT uses a fresh, uninitialised DB. Exercise the node's actual receipt SQL.
 assert(json.decode(host.sql_exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)','[]')).ok)
 local launches,reads,cancels,waits=0,0,0,0
+local remaining=5000
+local updates,elapsed,old,reply=0,10,false,nil
 local request
 local out=''
 local state='running'
@@ -52,7 +54,14 @@ host.platform=function() return {os=os_name} end
 host.operation=function(verb,raw)
   local a=json.decode(raw)
   assert(a.owner=='surface:'..a.session and not a.node_scope)
-  if verb=='start' then
+  if verb=='surface_circles' then
+    updates=updates+1
+    assert(a.id=='op-1' and a.session=='A' and a.layers[1].radius==40)
+    return reply or json.encode({queued=true,operation_id=a.id,state='painted'})
+  end
+  if old and verb=='surface_start' then return '{"error":"unknown_operation_action"}' end
+  if verb=='start' or verb=='surface_start' then
+    assert(old or (verb=='surface_start')==(json.decode(a.stdin).action=='draw'))
     launches=launches+1
     request=a
     return json.encode({operation_id='op-'..launches,state='accepted'})
@@ -67,7 +76,7 @@ host.operation=function(verb,raw)
   -- The runner stamps the current task owner, not the caller's owner hint.
   -- Both the overlay and unrelated bash in one turn have this SAME owner.
   return json.encode({session=a.session,owner='run:27354',operation_id=a.id,state=state,
-    output_bytes=#out,ok=state=='completed',settled=state~='running'})
+    elapsed_ms=elapsed,remaining_ms=remaining,output_bytes=#out,ok=state=='completed',settled=state~='running'})
 end
 check(send(inspect,nil,'guest').error=='forbidden_for_role:guest','no guest')
 check(send(inspect,{peer_call=true,session_id='A'}).error=='surface_local_only','no peer')
@@ -98,6 +107,29 @@ check(result.state=='starting' and result.op=='op-1' and launches==1 and waits==
 check(request.cwd=='/' and request.program=='/usr/bin/env' and not request.command and request.timeout_seconds==7,'fixed runner')
 check(json.decode(request.stdin).layers[6].text==text and not json.encode(request.args):find(text,1,true),'data only')
 check(request.args[#request.args]==dofile('lua/core/surface_wayland.lua'),'shipped presenter')
+local circles={action='circles',op=result.op,layers={draw.layers[3]}}
+check(contract.validate(params,json.encode(circles)),'catalogue circles')
+check(send(circles,nil,'guest').error=='forbidden_for_role:guest','guest update')
+check(send(circles,{session_id='B'}).error=='surface_not_owned','wrong session')
+check(send({action='circles',op='op-2',layers=circles.layers}).error=='surface_not_owned','ordinary op')
+for _,layers in ipairs({{}, {draw.layers[2]}, {draw.layers[3],draw.layers[1]},
+  {{kind='circle',at={1,2},radius=1,width=1}},{{kind='circle',at={801,1},radius=2}},
+  {{kind='circle',at={1,2},radius=0}},{{kind='circle',at={1,2},radius=0/0}}}) do
+  check(send({action='circles',op=result.op,layers=layers}).error=='surface_invalid','invalid circles')
+end
+check(send({action='circles',op=result.op,layers=circles.layers,ms=500}).error=='surface_invalid','no renewal')
+elapsed=2000
+check(send(circles).error=='surface_closed' and updates==0,'expired despite running')
+elapsed=10
+remaining=0
+check(send(circles).error=='surface_closed' and updates==0,'operation deadline')
+remaining=5000
+local queued=send(circles)
+check(queued.queued and queued.op==result.op and not queued.state and updates==1,'queued only')
+reply='{"operation_id":"op-2","queued":true}'
+check(send(circles).error=='surface_delivery_unknown' and updates==2,'no replay')
+reply='{"error":"surface_closed"}'
+check(send(circles).error=='surface_closed' and updates==3,'cancel race')
 local cancel={action='cancel',op=result.op}
 local before=reads
 check(send(cancel,{session_id='B'}).error=='operation_not_yours','another session')
@@ -108,6 +140,7 @@ out='{"state":"painted","first_ms":30}\n{"state":"fin'
 local status={action='status',op=result.op}
 check(send(status).first_ms==30,'ignore partial last line')
 check(send(cancel).state=='cancelled' and cancels==1,'owned cancel')
+check(send(circles).error=='surface_closed' and updates==3,'cancel closes updates')
 state='completed';out=out..'ished","paints":5}\n'
 check(send(status).paints==5 and send(cancel).settled and cancels==1,'expiry, no duplicate cancellation')
 state='failed';out='{"error":"surface_no_wayland_display"}\n'
@@ -131,6 +164,11 @@ check(last.state=='inspected' and send({action='status',op=last.op}).settled,'ne
 check(send({action='status',op='op-3'}).state=='inspected','oldest retained receipt')
 check(send(status).error=='surface_not_owned','oldest receipt evicted')
 check(send({action='status',op='op-2'}).error=='surface_not_owned','failed launch not registered')
+check(send(circles).error=='surface_not_owned','stale receipt')
+state='running';out='{"state":"painted"}\n';old=true
+local static=send(draw)
+old=false
+check(static.state=='painted' and send({action='circles',op=static.op,layers=circles.layers}).error=='surface_not_owned' and updates==3,'legacy static draw only')
 -- Exercise the nested dispatcher with the claim on the same context as CodeMode.
 -- A rejected draw must not make the outer call treat the client as uncertain.
 local claimed,uncertain=false,false

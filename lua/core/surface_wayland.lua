@@ -36,6 +36,10 @@ if not os.getenv('WAYLAND_DISPLAY'):
 if __name__=='__main__':
     # Refuse overlap before importing GTK or querying the compositor. Keep the
     # socket through cleanup; process exit releases it even on cancellation.
+    updates=None
+    if 'WA_SURFACE_FD' in os.environ:
+        updates=socket.socket(fileno=int(os.environ.pop('WA_SURFACE_FD')))
+        updates.set_inheritable(False)
     request=json.load(sys.stdin)
     lock=reserve(request['action'],'\0wa-surface-'+str(os.getuid()))
 try:
@@ -208,6 +212,34 @@ def path(c, points, fraction, arrow):
             c.move_to(*tip)
             c.rel_line_to(-16*math.cos(theta),-16*math.sin(theta))
 
+# Renderer only. a, size and elapsed come from the active presenter, never
+# the update. Live use needs an owner-bound supervisor channel (stdin is
+# launch-only), cancellation gating and rearming animate on the GTK thread.
+def append_circles(a, size, elapsed, layers):
+    duration = a.get('ms',8000)
+    if a.get('action') != 'draw' or not 0 <= elapsed < duration:
+        return False
+    if type(layers) is not list or not 1 <= len(layers) <= 64-len(a['layers']):
+        return False
+    w,h = a.get('view',size)
+    def number(n, low, high):
+        return type(n) in (int,float) and low <= n <= high
+
+    pending = []
+    for layer in layers:
+        if type(layer) is not dict or layer.keys() != {'kind','at','radius'}:
+            return False
+        at = layer['at']
+        if layer['kind'] != 'circle' or type(at) is not list or len(at) != 2:
+            return False
+        if not number(at[0],0,min(w,16384)) or not number(at[1],0,min(h,16384)):
+            return False
+        if not number(layer['radius'],1,min(max(w,h),16384)):
+            return False
+        pending.append(dict(kind='circle', at=at.copy(), radius=layer['radius'], start=elapsed))
+    a['layers'].extend(pending)
+    return True
+
 def scene(c, size, a, elapsed):
     w,h = a.get('view',size)
     c.scale(size[0]/w,size[1]/h)
@@ -294,6 +326,17 @@ def outputs(display):
 def geometry(m):
     g=m.get_geometry()
     return ((g.x,g.y),(g.width,g.height))
+
+def watch_circles(updates,a,v,clock):
+    def receive(fd, condition):
+        if condition != GLib.IO_IN:
+            return False
+        layers=json.loads(updates.recv(8192))
+        if append_circles(a,v['size'],clock(),layers):
+            v['canvas'].queue_draw()
+        return True
+    updates.setblocking(False)
+    return GLib.io_add_watch(updates.fileno(),GLib.PRIORITY_DEFAULT,GLib.IO_IN,receive)
 
 def run(a):
     Gtk.init()
@@ -452,6 +495,8 @@ def run(a):
             if 'main' in v:
                 v['main'].present()
         if action=='draw':
+            if updates is not None:
+                watch_circles(updates,a,views[name],lambda:round((now()-start)*1000))
             animate()
         else:
             cursor()
