@@ -335,11 +335,12 @@ fn now_s() -> i64 {
 /// `wa vault fleet ...` (docs/VAULT.md "Fleet SSH recovery"). Prints names, endpoints, fingerprints and
 /// public lines; the private halves stay sealed in `ssh/<node>`.
 fn send_provider_share(peer: &str, bundle: &str, sender: &str) -> Result<String, String> {
-    let encoded = crate::hex::encode(bundle.as_bytes());
+    fleet::valid_node(sender)?;
     let exe = std::env::current_exe().map_err(|_| "share_delivery_unavailable".to_string())?;
-    let tmp = format!("/tmp/.wa-provider-share-$PPID-{}", &encoded[..8.min(encoded.len())]);
+    // Stream the sealed JSON: Termux has neither a system /tmp nor a ~/.local/bin install.
+    let quoted = bundle.replace('\'', "'\\''");
     let command = format!(
-        r#"python3 -c 'import binascii,sys;open(sys.argv[1],"wb").write(binascii.unhexlify(sys.argv[2]))' {tmp} {encoded} && $HOME/.local/bin/wa vault provider import {tmp} --from '{sender}'; rc=$?; rm -f {tmp}; exit $rc"#
+        r#"bin="$HOME/.local/bin/wa"; [ -x "$bin" ] || bin=wa; printf '%s' '{quoted}' | "$bin" vault provider import - --from '{sender}'"#
     );
     let args = serde_json::json!({"command": command}).to_string();
     let output = std::process::Command::new(&exe)
