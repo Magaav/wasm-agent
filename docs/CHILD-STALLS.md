@@ -22,3 +22,21 @@ Aligned-clock results (seconds from last progress, add <10s sampling jitter abse
   agent code, 300s for unknown or repeated failure. These are hypotheses. No field
   false-positive estimate. Collect representative local timings including quiet builds,
   non-streaming providers and long waits before enabling; tune against tail latencies.
+
+## Delivery (experimental, off by default)
+
+Only after calibration, opt the master into WASM_AGENT_CHILD_STALLED=1 with
+completion wakes enabled. Remove it or set 0 to roll back to observation. The
+switch is checked again before a turn; it cannot recall a turn already running.
+No self-wake schedule or worker timeout is created. Only existing local watched
+children of eligible master sessions participate. The normal completion is still owed.
+
+Inspect /health wakes.child_stalled (latest 32 unresolved batches, parent session,
+state, run id, parent_blocked) and wakes.published_age_ms. A parent held by a run,
+pause or park stays ready; a queued or stuck turn stays accepted/running. Inspect
+the parent before intervening; never replay an unknown wake. The child_completions
+ledger retains incident: keys per child/generation/episode and stall: batch rows.
+At most 32 incidents per batch, first three episodes per generation. Across restart
+only unclaimed work is eligible after live validation. Interrupted handoffs become
+unknown. Missing live proof suppresses delivery, including on boot replacement.
+Tests use a real scratch ledger and simulated scheduler, not a live model or rollout.

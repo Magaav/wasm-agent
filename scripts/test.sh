@@ -3341,7 +3341,7 @@ else
   echo "SKIP: Windows actual private installation proof"
   SKIPPED=$((SKIPPED + 1))
 fi
-for fixture in session-view durable-steering child-compaction child-budget-refusal completion-outbox orchestrator-defaults; do
+for fixture in session-view durable-steering child-compaction child-budget-refusal completion-outbox child-stalls orchestrator-defaults; do
   WA_SCRIPT="scripts/test-$fixture.lua" "$BIN" --db "$DB.$fixture"
 done
 # The settlement evaluation packet, against a real git worktree: the artifact facts a coordinator is
