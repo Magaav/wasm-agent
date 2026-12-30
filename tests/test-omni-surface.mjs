@@ -170,10 +170,31 @@ try {
       const bytes=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
       for(let i=3;i<bytes.length;i+=4)if(bytes[i])return true;return false;})()`);
     if (phone) {
-      await evaluate('shell().input.focus()');
+      await ask('Emulation.setTouchEmulationEnabled',{enabled:true});
+      const tapComposer = async () => {
+        const point = await evaluate(`(() => {
+          window.tapped = false;
+          shell().input.addEventListener('touchend', () => { window.tapped = true; }, {once:true});
+          const r = shell().input.getBoundingClientRect();
+          return {x:r.left+r.width/2, y:r.top+r.height/2};
+        })()`);
+        await ask('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await ask('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await until('window.tapped && document.activeElement === shell().input');
+      };
+      await tapComposer();
       await ask('Input.insertText',{text:'first key'});
       await until('!opening()');
-      assert.equal(await evaluate('shell().input.value'),'first key');
+      for (const [width,height] of [[390,480],[844,390],[390,844]]) {
+        await viewport(width,height,true);
+        await until(`innerWidth === ${width} && innerHeight === ${height}`);
+        await evaluate('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
+        await tapComposer();
+        assert.deepEqual(await evaluate(`[shell().input.value, localStorage.getItem('wa-chat-session'),
+          shell().content.textContent.includes('Which config file')]`),
+          ['first key','aaaaaaaa-0000-0000-0000-000000000001',true], `${width}x${height}`);
+      }
+      await ask('Emulation.setTouchEmulationEnabled',{enabled:false});
       await evaluate('localStorage.clear()');
     } else {
       const [width,ink] = await evaluate('[opening().width,window.ink]');
@@ -185,7 +206,7 @@ try {
   }
   assert(requests.includes('terminal/display.wasm'));
   assert.deepEqual(errors,[]);
-  console.log('omni surface: stock unchanged, guest pixels, desktop and wide resize, phone input, reduced motion, missing guest and early input passed');
+  console.log('omni surface: stock unchanged, guest pixels, desktop and wide resize, phone touch and draft/session continuity, reduced motion, missing guest and early input passed');
 } finally {
   clearTimeout(timer);
   server.close(); server.closeAllConnections();

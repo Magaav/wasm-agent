@@ -175,6 +175,15 @@ function Invoke-WaTerminalLocked([string]$Action, [string]$Install, [string]$Loc
   # Reject a truncated or substituted non-TrueType file before publication.
   if ($faceBytes.Length -lt 12 -or [BitConverter]::ToString($faceBytes,0,4) -cne '00-01-00-00' -or
       12 + 16 * (256 * $faceBytes[4] + $faceBytes[5]) -gt $faceBytes.Length) { throw 'terminal_invalid_face' }
+  # A complete directory can still point past EOF. Read big-endian uint32
+  # fields as Int64 so the end of a table cannot wrap.
+  $tables = 256 * $faceBytes[4] + $faceBytes[5]
+  if (!$tables) { throw 'terminal_invalid_face' }
+  for ($i = 20; $i -lt 12 + 16 * $tables; $i += 16) {
+    $offset = [Convert]::ToInt64([BitConverter]::ToString($faceBytes,$i,4).Replace('-',''),16)
+    $length = [Convert]::ToInt64([BitConverter]::ToString($faceBytes,($i+4),4).Replace('-',''),16)
+    if ($offset + $length -gt $faceBytes.Length) { throw 'terminal_invalid_face' }
+  }
   $fragmentBytes = [Text.Encoding]::UTF8.GetBytes($json)
   $wanted = [ordered]@{ schema='wa-fragment/1'; face=(Get-WaTerminalDigest $faceBytes); fragment=(Get-WaTerminalDigest $fragmentBytes) }
   $status = 'not installed'
