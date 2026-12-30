@@ -1617,7 +1617,17 @@ impl Panel {
                 let dots = n.min(w.saturating_sub(20));
                 (format!("{PROMPT}{}{HINT} ({n} characters){RESET}", "•".repeat(dots)), 2 + dots)
             } else {
-                let shown = fit(&format!("{PROMPT}{}", self.text.iter().collect::<String>()));
+                // Phone-sized fields edit at the end. Keep the newest cells and a cursor slot.
+                let mut start = 0;
+                if w < 48 {
+                    let mut room = w.saturating_sub(BOX_LEFT + 1);
+                    for (i, &ch) in self.text.iter().enumerate().rev() {
+                        let cells = cell_width(ch);
+                        if cells > room { start = i + 1; break; }
+                        room -= cells;
+                    }
+                }
+                let shown = fit(&format!("{PROMPT}{}", self.text[start..].iter().collect::<String>()));
                 let used = visible_cells(&shown);
                 (shown, used)
             };
@@ -2214,6 +2224,20 @@ mod tests {
         assert!(frame.contains("third") && frame.contains("fourth"));
         for byte in b"\x1b[D" { live.feed(*byte); }
         assert_eq!(live.result.unwrap()["action"], "back");
+    }
+
+    #[test]
+    fn narrow_panel_input_tracks_the_tail_across_resize() {
+        let value = format!("{}界end", "a".repeat(40));
+        let spec = serde_json::json!({"title":"Edit", "input":"line", "value":value});
+        let mut panel = Panel::from_spec(&spec, 80, 30);
+        let desktop = panel.frame();
+        panel.width = 32;
+        panel.rows = 12;
+        assert!(panel.frame().contains(&format!("{PROMPT}{}界end", "a".repeat(24))));
+        panel.width = 80;
+        panel.rows = 30;
+        assert_eq!(panel.frame(), desktop);
     }
 
     #[test]
