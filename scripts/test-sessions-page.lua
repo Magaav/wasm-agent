@@ -20,7 +20,7 @@ end
 -- 200 sessions: one mission (with a title), one this-session stand-in, the rest chats.
 local here = memory.start_session('node-x', 'chat', { user_id = 'master', title = 'this one' })
 local mission = memory.start_session('node-x', 'mission', { user_id = 'master', title = 'mission: sessions-is-a-balloon' })
-for i = 1, 198 do memory.start_session('node-x', 'chat', { user_id = 'master', title = 'chat ' .. i }) end
+for i = 1, 198 do memory.start_session('node-x', 'chat', { user_id = 'master', title = i <= 10 and 'chat ' .. i or '' }) end
 
 local started = os.clock()
 local page, spent = view.page({ session_id = here, user_id = 'master', limit = 200 })
@@ -65,7 +65,7 @@ check(tostring(printed[1]):sub(1, 36) == here, 'the first line is this session i
 -- ---- the filter -------------------------------------------------------------------------------
 -- A name narrows the list to it; the title says so, and a heading with nothing under it goes away.
 local narrowed = view.page({ session_id = here, user_id = 'master', limit = 200, filter = 'chat 7' })
-check(#narrowed.options < #page.options, 'a name narrows the list: ' .. #narrowed.options .. ' of ' .. #page.options)
+check(#narrowed.options > 0 and #narrowed.options < #page.options, 'a name narrows the list: ' .. #narrowed.options .. ' of ' .. #page.options)
 local every_match = true
 for _, option in ipairs(narrowed.options) do
   if option.session and not tostring(option.label):lower():find('chat 7', 1, true) then every_match = false end

@@ -138,6 +138,11 @@ function M.page(opts)
       origin = true,   -- NOT `back`: the balloon reads that as "pop a page" and Enter would cancel.
     }
   end
+  local unnamed = {}
+  for _, entry in ipairs(rows) do
+    if entry.row and (entry.row.title or "") == "" then unnamed[#unnamed + 1] = entry.row.id end
+  end
+  local lines = memory.first_user_lines(unnamed)
   for _, entry in ipairs(rows) do
     if entry.worker_heading then
       local open = opts.workers_open
@@ -151,10 +156,7 @@ function M.page(opts)
       local row = entry.row
       local name = tostring(row.title or "")
       if name == "" then
-        -- The brief: an unnamed session is named by the FIRST WORDS of the first message it holds. One
-        -- query per unnamed row, and only for a row whose title is empty - which is rare after the first
-        -- turn, and never happens for a thread that was titled when it started.
-        local said = memory.first_user_line and memory.first_user_line(row.id) or ""
+        local said = lines[row.id] or ""
         said = tostring(said):gsub("%s+", " "):gsub("^%s+", "")
         if said ~= "" then
           name = clip(said, 44)
