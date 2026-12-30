@@ -18,6 +18,7 @@
 //! consumes a reserved interactive HTTP node-thread.
 
 use serde_json::{json, Value};
+mod execution;
 mod journal;
 mod session_row;
 use std::collections::HashMap;
@@ -418,6 +419,7 @@ struct Task {
     sockets: SocketSlot,
     boot: String,
     pid: u32,
+    execution: Option<execution::Health>,
     preview: Value,
     /// WHAT THE RUNTIME HANDS BACK WHEN IT RESUMES THIS CHILD (24/11). A child that paused at its step boundary for
     /// a node install leaves the continuation prompt its own pause wrote (lua/core/deploy_pause.lua's
@@ -434,6 +436,7 @@ impl Task {
         let mut value = json!({
             "subagent_id": self.id,
             "transport": "native",
+            "execution": self.execution.as_ref().filter(|_| self.state=="running").map(|h| h.view()),
             "task_id": self.id,
             "attempt_id": self.id,
             "event_epoch": self.boot,
@@ -483,6 +486,7 @@ impl Task {
         json!({
             "subagent_id": self.id, "task_id": self.id, "attempt_id": self.id,
             "transport": "native", "session_id": self.session_id,
+            "execution": self.execution.as_ref().filter(|_| self.state=="running").map(|h| h.view()),
             "event_epoch": self.boot, "event_node_id": self.spec["event_node_id"],
             "node_id": self.node_id, "state": self.state, "settled": self.settled,
             "profile": self.profile, "title": self.spec["title"], "run_origin": self.spec["run_origin"],
@@ -777,7 +781,7 @@ impl Manager {
             sockets: Arc::new(Mutex::new(Vec::new())),
             boot: boot_id().to_string(),
             pid: std::process::id(),
-            preview: Value::Null,
+            execution: None, preview: Value::Null,
             resume: Value::Null,
             paused_at: None,
             pause_note: None,
@@ -1200,7 +1204,7 @@ fn task_from_record(value: &Value, id: String, boot: &str) -> Task {
         sockets: Arc::new(Mutex::new(Vec::new())),
         boot: value["boot"].as_str().unwrap_or_default().to_string(),
         pid: value["pid"].as_u64().unwrap_or(0) as u32,
-        preview: Value::Null,
+        execution: None, preview: Value::Null,
         // A paused task's cancel flag was set by the boot that lost it; a resumed run must be able to
         // acquire its slot, or the task would settle `cancelled` the moment it is given back.
         resume: if paused_deliberately { resume } else { Value::Null },
@@ -1326,6 +1330,7 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
             }
             task.state = "running".into();
             task.started_at = Some(now_secs());
+            task.execution = Some(execution::Health::new(format!("{}:{}",boot_id(),now_ms())));
             row_session = Some(task.session_id.clone());
         }
         drop(tasks);
@@ -1637,6 +1642,8 @@ pub fn capture_event(payload: &str) -> bool {
     let event = serde_json::from_str::<Value>(payload).unwrap_or(Value::Null);
     let mut tasks = manager().inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(task) = tasks.values_mut().find(|task| task.session_id == session && task.state == "running" && !task.settled) {
+        if let Some(h) = task.execution.as_mut() { h.event(&event,h.now()); }
+        if event["type"]=="execution_attempt" { return true; }
         // Append original event before presentation. Retained per task; no automatic deletion.
         let path=manager().inner.root.join(&task.id).join("events.sqlite");
         if let Err(error)=journal::append(&path,payload) {

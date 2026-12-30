@@ -3128,7 +3128,7 @@ function M:run_body(text, images)
     end
     local call_opts = {session_id=self.session_id,run_id=self.run_id,round=round,context_tokens=context_tokens,
        steering_boundary=steering_boundary,
-       on_provider_event=self.emit,
+       on_provider_event=self.emit, child_health=self.subagent and self.emit or nil,
        on_call_start=self.on_call_start,on_call_end=self.on_call_end,context={estimate_source=context_source,summary_watermark=(memory.session(self.session_id) or {}).summarized_until or 0}}
     for key, value in pairs(budget_opts or {}) do call_opts[key] = value end
     if round == 1 and self.preflight then
@@ -3159,7 +3159,7 @@ function M:run_body(text, images)
       -- milliseconds and read as if nothing had been retried at all. The wait is said in the run, so a
       -- reader sees the retry happening instead of only its outcome.
       local wait_ms = provider.response_timeout_backoff_ms(response_attempt)
-      self.emit({ type = "status", provider_retry = "attempt", text = string.format(
+      self.emit({ type = "status", provider_retry = "attempt", wait_ms=wait_ms, text = string.format(
         "provider did not start a response in time - retrying in %ds (%d/%d)",
         math.floor(wait_ms / 1000), response_attempt, response_retries) })
       telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{
@@ -3356,7 +3356,7 @@ function M:run_body(text, images)
       local counted = uncapped
         and string.format("%d, no limit - it waits until the wait stops helping, Esc stops the run)", transient_attempt)
         or string.format("%d/%d)", transient_attempt, transient_limit)
-      self.emit({ type = "status", provider_retry = "attempt", text = connection_lost
+      self.emit({ type = "status", provider_retry = "attempt", wait_ms=wait_ms, text = connection_lost
         and (link_unbounded
           and string.format("waiting for the network · %s unreachable · retry in %ds (%s",
             provider_name, math.max(1, math.floor(wait_ms / 1000 + 0.5)), counted)
@@ -4198,6 +4198,9 @@ function M:run_body(text, images)
       -- default unless `timeout_seconds` overrides it; the host resolves the effective bound,
       -- including a child run's remaining budget, so the trace reports the same limit it enforces.
       local emitted = { type = "tool", call_id = call.id, name = function_.name, arguments = args }
+      if self.subagent and type(args)=="table" and args.action=="await" then
+        emitted.wait_ms=tonumber(args.wait_ms) or (tonumber(args.timeout_seconds) or 0)*1000
+      end
       if function_.name == "bash" or function_.name == "shell" then
         if host.exec_timeout then
           local seconds = host.exec_timeout(args.timeout_seconds)
