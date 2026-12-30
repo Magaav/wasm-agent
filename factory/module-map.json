@@ -3965,7 +3965,8 @@
       "id": "wa-vault",
       "kind": "native",
       "paths": [
-        "rust/wa-vault/**"
+        "rust/wa-vault/**",
+        "scripts/termux/go-vault.py"
       ],
       "wit": [
         "wit/vault/"
