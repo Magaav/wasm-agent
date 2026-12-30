@@ -36,6 +36,10 @@ if not os.getenv('WAYLAND_DISPLAY'):
 if __name__=='__main__':
     # Refuse overlap before importing GTK or querying the compositor. Keep the
     # socket through cleanup; process exit releases it even on cancellation.
+    updates=None
+    if 'WA_SURFACE_FD' in os.environ:
+        updates=socket.socket(fileno=int(os.environ.pop('WA_SURFACE_FD')))
+        updates.set_inheritable(False)
     request=json.load(sys.stdin)
     lock=reserve(request['action'],'\0wa-surface-'+str(os.getuid()))
 try:
@@ -323,6 +327,17 @@ def geometry(m):
     g=m.get_geometry()
     return ((g.x,g.y),(g.width,g.height))
 
+def watch_circles(updates,a,v,clock):
+    def receive(fd, condition):
+        if condition != GLib.IO_IN:
+            return False
+        layers=json.loads(updates.recv(8192))
+        if append_circles(a,v['size'],clock(),layers):
+            v['canvas'].queue_draw()
+        return True
+    updates.setblocking(False)
+    return GLib.io_add_watch(updates.fileno(),GLib.PRIORITY_DEFAULT,GLib.IO_IN,receive)
+
 def run(a):
     Gtk.init()
     display=Gdk.Display.get_default()
@@ -480,6 +495,8 @@ def run(a):
             if 'main' in v:
                 v['main'].present()
         if action=='draw':
+            if updates is not None:
+                watch_circles(updates,a,views[name],lambda:round((now()-start)*1000))
             animate()
         else:
             cursor()

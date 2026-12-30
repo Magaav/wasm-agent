@@ -1,6 +1,8 @@
 //! An operation owns execution, output, cancellation and settlement. A job is an automation rule,
 //! not a process. See docs/OPERATIONS.md. No model, Lua state, HTTP or UI is needed to supervise it.
 mod process;
+#[cfg(target_os="linux")]
+mod surface;
 pub mod blocked;
 pub mod shell_env;
 mod redact;
@@ -536,6 +538,8 @@ impl Drop for Slot {
     }
 }
 struct Entry {
+    #[cfg(target_os="linux")]
+    surface: Mutex<Option<surface::Channel>>,
     owned_child: Mutex<Option<Value>>,
     index: Arc<index::Index>,
     cancel: AtomicBool,
@@ -891,7 +895,11 @@ impl Manager {
         self.fallback = Some(path.into());
         self
     }
-    pub fn start(&self, mut spec: Spec) -> io::Result<String> {
+    pub fn start(&self, spec: Spec) -> io::Result<String> {
+        self.admit(spec, #[cfg(target_os="linux")] None)
+    }
+
+    fn admit(&self, mut spec: Spec, #[cfg(target_os="linux")] surface: Option<surface::Channel>) -> io::Result<String> {
         shell_env::configure_spec(&mut spec)?;
         if spec.timeout.is_zero()
             || spec.timeout > Duration::from_secs(86400)
@@ -1020,6 +1028,8 @@ impl Manager {
             state["cwd_note"] = json!(substitution_note(substitution));
         }
         let entry = Arc::new(Entry {
+            #[cfg(target_os="linux")]
+            surface: Mutex::new(surface),
             owned_child: Mutex::new(None),
             index,
             cancel: AtomicBool::new(false),
@@ -1063,6 +1073,8 @@ impl Manager {
                     drop(slot);
                     outcome
                 }));
+                #[cfg(target_os="linux")]
+                entry.surface.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let failure = match outcome {
                     Ok(Ok(())) => None,
                     Ok(Err(e)) => Some(e.to_string()),
@@ -1518,7 +1530,9 @@ fn execute(spec: &Spec, dir: &Path, entry: &Entry, secrets: &[Vec<u8>]) -> io::R
         setup_total.saturating_sub(Duration::from_millis(accepted_record_ms)),
     );
     let spawn_started = Instant::now();
-    let process_result = Process::spawn(spec);
+    #[cfg(target_os="linux")]
+    let receiver = entry.surface.lock().map_err(error)?.as_mut().and_then(|s| s.receiver.take());
+    let process_result = Process::spawn(spec, #[cfg(target_os="linux")] receiver);
     phase(entry, "spawn_ms", spawn_started.elapsed());
     let mut process = process_result?;
     // Missing observations narrow the new read-only accessor; they never change

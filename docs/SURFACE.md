@@ -64,3 +64,20 @@ checks actual Cairo pixels, hover geometry and timing offscreen. To check live, 
 show a brief `halo` and `targets`,
 check focus and layer removal on cancellation and timeout. Test click-through only on a private
 headless compositor with a synthetic window; compare baseline, during and after pixels.
+
+### Internal Linux presenter channel (not a tool)
+
+Only draw uses host.operation('surface_start', json.encode(request)) with the
+fixed shipped argv and initial scene on stdin. From the trusted Surface Lua
+handler, after checking the session receipt, use its existing helper:
+
+    call('surface_circles', {id=op, layers={{kind='circle',at={10,20},radius=5}}}, session)
+
+This stamps session and owner='surface:'..session. The supervisor checks owned()
+and the live session; node scope is not accepted. A reply with queued=true and
+operation_id means one datagram queued, **not** paint. Never replay an uncertain
+send. The shared 64-layer limit includes the initial scene; each packet is at
+most 8192 bytes. Delivery stops at cancellation or the earlier of the operation
+deadline and scene duration measured conservatively from admission. The renderer
+also validates actual bounds and expiry on its original clock. Restart loses the
+channel. Ship the matching presenter and supervisor together: argv is pinned.

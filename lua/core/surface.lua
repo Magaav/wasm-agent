@@ -196,7 +196,7 @@ function M.call(a,ctx)
   local request={program='/usr/bin/env',args={'LD_PRELOAD=libgtk4-layer-shell.so.0',
     'GDK_BACKEND=wayland','GSK_RENDERER=cairo','GTK_A11Y=none','/usr/bin/python3','-I','-B','-c',source},
     cwd='/',stdin=json.encode(a),timeout_seconds=5+math.ceil((a.ms or 8000)/1000),background=false}
-  local launched=call('start',request,session)
+  local launched=call(a.action=='draw' and 'surface_start' or 'start',request,session)
   local id=launched.operation_id
   if not id then return {error=launched.error or 'surface_start_failed'} end
   if not remember(session,id) then

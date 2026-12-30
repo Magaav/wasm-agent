@@ -52,7 +52,8 @@ host.platform=function() return {os=os_name} end
 host.operation=function(verb,raw)
   local a=json.decode(raw)
   assert(a.owner=='surface:'..a.session and not a.node_scope)
-  if verb=='start' then
+  if verb=='start' or verb=='surface_start' then
+    assert((verb=='surface_start')==(json.decode(a.stdin).action=='draw'))
     launches=launches+1
     request=a
     return json.encode({operation_id='op-'..launches,state='accepted'})

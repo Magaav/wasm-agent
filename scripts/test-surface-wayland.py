@@ -98,3 +98,17 @@ for left in [12, 200]:
     player['paint'](cairo.Context(image((1600, 900))), dict(map=(items, calls), hot=index, size=(1600, 900)))
 assert not player['regions'](1600, 900, [], False)[0]
 print('surface Wayland ok: delayed paint, mask, ink length, edge halo, hover remap')
+
+# Drive the actual receiver without opening a display.
+from types import SimpleNamespace
+tx,rx=socket.socketpair(type=socket.SOCK_DGRAM)
+with tx,rx:
+    scene=dict(action='draw',layers=[])
+    redraw=[]
+    v=dict(size=(80,80),canvas=SimpleNamespace(queue_draw=lambda:redraw.append(True)))
+    watch=player['watch_circles'](rx,scene,v,lambda:123)
+    circle=dict(kind='circle',at=[10,20],radius=3)
+    tx.send(json.dumps([circle]).encode())
+    player['GLib'].MainContext.default().iteration(False)
+    assert redraw==[True] and scene['layers']==[dict(circle,start=123)]
+    player['GLib'].source_remove(watch)
