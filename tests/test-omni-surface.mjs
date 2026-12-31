@@ -41,6 +41,13 @@ const server = createServer((req,res) => {
   if (path === 'index.html') {
     data = data.toString().replace('<script src="app.js">', '<script src="test-fixtures.js"></script><script src="app.js">');
   }
+  if (path === 'test-fixtures.js' && fault === 'phone') {
+    // Give the real renderer enough history to scroll. On desktop, discovery
+    // would pick a different thread if the phone's saved selection were lost.
+    data += `
+      window.__fixtures.session.messages.at(-1).content += '\\n\\nScroll this reply.'.repeat(30);
+      if (location.search === '?probe=handoff') window.__fixtures.sessions.sessions.reverse();`;
+  }
   res.setHeader('Content-Type', types[path.split('.').pop()] || 'application/octet-stream');
   res.end(data);
 });
@@ -121,11 +128,21 @@ try {
     };
     window.shell = () => document.querySelector('#chat');
     window.opening = () => shell()?.region?.querySelector('canvas');
+    window.checkComposer = () => {
+      const v = visualViewport;
+      for (const el of [shell().form, shell().input, shell().send]) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.left < v.offsetLeft || r.top < v.offsetTop ||
+            r.right > v.offsetLeft + v.width || r.bottom > v.offsetTop + v.height)
+          throw Error(el.tagName + ' outside visual viewport: ' + JSON.stringify(r));
+      }
+    };
   `});
   const viewport = (width,height,mobile) => ask('Emulation.setDeviceMetricsOverride',
     {width,height,deviceScaleFactor:1,mobile});
   for (const mode of ['stock','desktop','wide','phone','reduced','missing','slow']) {
     fault = mode;
+    if (mode === 'phone') await evaluate('localStorage.clear()');
     const reduced = mode === 'reduced', phone = mode === 'phone' || reduced;
     await viewport(phone ? 390 : mode === 'wide' ? 2560 : 1120,phone ? 844 : 870,phone);
     await ask('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:reduced?'reduce':'no-preference'}]});
@@ -171,30 +188,60 @@ try {
       for(let i=3;i<bytes.length;i+=4)if(bytes[i])return true;return false;})()`);
     if (phone) {
       await ask('Emulation.setTouchEmulationEnabled',{enabled:true});
+      const touch = (type,point) => ask('Input.dispatchTouchEvent',{type,touchPoints:point ? [point] : []});
       const tapComposer = async () => {
         const point = await evaluate(`(() => {
+          checkComposer();
+          // Boot already focuses the input. Make the tap earn focus again.
+          shell().input.blur();
           window.tapped = false;
           shell().input.addEventListener('touchend', () => { window.tapped = true; }, {once:true});
           const r = shell().input.getBoundingClientRect();
           return {x:r.left+r.width/2, y:r.top+r.height/2};
         })()`);
-        await ask('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
-        await ask('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await touch('touchStart',point);
+        await touch('touchEnd');
         await until('window.tapped && document.activeElement === shell().input');
       };
       await tapComposer();
       await ask('Input.insertText',{text:'first key'});
       await until('!opening()');
-      for (const [width,height] of [[390,480],[844,390],[390,844]]) {
+      // Drag toward older messages through the browser's input path, not scrollTop.
+      await until('shell().content.scrollTop > 120');
+      const [x,y,before] = await evaluate(`(() => {
+        const list = shell().content, r = list.getBoundingClientRect();
+        return [r.left+r.width/2, r.top+r.height/3, list.scrollTop];
+      })()`);
+      await touch('touchStart',{x,y});
+      for (const dy of [30,60,90,120]) await touch('touchMove',{x,y:y+dy});
+      await until(`shell().content.scrollTop < ${before - 32}`);
+      // End the drag without a fling that could consume the next tap.
+      await touch('touchCancel');
+      assert(await evaluate('document.activeElement === shell().input'), 'focus lost during touch scroll');
+      // Smaller viewport, landscape, portrait and a narrower phone. No OS keyboard here.
+      for (const [width,height] of [[390,480],[844,390],[390,844],[360,800]]) {
         await viewport(width,height,true);
         await until(`innerWidth === ${width} && innerHeight === ${height}`);
         await evaluate('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
+        assert(await evaluate('document.activeElement === shell().input'), 'focus lost at '+width+'x'+height);
         await tapComposer();
         assert.deepEqual(await evaluate(`[shell().input.value, localStorage.getItem('wa-chat-session'),
           shell().content.textContent.includes('Which config file')]`),
           ['first key','aaaaaaaa-0000-0000-0000-000000000001',true], `${width}x${height}`);
       }
       await ask('Emulation.setTouchEmulationEnabled',{enabled:false});
+      // Cross a document boundary into the stock UI with only the shared profile.
+      await viewport(1120,870,false);
+      await ask('Page.navigate',{url:base+'?probe=handoff'});
+      await until(`location.search === '?probe=handoff' && shell()?.content?.textContent.includes('Which config file')`);
+      assert(!await evaluate('shell().dataset.surface'));
+      await evaluate('checkComposer()');
+      assert.equal(await evaluate('shell().input.value'),'first key');
+      // The fixture returns the same transcript for any ID: check the request too.
+      assert.equal(await evaluate(`(() => {
+        const request = __calls.map(c => new URL(c.url, location.href)).find(u => u.pathname === '/session');
+        return request?.searchParams.get('id');
+      })()`), 'aaaaaaaa-0000-0000-0000-000000000001');
       await evaluate('localStorage.clear()');
     } else {
       const [width,ink] = await evaluate('[opening().width,window.ink]');
@@ -206,7 +253,7 @@ try {
   }
   assert(requests.includes('terminal/display.wasm'));
   assert.deepEqual(errors,[]);
-  console.log('omni surface: stock unchanged, guest pixels, desktop and wide resize, phone touch and draft/session continuity, reduced motion, missing guest and early input passed');
+  console.log('omni surface: stock unchanged, guest pixels, desktop and wide resize, emulated touch scroll, focus, composer, draft and desktop session restore, reduced motion, missing guest and early input passed');
 } finally {
   clearTimeout(timer);
   server.close(); server.closeAllConnections();
