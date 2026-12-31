@@ -239,7 +239,7 @@ def append_circles(a, size, elapsed, layers):
     a['layers'].extend(pending)
     return True
 
-def scene(c, size, a, elapsed):
+def scene(c, size, a, elapsed, mesh=None):
     w,h = a.get('view',size)
     c.scale(size[0]/w,size[1]/h)
     c.set_line_join(cairo.LINE_JOIN_ROUND)
@@ -256,6 +256,16 @@ def scene(c, size, a, elapsed):
         x,y = layer.get('at',(0,0))
         rgb = bytes.fromhex(layer.get('color','#ffe197')[1:])
         color = tuple(n/255 for n in rgb)
+        if kind=='mesh':
+            tile = mesh.frame(elapsed-start)
+            r = layer['radius']
+            c.save()
+            c.translate(x-r,y-r)
+            c.scale(2*r/tile.get_width(),2*r/tile.get_height())
+            c.set_source_surface(tile)
+            c.paint()
+            c.restore()
+            continue
         if kind=='label':
             label(c,x,y,layer['text'],color,True)
             continue
@@ -326,9 +336,8 @@ def geometry(m):
     g=m.get_geometry()
     return ((g.x,g.y),(g.width,g.height))
 
-def next_frame(a,t):
-    # Expiry has its own timer. Sleep until a layer changes; only a reveal
-    # needs intermediate frames, including its final (possibly short) step.
+def next_frame(a,t,mesh=None):
+    # Expiry has its own timer. Only active reveals or spins need frames.
     duration=a.get('ms',8000)
     wake=duration
     for layer in a['layers']:
@@ -338,9 +347,12 @@ def next_frame(a,t):
             wake=min(wake,start)
         elif t<end:
             wake=min(wake,end)
-            finish=start+layer.get('draw',0)
+            if layer['kind']=='mesh':
+                finish,step=start+mesh.spin,33
+            else:
+                finish,step=start+layer.get('draw',0),16
             if t<finish:
-                wake=min(wake,t+16,finish)
+                wake=min(wake,t+step,finish)
     return wake-t if wake<duration else None
 
 def watch_circles(updates,a,v,clock):
@@ -396,6 +408,13 @@ def run(a):
     if targets and data.keys()!=monitors.keys():
         refuse('output_mismatch')
 
+    mesh=None
+    if action=='draw':
+        layer=next((l for l in a['layers'] if l['kind']=='mesh'),None)
+        if layer:
+            settings=Gtk.Settings.get_default()
+            mesh=Mesh(layer,settings and settings.get_property('gtk-enable-animations'))
+
     def count():
         return {n:len(v['map'][0]) for n,v in views.items()}
 
@@ -409,12 +428,15 @@ def run(a):
                 return
             paint(c,v)
         else:
-            if not scene(c,(w,h),a,round((now()-start)*1000)):
+            if not scene(c,(w,h),a,round((now()-start)*1000),mesh):
                 return
+            if mesh and mesh.device:
+                stats['mesh_adapter']=mesh.device.adapter
         stats['paints']+=1
         if 'first_ms' not in stats:
             stats['first_ms']=round((now()-boot)*1000)
             emit(state='painted',first_ms=stats['first_ms'],action=action,monitors=list(views),ms=duration,
+                 **({'mesh_adapter':stats['mesh_adapter']} if 'mesh_adapter' in stats else {}),
                  **({'regions':count(),'estimated':True} if targets else {}))
 
     for n,mon in monitors.items():
@@ -492,7 +514,7 @@ def run(a):
         t=int((now()-start)*1000)
         if t<duration:
             views[name]['canvas'].queue_draw()
-            delay=next_frame(a,t)
+            delay=next_frame(a,t,mesh)
             if delay is not None:
                 GLib.timeout_add(delay,animate)
         return False
@@ -527,6 +549,8 @@ def run(a):
         if 'error' not in stats:
             loop.run()
     finally:
+        if mesh:
+            mesh.close()
         for v in views.values():
             for child in ('dot','main'):
                 if child in v:

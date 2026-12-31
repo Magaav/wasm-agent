@@ -3,7 +3,7 @@
 local M = {}
 local json = dofile('lua/vendor/json.lua')
 local actions = { 'inspect', 'draw', 'halo', 'targets', 'status', 'cancel', 'circles' }
-local kinds = { 'ink', 'arrow', 'circle', 'box', 'spot', 'label' }
+local kinds = { 'ink', 'arrow', 'circle', 'box', 'spot', 'label', 'mesh' }
 local function pair(lo, hi)
   return {type='array',minItems=2,maxItems=2,items={type='number',minimum=lo,maximum=hi}}
 end
@@ -18,12 +18,15 @@ local fields = {
     points={type='array',minItems=2,maxItems=512,items=pair(0,16384)},
     text={type='string',maxLength=96}, color={type='string',description='Hex color #RRGGBB'},
     width={type='number',minimum=1,maximum=32},radius={type='number',minimum=1,maximum=16384},
+    camera={type='number',minimum=2.5,maximum=7,description='Mesh camera distance (default 3).'},
+    light={type='number',minimum=-180,maximum=180,description='Mesh light azimuth in degrees (default -40).'},
+    spin={type='integer',minimum=600,maximum=60000,description='Mesh: one turn over this many ms (default static).'},
     dim={type='number',minimum=0,maximum=0.6},start={type='integer'},draw={type='integer'},['end']={type='integer'}
   }}}
 }
 fields.view.description='Draw coordinates [width,height], top-left origin, scaled to one monitor. Default: logical pixels.'
 function M.schema(schema)
-  return schema('surface', 'Show temporary, click-through visual guidance on this local desktop at the user’s request. inspect lists outputs and support. halo follows the pointer; targets adds live hover hints (Hyprland layout estimates, not recognition). draw takes layers: ink points:[[x,y],...]; arrow/box at:[x,y] to:[x,y]; circle/spot at + radius; label at + text. One spot dims the background (visual only, NOT redaction). Optional color #RRGGBB, stroke width, start/end ms, draw ms for progressive ink/arrow. Returns after first paint or a pending start; status/cancel by op. circles appends layers (only kind:circle, at, radius) to a live draw op; queued, not painted. No capture or input.', fields, {'action'})
+  return schema('surface', 'Show temporary, click-through visual guidance on this local desktop at the user’s request. inspect lists outputs and support. halo follows the pointer; targets adds live hover hints (Hyprland layout estimates, not recognition). draw takes layers: ink points:[[x,y],...]; arrow/box at:[x,y] to:[x,y]; circle/spot at + radius; label at + text; one lit 3D crystal mesh at + radius (optional camera, light, spin ms). One spot dims the background (visual only, NOT redaction). Optional color #RRGGBB, stroke width, start/end ms, draw ms for progressive ink/arrow. Returns after first paint or a pending start; status/cancel by op. circles appends layers (only kind:circle, at, radius) to a live draw op; queued, not painted. No capture or input.', fields, {'action'})
 end
 
 local function range(n, lo, hi)
@@ -52,7 +55,8 @@ end
 local shape = {
   ink={points=true,width=true,draw=true}, arrow={at=true,to=true,width=true,draw=true},
   circle={at=true,radius=true,width=true}, box={at=true,to=true,width=true},
-  spot={at=true,radius=true,dim=true,width=true}, label={at=true,text=true}
+  spot={at=true,radius=true,dim=true,width=true}, label={at=true,text=true},
+  mesh={at=true,radius=true,camera=true,light=true,spin=true}
 }
 local function check_layer(l, view, ms)
   local spec=type(l)=='table' and shape[l.kind]
@@ -82,6 +86,9 @@ local function check_layer(l, view, ms)
   end
   local a,b=l.start or 0,l['end'] or ms
   if l.start==false or l['end']==false or not millis(a,0,ms-1) or not millis(b,a+1,ms) then return 'start/end' end
+  if l.camera~=nil and not range(l.camera,2.5,7) then return 'camera' end
+  if l.light~=nil and not range(l.light,-180,180) then return 'light' end
+  if l.spin~=nil and not millis(l.spin,600,b-a) then return 'spin' end
   if l.draw~=nil and not millis(l.draw,1,b-a) then return 'draw' end
 end
 
@@ -113,14 +120,16 @@ function M.validate(a)
   if a.monitor~=nil and not literal(a.monitor,96) then return 'monitor' end
   if a.view~=nil and not (list(a.view,2,2) and range(a.view[1],64,16384) and range(a.view[2],64,16384)) then return 'view' end
   if not list(a.layers,1,64) then return 'layers' end
-  local points,spots=0,0
+  local points,spots,meshes=0,0,0
   for i,l in ipairs(a.layers) do
     local why=check_layer(l,a.view or {16384,16384},a.ms or 8000)
     if why then return 'layers['..i..'].'..why end
     points=points+(l.points and #l.points or 0)
+    meshes=meshes+(l.kind=='mesh' and 1 or 0)
     spots=spots+(l.kind=='spot' and 1 or 0)
   end
   if points>2048 then return 'at most 2048 points' end
+  if meshes>1 then return 'at most one mesh' end
   if spots>1 then return 'at most one spot' end
 end
 
@@ -230,6 +239,14 @@ function M.call(a,ctx)
   -- No shell, path lookup, user Python environment, or desktop files. Only the
   -- fixed presenter sees these process-local GTK settings. No runtime downloads.
   local source=dofile('lua/core/surface_wayland.lua')
+  if a.action=='draw' then
+    for _,layer in ipairs(a.layers) do
+      if layer.kind=='mesh' then
+        source=dofile('lua/core/surface_mesh.lua')..source
+        break
+      end
+    end
+  end
   local request={program='/usr/bin/env',args={'LD_PRELOAD=libgtk4-layer-shell.so.0',
     'GDK_BACKEND=wayland','GSK_RENDERER=cairo','GTK_A11Y=none','/usr/bin/python3','-I','-B','-c',source},
     cwd='/',stdin=json.encode(a),timeout_seconds=5+math.ceil((a.ms or 8000)/1000),background=false}

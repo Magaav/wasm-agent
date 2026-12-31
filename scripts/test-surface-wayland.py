@@ -6,7 +6,8 @@ from types import SimpleNamespace
 # Load the same fixed presenter, not a copy. No compositor or IPC, even in a live login.
 for key in ('WAYLAND_SOCKET', 'DISPLAY', 'HYPRLAND_INSTANCE_SIGNATURE'):
     os.environ.pop(key, None)
-os.environ.update(GDK_BACKEND='wayland', WAYLAND_DISPLAY='wayland-nonexistent', XDG_RUNTIME_DIR='/nonexistent')
+os.environ.update(GDK_BACKEND='wayland', WAYLAND_DISPLAY='wayland-nonexistent', XDG_RUNTIME_DIR='/nonexistent',
+                  MESA_SHADER_CACHE_DISABLE='true', __GL_SHADER_DISK_CACHE='0')
 source = (Path(__file__).resolve().parents[1] / 'lua/core/surface_wayland.lua').read_text()
 player = {'__name__': 'offscreen'}
 exec(source.split('return [==[\n', 1)[1].rsplit(']==]', 1)[0], player)
@@ -27,7 +28,8 @@ def circle_at(i):
     return dict(kind='circle', at=[50 + i*100, 180], radius=20)
 
 
-def drive(command, changed=False):
+def drive(command, changed=False, reduced=False):
+    has_mesh = command['layers'][0]['kind'] == 'mesh'
     # Substitute only the desktop/window and frame scheduler. Run the shipped
     # GLib loop, receiver, draw callback, scene clock and expiry on real pixels.
     glib = player['GLib']
@@ -57,6 +59,10 @@ def drive(command, changed=False):
             canvas.flush()
             end = time.monotonic_ns()
             i = len(paints)
+            if has_mesh:
+                assert pixel(canvas, 320, 180) and not pixel(canvas, 70, 180)
+                paints.append(hash(bytes(canvas.get_data())))
+                return
             # A new image every time: both retained and newly appended layers
             # must be drawn. Don't count queue_draw or an empty callback.
             assert [pixel(canvas, 70 + j*100, 180) for j in range(6)] == [j <= i for j in range(6)]
@@ -84,11 +90,13 @@ def drive(command, changed=False):
     display = SimpleNamespace(get_monitors=lambda: Monitors([monitor]), sync=lambda: None)
     gtk = SimpleNamespace(init=lambda: None, CssProvider=lambda: SimpleNamespace(load_from_data=lambda _: None),
                           StyleContext=SimpleNamespace(add_provider_for_display=lambda *_: None))
+    gtk.Settings = SimpleNamespace(get_default=lambda: SimpleNamespace(get_property=lambda key: not reduced))
     tx, rx = socket.socketpair(type=socket.SOCK_DGRAM)
     with tx, rx:
+        saved = player.copy()
         player.update(Gtk=gtk, L=SimpleNamespace(is_supported=lambda: True),
                       Gdk=SimpleNamespace(Display=SimpleNamespace(get_default=lambda: display)),
-                      make=lambda _: (window, window), updates=rx, emit=lambda **row: reports.append(row),
+                      make=lambda _: (window, window), updates=None if has_mesh else rx, emit=lambda **row: reports.append(row),
                       GLib=SimpleNamespace(MainLoop=glib.MainLoop, timeout_add=timeout,
                                            io_add_watch=glib.io_add_watch, IO_IN=glib.IO_IN,
                                            PRIORITY_DEFAULT=glib.PRIORITY_DEFAULT))
@@ -100,9 +108,19 @@ def drive(command, changed=False):
                 raise AssertionError(reports)
         finally:
             sys.excepthook = hook
-    assert window.destroyed and timers == [500]  # expiry only, not even a geometry poll
-    assert reports[0]['state'] == 'painted'
-    if changed:
+            player.update(saved)
+    assert window.destroyed and reports[0]['state'] == 'painted'
+    if not has_mesh or reduced:
+        assert timers == [command['ms']]  # expiry only, not even a geometry poll
+    if has_mesh:
+        assert reports[0]['mesh_adapter'] == reports[-1]['mesh_adapter'] == 'cpu'
+        assert reports[-1]['state'] == 'finished' and reports[-1]['paints'] == len(paints)
+        assert reports[-1]['elapsed_ms'] >= command['ms']-1
+        if reduced:
+            assert len(paints) == 1
+        else:
+            assert 33 in timers and len(set(paints)) > 2
+    elif changed:
         assert reports[-1]['error'] == 'surface_outputs_changed'
     else:
         assert reports[-1]['state'] == 'finished' and reports[-1]['paints'] == len(paints) == 6
@@ -236,6 +254,103 @@ with tx,rx:
     assert redraw==[True] and scene['layers']==[dict(circle,start=123)]
     player['GLib'].source_remove(watch)
 
+# Same fixed prefix + presenter as a mesh launch. No default display or GTK
+# window. A missing GL implementation skips only the GL-specific assertions.
+mesh_source = Path(__file__).resolve().parents[1] / 'lua/core/surface_mesh.lua'
+mesh_player = {'__name__': 'offscreen'}
+exec(''.join(text.split('return [==[\n', 1)[1].split(']==]', 1)[0]
+             for text in (mesh_source.read_text(), source)), mesh_player)
+original_player, player = player, mesh_player
+layer = dict(kind='mesh', at=[192,192], radius=192, start=100, end=1000, spin=800)
+scene = dict(action='draw', ms=1200, view=[384,384], layers=[layer])
+side = player['TILE']
+Mesh = player['Mesh']
+mesh = Mesh(layer, True)
+assert [player['next_frame'](scene, t, mesh) for t in (0,100,890,900,1000)] == [100,33,10,100,None]
+assert player['next_frame'](scene,100,Mesh(layer,False)) == 900
+assert Mesh(dict(kind='mesh'),True).spin == 0
+
+
+def samples(device):
+    # Two intersecting triangles: neither is in front everywhere. Reversing
+    # submission order must not change either interior probe. Check both
+    # single-face controls too so neither clipping nor culling can pass.
+    red, blue = bytes((255,0,0)), bytes((0,0,255))
+    a = (((-.8,-.7,.5),(.8,-.7,-.5),(0,.8,0)),red)
+    b = (((-.8,-.7,-.5),(.8,-.7,.5),(0,.8,0)),blue)
+    for faces, expected in [([a],(red,red)),([b],(blue,blue)),([a,b],(red,blue)),([b,a],(red,blue))]:
+        rgba = device.render(faces,3)
+        offsets = [4*(side*(side//2)+side//2+i) for i in (-12,12)]
+        assert tuple(rgba[i:i+3] for i in offsets) == expected
+
+    def render(angle=0, light=-40, camera=3):
+        return device.render(list(player['facets']({'light':light},angle)),camera)
+
+    base, relit, far, turned = render(), render(light=120), render(camera=5), render(angle=1.1)
+    count = base[3::4].count(255)
+    assert 6000 < count < 10000 and not any(base[:4])
+    assert len(set(base[1::4])) > 6 and base[3::4] == relit[3::4]
+    assert sum(abs(x-y)>30 for x,y in zip(base[1::4],relit[1::4])) > count//3
+    assert count//5 < far[3::4].count(255) < count//2
+    assert sum(x!=y for x,y in zip(base[3::4],turned[3::4])) > 500
+    print('mesh:', device.adapter, getattr(device,'renderer',''), 'covered',count,
+          'far',far[3::4].count(255),'depth/light/rotation ok')
+    return base
+
+
+reference = samples(player['CpuTile']())
+expected_adapter = 'cpu'
+try:
+    gl = player['GLTile']()
+except (OSError, ImportError, AttributeError, RuntimeError) as exc:
+    print('SKIP mesh GL:',exc)
+else:
+    try:
+        expected_adapter = gl.adapter
+        gpu = samples(gl)
+        assert sum(abs(x-y)>2 for x,y in zip(gpu,reference)) < 200  # edge rounding
+    finally:
+        gl.close()
+
+
+def frames(mesh, expected):
+    def draw(t):
+        canvas = image((side,side))
+        visible = player['scene'](cairo.Context(canvas),(side,side),scene,t,mesh)
+        assert visible == (100 <= t < 1000) == pixel(canvas,96,96)
+        return bytes(canvas.get_data())
+
+    assert not any(draw(99)) and mesh.device is None
+    first = draw(100)
+    assert mesh.device.adapter == expected
+    assert first != draw(300) and first == draw(900)
+    final_tile = mesh.image
+    assert first == draw(999) and mesh.image is final_tile
+    assert not any(draw(1000)) and mesh.step == 800
+    mesh.close()
+    return first
+
+
+normal = frames(mesh,expected_adapter)
+attempts = []
+
+
+def unavailable():
+    attempts.append(1)
+    raise OSError('simulated missing EGL')
+
+
+player['GLTile'] = unavailable
+fallback = frames(Mesh(layer,True),'cpu')
+assert attempts == [1] and sum(abs(x-y)>2 for x,y in zip(normal,fallback)) < 200
+assert int.from_bytes(fallback[(96*side+96)*4:][:4],sys.byteorder) >> 24 == 255
+# Same scene and GLib presentation path; reduced motion gets just one frame.
+animated = dict(action='draw',ms=800,layers=[dict(kind='mesh',at=[320,180],radius=100,spin=700)])
+drive(animated)
+drive(animated, reduced=True)
+print('mesh: simulated missing EGL, cached fallback, scene timing, reduced motion and expiry ok')
+
+player = original_player
 benchmark(1)
 drive(fixture, changed=True)
 print('surface Wayland ok: delayed paint, mask, ink length, edge halo, hover remap, updates, idle, expiry, output change')
