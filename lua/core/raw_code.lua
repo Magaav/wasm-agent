@@ -10,18 +10,6 @@
 --     plain TEXT gets ONE named continue that names the run tool, and a second consecutive one fails
 --     the run BY NAME instead of ending the turn with nothing run.
 --
--- WHAT IS GONE (change/one-run-path, Victor 21/11). The fenced js-run block was a second transport,
--- chosen by WASM_AGENT_RAW_CODE with the values only, first, stop, on/1/true, e2, e3, bash, native,
--- codemode, off/0/false/no. Those modes also narrowed the declared tool list (only, first), rendered
--- the history as text (first), carried a stop sequence (stop) and read A/B arms (e2, e3, bash -
--- lua/core/ab_arms.lua, deleted). Two transports are two things to get wrong; the measured cost of
--- the fenced one is named in the reports (a run block written in the model's THINKING 21 times in one
--- mission, 21/11; a live follow-up that failed after 46 rounds because the model would not stop
--- writing its call as text).
---
--- The switch is REFUSED BY NAME rather than ignored (M.switch_refusal). An unknown value read as
--- "off" is exactly how the removed doors kept coming back: only on 17/11, and
--- WASM_AGENT_RAW_CODE=codemode exported by the launchers until 21/11.
 local json = dofile("lua/vendor/json.lua")
 local M = {}
 
@@ -153,71 +141,6 @@ function M.native_run(args)
       .. " } = " .. RAW_PREFIX .. ";\n{\n"
   return { code = prefix .. code .. "\n}", raw_blocks = names, origin = code,
     origin_line = select(2, prefix:gsub("\n", "")) + 1 }
-end
-
--- THE SWITCH IS GONE, AND SAYS SO (Victor 21/11). Every value the removed parser knew, and what door
--- it named: this table exists ONLY so the refusal can name the door the operator is still trying to
--- open. No value is honoured by this build.
-M.SWITCH = "WASM_AGENT_RAW_CODE"
-M.REMOVED_VALUES = {
-  only = "the fenced run block as the only way to act",
-  first = "the fenced run block as the way of working",
-  stop = "the reply cut at a closing fence",
-  ["1"] = "the fenced run block as an extra transport",
-  on = "the fenced run block as an extra transport",
-  ["true"] = "the fenced run block as an extra transport",
-  e2 = "the A/B arm that acted through codeact tags",
-  e3 = "the A/B arm that acted through codeact tags",
-  bash = "the A/B arm that acted through a shell sentence",
-  native = "the native run tool, which is the only path left and needs no switch",
-  codemode = "the JSON codemode tool call as the single code door",
-  off = "no code channel at all",
-  ["0"] = "no code channel at all",
-  ["false"] = "no code channel at all",
-  no = "no code channel at all",
-}
-
--- nil when the node sets no switch (the ordinary case), or {name=, value=, text=} when it does.
--- EVERY value is refused, known or not: the switch itself is gone, so a value is either a mode this
--- build removed or a word no build ever had - and an unknown value read as "off" is the bug this
--- closes, not a default worth keeping.
--- WHERE THE VALUE CAME FROM (review r1, item 4). The host loads `<config>/env` at start WITHOUT
--- overwriting the real environment (rust/wa-host/src/main.rs, `load_env_file`), so a launcher's
--- `unset` cannot win on a node that keeps the line in that file - and a message that only says "remove
--- it from the environment" sends the operator to the wrong place. This reads the same file the host
--- reads and names it by path when the key is in it.
-function M.switch_source()
-  local found = nil
-  pcall(function()
-    local file = dofile('lua/core/paths.lua').config_file()
-    local text = host.read_file(file)
-    if type(text) ~= 'string' then return end
-    for line in text:gmatch('[^\n]+') do
-      if line:match('^%s*' .. M.SWITCH .. '%s*=') then found = file break end
-    end
-  end)
-  return found
-end
-
-function M.switch_refusal()
-  local value = tostring(host.getenv(M.SWITCH) or ""):gsub("^%s+", ""):gsub("%s+$", "")
-  if value == "" then return nil end
-  local source = M.switch_source()
-  local known = M.REMOVED_VALUES[value:lower()]
-  local why = known
-    and ("that value named " .. known .. ", and this build has one path: the run tool")
-    or "no build ever had that value"
-  return { name = "run_switch_removed", value = value,
-    text = "run_switch_removed: " .. M.SWITCH .. "=" .. value .. " is gone: " .. why .. ". "
-      .. "run(code=...) is the only way to act (Victor 21/11), so there is no mode to set and no other "
-      .. "path to fall back to. Remove " .. M.SWITCH .. " from this node's environment - and from any "
-      .. "launcher, unit or script that exports it."
-      .. (source
-        and (" It is in " .. source .. ": edit that file (the host reads it at start and a launcher's "
-          .. "`unset` does not win over it), then restart the node.")
-        or "")
-      .. " This run is refused by name and exits non-zero rather than acting through a path this build "
-      .. "does not have.", source = source }
 end
 
 -- THE PROVIDER DOOR: native tool calls, or a refusal by name - never a quiet move to another path

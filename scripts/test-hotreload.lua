@@ -430,7 +430,7 @@ do
   -- keeps the one that ran, and a guard still reads the node's own copy.
   reload.configure({ dev = DEV })
   local handle = dofile("lua/core/pure.lua")("lua/core/raw_code.lua")
-  ok(type(handle.native_run) == "function" and type(handle.switch_refusal) == "function",
+  ok(type(handle.native_run) == "function" and type(handle.text_action) == "function",
     "pure: the handle answers the module's functions")
   local node_text = assert(host.read_file(root .. "/lua/core/raw_code.lua"))
   local edited = node_text:gsub("\nreturn M%s*$", "\nM.dev_mark = 'v2'\nreturn M\n")

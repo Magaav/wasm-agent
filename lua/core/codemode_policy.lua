@@ -2,57 +2,20 @@
 local json=dofile('lua/vendor/json.lua')
 local users=dofile('lua/core/users.lua')
 local M={}
-function M.setting()
- local value=host.getenv('WASM_AGENT_CODEMODE') or ''
- -- Code mode is the default of every node, not an opt-in. Unset used to mean the fenced 'default'
- -- mode, which required an allocated session worktree and therefore stayed invisible in every
- -- ordinary run: the capability existed, nothing advertised it, and it read as "code mode only
- -- works inside code mode" (measured 2026-10-27). Unset now means native; an operator who wants
- -- the worktree fence back asks for it by name.
- if value=='' then return 'native' end
- if value=='default' then
-  -- THE CODEMODE TOOL IS GONE (27/11, run-is-the-only-declared-door): `default` existed only to enable the worktree-fenced
-  -- codemode TOOL, and `run(code)` is the door now. Accepting it would silently select a mode that changes nothing the
-  -- model is offered, so it is refused BY NAME instead - an operator who set it learns what to set instead.
-  error('codemode_tool_removed: WASM_AGENT_CODEMODE=default only ever enabled the codemode tool, which no longer exists; '
-    ..'run(code) is the one door, and this variable now selects the engine only (native or off)')
- end
- if value~='native' and value~='off' then error('invalid_codemode_setting:'..value) end
- return value
-end
-function M.eligible(memory,role,ctx,mode)
- if not users.is_master(role) then return false end
- if ctx.subagent then
-  local child=ctx.subagent;local allowed=child.allowed or {}
-  -- Explicit wrapper authorization never grants a missing primitive or delegation.
-  -- `run` is the declared door since 19c773a03 (27/11); a profile that still names `codemode` means the same.
-  if not (allowed.run or allowed.codemode) or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
-  -- THE LOCK IS THE RULE (subagent redesign step 8): a child's code mode is decided by the primitives it
-  -- actually holds - `run` plus read/write/edit/bash, all five, just above - and by nothing else. The id
-  -- branch that used to stand here (`child.id~=orchestration-worker` -> false) decided nothing: no shipped
-  -- preset but orchestration-worker holds bash and run (explore and guest hold neither), so every builtin
-  -- child that reaches this line either holds the five or is refused above. It only ever answered for an
-  -- operator's own authorized profile - a preset like any other - and that answer was a profile id standing
-  -- in for the locks, which is the one thing this redesign removes.
- end
- if mode=='native' then return true end -- historical MASTER opt-in, still native-fenced
- if not memory or not ctx.session_id or not memory.session_worktree then return false end
- local path=memory.session_worktree(ctx.session_id)
- if type(path)~='string' or path=='' then return false end
- local workspace=memory.session_workspace and memory.session_workspace(ctx.session_id)
- return not workspace or not workspace.required or workspace.state=='allocated' and workspace.worktree==path
+-- run transports the caller's own tools; it is not a grant of any of them.
+-- An explicitly empty child still has no way to act.
+function M.eligible(memory,role,ctx)
+ local child=ctx.subagent
+ return not child or next(child.allowed or {})~=nil
 end
 function M.pin(memory,role,ctx)
  ctx=ctx or {}
  if ctx.codemode_policy then return ctx.codemode_policy end
- local mode=M.setting();local policy={mode=mode,enabled=false}
- -- Code mode is a capability of the node, not a property of the turn. When the node cannot honour it, the
- -- honest outcome is ordinary tools plus a visible reason, not a fatal error before the first model call:
- -- that error left the conversation silent while the operator saw a finished run (measured 2026-10-22).
+ local policy={mode='native',enabled=false,role=users.normalize(role),child=ctx.subagent~=nil}
  local function unavailable(reason)
   policy.unavailable=tostring(reason);ctx.codemode_policy=policy;return policy
  end
- if mode=='off' or not M.eligible(memory,role,ctx,mode) then ctx.codemode_policy=policy;return policy end
+ if not M.eligible(memory,role,ctx) then ctx.codemode_policy=policy;return policy end
  if not host.quickjs then return unavailable('native_host_unavailable') end
  local assets=host.getenv('WASM_AGENT_CODEMODE_ASSETS')
  if assets and assets~='' then policy.wasm_path=assets..'/quickjs.wasm';policy.prelude_path=assets..'/prelude.js' end
@@ -67,8 +30,9 @@ end
 function M.admit(memory,role,ctx)
  local p=M.pin(memory,role,ctx)
  if not p.enabled then return nil,'codemode_not_enabled' end
- -- A pin preserves configuration, not authority: role/profile/workspace still recheck.
- if not M.eligible(memory,role,ctx,p.mode) then return nil,'codemode_context_changed' end
+ -- A pin preserves readiness, never authority. Dispatch checks each live grant.
+ if (p.role and p.role~=users.normalize(role)) or (p.child~=nil and p.child~=(ctx.subagent~=nil))
+   or not M.eligible(memory,role,ctx) then return nil,'codemode_context_changed' end
  return p
 end
 -- Connector tools - every MCP server (mail, the WhatsApp linked device, ...) and every peer's
@@ -253,8 +217,8 @@ end
 -- lua/core/tools.lua and with docs/CODEMODE.md: scripts/test-codemode-boundary.lua asserts both the wording
 -- and the behaviour, because a stale sentence here tells the model about a rule that no longer exists (31/10).
 local GUIDANCE_LINES={
- 'Work in code: one `codemode` call runs JavaScript in which every tool is `tools.<name>(args)`. Put `await` before a call whose result you use; a call you return is awaited for you. What the script returns comes back to you as `returned`.',
- 'Find tools with await searchTools("text"); await searchTools("select:a,b") gives their schemas. Calling a tool directly also works: it runs as the same one-line script.',
+ 'Work in code: one `run` call runs JavaScript in which every tool is `tools.<name>(args)`. Put `await` before a call whose result you use; a call you return is awaited for you. What the script returns comes back to you as `returned`.',
+ 'Find tools with await searchTools("text"); await searchTools("select:a,b") gives their schemas. Call tools from inside run; no direct primitive calls.',
  -- Operator, 19/11 (verbatim, item 9 of docs/missions/reports/thinking-block.md): the one rule a model needs
  -- when a script ends while a call is still running, or it treats the call as lost and repeats the effect.
  'A call still running when your script ends is not cancelled: it keeps running as a pending operation and its id is in the result - wait(op) resumes it in a later script, cancel(op) stops it.',

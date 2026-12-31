@@ -314,6 +314,17 @@ end
 -- evidence: `capabilities()`/`describe()` are the host capability inventory, `showCall` and
 -- `describeTool("showCall")` are the presentation's.
 local function host_global(name, params, calls, selected, lookup, ctx, journal, popts)
+  -- These host helpers can read by id outside the script journal. Transport
+  -- alone must not give a guest or a restricted child those reads.
+  local child=ctx.subagent
+  local held=child and (child.allowed or {})
+  if name=='read' or name=='results' or name=='describe' then
+    local master=ctx.role=='master' or ctx.role=='admin'
+    if not master or (held and ((name=='read' and not held.bash and not held.operation)
+      or (name=='results' and not held.tool_result) or (name=='describe' and not held.capabilities))) then
+      return {error='codemode_global_not_available',effect='none'},false
+    end
+  end
   if name == 'showCall' then return presentation.select(calls, selected, params) end
   -- `wait(op|[ops], {wait_s, until})` and `cancel(op|[ops])`: the one resume and the one stop for a
   -- call that answered a handle. A READ and an effect-stopper, both over managed operations, both

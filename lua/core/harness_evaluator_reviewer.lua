@@ -250,11 +250,6 @@ local function child_env(scratch, opts, bindir)
     { "GIT_CONFIG_NOSYSTEM", "1" },
     { "GIT_CONFIG_GLOBAL", "/dev/null" },
     { "GIT_CONFIG_SYSTEM", "/dev/null" },
-    -- Code mode is ON, as in a replay: since the nested-dispatch fix (825ce08f, docs/HOOKS.md "nested
-    -- dispatch is a hook boundary") a tool call inside a script crosses the same sink this run installs,
-    -- so leaving code mode on cannot perform an effect the record would not see. Forcing it off measured
-    -- the direct tool loop only, which is not how the node is worked.
-    { "WASM_AGENT_CODEMODE", "native" },
     { "WA_EVAL_SINK_DIR", scratch .. "/sink" },
     { "WA_EVAL_DECISIONS", scratch .. "/decisions" },
     { "WASM_AGENT_PROVIDER", M.DEFAULT_PROVIDER },

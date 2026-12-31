@@ -48,7 +48,7 @@ fn generate_product_version() {
 // Build-time only: prepared, integrity-pinned assets may be embedded for an offline,
 // Node-free runtime. No downloader or package manager runs in the production host.
 //
-// An empty embed is not a neutral default. `WASM_AGENT_CODEMODE=native` is the shipped default, and a
+// An empty embed is not a neutral default. Native code mode is required, and a
 // binary built without these bytes starts every run with `codemode_not_ready` before its first model
 // call, leaving the conversation silent (measured 2026-10-22: `on-stale.sh` rebuilt with plain
 // `cargo build`, installed it, and every turn failed). So a host release build that is not explicitly

@@ -92,8 +92,7 @@ check(not replay.inside(record.isolation.scratch, home), 'the scratch root is no
 check(record.isolation.marker == '.wasm-agent-eval-scratch', 'the scratch root carries the engine marker')
 check(record.isolation.model_route:find('none', 1, true) ~= nil, 'without --model the child gets no provider')
 check(record.command:find('env %-i') ~= nil, 'the child is started with env -i and an allowlist')
-check(record.command:find('WASM_AGENT_CODEMODE=.native.') ~= nil,
-  'code mode is on in the replay, and the command says so (a nested dispatch is a hook boundary now)')
+check(not record.command:find('WASM_AGENT_CODEMODE=',1,true),'no engine switch in the command')
 check(record.kept_scratch == false, 'a scratch root is removed after the run')
 check(#core.entries(record.isolation.scratch) == 0, 'and it is gone from the filesystem')
 check(record.outcome.state == 'pass', 'the task’s own check decides success (' .. tostring(record.outcome.state) .. ')')
@@ -158,7 +157,6 @@ local probe_cmd = 'env -i PATH=' .. core.shquote(scratch .. '/bin:/usr/local/bin
   .. ' WASM_AGENT_DB=' .. core.shquote(scratch .. '/home/.wasm-agent/memory.db')
   .. ' WA_EVAL_SINK_DIR=' .. core.shquote(scratch .. '/sink')
   .. ' WA_EVAL_DECISIONS=' .. core.shquote(scratch .. '/decisions')
-  .. ' WASM_AGENT_CODEMODE=native'
   .. ' WA_SCRIPT=' .. core.shquote(probe) .. ' timeout 120 ' .. core.shquote(bin)
   .. ' --db ' .. core.shquote(scratch .. '/home/.wasm-agent/memory.db')
 local probed = core.exec(probe_cmd, scratch, 180)
@@ -216,7 +214,6 @@ local nested_cmd = 'env -i PATH=' .. core.shquote(scratch .. '/bin:/usr/local/bi
   .. ' WASM_AGENT_DB=' .. core.shquote(scratch .. '/home/.wasm-agent/memory.db')
   .. ' WA_EVAL_SINK_DIR=' .. core.shquote(scratch .. '/sink')
   .. ' WA_EVAL_DECISIONS=' .. core.shquote(scratch .. '/decisions')
-  .. ' WASM_AGENT_CODEMODE=native'
   .. ' WA_SCRIPT=' .. core.shquote(nested_probe) .. ' timeout 180 ' .. core.shquote(bin)
   .. ' --db ' .. core.shquote(scratch .. '/home/.wasm-agent/memory.db')
 local nested_run = core.exec(nested_cmd, scratch, 240)

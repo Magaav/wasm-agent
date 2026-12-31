@@ -878,11 +878,17 @@ end
 -- separate projection (`M.all`), because advertising a tool the principal cannot execute
 -- is not the same as authorizing it - and hiding one from the prompt must not revoke the
 -- authority to delegate it.
+local function run_schema()
+  local tool=dofile('lua/core/raw_code.lua').run_tool_schema()
+  return schema(tool.name,tool.description,tool.schema.properties,tool.schema.required)
+end
+
 function M.catalog(role)
 
   role = role or "admin"
   local list = {}
   for _, item in ipairs(M.shared) do list[#list + 1] = item end
+  list[#list+1]=run_schema()
   if is_master(role) then
     list[#list+1]=schema("tool_result","Retrieve an exact byte range of a full tool result saved after output truncation. Use the full_result.sha256 from the result, then follow next_offset until eof.",{
       sha256={type="string"},offset={type="integer",minimum=1},limit={type="integer",minimum=1,maximum=51200}
@@ -895,14 +901,6 @@ function M.catalog(role)
       reason={type='string',description='One line: why this route - a quick answer, read-only or short one-step work, or a concrete implementation or multi-step change.'}
     },{'route','task'})
     for _, item in ipairs(M.admin) do list[#list + 1] = item end
-    if host.quickjs then
-      -- The native transport of the same action (docs/AGENT-SEAT.md, principle 2): the run tool is the
-      -- fenced js run block as a tool call, so a model that prefers tool calls acts the same way and its
-      -- results come back through the same pathway.
-      local run_tool=dofile('lua/core/raw_code.lua').run_tool_schema()
-      list[#list+1]=schema(run_tool.name,run_tool.description,run_tool.schema.properties,run_tool.schema.required)
-  -- list[#list+1]=schema('codemode','JavaScript sandbox that calls approved native tools: await tools.<name>(args), text(value), return. Preferred for multi-step programmatic work. Connector tools (MCP servers such as mail and WhatsApp, peers) are callable only here; peers are read with tools.remote. searchTools("text"|"*") finds tools (searchTools("select:a,b") adds their schemas). Await every call; effectful calls run serially. A call still running after wait_s (default 60) returns {state:"pending", op}; wait(op | [ops]) resumes it and batches with other calls. No filesystem, network or Node APIs. '..dofile('lua/core/raw_code.lua').BATCHING:gsub('run%(code%)','codemode')..'',{code={type='string'},timeout_ms={type='integer',minimum=1,maximum=300000}},{'code'})
-    end
     for _, item in ipairs(mcp.schemas()) do list[#list+1]=item end
     -- Every online peer's connectors, run on that peer (lua/core/federation.lua). Masters only.
     if is_master(role) then
@@ -961,11 +959,6 @@ PROMPT_HIDDEN.route_task=true -- Optional, telemetry only (Phase 6): never decla
 
 -- The schemas a role's prompt shows, and what `capabilities` reports.
 local codemode_policy=dofile('lua/core/codemode_policy.lua')
-local function show_codemode(role,ctx,memory)
-  if ctx then return codemode_policy.pin(memory,role,ctx).enabled end
-  -- Schema-only legacy callers cannot establish default workspace eligibility.
-  return codemode_policy.setting()=='native' and host.quickjs~=nil
-end
 -- The email index tools answer only where a wa-email service is stored and enabled (the dispatcher
 -- refuses them elsewhere with email_component_absent). A tool the node cannot run is not offered: 17/11 on
 -- work the model saw five email_* tools that could only fail. Read once a minute - it is a local read.
@@ -1004,11 +997,11 @@ end
 
 function M.all(role,ctx,memory)
   local shown = {}
-  local code=show_codemode(role,ctx,memory)
+  if ctx then codemode_policy.pin(memory,role,ctx) end
   local email=nil
   for _, item in ipairs(M.catalog(role)) do
     local name=item['function'].name
-    local visible=not PROMPT_HIDDEN[name] and (name~='codemode' or code)
+    local visible=not PROMPT_HIDDEN[name]
     if visible and EMAIL_TOOLS[name] then
       if email==nil then email=email_served() end
       visible=email
@@ -1033,16 +1026,6 @@ function M.envelope(role,ctx)
     end
     list=kept
   end
-  -- With code mode on, connectors are reached through it alone; the prompt names them in its hint.
-  if codemode_policy.enforced(ctx) then
-    local outer={}
-    for _,item in ipairs(list) do if not codemode_policy.connector(item['function'].name) then outer[#outer+1]=item end end
-    list=outer
-  end
-  -- ONE PATH (Victor 21/11): no mode empties the declared surface any more, so the ordinary tools are
-  -- always declared beside the run tool. A list that hides some tools only moves the shortcut to the
-  -- next one (measured 17/11: bash hidden, the model called `session_worktree` three times and the
-  -- repetition guard stopped the turn).
   return envelope.schemas(list,ctx),envelope.mode(ctx)
 end
 
@@ -1072,15 +1055,23 @@ end
 
 function M.all_for(allowed, role,ctx,memory)
   local out = {}
-  local code=show_codemode(role,ctx,memory)
   for _, item in ipairs(M.catalog(role or "master")) do
     local name = item["function"].name
     if name=='subagent' and tool_policy.supervision(ctx) then
       out[#out+1]=child_controls(item,ctx)
-    elseif allowed and allowed[name] and (name~='codemode' or code) then out[#out + 1] = item end
+    elseif allowed and allowed[name] then out[#out + 1] = item end
   end
   table.sort(out, function(a, b) return tostring(a["function"].name) < tostring(b["function"].name) end)
   return out
+end
+
+-- Add transport only to the provider-facing list, never to the profile or
+-- the catalogue used by a script. Keep allowed session controls beside it.
+function M.child_surface(allowed,role,ctx,memory)
+  local list=M.all_for(allowed,role,ctx,memory)
+  if #list==0 then return {} end
+  if not allowed.run then list[#list+1]=run_schema() end
+  return envelope.native_surface(list,allowed,false)
 end
 
 local function shell_quote(value)
@@ -1950,7 +1941,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         effect = "none", note = "a call on another node (tools.at) is not in this session's profile; nothing was sent." }
     end
     local controls = name=='subagent' and tool_policy.supervision(ctx)
-    if not controls and not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
+    local transport = name=='run' and not ctx.codemode_nested and next(allowed)~=nil
+    if not controls and not transport and not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
     if name == "subagent" and not controls then return { error = "subagent_recursion_forbidden" } end
     -- A child spawns only when its own locks hold may_spawn: the tool travels with the permission
     -- (lua/core/subagents.lua drops it otherwise at admission), and this names the reason if one asks for
@@ -1981,24 +1973,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- before a call that must be refused without contacting the peer.
   local argument_refusal = name ~= AT and tool_arguments.refusal(name, args, M.parameters(name, role), ctx)
   if argument_refusal then return argument_refusal end
-  -- Connectors run only inside code mode when this run has it; a direct or routed call is pointed there.
-  -- One pathway (operator 14/11): under code mode a tool the MODEL calls directly runs as the one-line
-  -- script it stands for, so its inputs, outputs, waits and errors are exactly the in-script ones - no
-  -- refusal, and no second route to keep in sync. Connectors from every caller (they were script-only);
-  -- any other script member only when the call is the model's own (`tool_call_id` + `tool_call_name`, set
-  -- by the tool loop; a facade's inner calls share the ctx but not the name),
-  -- so an internal or peer caller keeps the answer shape it was built on. DIRECT_ONLY stays direct.
-  -- `DIRECT_ONLY` is checked HERE, not only in the branch below: a tool the table names is never a script
-  -- step, and `run` is the code-mode door itself - wrapping it made the script call `tools.run`, which drove
-  -- the same script a second time (measured 28/11: two sessions, two component opens, per call).
-  if fence_wraps(name, ctx) then
-    local wrap = codemode_policy.connector(name)
-    if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not codemode_lib.DIRECT_ONLY[name] then
-      for _, schema in ipairs(M.all(role, ctx)) do
-        if schema['function'] and schema['function'].name == name then wrap = true; break end
-      end
-    end
-    if wrap then
+  -- A support call to a connector still goes through the sandbox. Model calls
+  -- are checked before hooks and never translated into scripts implicitly.
+  if fence_wraps(name, ctx) and codemode_policy.connector(name) then
       -- Same output as inside: the value `await tools.<name>(args)` gives the script - the tool's own
       -- result - not the script envelope around it; a failure keeps the script's one-sentence error.
       local ran = M.dispatch(memory, 'codemode', {code = codemode_policy.one_line(name, args)}, role, ctx, cwd_provenance)
@@ -2020,7 +1997,6 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         return { value = value }
       end
       return ran
-    end
   end
   -- Orchestration mode is permission only (Phase 6): no effect is gated on a route. route_task still
   -- records one for telemetry (one release); only the subagent start below reads the mode.
@@ -2354,7 +2330,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     end
     return { id = args.id, forgotten = memory.forget(args.id) and true or false }
   elseif name == 'run' or name == 'codemode' then
-    if not is_master(role) then return {error='forbidden_for_role:'..role} end
+    if name=='codemode' and not is_master(role) then return {error='forbidden_for_role:'..role} end
     -- One pathway (docs/AGENT-SEAT.md, principle 2): a run call becomes the codemode call a fenced
     -- run block forms, and everything after this line is the same code for both transports.
     if name == 'run' then
@@ -3397,6 +3373,7 @@ function M.has_effect(name, args)
   if name:sub(1,4)=='mcp_' then return not mcp.is_read(name) end;return READ_ONLY[name] ~= true end
 
 function M.start_parallel_bash(calls, memory, role, ctx)
+  if ctx and ctx.model_call then return nil end -- never launch before the run-only fence
   -- A hook layer that must see every call cannot be skipped by the parallel path: while hooks are
   -- configured, bash calls run one at a time through `dispatch`, where PreToolUse and PostToolUse fire
   -- (docs/HOOKS.md, "what a hook cannot see"). With no configured hooks this is one cached lookup and
@@ -3619,6 +3596,14 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
     if type(value)~="table" or value.error==nil then return value end
     return refusal.finalize(value,{tool=name,role=role,args=args,input=ctx.tool_arguments_json,
       parameters=parameters_of(name,role),site="the tool dispatcher"})
+  end
+  -- Provider calls cannot select a primitive, the legacy internal alias or a
+  -- routing facade. Control-plane receipts stay direct; support calls and
+  -- nested script calls keep the normal per-target dispatch checks below.
+  if ctx.model_call and not ctx.codemode_nested and
+      (not codemode_lib.DIRECT_ONLY[name] or name=='codemode' or name=='tool_call' or name=='tool_search') then
+    return refuse({error='codemode_only',effect='none',tool=name,
+      note='Use run({code: ...}) with await tools.<name>(args); use searchTools(query) for discovery.'})
   end
   if where~=nil and (type(node)~='string' or node=='' or node:find('%c')) then
     return refuse({error='at_node_required',effect='none',note='tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}); tools.nodes() lists them.'})

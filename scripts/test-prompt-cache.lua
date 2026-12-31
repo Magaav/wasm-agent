@@ -115,7 +115,7 @@ local frozen=prompt_cache.read(ctx)
 ok(prompt_cache.key(ctx)~=nil,'the record is keyed by the session')
 
 -- 1. tool_search: discovery pins a definition, the declared envelope does not move.
-turn(bot,{{tool='tool_search',id='search',arguments={query='web search',limit=2}},{content='search done'}},
+turn(bot,{{tool='run',id='search',arguments={code='return await searchTools("web search")'}},{content='search done'}},
   'find a web search tool')
 ok(request_count()==3,'two requests: the search call and the answer')
 ok(json.encode(tools.envelope('master',ctx))~=nil,'the envelope still answers')
@@ -239,8 +239,8 @@ local fresh_declared={}
 for _,item in ipairs(requests[request_count()].body.tools or {}) do
   fresh_declared[(item['function'] or {}).name or '']=true
 end
-ok(fresh_declared.subagent and not fresh_declared.route_task,
-  'a session that starts in orchestration mode declares subagent from the start, and route_task is not forced in')
+ok(fresh_declared.run and not fresh_declared.subagent and not fresh_declared.route_task,
+  'even in orchestration mode subagent is reached inside run')
 ok(requests[request_count()].body.messages[1].content:find('orchestration="on"',1,true)~=nil,
   'and its system prompt carries the mode-on instructions')
 

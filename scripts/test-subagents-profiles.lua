@@ -98,14 +98,12 @@ check(#filtered == 2, "all_for returns exactly the allowed tools, got " .. #filt
 for _, item in ipairs(filtered) do
   check(item["function"].name == "read" or item["function"].name == "grep", "unexpected tool " .. item["function"].name)
 end
--- 5b. The production snapshot shape - the list the profile declared *and* the set
---     the runtime derived from it - must reach the schemas a child is offered.
---     Passing the list where a set was expected offered every child nothing.
+-- 5b. The model sees transport only. The exact catalogue above stays inside run.
 local from_both = agentlib.subagent_tool_list({ allowed = { read = true, grep = true },
   allowed_tools = { "read", "grep" } }, "master")
-check(#from_both == 2, "a child must be offered its profile's schemas, got " .. #from_both)
+check(#from_both == 1 and from_both[1]["function"].name == "run", "only run for a read-only profile")
 local from_list_only = agentlib.subagent_tool_list({ allowed_tools = { "read" } }, "master")
-check(#from_list_only == 1 and from_list_only[1]["function"].name == "read",
+check(#from_list_only == 1 and from_list_only[1]["function"].name == "run",
   "a list-only snapshot must still offer the schemas")
 check(#agentlib.subagent_tool_list({ allowed = {}, allowed_tools = {} }, "master") == 0,
   "an empty profile must still offer no schemas")

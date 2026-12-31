@@ -34,7 +34,7 @@ local fake_answer = dofile("lua/core/fake_answer.lua")
 -- The optional turn note (#33): kept when supplied, parsed into the run journal and LEFT IN THE ANSWER
 -- (lua/core/turn_journal.lua, docs/TURNS.md).
 local turn_journal = dofile("lua/core/turn_journal.lua")
--- WASM_AGENT_RAW_CODE (default off): a ```js run block in the reply becomes a codemode call.
+-- Detect tool-call markup leaked into prose; only a tool call can act.
 local raw_code = dofile("lua/core/pure.lua")("lua/core/raw_code.lua")
 local finish_contract = dofile("lua/core/pure.lua")("lua/core/finish_contract.lua")
 
@@ -802,23 +802,17 @@ local PREAMBLE_GUIDELINE = "When you start a new step with tool calls, first wri
   .. "same step, and do not leave it only in your reasoning: the user does not see reasoning"
 M.PREAMBLE_GUIDELINE = PREAMBLE_GUIDELINE
 
-local function guidelines_for(tool_list, envelope_mode)
+local function guidelines_for(tool_list, envelope_mode, available)
   local have = {}
   for _, tool in ipairs(tool_list or {}) do
     local name = (tool["function"] or {}).name
     if name then have[name] = true end
   end
-  -- Code mode declares `codemode` alone; the core tools are still there, called as tools.<name> inside
-  -- the script, so the guidelines that depend on them (shell search, file operations) still apply.
-  if have.codemode then
-    for _, name in ipairs(dofile("lua/core/envelope.lua").core_names()) do have[name] = true end
-  end
-  -- Native mode declares `run` alone and the SAME sentence is true inside its script (rel r1 R2/R3):
-  -- every core tool is reached as tools.<name>. Without this the guidelines that depend on the shell
-  -- (search, file operations) silently disappeared from a native node's prompt, which is the defect
-  -- test-skill-discovery and test-fleetops measured.
+  -- Transport says nothing about shell or file access, especially for guests.
   if have.run then
-    for _, name in ipairs(dofile("lua/core/envelope.lua").core_names()) do have[name] = true end
+    for _, name in ipairs(dofile("lua/core/envelope.lua").core_names()) do
+      if not available or available[name] then have[name] = true end
+    end
   end
   local list, seen = {}, {}
   local function add(text)
@@ -929,12 +923,12 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
   if envelope_mode=='progressive' then
     local catalog=session_options.catalog or tool_list
     local lines={}
-    if session_options.codemode then
+    do
       -- Code mode is the default path (operator's decision, 11/11): the rule is stated instead of left
       -- to a preference, and discovery is a call rather than a seventy-line catalogue every request
       -- pays for - that catalogue was ~37% of the envelope (5,686 B, ~1,400 tokens) while telling the
       -- model nothing about how to work.
-      lines[#lines+1]='More than one call, filtering or looping is ONE codemode script returning only what you need. Use direct calls for trivial work, approvals, receipts (send, deploy) or names code mode refuses.'
+      lines[#lines+1]='Work through run: more than one call, filtering or looping is ONE codemode script returning only what you need. Only control-plane actions stay direct.'
       lines[#lines+1]='`ALL_TOOLS` lists `tools`; `capabilities()` shows grants and workspace status. `searchTools(query)` returns an array of {name, description, callable, route}; `searchTools("select:a,b")` adds each one\'s full schema.'
       if available.read then
         lines[#lines+1]='Both reads required: `const [a,b]=await Promise.all([tools.read({path:"a"}),tools.read({path:"b"})]); return [a.content.length,b.content.length]`'
@@ -952,17 +946,12 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
       if available.read then
         example('Edit example (read first)','edit',{path='sum.txt',edits={{old_text='a-b',new_text='a+b'}}})
       end
-    else
-      local deferred=deferred_index(tool_list,catalog)
-      lines[#lines+1]='Tools outside your declared list are called with tool_call(name, arguments); tool_search(query) finds one you do not know and loads its definition.'
-      lines[#lines+1]='Connector tools (MCP servers, peers) are found with tool_search.'
-      if #deferred>0 then lines[#lines+1]='On demand:\n'..table.concat(deferred,'\n') end
     end
     tools_text=table.concat(lines,'\n')
   elseif tool_list and #tool_list>0 then
     tools_text=tool_index(tool_list,'Available tools:')..'\n\nIn addition to the tools above, you may have access to other tools depending on the project.'
   end
-  local rules={};for _,line in ipairs(guidelines_for(tool_list,envelope_mode))do rules[#rules+1]='- '..line end
+  local rules={};for _,line in ipairs(guidelines_for(tool_list,envelope_mode,available))do rules[#rules+1]='- '..line end
   local skills_block=dofile('lua/core/skills.lua').prompt_block(envelope_mode=='progressive' and 'search' or nil)
   local stack=sections.render({
     safety=sections.section('safety',SENTINEL_NOTICE),
@@ -1062,12 +1051,6 @@ M.system_prompt = system_prompt
 -- improvised the call as text markup instead of emitting a tool call, and the
 -- run ended having done nothing. Prefer the set; derive one from the list for a
 -- caller that only has the list.
--- The declared list a child runs with. In native mode a child that can act through a script declares
--- the SAME one door a native master does (rel review r2, item 3): `run` plus the control-plane tools,
--- never every tool beside it. Two guards keep this from taking a child's only way to act: the narrowing
--- applies only where code mode is really enabled for this child (codemode_policy.eligible says which
--- profiles may use it) and only when the profile allows `run` at all, so a read-only profile keeps the
--- tools it has.
 function M.subagent_tool_list(subagent, role,ctx)
   subagent = subagent or {}
   local allowed = subagent.allowed
@@ -1079,33 +1062,7 @@ function M.subagent_tool_list(subagent, role,ctx)
     -- An explicitly empty profile means reasoning-only, never the role default.
     if next(allowed) == nil then return {} end
   end
-  local list=tools.all_for(allowed, role,ctx,memory)
-  if allowed.run then
-    -- ONE PATH (Victor 21/11): a child whose profile lets it run a script gets the native surface,
-    -- always. There is no mode for it to inherit and no switch a node could move under it.
-    local ctx_ok,policy_ok=pcall(function()
-      local probe_ctx={session_id=ctx and ctx.session_id,user_id=ctx and ctx.user_id,role=role,subagent=subagent}
-      return dofile('lua/core/codemode_policy.lua').pin(memory,role,probe_ctx).enabled
-    end)
-    if ctx_ok and policy_ok then
-      local ok_env,envelope=pcall(dofile,'lua/core/envelope.lua')
-      if ok_env then
-        -- `native_surface` reads a SET (name -> true): `core_names()` is an array, and handing it over
-        -- unconverted kept `run` alone - an orchestration-worker could not reach session_worktree or
-        -- integrate at all (bug E: both are direct-only in a script, lua/core/codemode.lua DIRECT_ONLY,
-        -- and were not declared beside it). The set is the core plus every direct-only tool this
-        -- profile allows, so the child keeps the one door and the control-plane calls a script cannot make.
-        local keep={}
-        for _,name in ipairs(envelope.core_names()) do keep[name]=true end
-        local ok_cm,direct=pcall(function() return dofile('lua/core/codemode.lua').DIRECT_ONLY end)
-        if ok_cm and type(direct)=='table' then
-          for name in pairs(direct) do if allowed[name] then keep[name]=true end end
-        end
-        list=envelope.native_surface(list,keep,false)
-      end
-    end
-  end
-  return list
+  return tools.child_surface(allowed,role,ctx,memory)
 end
 
 -- The lean prompt a subagent runs with: the mandatory boundary rules, the
@@ -1484,17 +1441,7 @@ end
 function M:build_context()
   local session = memory.session(self.session_id) or {}
   local agents, agents_path, tool_list, catalog, workdir
-  -- THE ONE PATH, AND THE TWO THINGS REFUSED BEFORE IT (Victor 21/11). Nothing decides a mode any
-  -- more - run(code=...) is the transport - so this function reads no switch, no record and no node
-  -- default. What it does read, before a single request is built, is the two ways a node could still
-  -- be pointed at a path this build does not have:
-  --   * it still exports WASM_AGENT_RAW_CODE (removed): refused BY NAME, never read as "off";
-  --   * its provider cannot answer with a tool call: refused BY NAME, never moved to another path.
-  -- Both are raised here, at start, as a named error: nothing is sent, and a scripted turn exits
-  -- non-zero with the reason instead of reporting a finished turn.
   local raw_code_lib=dofile('lua/core/raw_code.lua')
-  local switch_refusal=raw_code_lib.switch_refusal()
-  if switch_refusal then error(switch_refusal.text,0) end
   -- The door is the PROVIDER's row, and a provider this node cannot name is not passed as native: the
   -- node keeps the failure it always had (its own provider error, a few lines later), and this check
   -- speaks only about a provider it can name.
@@ -1514,6 +1461,9 @@ function M:build_context()
   -- One policy for every thread, pinned with the context the tools and the prompt are built from.
   local code_ctx={session_id=self.session_id,user_id=self.user,role=self.role,subagent=self.subagent,run_dir=M.run_directory(self.session_id)}
   self.codemode_policy=dofile('lua/core/codemode_policy.lua').pin(memory,self.role,code_ctx)
+  if self.codemode_policy.unavailable then
+    error('codemode_unavailable: '..tostring(self.codemode_policy.unavailable),0)
+  end
   if self.subagent then
     -- A child deliberately does NOT read the operator instruction file: those
     -- rules name internal paths and the deploy shape, and a child is exactly the
@@ -1538,7 +1488,6 @@ function M:build_context()
   else
     first, parts, facts = system_prompt(self.role, agents, agents_path, tool_list,self.envelope_mode,{
       orchestration_enabled=orchestration_enabled,
-      codemode=self.codemode_policy.enabled,
       catalog=catalog,
       workdir=workdir, checkout=dofile('lua/core/workspaces.lua').checkout(session),
       tui=self.tui and dofile('lua/core/keys.lua').top_level(session),
@@ -1559,7 +1508,7 @@ function M:build_context()
     -- The child declares run, not its nested tools. Use its actual ceiling for
     -- the local helper hint without adding those tools to the connector index.
     local block=dofile('lua/core/codemode_policy.lua').prompt(code_catalog,{
-      child=self.subagent~=nil,execution=tools.discovery_execution(memory,code_ctx)})
+      child=self.subagent~=nil or self.role=='guest',execution=tools.discovery_execution(memory,code_ctx)})
     first=first..'\n\n'..block
     parts=parts or {};parts.codemode=host.sha256(block)
   end
@@ -2585,17 +2534,6 @@ end
 
 function M:run_body(text, images)
   self.codemode_policy=nil -- configuration is pinned afresh per run, not per inference round
-  -- Pin the node capability here, before the first model call, and say it out loud when it cannot be
-  -- honoured. The pin already degrades to ordinary tools; the notice is what stops "code mode is broken"
-  -- from looking exactly like "the agent ignored me" (2026-10-22: seven queued turns failed silently).
-  local codemode=dofile('lua/core/codemode_policy.lua')
-  -- The clock is NOT started here any more: M:run starts it before the preamble, and a second start would
-  -- throw away the phases that preamble already marked (resources, steering_begin, provider_pin,
-  -- context_boundary) - which are exactly the ones a held ledger lock is paid in (change/start-instant).
-  self.codemode_policy=codemode.pin(memory,self.role,{session_id=self.session_id,user_id=self.user,role=self.role,subagent=self.subagent})
-  if self.codemode_policy.unavailable then
-    self.emit({ type = 'status', text = 'code mode unavailable ('..tostring(self.codemode_policy.unavailable):sub(1,160)..') - this run uses ordinary tools' })
-  end
   self.model=provider.settings().model
   self:preflight_mark("setup")
   -- One overflow recovery per run, not per session: a provider rejection is retried once
@@ -2747,7 +2685,7 @@ function M:run_body(text, images)
     audit_unaccounted_before=totals.unaccounted or 0
     audit_time_before=telemetry.clock()
   end
-  local tool_list = self.tool_list or tools.all(self.role)
+  local tool_list = self.tool_list or {}
   -- A run that cannot dispatch anything refuses to start, by name (11/11). A tool list is frozen with
   -- the session's prompt prefix, so ONE turn that resolved nothing freezes "no tools" for that thread,
   -- and every later `--resume` of it is a run whose every call is answered `plugin_not_found:` - the

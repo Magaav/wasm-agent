@@ -2,7 +2,7 @@
 local json=dofile('lua/vendor/json.lua')
 local env=host.getenv;local setting=nil;local asset_override=nil
 host.getenv=function(k)
- if k=='WASM_AGENT_RAW_CODE' then return nil end -- the declared-tool path; CodeAct is the default since 17/11
+ if k=='WASM_AGENT_RAW_CODE' then return setting end
  if k=='WASM_AGENT_CODEMODE' then return setting end
  if k=='WASM_AGENT_CODEMODE_ASSETS' then return asset_override end
  if k=='WASM_AGENT_LLM_API_KEY' then return 'private-fixture' end
@@ -41,7 +41,7 @@ provider.complete_with=function(_,messages,schemas)
   check(patch.path and patch.edits[1].old_text and patch.edits[1].new_text,'edit example shows nested keys')
   examples={bash=bash,edit=edit,patch=patch}
   setting='off' -- active admissions must not follow a later setting change
-  return {content='',finish_reason='tool_calls',tool_calls={{id='native-default-call',type='function',['function']={name='codemode',arguments=json.encode({code='const r=await tools.read({path:"sum.txt"}); await tools.edit({path:"sum.txt",edits:[{old_text:r.content,new_text:"a+b"}]}); return (await tools.read({path:"sum.txt"})).content;'})}}}}
+  return {content='',finish_reason='tool_calls',tool_calls={{id='native-default-call',type='function',['function']={name='run',arguments=json.encode({code='const r=await tools.read({path:"sum.txt"}); await tools.edit({path:"sum.txt",edits:[{old_text:r.content,new_text:"a+b"}]}); return (await tools.read({path:"sum.txt"})).content;'})}}}}
  end
  check(rounds==2,'no replay or extra model rounds')
  for _,m in ipairs(messages)do if m.role=='tool' and m.tool_call_id=='native-default-call' then nested=dofile('lua/core/tool_output.lua').parse_view(m.content) end end
@@ -62,13 +62,10 @@ check(host.read_file(root..'/sum.txt')=='a+b','real workspace edit verified')
 local policy=dofile('lua/core/codemode_policy.lua')
 local function context(child)return {session_id=sid,user_id='master',subagent=child}end
 local function visible(role,c)local names={};for _,s in ipairs(tools.all(role,c,memory))do names[s['function'].name]=true end;return names end
-local off=context();check(not visible('master',off).codemode,'explicit off hides declaration')
-check(tools.dispatch(memory,'codemode',{code='return 1'},'master',off).error=='codemode_not_enabled','off denies direct invocation')
-check(visible('master',off).session_worktree and visible('master',off).bash,'off retains ordinary/control plane')
--- Since 19c773a03 (27/11, "the catalogue declares run only, and the codemode tool is gone") no setting declares
--- the codemode schema: native selects the engine behind `run`, and `codemode` still dispatches.
-setting='native';local opt=context();check(visible('master',opt).run and not visible('master',opt).codemode,'native opt-in: the run door, never the codemode schema')
-check(tools.dispatch(memory,'codemode',{code='return 1'},'master',opt).ok,'explicit native executes')
+local off=context()
+check(visible('master',off).run and not visible('master',off).codemode,'legacy off cannot remove run')
+check(tools.dispatch(memory,'run',{code='return 1'},'master',off).ok,'legacy off still executes')
+local opt=context()
 -- Execute the advertised scripts verbatim against the native guest. Reading before editing
 -- supplies the real anchor, not a schema lookup or an argument repair.
 local function advertised(script,tool)
@@ -89,10 +86,26 @@ tools.dispatch=function(m,n,a,r,c)local result=prior_dispatch(m,n,a,r,c);if n=='
 local interrupted=tools.dispatch(memory,'codemode',{code='await tools.read({path:"sum.txt"}); await tools.write({path:"cancelled.txt",content:"never"});'},'master',opt)
 tools.dispatch=prior_dispatch;host.run_cancelled=prior_cancel
 check(not interrupted.ok and #interrupted.calls==1 and host.read_file(root..'/cancelled.txt')==nil,'cancellation after completed read never admits or replays following effect')
-setting='invalid';check(not pcall(policy.pin,memory,'master',context()),'invalid configuration refuses visibly')
+setting='invalid';check(policy.pin(memory,'master',context()).enabled,'obsolete setting has no effect')
 setting=nil
-check(not visible('guest',context()).run,'guest not promoted')
-check(not visible('master',context({id='explore',allowed={read=true,codemode=true}})).codemode,'read-only profile not promoted')
+check(visible('guest',context()).run and not visible('guest',context()).bash,'guest receives transport only')
+local guest=tools.dispatch(memory,'run',{code='return await tools.read({path:"sum.txt"})'},'guest',{session_id=sid,user_id='guest'})
+check(not guest.ok and #guest.calls==0,'guest cannot read files')
+local restricted=context({id='explore',allowed={read=true}})
+restricted.model_call=true
+local read=tools.dispatch(memory,'run',{code='return (await tools.read({path:"sum.txt"})).content'},'master',restricted)
+check(read.ok and read.value=='"a+b"','child uses run for its one grant: '..json.encode(read):sub(1,300))
+for _,script in ipairs({'return await tools.bash({command:"pwd"})','return await tools.write({path:"sum.txt",content:"forbidden"})','return await tools.at("other").read({path:"sum.txt"})','return await results.get("op-other")','return await read("op-other")'})do
+ local denied=tools.dispatch(memory,'run',{code=script},'master',restricted)
+ check(not denied.ok,'transport does not grant: '..script)
+end
+check(host.read_file(root..'/sum.txt')=='a+b' and not restricted.subagent.allowed.run,'no mutation of file or grants')
+for _,name in ipairs({'read','write','bash','tool_call','tool_search','codemode'}) do
+ local rejected=tools.dispatch(memory,name,{},'master',{model_call=true})
+ check(rejected.error=='codemode_only' and rejected.effect=='none','direct model call refused: '..name)
+end
+local cmd={['function']={name='bash',arguments='{"command":"pwd"}'}}
+check(not tools.start_parallel_bash({cmd,cmd},memory,'master',{model_call=true}),'no parallel direct route')
 local allowed={codemode=true,read=true,write=true,edit=true,bash=true,integrate=true,session_worktree=true}
 check(not visible('master',context({id='specialized',allowed=allowed})).codemode,'specialized profile not promoted')
 check(not visible('master',context({id='self-reporter',allowed=allowed})).codemode,'other specialist profile not promoted')
@@ -123,14 +136,21 @@ local unbound=memory.start_session('','unbound',{user_id='master'})
 -- silently classified as coding: the VM carries no authority, so naming a session does not grant it.
 local unpinned=policy.pin(memory,'master',{session_id=unbound})
 check(unpinned.enabled and unpinned.mode=='native','unbound session gets code mode by default')
--- WASM_AGENT_CODEMODE=default only ever enabled the codemode tool; since 19c773a03 it is refused by name.
-setting='default'
-local pinned_ok,pinned_err=pcall(policy.pin,memory,'master',{session_id=unbound})
-check(not pinned_ok and tostring(pinned_err):find('codemode_tool_removed',1,true),'the retired default mode is refused by name: '..tostring(pinned_err))
+-- An engine-off prefix could record raw_mode=native while offering direct tools beside run.
+local cache=dofile('lua/core/prompt_cache.lua')
+local c={session_id=unbound,user_id='master',role='master'}
+cache.enforce(c,{system='old instructions',tools=tools.all('master'),raw_mode='native',raw_decided=true})
+setting='off'
+local oldbot=agent.new(unbound,function()end,'master','master','')
+oldbot:build_context()
+local migrated=cache.read(c)
+check(#migrated.tools==1 and migrated.tools[1]['function'].name=='run','legacy off prefix refrozen without direct tools')
 setting=nil
 asset_override=root..'/missing'
 local missing=policy.pin(memory,'master',context())
 check(not missing.enabled and tostring(missing.unavailable):find('codemode_sandbox',1,true),'missing assets refuse visibly before advertising')
+local ready,reason=pcall(function() return agent.new(unbound,function()end,'master','master',''):build_context() end)
+check(not ready and tostring(reason):find('codemode_unavailable',1,true),'unready engine refuses before inference, no fallback')
 assert(host.write_file(root..'/corrupt/quickjs.wasm','corrupt'));assert(host.write_file(root..'/corrupt/prelude.js','corrupt'))
 asset_override=root..'/corrupt'
 local corrupt=policy.pin(memory,'master',context())
