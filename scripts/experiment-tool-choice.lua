@@ -67,7 +67,7 @@ local TASKS = {
       { path = "lua/core/agent.lua", name = "schema_of" },
       { path = "lua/core/memory.lua", name = "decode" },
       { path = "lua/core/provider.lua", name = "env" },
-      { path = "lua/core/subagents.lua", name = "profile_dir" },
+      { path = "lua/core/subagents.lua", name = "depth_max" },
       { path = "lua/core/tools.lua", name = "is_master" },
       { path = "lua/core/tool_output.lua", name = "slice" },
       { path = "lua/core/graph.lua", name = "capability" },

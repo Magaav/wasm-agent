@@ -28,7 +28,7 @@ local EXPECT = {
   { path = "lua/core/agent.lua", name = "hook_ctx" },
   { path = "lua/core/memory.lua", name = "decode" },
   { path = "lua/core/provider.lua", name = "env" },
-  { path = "lua/core/subagents.lua", name = "profile_dir" },
+  { path = "lua/core/subagents.lua", name = "depth_max" },
   { path = "lua/core/tools.lua", name = "is_master" },
   { path = "lua/core/tool_output.lua", name = "slice" },
   { path = "lua/core/graph.lua", name = "capability" },
@@ -62,7 +62,7 @@ local function lines(pairs)
 end
 local correct = lines({
   "lua/core/agent.lua: hook_ctx", "lua/core/memory.lua: decode",
-  "lua/core/provider.lua: env", "lua/core/subagents.lua: profile_dir",
+  "lua/core/provider.lua: env", "lua/core/subagents.lua: depth_max",
   "lua/core/tools.lua: is_master", "lua/core/tool_output.lua: M.slice",
   "lua/core/graph.lua: capability", "lua/core/skills.lua: read",
   "lua/core/nodes.lua: M.rendezvous_url", "lua/core/spells.lua: path",
