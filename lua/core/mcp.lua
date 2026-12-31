@@ -2029,7 +2029,8 @@ end
 M.SCHEMA_FAULTS = {}
 function M.schema_faults() return M.SCHEMA_FAULTS end
 
-function M.schemas()
+-- Optional reverse index from this exact catalogue, never inferred from name prefixes.
+function M.schemas(owners)
  local ready=query("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'",{})
  if #ready==0 then return {} end -- schema-only bootstrap, not a cached empty store
  local store=load_store();local schemas,seen={},{};M.SCHEMA_FAULTS={}
@@ -2045,6 +2046,7 @@ function M.schemas()
    -- the declaration reaches `searchTools`/`describeTool` intact.
    local ok,parameters=pcall(json.raw,tool.input_schema_json)
    if ok and type(parameters)=='table' then
+    if owners then owners[name]=id end
     schemas[#schemas+1]={type='function',['function']={name=name,description='MCP '..id..' / '..tool.name..': '..tostring(tool.description or ''),parameters=parameters}}
    else
     M.SCHEMA_FAULTS[#M.SCHEMA_FAULTS+1]={name=name,connector=id,tool=tool.name,error='mcp_cached_schema_invalid'}

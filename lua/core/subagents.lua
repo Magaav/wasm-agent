@@ -239,7 +239,7 @@ local function as_set(value)
   for key, entry in pairs(value) do
     if type(key) == "number" then
       set[tostring(entry)] = true
-    else
+    elseif entry == true then
       set[tostring(key)] = true
     end
   end
@@ -310,7 +310,8 @@ function M.resolve(id, ctx)
     -- names the tool without may_spawn would hand a child a door it has no right to open.
     if name == "spawn" and profile.may_spawn ~= true then return nil, "profile_spawn_requires_may_spawn" end
     if not ceiling[name] then return nil, "profile_exceeds_caller:" .. name end
-    if (BROAD[name] or name=='mcp' or name:sub(1,4)=='mcp_') and profile.operator_authorized ~= true then
+    -- MCP calls are granted per start through locks.mcp, never saved in a profile.
+    if name=='mcp' or name:sub(1,4)=='mcp_' or BROAD[name] and profile.operator_authorized ~= true then
       return nil, "profile_not_authorized:" .. name
     end
     if not allowed_set[name] then
@@ -409,7 +410,7 @@ end
 -- ================================================================================================
 -- LOCKS. THE MODEL SURFACE IS spawn(prompt, locks) (subagent redesign step 4, GOAL.md "Model" 2).
 --
--- A parent chooses its child's locks out of six kinds - `tools`, `paths`, `nodes`, `budget`
+-- A parent chooses its child's locks from `tools`, `mcp`, `paths`, `nodes`, `budget`
 -- (time_seconds/tokens/model), `may_land`, `may_spawn` - and a lock can only NARROW what the parent
 -- holds: nothing in this file derives a child's authority from the request, and a request that tries to
 -- widen is refused by name, with what the parent actually holds. That refusal is the point: delegation
@@ -424,9 +425,10 @@ end
 -- again here against M.holds (a preset that says may_land = true grants nothing to a caller that does not
 -- hold may_land). An explicit `locks` argument narrows the preset further, and a lock naming a tool the
 -- preset does not save is refused by name rather than dropped: a child that asked for `write` and got no
--- write is the same lie as one that was told it may write.
+-- write is the same lie as one that was told it may write. MCP calls are a separate per-start lock:
+-- no preset or ordinary tools list grants them; only exact held names survive admission.
 --
--- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3, as amended by step 6): `tools`, `budget`,
+-- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3, as amended by step 6): `tools`, `mcp`, `budget`,
 -- `may_land` and `may_spawn` are enforced at admission and in the child's own tool dispatch. `paths` is
 -- enforced for write and edit by name (lua/core/tools.lua), and ENFORCED for `bash` by containment
 -- (lua/core/bash_containment.lua): a child with a paths lock runs its shell in a mount namespace whose only
@@ -446,10 +448,10 @@ end
 --     stamped by the node beside the provenance (rust/wa-capabilities/src/operations.rs).
 --   * `steer` buys the right for the parent to steer the child mid-run; without it the refusal is
 --     `steer_not_granted`, named here rather than left as a mystery.
-local LOCK_KINDS = { tools = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true,
+local LOCK_KINDS = { tools = true, mcp = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true,
   build = true, steer = true }
 M.LOCK_KINDS = LOCK_KINDS
-M.LOCK_ORDER = { 'tools', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build', 'steer' }
+M.LOCK_ORDER = { 'tools', 'mcp', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build', 'steer' }
 local BUDGET_KINDS = { time_seconds = true, tokens = true, model = true }
 
 local function names_of(names, limit)
@@ -609,12 +611,16 @@ local function budget_held(ctx)
   if child and child.approved_models then
     for _, name in ipairs(available_models(route, ctx.model, child)) do models[name] = true end
   end
-  return { time_seconds = (time and time > 0) and time or nil,
+  -- A model chosen for a turn need not be a lock. Only an explicit pin travels.
+  local budget = child and child.locks and child.locks.budget
+  local pin = budget and budget.model
+  if pin then models = { [pin] = true } end
+  return { model = pin, time_seconds = (time and time > 0) and time or nil,
     tokens = (tokens and tokens > 0) and tokens or nil, models = models }
 end
 
--- WHAT THIS CALLER HOLDS, in the six lock kinds. The one read of "what may I give away".
-function M.holds(ctx)
+-- WHAT THIS CALLER HOLDS, in each lock kind. The one read of "what may I give away".
+function M.holds(ctx, include_mcp)
   ctx = ctx or {}
   local child = type(ctx.subagent) == 'table' and ctx.subagent or nil
   local held = {}
@@ -622,13 +628,13 @@ function M.holds(ctx)
   -- parent's (a child runs as `master`), so reading the role catalogue here would hand a child the shell
   -- its profile never granted - the reason this branch comes first.
   if child then
-    held.tools = {}
-    for name in pairs(type(child.allowed) == 'table' and child.allowed or {}) do held.tools[tostring(name)] = true end
-    for _, name in ipairs(type(child.allowed_tools) == 'table' and child.allowed_tools or {}) do
-      held.tools[tostring(name)] = true
-    end
+    held.tools = as_set(child.allowed or child.allowed_tools)
   else
     held.tools = as_set(ctx.ceiling ~= nil and ctx.ceiling or ceiling_for(ctx.role or 'master'))
+  end
+  held.mcp, held.mcp_ids = {}, {}
+  if include_mcp ~= false and not ctx.remote and users.is_master(ctx.role or 'master') then
+    held.mcp, held.mcp_ids = tools.mcp_holds(held.tools)
   end
   -- paths: nil is "no path lock" - the caller writes wherever its own tools reach - so any list narrows it.
   -- It is the one lock that also changes HOW a command runs: a child holding it gets a contained shell
@@ -670,6 +676,7 @@ function M.preset(profile, held)
   return {
     id = tostring(profile.id or ''),
     tools = set_of_list(profile.allowed_tools),
+    mcp = {}, -- no implicit grant from a preset
     tools_list = profile.allowed_tools or {},
     paths = profile.paths,
     nodes = profile.nodes,
@@ -688,21 +695,40 @@ end
 -- MAY THIS CALLER GRANT THIS LOCK REQUEST? Returns the narrowed lock set, or a refusal that names the
 -- lock that widened and what the caller actually holds. `preset` is the profile's saved lock set, when a
 -- profile was named: an explicit lock narrows the preset and may not reach outside it.
-function M.narrow(request, ctx, preset)
-  if request == nil then return {} end
+function M.narrow(request, ctx, preset, held)
+  if request == nil then request = {} end
   if type(request) ~= 'table' then return nil, invalid_lock('', 'an object with some of ' .. table.concat(M.LOCK_ORDER, ', ')) end
   for key in pairs(request) do
     if not LOCK_KINDS[tostring(key)] then return nil, invalid_lock(tostring(key), 'one of ' .. table.concat(M.LOCK_ORDER, ', ')) end
   end
-  local held = M.holds(ctx)
-  local locks = {}
+  held = held or M.holds(ctx)
+  local locks = { mcp = {} }
+  if request.mcp ~= nil then
+    local entries, selected = request.mcp, {}
+    local expected = 'an array of exact callable MCP names or connector IDs'
+    if type(entries) ~= 'table' then return nil, invalid_lock('mcp', expected) end
+    for i, entry in pairs(entries) do
+      if type(i) ~= 'number' or i%1 ~= 0 or i < 1 or i > #entries or type(entry) ~= 'string' or entry == '' then
+        return nil, invalid_lock('mcp', expected)
+      end
+    end
+    for i = 1, #entries do
+      local entry = entries[i]
+      if not entry then return nil, invalid_lock('mcp', expected) end
+      if held.mcp[entry] then selected[entry] = true
+      elseif entry ~= 'mcp' and held.mcp_ids[entry] then
+        for _, name in ipairs(held.mcp_ids[entry]) do selected[name] = true end
+      else return nil, widening('mcp', entry, names_of(held.mcp)) end
+    end
+    locks.mcp = lock_names(selected)
+  end
   if request.tools ~= nil then
     local list = lock_names(request.tools)
     if not list or #list == 0 then return nil, invalid_lock('tools', 'a non-empty list of tool names') end
     local widened, outside = {}, {}
     for _, name in ipairs(list) do
       if not held.tools[name] then widened[#widened + 1] = name
-      elseif name == 'subagent' then outside[#outside + 1] = name
+      elseif name == 'subagent' or name == 'mcp' or name:sub(1,4) == 'mcp_' then outside[#outside + 1] = name
       elseif name == 'spawn' and request.may_spawn ~= true then outside[#outside + 1] = name
       elseif name == 'spawn' and request.may_spawn == true then
         -- spawn travels with may_spawn: a preset need not name the door the lock opens.
@@ -717,8 +743,12 @@ function M.narrow(request, ctx, preset)
     end
     locks.tools = list
   end
-  if request.paths ~= nil then
-    local list = lock_names(request.paths)
+  -- Omission is not an unlock: check even a preset's defaults against the parent.
+  local child = ctx and ctx.subagent
+  local paths = request.paths
+  if paths == nil then paths = (preset and preset.paths) or held.paths end
+  if paths ~= nil then
+    local list = lock_names(paths)
     if not list or #list == 0 then return nil, invalid_lock('paths', 'a non-empty list of absolute path roots') end
     for _, entry in ipairs(list) do
       if entry == '' or entry:sub(1, 1) ~= '/' then
@@ -747,12 +777,20 @@ function M.narrow(request, ctx, preset)
     end
     locks.paths = list
   end
-  if request.nodes ~= nil then
-    local list = lock_names(request.nodes)
+  local destinations = request.nodes
+  if destinations == nil then destinations = (preset and preset.nodes) or (child and child.nodes) end
+  if destinations ~= nil then
+    local list = lock_names(destinations)
     if not list or #list == 0 then return nil, invalid_lock('nodes', 'a non-empty list of node names or ids') end
     local widened = {}
     for _, entry in ipairs(list) do if not held.nodes[entry] then widened[#widened + 1] = entry end end
     if #widened > 0 then return nil, widening('nodes', table.concat(widened, ', '), names_of(held.nodes)) end
+    if preset and preset.nodes then
+      local saved = set_of_list(preset.nodes)
+      for _, entry in ipairs(list) do
+        if not saved[entry] then return nil, exceeds_preset('nodes', entry, preset.id, names_of(saved)) end
+      end
+    end
     locks.nodes = list
   end
   if request.budget ~= nil then
@@ -764,14 +802,14 @@ function M.narrow(request, ctx, preset)
     local narrowed = {}
     if budget.time_seconds ~= nil then
       local value = tonumber(budget.time_seconds)
-      if not value or value ~= value or value <= 0 then return nil, invalid_lock('budget.time_seconds', 'a positive number of seconds') end
+      if not value or value%1 ~= 0 or value < 1 then return nil, invalid_lock('budget.time_seconds', 'a positive number of seconds') end
       local cap = held.budget.time_seconds
       if cap and value > cap then return nil, widening('budget.time_seconds', math.floor(value) .. 's', math.floor(cap) .. 's') end
       narrowed.time_seconds = math.floor(value)
     end
     if budget.tokens ~= nil then
       local value = tonumber(budget.tokens)
-      if not value or value ~= value or value <= 0 then return nil, invalid_lock('budget.tokens', 'a positive token count') end
+      if not value or value%1 ~= 0 or value < 1 then return nil, invalid_lock('budget.tokens', 'a positive token count') end
       local cap = held.budget.tokens
       if cap and value > cap then return nil, widening('budget.tokens', math.floor(value) .. ' tokens', math.floor(cap) .. ' tokens') end
       narrowed.tokens = math.floor(value)
@@ -786,6 +824,13 @@ function M.narrow(request, ctx, preset)
       narrowed.model = model
     end
     locks.budget = narrowed
+  end
+  if child then
+    local budget = locks.budget or {}
+    budget.time_seconds = budget.time_seconds or held.budget.time_seconds
+    budget.tokens = budget.tokens or held.budget.tokens
+    budget.model = budget.model or held.budget.model
+    if next(budget) then locks.budget = budget end
   end
   for _, kind in ipairs({ 'may_land', 'may_spawn', 'build', 'steer' }) do
     if request[kind] ~= nil then
@@ -1234,6 +1279,12 @@ function M.start(args, ctx)
     local fleet = dofile("lua/core/orchestrator.lua")
     if fleet.enabled(ctx.user_id) then
       if args.sibling then return {error='sibling_local_only',effect='none',not_started=true} end
+      -- Never queue a live connector ID for expansion against a later/different registry.
+      if type(args.locks) == 'table' and args.locks.mcp ~= nil then
+        local locks, refusal = M.narrow(args.locks, ctx)
+        if not locks then return refusal end
+        args.locks = locks
+      end
       return fleet.enqueue(args, ctx)
     end
   end
@@ -1253,9 +1304,9 @@ function M.start(args, ctx)
   -- THE LOCKS (spawn(prompt, locks)). The profile is the PRESET - a resolved profile is what that id is
   -- worth to THIS caller - and the explicit locks may only narrow it. A request that widens what the caller
   -- holds, or names something the preset does not save, is refused here, before a child session exists.
-  local held = M.holds(ctx)
+  local held = M.holds(ctx, type(args.locks) == 'table' and args.locks.mcp ~= nil)
   local preset = M.preset(profile, held)
-  local locks, lock_refusal = M.narrow(args.locks, ctx, preset)
+  local locks, lock_refusal = M.narrow(args.locks, ctx, preset, held)
   if not locks then return lock_refusal end
   -- THE CHILD'S AUTHORITY IS THE INTERSECTION, NEVER THE UNION: what this caller holds, AND what an explicit
   -- `tools` lock names (a name outside the preset was refused above, so a lock cannot empty the set either).
@@ -1270,6 +1321,10 @@ function M.start(args, ctx)
         kept_tools[#kept_tools + 1] = name
         kept_set[name] = true
       end
+    end
+    for _, name in ipairs(locks.mcp) do
+      kept_tools[#kept_tools + 1] = name
+      kept_set[name] = true
     end
     profile.allowed_tools, profile.allowed = kept_tools, kept_set
   end
@@ -1307,11 +1362,17 @@ function M.start(args, ctx)
       if not own or own <= 0 or locks.budget.tokens <= own then limits_now.max_tokens = locks.budget.tokens end
     end
     if locks.budget.model then
+      if held.budget.model and args.model and args.model ~= '' and args.model ~= held.budget.model then
+        return widening('budget.model', tostring(args.model), held.budget.model)
+      end
       local with_model = {}
       for key, value in pairs(args) do with_model[key] = value end
       with_model.model = locks.budget.model
       args = with_model
     end
+    -- Report the actual ceilings if the preset is tighter than the inherited budget.
+    locks.budget.time_seconds = limits_now.timeout_seconds > 0 and limits_now.timeout_seconds or nil
+    locks.budget.tokens = limits_now.max_tokens
     profile.limits = limits_now
   end
 
@@ -1449,8 +1510,9 @@ function M.start(args, ctx)
   if predecessor then
     workspace, detail = workspaces.inherit(memory, session_id, predecessor.id, base, predecessor.worktree)
   elseif needs_workspace then
+    -- The local worker passed the mode and role checks above. A checkout is not a landing grant.
     workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,
-      {orchestration_owner = may_land == true and dofile('lua/core/orchestration_mode.lua').read(ctx.session_id).enabled})
+      {orchestration_owner = profile_id == 'orchestration-worker' and not ctx.remote and users.is_master(ctx.role)})
     if workspace and base then
       local head, why = workspaces.check_child_head(workspace, base)
       if not head then workspace, detail = nil, why end
@@ -1509,8 +1571,8 @@ function M.start(args, ctx)
     -- anything it could derive for itself, and the runtime parses it into the shell's environment.
     build = build == true or nil,
     steer = steer == true or nil,
-    paths = locks.paths or preset.paths or nil,
-    nodes = locks.nodes or preset.nodes or nil,
+    paths = locks.paths,
+    nodes = locks.nodes,
     locks = locks,
   }
   -- THE TURN'S INPUT GOES ON THE ROW BEFORE THE RUNTIME IS ASKED (subagent redesign step 5). What the child
@@ -1582,8 +1644,10 @@ function M.start(args, ctx)
   -- not the request, so "who allowed this, and who allowed that" always has an answer afterwards.
   receipt.locks = {
     tools = profile.allowed_tools,
-    paths = locks.paths or preset.paths,
-    nodes = locks.nodes or preset.nodes,
+    mcp = locks.mcp,
+    paths = locks.paths,
+    nodes = locks.nodes,
+    budget = locks.budget,
     may_land = may_land == true, may_spawn = may_spawn == true,
     build = build == true, steer = steer == true,
   }

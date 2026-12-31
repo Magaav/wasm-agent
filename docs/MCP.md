@@ -65,6 +65,26 @@ refuses before a tool call. Nonstandard credential env keys must be tagged.
 unsetting `WASM_AGENT_PROVENANCE`) or write the registry in `memory.db` directly; the terminal check and the
 typed line stop the plain paths, and the real boundary is the shell's sandbox.
 
+## Delegating calls to a child
+
+`spawn` and `subagent` start take `locks.mcp`, an array of exact callable MCP names
+or exact local connector IDs. Omit it (or pass `[]`) for **no MCP calls**. A connector
+ID selects only the enabled, approved, callable tools the caller holds at admission.
+The grant is the sorted, deduplicated list in `receipt.locks.mcp` and the child's
+allowed tools, not a subscription to that ID. A child with `may_spawn` must delegate
+again explicitly; an ID cannot recover a withheld or newly added tool. An unknown
+or empty selection by ID, a wildcard, a peer-only name, or an unheld tool refuses
+the start. Neither a preset nor `locks.tools` grants MCP; `mcp` management is never
+delegated.
+
+A bound worker may use its explicit grant, including non-read calls, only with an
+allocated, available workspace. The validated worktree supplies the call's cwd;
+it does not sandbox an operator-trusted connector or change its configured cwd.
+Registry, vault and effect checks still apply at invocation. Worktree allocation
+for a local orchestration worker is independent of permission to land. Omitted
+path, node and budget restrictions stay in force when spawning a grandchild.
+See `scripts/test-spawn-mcp.lua`.
+
 ## Registry and Engine
 
 `lua/core/mcp.lua` stores `mcp.extensions.v1` in SQLite meta. Updates use a single

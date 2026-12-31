@@ -166,7 +166,7 @@ check(held.error ~= 'landing_requires_may_land',
 -- ============================================================ (d) may_spawn: THE ONE NESTING PERMISSION
 local function child(may_spawn, depth_cap)
   local sub = { id = 'explore', allowed = { read = true, spawn = may_spawn == true }, allowed_tools = { 'read' },
-    depth = 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = may_spawn }
+    depth = 1, limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = may_spawn }
   if depth_cap ~= nil then sub.depth_cap = depth_cap end
   return { session_id = sid, user_id = 'master', role = 'master', subagent = sub }
 end
@@ -191,7 +191,7 @@ local bad_depth = subagents.start({ prompt = 'x', profile = 'explore', depth = 0
 check(bad_depth.error == 'depth_invalid', 'depth 0 is refused by name: ' .. show(bad_depth))
 local function level_session(level, cap)
   local sub = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read' },
-    depth = level - 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = true }
+    depth = level - 1, limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = true }
   if cap ~= nil then sub.depth_cap = cap end
   return { session_id = sid, user_id = 'master', role = 'master', subagent = sub }
 end
@@ -235,7 +235,7 @@ check(no_door.subagent_id ~= nil and not nd_allowed.spawn, 'a child not granted 
 local before_grand = #specs
 local nesting = { session_id = sid, user_id = 'master', role = 'master',
   subagent = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read' }, depth = 0,
-    limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = true } }
+    limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = true } }
 local grand = subagents.start({ prompt = 'read only', profile = 'orchestration-worker' }, nesting)
 check(grand and grand.subagent_id ~= nil, 'a spawning child is admitted and its preset is clamped: ' .. show(grand))
 local gspec = specs[#specs]
@@ -251,7 +251,7 @@ check(#specs == before_grand + 1, 'exactly one grandchild was admitted')
 -- before the facade is reached at all (lua/core/tools.lua).
 local with_tool = { session_id = sid, user_id = 'master', role = 'master',
   subagent = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read', 'spawn' },
-    depth = 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = false } }
+    depth = 1, limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = false } }
 local fenced = tools.dispatch(memory, 'spawn', { prompt = 'x' }, 'master', with_tool)
 check(fenced.error == 'may_spawn_not_held' and fenced.effect == 'none',
   'the tool fence names the permission the child lacks: ' .. show(fenced))
