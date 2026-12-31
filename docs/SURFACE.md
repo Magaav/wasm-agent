@@ -28,6 +28,10 @@ return scene
   requires exactly kind, at and radius. This shares the original layer budget and expiry.
   Success is only `{op,queued:true}`; never infer paint or replay an uncertain update.
   Older supervisors explicitly rejecting the launch verb get static draw only.
+  Static draws have no presenter polling timer: GLib waits for a datagram, output
+  notification, next layer boundary or expiry. Only active reveals request intermediate
+  frames. An append invalidates the canvas without restarting the clock. GTK may
+  also request a repaint. This is not a promise of zero process wakeups.
 - `halo`: follow the pointer across outputs. `targets`: also show estimated control hints
   with hover feedback. These are layout templates for the Omarchy 26px bar, Chromium toolbar
   and foot, **not** visual recognition, actual button state, or page contents. They can be wrong
@@ -69,6 +73,29 @@ checks actual Cairo pixels, hover geometry and timing offscreen. To check live, 
 show a brief `halo` and `targets`,
 check focus and layer removal on cancellation and timeout. Test click-through only on a private
 headless compositor with a synthetic window; compare baseline, during and after pixels.
+
+### Offscreen command-to-paint benchmark
+
+On a Linux adapter host run `/usr/bin/python3 -I -B scripts/test-surface-wayland.py --benchmark`.
+It prints sample counts, medians and ranges in milliseconds using the system monotonic clock:
+
+- Cold (10): just before launching a fresh isolated Python fixture with a pre-encoded
+  one-circle `draw` on stdin. Includes process startup, loading the shipped presenter,
+  GI/Cairo imports and fixture setup. Fresh process, not cold filesystem caches.
+- Warm (50): just before sending a pre-encoded one-circle datagram over a private Unix
+  socket pair. Five successive appends per process, each after verifying the preceding
+  paint. Includes the shipped GLib receiver, validation, append and redraw dispatch.
+- Both stop after the real draw callback returns and a new 640×360 Cairo image is
+  flushed. Pixel checks (outside timing) require all expected rings and no future ones.
+  The ordinary test runs one such sequence, checks sleep and expiry, and separately
+  simulates output geometry changing. No speed threshold.
+
+Example on Avell (Linux x86-64): cold median 86.366 ms (83.085–94.123 ms,
+n=10); warm median 0.316 ms (0.245–0.755 ms, n=50). Not a latency guarantee.
+
+This measures the presenter fixture, **not** tool round-trip, supervisor admission,
+GTK frame pacing, compositor presentation or scanout. The display and window are doubles;
+GLib idle dispatch stands in for GTK frame delivery. No user desktop is opened.
 
 ### Internal Linux presenter channel (not a tool)
 

@@ -212,9 +212,8 @@ def path(c, points, fraction, arrow):
             c.move_to(*tip)
             c.rel_line_to(-16*math.cos(theta),-16*math.sin(theta))
 
-# Renderer only. a, size and elapsed come from the active presenter, never
-# the update. Live use needs an owner-bound supervisor channel (stdin is
-# launch-only), cancellation gating and rearming animate on the GTK thread.
+# Scene, size and elapsed come from the active presenter, never the update.
+# Accepted appends are eligible on the next paint until the original expiry.
 def append_circles(a, size, elapsed, layers):
     duration = a.get('ms',8000)
     if a.get('action') != 'draw' or not 0 <= elapsed < duration:
@@ -326,6 +325,23 @@ def outputs(display):
 def geometry(m):
     g=m.get_geometry()
     return ((g.x,g.y),(g.width,g.height))
+
+def next_frame(a,t):
+    # Expiry has its own timer. Sleep until a layer changes; only a reveal
+    # needs intermediate frames, including its final (possibly short) step.
+    duration=a.get('ms',8000)
+    wake=duration
+    for layer in a['layers']:
+        start=layer.get('start',0)
+        end=layer.get('end',duration)
+        if t<start:
+            wake=min(wake,start)
+        elif t<end:
+            wake=min(wake,end)
+            finish=start+layer.get('draw',0)
+            if t<finish:
+                wake=min(wake,t+16,finish)
+    return wake-t if wake<duration else None
 
 def watch_circles(updates,a,v,clock):
     def receive(fd, condition):
@@ -449,12 +465,15 @@ def run(a):
                 dot.present()
         return True
 
-    def refresh():
+    def output_changed(*_):
+        stats['error']='surface_outputs_changed'
+        loop.quit()
+        return False
+
+    def refresh(*_):
         nonlocal last
         if {n:geometry(m) for n,m in outputs(display).items()}!=geom:
-            stats['error']='surface_outputs_changed'
-            loop.quit()
-            return False
+            return output_changed()
         if targets:
             new=snapshot()
             stats['layouts']+=1
@@ -469,26 +488,28 @@ def run(a):
                     last=None
         return True
 
-    # In a static scene sleep between boundaries; invalidate only during a reveal.
     def animate():
         t=int((now()-start)*1000)
-        delay=duration-t
-        for l in a['layers']:
-            begin=l.get('start',0)
-            end=l.get('end',duration)
-            if t<begin:
-                delay=min(delay,begin-t)
-            elif t<end:
-                delay=min(delay,16 if t<begin+l.get('draw',0) else end-t)
-        if delay>0:
+        if t<duration:
             views[name]['canvas'].queue_draw()
-            GLib.timeout_add(delay,animate)
+            delay=next_frame(a,t)
+            if delay is not None:
+                GLib.timeout_add(delay,animate)
         return False
 
     def callback_failed(*_):
         stats['error']='surface_callback_failed'
         loop.quit()
     sys.excepthook=callback_failed
+    if action=='draw':
+        # No polling when static. Watch every output, not just the draw target;
+        # even a replacement with identical geometry invalidates the binding.
+        model=display.get_monitors()
+        model.connect('items-changed',output_changed)
+        for mon in model:
+            mon.connect('invalidate',output_changed)
+            mon.connect('notify::connector',refresh)
+            mon.connect('notify::geometry',refresh)
     start=now()
     try:
         for v in views.values():
@@ -501,9 +522,10 @@ def run(a):
         else:
             cursor()
             GLib.timeout_add(16,cursor)
-        GLib.timeout_add(240,refresh)
+            GLib.timeout_add(240,refresh)
         GLib.timeout_add(duration,loop.quit)
-        loop.run()
+        if 'error' not in stats:
+            loop.run()
     finally:
         for v in views.values():
             for child in ('dot','main'):
