@@ -170,6 +170,86 @@ ok(reach({changed: ['rust/components/codemode/src/lib.rs'], hunks, lua: LUA}).pa
   fs.rmSync(repo, {recursive: true, force: true});
 }
 
+// Exercise the ship -> runner boundary without starting a proof. The stand-in selector
+// needs the raw crate diff and the switch; the runner uses the real merge and core rules.
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-ship-selector-'));
+  const env = {PATH: process.env.PATH, TMPDIR: os.tmpdir(), HOME: repo, GIT_CONFIG_NOSYSTEM: '1'};
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), {recursive: true});
+    fs.writeFileSync(path.join(repo, file), text);
+  };
+  const git = (...args) => {
+    const r = spawnSync('git', args, {cwd: repo, encoding: 'utf8', env});
+    if (r.status !== 0) throw Error(r.stderr);
+    return r.stdout.trim();
+  };
+  const commit = name => {
+    git('add', '.'); git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', name);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '-b', 'main');
+  for (const f of ['ship-check.sh', 'lib/fast-rows.sh', 'lib/main-red-attribution.sh', 'lib/base-verdict.sh',
+    'lib/ship-select.mjs', 'lib/rust-reach.mjs']) put(`scripts/${f}`, fs.readFileSync(path.join(ROOT, 'scripts', f)));
+  put('scripts/no-progress-watchdog.sh', 'shift 3; exec "$@"\n');
+  put('factory/engine-selects', '1\n');
+  put('lua/core/build_identity.lua', 'return 1\n');
+  put('scripts/fast-path.exclude', '');
+  for (const name of ['fast-row-environment', 'selected', 'extra', 'unrelated']) put(`scripts/test-${name}.lua`, '');
+  put('scripts/required-rows.sh', `
+    . scripts/lib/fast-rows.sh
+    paths=$(wa_fast_changed_paths "$1") || exit 4
+    echo "selector $WA_ENGINE_SELECTS $(head -1 <<< "$paths")" >> .git/calls
+    if [[ $WA_ENGINE_SELECTS != 1 || $paths == *unknown.xyz* || $paths != *vault.rs* ]]; then echo '*'; exit 3; fi
+    echo cli-help
+    echo scripts/test-selected.lua
+    if [ -f .git/widen ]; then echo scripts/test-extra.lua; fi
+  `);
+  put('scripts/fast.sh', `
+    set -e
+    . scripts/lib/fast-rows.sh
+    if [ -z "$WA_FAST_ROWS" ]; then echo full; else
+      touch .git/widen
+      wa_fast_required_or_alone "$PWD" .git/required .git/why || { echo widened-to-full; exit 1; }
+      wa_fast_row_merge "$WA_FAST_ROWS" .git/required > .git/merged
+      wa_fast_row_candidates > .git/candidates
+      wa_fast_row_filter .git/candidates .git/merged
+    fi
+    if env | grep -E '^WA_(ENGINE_SELECTS|FAST_ENGINE_SELECTS|FAST_BASE)='; then exit 1; fi
+    exit 0
+    check cli-help bash scripts/test-cli-help.sh
+  `);
+  const first = commit('first base');
+  git('tag', 'first', first);
+  put('lua/core/build_identity.lua', 'return 2\n');
+  const second = commit('second base');
+  put('rust/wa-vault/src/vault.rs', 'fn new_method() {}\n');
+  commit('candidate'); // main is now HEAD: inferring the base would see no changes.
+  const run = (base, engine) => {
+    put('.git/calls', '');
+    fs.rmSync(path.join(repo, '.git/widen'), {force: true});
+    const r = spawnSync('bash', ['scripts/ship-check.sh'], {cwd: repo, encoding: 'utf8', env: {...env,
+      WA_SHIP_BASE: second, WA_SHIP_DIFF_BASE: base, WA_ENGINE_SELECTS: engine, WA_FAST_BASE: 'HEAD',
+      WA_FAST_ROWS: 'none', WA_FAST_ALONE: '1'}});
+    return {status: r.status, output: r.stdout + r.stderr, calls: fs.readFileSync(path.join(repo, '.git/calls'), 'utf8')};
+  };
+  for (const [base, engine] of [[first, undefined], [second, '1']]) {
+    const r = run(base === first ? 'first' : base, engine);
+    ok(r.status === 0 && r.calls === `selector 1 # base ${base}\n`.repeat(2)
+      && /^scripts\/test-fast-row-environment.lua$/m.test(r.output) && /^scripts\/test-selected.lua$/m.test(r.output)
+      && /^scripts\/test-extra.lua$/m.test(r.output) && !r.output.includes('unrelated'),
+      'ship and recheck use one base and engine, keep core and late requirements, and isolate fixtures', r.calls + r.output);
+  }
+  const bad = run('missing-base', '1');
+  ok(bad.status === 0 && /^full$/m.test(bad.output) && !bad.calls, 'an unreadable base cannot narrow', bad.output);
+  for (const engine of ['0', '1']) {
+    if (engine === '1') put('unknown.xyz', 'untracked\n');
+    const r = run(first, engine);
+    ok(r.status === 0 && /^full$/m.test(r.output), `engine ${engine}: uncovered paths run the full set`, r.calls + r.output);
+  }
+  fs.rmSync(repo, {recursive: true, force: true});
+}
+
 // A red ship check is the queue's verdict, by name.
 // THE ENGINE SWITCH IS ONE TRACKED FILE (09/12): 0 or 1, and ship-check reads it.
 const sw = fs.readFileSync(path.join(ROOT, 'factory/engine-selects'), 'utf8').trim();
