@@ -1580,6 +1580,8 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-worker-integrate-refusals.lua" "$BI
 # (subagent redesign step 4). The native child runtime is faked by the row, so this proves the policy and
 # the surface without a child process and without a model call.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-spawn-locks.lua" "$BIN" --db "$DB.spawn-locks" | grep 'spawn locks ok'
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-supervised-sibling.lua" "$BIN" --db "$DB.supervised-sibling" | grep 'supervised sibling ok'
+node scripts/test-supervised-sibling-ui.cjs
 # A `paths` lock is REAL for bash (subagent redesign step 6): a locked child's shell runs in a mount
 # namespace where only its roots are writable (a write outside fails inside the command), a session with no
 # lock writes outside unchanged, and a node that cannot start the sandbox REFUSES the command by name. Real

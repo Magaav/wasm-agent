@@ -4670,6 +4670,28 @@ function threadOfRun(health, runId, session = chatSession) {
   return (health?.node_threads || []).find(carries) || (carries(health?.current) ? health.current : null);
 }
 
+// A sibling never goes through /run. Resolve its current attempt, then use
+// the same restricted continuation as the agent pane. A lost reply is not
+// permission to submit a new turn: retain the key for this draft.
+let siblingSubmission = null;
+async function messageSibling(thread, text, viewing) {
+  if (attachments.length) throw Error('Supervised chats accept text only.');
+  const task = await nativeSessionTask(thread);
+  if (!viewing()) return;
+  if (!task || !task.parent_session_id) throw Error('Supervised task unavailable.');
+  if (!task.settled) throw Error('Wait for the supervised task to finish before sending another turn.');
+  const prior = siblingSubmission;
+  if (!prior || prior.thread !== thread || prior.text !== text || prior.node !== activeNode || prior.account !== session) {
+    siblingSubmission = {thread, text, node:activeNode, account:session, key:crypto.randomUUID(), id:task.subagent_id};
+  }
+  const pending = siblingSubmission;
+  const receipt = await orchestratorRequest({action:'message', thread:task.parent_session_id,
+    id:pending.id, text, idempotency_key:pending.key});
+  if (receipt.session_id !== thread || !receipt.subagent_id) throw Error('Unconfirmed supervised session identity.');
+  if (pending === siblingSubmission) siblingSubmission = null;
+  return receipt;
+}
+
 async function send(text, options = {}) {
   // `/vault` is never a message: the key goes to the node's /vault/key, not to the model.
   if (isVaultLine(text)) { vaultFromComposer(text); return; }
@@ -4683,6 +4705,20 @@ async function send(text, options = {}) {
   const submittedFiles = attachments.slice();
   const stillViewingRun = () => chatSession === runThread && conversationEpoch === runEpoch
     && activeNode === runNode && session === runAccount && submissionEpoch === submission;
+  if (String(runThread).startsWith('sibling:')) {
+    saveDraft();
+    try {
+      const receipt = await messageSibling(runThread, text, stillViewingRun);
+      if (!receipt || !stillViewingRun()) return;
+      if (draftGeneration === submittedDraftGeneration && input.value.trim() === text.trim()) {
+        input.value = ''; draftUndo = []; draftRedo = []; autosize(); draftGeneration++;
+        draftNow = snapshotDraft(); saveDraft();
+      }
+      setStatus('Supervised turn accepted.');
+      await syncNativeSession(runThread,runEpoch,runNode);
+    } catch (error) { if (stillViewingRun()) setStatus(error.message); }
+    return;
+  }
   // Seal previous view buffers before the new user boundary, never reuse its trace/text.
   markPendingTextIncomplete();markStreamedCommentaryIncomplete();flushDecision(true);clearStatus();
   activeRunId = null;
@@ -9069,6 +9105,13 @@ async function refreshTools() {
 // message, and searchable: keeping threads is only worth anything if you can find the one you mean,
 // and a list you have to read top to bottom is not a way to find anything.
 let sessionQuery = "";
+let chatsOnly = false;
+function supervisedSibling(row) {
+  return row.objective === 'subagent' && !!row.parent_session_id && String(row.id).startsWith('sibling:');
+}
+function topLevelChat(row) {
+  return supervisedSibling(row) || (!row.parent_session_id && row.objective !== 'subagent' && row.objective !== 'remote');
+}
 let sessionList = [];
 // The last /health read, so a row can say it is running without one request per row, and the running
 // set from that read so a poll repaints only when *which* sessions are live changes. Repainting on
@@ -9132,9 +9175,9 @@ function resumeSession(id, expectedSeq) {
 }
 
 function renderSessions() {
-  const shown = sessionList.filter((session) => sessionMatches(session, sessionQuery));
+  const shown = sessionList.filter((session) => (!chatsOnly || topLevelChat(session)) && sessionMatches(session, sessionQuery));
   const running = runningSessions(sessionHealth);
-  sessionsNote.textContent = sessionQuery
+  sessionsNote.textContent = sessionQuery || chatsOnly
     ? `${shown.length} of ${sessionList.length} sessions`
     : `${sessionList.length} sessions · most recent first`;
   // The search row is re-appended on every render, not replaced by it: a filter box that vanishes
@@ -9172,6 +9215,7 @@ function renderSessions() {
     meta.className = "session-meta";
     const when = ago((Date.now() / 1000) - (session.updated_at || session.started_at || 0));
     meta.textContent = `${session.message_count} runs · ${when}`;
+    if (supervisedSibling(session)) meta.textContent = 'supervised sibling · ' + meta.textContent;
     row.append(title, meta);
     if (live) {
       // A run in flight is not an unfinished turn: its last recorded message is the prompt it is
@@ -9218,7 +9262,7 @@ function renderSessions() {
     }
     // Only where there is something to recover, and named as what it does: the node's own words for
     // this are "continue where you stopped". A running turn has nothing to recover yet.
-    if (!live && session.state === "unfinished") {
+    if (!live && !supervisedSibling(session) && session.state === "unfinished") {
       row.append(nodeButton("continue", () => resumeSession(session.id)));
     }
     sessionsBox.append(row);
@@ -9260,7 +9304,11 @@ function sessionSearch() {
   input.addEventListener("input", () => { sessionQuery = input.value.trim(); renderSessions(); });
   const create = nodeButton("new session", newThread);
   create.className = "session-new";
-  row.append(input, create);
+  const chats = nodeButton(chatsOnly ? 'all sessions' : 'chats', () => {
+    chatsOnly = !chatsOnly;
+    renderSessions();
+  });
+  row.append(input, chats, create);
   return row;
 }
 
