@@ -2112,7 +2112,11 @@ function M.record_call(entry,answer)
  end
  return entry
 end
+-- A verified tool reply ends this dispatch, even when isError is true.
+-- Do not label it effect:none: a tool may report a partial change. Keep
+-- the claim and its serialization, but do not poison it on a script error.
 function M.call(name,args,ctx)
+ local generation
  local id,row,tool=M.resolve_tool(name);if not id then return fail('mcp_tool_not_approved') end
  -- Defence in depth: enable already refuses an unapproved vault connector, so a row that reaches here was
  -- approved by an operator - unless the registry was written before this gate existed. Then it refuses.
@@ -2125,7 +2129,8 @@ function M.call(name,args,ctx)
   if lane then claimed=resources.mcp_lane(ctx,key..':'..policy.generation..':'..lane)
   else claimed=resources.claim(ctx,{key}) end
   if not claimed.ok then return claimed end
-  ctx.resource_effect_generation=(ctx.resource_effect_generation or 0)+1
+  generation=ctx.resource_effect_generation or 0
+  ctx.resource_effect_generation=generation+1
  end
  local options={action='call',server=row.definition,tool=tool.name,schema_hash=row.probe.schema_hash}
  -- The approval the kernel re-checks (docs/VAULT.md): the STORED digest, never one recomputed here, so an
@@ -2138,6 +2143,9 @@ function M.call(name,args,ctx)
  end
  if ctx and ctx.tool_arguments_json then options.arguments_json=ctx.tool_arguments_json elseif next(args or {})then options.arguments=args end
  local answer=M.invoke(options,ctx)
+ if generation and ctx.resource_effect_generation==generation+1 and read_sessions.write_answered(answer,options.schema_hash) then
+  ctx.resource_effect_generation=generation
+ end
  local current,raw=load_store();local same=current.servers[id]
  if same and same.revision==row.revision then
   local recorded=mutate(raw,function(value)

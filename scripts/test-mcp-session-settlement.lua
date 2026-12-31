@@ -52,6 +52,16 @@ eq(session.accepted({ok=false,outcome='not_submitted',tool_call_issued=false},'h
 -- `mcp_connection_uncertain`. The evidence for what happened is still on disk, and reconciling it must
 -- not re-send the call.
 local files, deletes, issued = {}, {}, 0
+local rejected={ok=false,tool_call_issued=true,schema_hash='h1',evidence={sha256='fixture'},
+ result_json='{"isError":true,"content":[{"type":"text","text":"not delegated"}]}'}
+eq(session.write_answered(rejected,'h1'),true,'verified rejection does not poison a write claim')
+eq(session.write_answered(rejected,'h2'),false,'wrong write schema')
+eq(session.write_answered(refused,'h1'),false,'RPC error is not a tool result')
+eq(session.write_answered({ok=false,tool_call_issued=false,outcome='not_submitted'},'h1'),true,'write not issued')
+eq(session.write_answered({ok=false,tool_call_issued=true,outcome='unknown'},'h1'),false,'lost write stays uncertain')
+rejected.result_json='broken'
+eq(session.write_answered(rejected,'h1'),false,'bad result stays uncertain')
+
 local real_read_file, real_sql_exec = host.read_file, host.sql_exec
 local real_http, real_operation = host.http, host.operation
 host.http = function() issued = issued + 1; error('a read must not be issued while reconciling') end
