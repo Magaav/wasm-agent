@@ -96,6 +96,24 @@ pub struct Block { pub lines: Vec<String>, open: bool, pub topic: bool, pub expa
     /// which is what keeps a long run's question in sight.
     pub request: bool }
 
+/// A frozen row belongs to a source line, not to a fixed distance from the start of the chat.
+/// Keep the requested continuation even if the line fits on fewer rows at an intermediate width.
+struct ScrollAnchor { width: usize, source: (usize, usize), continuation: usize }
+
+impl ScrollAnchor {
+    fn at(origins: &[(usize, usize)], row: usize, width: usize) -> Option<Self> {
+        let source = *origins.get(row)?;
+        let first = origins.partition_point(|s| *s < source);
+        Some(Self { width, source, continuation: row - first })
+    }
+
+    fn row(&self, origins: &[(usize, usize)]) -> Option<usize> {
+        let first = origins.partition_point(|s| *s < self.source);
+        let end = origins.partition_point(|s| *s <= self.source);
+        (first < end).then(|| (first + self.continuation).min(end - 1))
+    }
+}
+
 pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub dirty: bool,
     /// The scrollbar in the last column (#115): `auto` shows it when the chat is taller than the
     /// region, and it costs a column - the same knob and the same rule as the fullscreen console
@@ -126,6 +144,7 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     /// Negative while the chat is shorter than the screen: the blank rows above it are part of
     /// what stays put (otherwise new output would shrink them and slide everything up).
     top: Option<isize>,
+    anchor: Option<ScrollAnchor>,
     /// Freeze at the next draw (the current bottom-anchored position becomes `top`).
     freeze: bool,
     /// Rows to move a frozen view by at the next draw (PageUp > 0).
@@ -197,7 +216,7 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
 
 impl Default for Transcript {
     fn default() -> Self {
-        Transcript { blocks: Vec::new(), focus: None, dirty: false, top: None, freeze: false,
+        Transcript { blocks: Vec::new(), focus: None, dirty: false, top: None, anchor: None, freeze: false,
             page_delta: 0, nav: false, live_row: None, pending_copy: Vec::new(), recounts: 0,
             copy_rows: HashMap::new(), copy_right: HashMap::new(), scrollbar: Scrollbar::Auto, counts: Vec::new(),
             count_width: 0, bar: false, bar_last: None, bar_hovered: false, bar_grab: None,
@@ -570,6 +589,7 @@ impl Transcript {
         let total: usize = self.blocks.iter().map(|b| b.lines.len()).sum();
         if total > MAX_LINES && self.blocks.len() > 1 {
             self.blocks.remove(0);
+            self.anchor = None;
             if !self.counts.is_empty() { self.counts.remove(0); }
             self.focus = self.focus.and_then(|f| f.checked_sub(1));
             self.pending_requests.retain_mut(|(at, _, _)| {
@@ -671,7 +691,7 @@ impl Transcript {
     pub fn hold(&mut self) { self.nav = true; self.freeze = true; self.dirty = true; }
     /// Back to the chat: unfrozen, at the bottom, nothing focused.
     pub fn sync(&mut self) {
-        self.nav = false; self.freeze = false; self.top = None; self.page_delta = 0;
+        self.nav = false; self.freeze = false; self.top = None; self.anchor = None; self.page_delta = 0;
         self.focus = None; self.dirty = true;
     }
     pub fn to_bottom(&mut self) { if self.top.is_some() || self.freeze { self.sync(); } }
@@ -901,6 +921,7 @@ impl Transcript {
         self.freeze = true;
         self.page_delta = 0;
         self.top = Some(row as isize);
+        self.anchor = None;
         self.dirty = true;
         true
     }
@@ -911,8 +932,16 @@ impl Transcript {
     /// The same rows, plus where each copyable line's icon was drawn (`(row offset in this block,
     /// content)`): the index a mouse press turns into a clipboard write (#114).
     fn rows_with_copies(&self, index: usize, width: usize) -> (Vec<String>, Vec<(usize, String)>) {
+        self.layout_block(index, width, None)
+    }
+
+    /// Only the frozen view needs a (block, line) origin for each row. Record it at the actual
+    /// wrap, including tables and cards, rather than trying to reproduce their heights later.
+    fn layout_block(&self, index: usize, width: usize, mut origins: Option<&mut Vec<(usize, usize)>>)
+        -> (Vec<String>, Vec<(usize, String)>) {
         let block = &self.blocks[index];
         let focused = self.focus == Some(index);
+        let base = origins.as_ref().map_or(0, |v| v.len()) + usize::from(focused);
         let inner = if focused { width.saturating_sub(2).max(1) } else { width.max(1) };
         let mut rows: Vec<String> = Vec::new();
         let mut copies: Vec<(usize, String)> = Vec::new();
@@ -943,6 +972,11 @@ impl Transcript {
         // block's lines in order, which is the only way a row can be known to be a card's.
         let mut cards = CardWrap::default();
         for (line_index, raw) in block.lines.iter().enumerate() {
+            // Complete the previous line before dispatching the next one. Line numbers here
+            // are one-based: zero is the focus border or a card's leading gap.
+            if let Some(map) = &mut origins {
+                map.resize(base + rows.len(), (index, line_index));
+            }
             // Where a card's body stops fitting: ONE row counts the rest, and it keeps the card's own
             // bar so the frame still reads as one frame.
             if let Some(hidden) = count_at(line_index) {
@@ -1087,6 +1121,9 @@ impl Transcript {
         // never glued to its closing corner (Victor 23/11). Every other topic loses its trailing
         // blanks: they separated it from a block that is no longer drawn.
         while rows.last().is_some_and(|r| visible(r) == 0) { rows.pop(); }
+        if let Some(map) = &mut origins {
+            map.resize(base + rows.len(), (index, block.lines.len()));
+        }
         if card { rows.push(String::new()); }
         // A code-mode block is open while it runs and ONE row afterwards: the summary a newer block
         // left it with. Pinned (Ctrl+O) or focused, it shows everything it holds.
@@ -1116,6 +1153,10 @@ impl Transcript {
                 }
                 folded.push(format!("{DIM}\u{2026} +{hidden} lines{}{RESET}", if focused { " (\u{2192} to expand)" } else { "" }));
                 rows = folded;
+                if let Some(map) = &mut origins {
+                    for (to, &from) in keep.iter().enumerate() { map[base + to + 1] = map[base + from]; }
+                    map.truncate(base + 1 + keep.len());
+                }
             }
         }
         if !focused { return (rows, copies); }
@@ -1362,9 +1403,18 @@ impl Transcript {
         let mut rows = Vec::new();
         let mut copies: Vec<(usize, String)> = Vec::new();
         let mut focus_range = None;
+        // A stationary frozen view (e.g. while output streams in) already has its anchor.
+        // Only map rows when establishing it, moving it or changing the wrap width.
+        let reflow = self.anchor.as_ref().is_some_and(|a| a.width != text_width);
+        let track = reflow || self.anchor.is_none() || self.page_delta != 0 || self.focus.is_some();
+        let mut origins = track.then(|| Vec::with_capacity(total));
         for index in 0..self.blocks.len() {
             let start = rows.len();
-            let (block_rows, block_copies) = self.rows_with_copies(index, text_width);
+            let (block_rows, block_copies) = self.layout_block(index, text_width, origins.as_mut());
+            if let Some(map) = &mut origins {
+                // Truncate a collapsed block or finish its trailing gap, fold count or border.
+                map.resize(start + block_rows.len(), (index, usize::MAX));
+            }
             rows.extend(block_rows);
             for (at, content) in block_copies { copies.push((start + at, content)); }
             if self.focus == Some(index) { focus_range = Some((start, rows.len())); }
@@ -1373,7 +1423,17 @@ impl Transcript {
         // The first row to show; negative = that many blank rows above the chat.
         let bottom = whole - h;
         if self.freeze && self.top.is_none() { self.top = Some(bottom); }
-        let mut start = self.top.map(|t| t.min(bottom.max(t))).unwrap_or(bottom);
+        let mut start = self.top.unwrap_or(bottom);
+        // Resolve before applying any new page step, focus constraint or bottom clamp.
+        if let (Some(anchor), Some(map)) = (&mut self.anchor, &origins) {
+            if reflow {
+                if let Some(row) = anchor.row(map) {
+                    start = row as isize;
+                    anchor.width = text_width;
+                } else { self.anchor = None; } // The source itself was folded away.
+            }
+        }
+        let anchored = start;
         if self.page_delta != 0 {
             let lowest = start.min(bottom.min(0));
             start = (start - self.page_delta as isize).clamp(lowest, bottom.max(lowest));
@@ -1389,6 +1449,10 @@ impl Transcript {
             // Paged back down to the end outside navigation: follow the bottom again.
             if start >= bottom && !self.nav && focus_range.is_none() { self.top = None; self.freeze = false; start = bottom; }
             else { self.top = Some(start); }
+        }
+        if self.top.is_none() { self.anchor = None; }
+        else if self.anchor.is_none() || start != anchored {
+            self.anchor = origins.as_deref().and_then(|map| ScrollAnchor::at(map, start as usize, text_width));
         }
         let mut shown: Vec<String> = (start..start + h)
             .map(|i| if i < 0 || i >= whole { String::new() } else { rows[i as usize].clone() }).collect();
@@ -1520,6 +1584,7 @@ impl Transcript {
         self.freeze = true;
         self.page_delta = 0;
         self.top = Some(first as isize);
+        self.anchor = None;
         self.dirty = true;
     }
 
