@@ -22,7 +22,7 @@
 #      WA_SHIP_RESULT - a file the caller names: this run's own fast result json (scripts/fast-result.mjs) is copied
 #                       there before the temp dir goes, because that file is where the seconds of the checks and the
 #                       seconds of the Lua rows are told apart (mission every-proof-leaves-a-record, job 1).
-#                       A shadow-enabled primary run also saves WA_SHIP_RESULT.ledger.jsonl,
+#                       A ledger-enabled primary run also saves WA_SHIP_RESULT.ledger.jsonl,
 #                       bound to the exact result and WA_LEDGER_SHADOW_PROOF_ID (default: per-run ID).
 # --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
 # --handoff [--ref <branch>] - THE WORKER'S OWN CHECK (EVOLUTION-PLAN section 4, FACTORY-PLAN P3). A worker's own

@@ -4,10 +4,11 @@ import {ledgerReport, ReportError} from './lib/ledger-misses.mjs';
 
 const help = `Usage: node factory/ledger-misses.mjs PROOF_ID FAST_RESULT.json [COMPARISONS.jsonl]
 Read a single saved WA_SHIP_RESULT (or WA_FAST_RESULT); print JSON, never write the ledger.
-Ship preserves RESULT.ledger.jsonl when shadow comparisons are available. Pass it as the
+Ship preserves RESULT.ledger.jsonl when lookup diagnostics are available. Pass it as the
 third argument with the proof_id from RESULT (WA_LEDGER_SHADOW_PROOF_ID or a per-run ID).
-Save both files before retrying. Only eligible Lua misses have shadow comparisons, against
-the green record sampled after the miss; this is not a replay of all lookup candidates.
+Save both files before retrying. For Lua and check misses, compare declared inputs plus
+what lookup actually read, against its first identity-compatible record or otherwise the
+newest rejected record. Only same-baseline Lua shadow facts can supplement that evidence.
 Absent or unsupported comparisons, including an unconfirmed cold start, remain unknown.
 Legacy results have no proof ID: the caller supplies the binding, not the missing history.
 Counts and worker_ms cover final Lua + checks rows (including skips); named_skips are separate.
