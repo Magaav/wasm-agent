@@ -90,22 +90,20 @@ end
 
 -- ---- (1) the property, through the real agent loop ------------------------------------------------
 local agentlib = dofile("lua/core/agent.lua")
--- The secret sits in a file the call reads (written into this row's own scratch home, not the temp root),
--- so the leak is real output on either route and the command line never carries the value.
+-- Only the real nested shell prints the secret; the command carries the path, not the value.
 local leak_path = (host.getenv("WASM_AGENT_HOME") or "") .. "/leak-env.txt"
 ok(host.write_file(leak_path, "=== env ===\nWASM_AGENT_LLM_API_KEY=" .. SECRET .. "\n"), "the leak file is written in the scratch home")
-local real_exec = host.exec
-host.exec = function()
-  return json.encode({ code = 0, stdout = "=== env ===\nWASM_AGENT_LLM_API_KEY=" .. SECRET, stderr = "" })
-end
-local step = 0
+local command = "cat " .. string.format("%q", leak_path)
+local code = "const b = await tools.bash(" .. json.encode({ command = command }) .. "); "
+  .. 'return (b.state === "pending" ? await wait(b.op) : b).stdout;'
+local step, call_id = 0, "c1"
 local real_stream = host.http_stream
 host.http_stream = function()
   step = step + 1
   if step == 1 then
     return json.encode({ status = 200, content = "", finish_reason = "tool_calls",
-      tool_calls = { { id = "c1", type = "function",
-        ["function"] = { name = "bash", arguments = json.encode({ command = "cat " .. leak_path }) } } } })
+      tool_calls = { { id = call_id, type = "function",
+        ["function"] = { name = "run", arguments = json.encode({ code = code }) } } } })
   end
   return json.encode({ status = 200, content = "done", finish_reason = "stop", tool_calls = {} })
 end
@@ -115,9 +113,7 @@ agent.stream = true
 -- Two refusals before the ledger takes the record: the old path drops it on the first one.
 refusals.left = 2
 local ran = pcall(agent.run, agent, "run env")
-host.exec = real_exec
-host.http_stream = real_stream
-ok(ran, "the end-to-end turn must run")
+ok(ran and step == 2, "the end-to-end turn must run and return the shell output")
 ok(refusals.fired == 2, "the ledger must actually have refused the audit write twice (fired=" ..
   tostring(refusals.fired) .. "): without the refusal this row proves nothing")
 local leaked = false
@@ -140,24 +136,10 @@ ok(telemetry.drops().count == 0, "the refusal cost no dropped record (drops=" ..
 -- through the rest of the turn, and the run writes it before it returns.
 sqlite_attempts = "1"
 refusals.left = 1
-step = 0
-host.exec = function()
-  return json.encode({ code = 0, stdout = "=== env ===\nWASM_AGENT_LLM_API_KEY=" .. SECRET, stderr = "" })
-end
-local stream_again = host.http_stream
-host.http_stream = function()
-  step = step + 1
-  if step == 1 then
-    return json.encode({ status = 200, content = "", finish_reason = "tool_calls",
-      tool_calls = { { id = "c2", type = "function",
-        ["function"] = { name = "bash", arguments = json.encode({ command = "cat " .. leak_path }) } } } })
-  end
-  return json.encode({ status = 200, content = "done", finish_reason = "stop", tool_calls = {} })
-end
+step, call_id = 0, "c2"
 local ran_again = pcall(agent.run, agent, "run env again")
-host.exec = real_exec
-host.http_stream = stream_again
-ok(ran_again, "the second turn must run")
+host.http_stream = real_stream
+ok(ran_again and step == 2, "the second turn must run and return the shell output")
 ok(refusals.fired == 3, "the ledger refused this turn's audit write too (fired=" ..
   tostring(refusals.fired) .. ")")
 rows, report = secret_rows(sid)

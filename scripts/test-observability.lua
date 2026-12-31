@@ -4,10 +4,7 @@ local json=dofile('lua/vendor/json.lua')
 local native_getenv=host.getenv
 local overrides={WASM_AGENT_LLM_API_KEY='test-only',WASM_AGENT_PROVIDER='opencode-go',
   WASM_AGENT_LLM_MODEL='deepseek-v4.1-flash',WASM_AGENT_PI_MODELS_STORE='missing-test-store',
-  WASM_AGENT_CONTEXT_BUDGET='0',WASM_AGENT_MAX_TOOL_ROUNDS='3',
-  -- The declared-tool surface: this row asserts that the short index keeps every full tool schema,
-  -- and CodeAct (the default since 17/11) declares no tool at all.
-  }
+  WASM_AGENT_CONTEXT_BUDGET='0',WASM_AGENT_MAX_TOOL_ROUNDS='3'}
 host.getenv=function(key) if overrides[key]~=nil then return overrides[key] end return native_getenv(key) end
 host.http=function() error('unexpected HTTP in hermetic test') end
 host.http_stream=host.http
@@ -212,7 +209,7 @@ local calls=0; local sent={}
 host.http_stream=function(_,_,_,body)
   calls=calls+1; sent[calls]=json.decode(body)
   if calls==1 then return json.encode({status=200,content='',reasoning='think',stream_complete=true,finish_reason='tool_calls',usage=raw,
-    tool_calls={{id='bad-write',type='function',['function']={name='write',arguments='{broken json'}}}}) end
+    tool_calls={{id='bad-run',type='function',['function']={name='run',arguments='{broken json'}}}}) end
   return json.encode({status=200,content=string.rep('ANSWER',2000),reasoning='final thought',stream_complete=true,finish_reason='stop',usage=raw,tool_calls={}})
 end
 local run=session('real-loop'); bot=agentlib.new(run,function() end,'master','master','')
@@ -262,21 +259,29 @@ local timing_round=0
 host.http_stream=function()
   timing_round=timing_round+1
   if timing_round==1 then return json.encode({status=200,content='',stream_complete=true,finish_reason='tool_calls',usage=raw,
-    tool_calls={{id='timed-bash',type='function',['function']={name='bash',arguments='{"command":"printf timed"}'}}}}) end
+    tool_calls={{id='timed-bash',type='function',['function']={name='run',
+      arguments=json.encode({code='return await tools.bash({command:"printf timed"});'})}}}}) end
   return json.encode({status=200,content='done',stream_complete=true,finish_reason='stop',usage=raw,tool_calls={}})
 end
 local timing_session=session('execution-phase-timing')
 check(agentlib.new(timing_session,function() end,'master','master',''):run('measure one local fixture')=='done','timed bash run completes')
 local timing_messages=memory.session_messages(timing_session,{all=true});local stored_tool
 for _,message in ipairs(timing_messages) do if message.role=='tool' then stored_tool=message end end
+check(stored_tool and stored_tool.content:find('"stdout":"timed"',1,true),'the script returned the nested bash output')
 check(stored_tool and not stored_tool.content:find('"timing"',1,true),'native phase detail stays out of model-visible tool results')
 local timing_events=telemetry.events(timing_session,0,100).events;local timed_tool
-for _,event in ipairs(timing_events) do if event.kind=='tool' and event.phase=='end' then timed_tool=event.payload end end
-check(timed_tool and timed_tool.execution_timing and timed_tool.execution_timing.schema_version==1
-  and timed_tool.execution_timing.complete,'native phase detail reaches aggregate telemetry')
+-- The outer run finishes last. Its wall clock is not the native command's phase breakdown.
+for _,event in ipairs(timing_events) do
+  if event.kind=='tool' and event.phase=='end' and event.payload.name=='bash' and event.payload.nested then
+    timed_tool=event.payload
+  end
+end
+check(timed_tool and timed_tool.ok,'the nested bash completed successfully')
 
 host.http_stream=function() return json.encode({status=200,content='partial',stream_complete=false,tool_calls={},usage=raw}) end
 local interrupted=agentlib.new(session('interrupted-stream'),function() end,'master','master','')
 check(not pcall(interrupted.run,interrupted,'test interruption'),'incomplete stream cannot become a completed turn')
+check(timed_tool.execution_timing and timed_tool.execution_timing.schema_version==1
+  and timed_tool.execution_timing.complete,'native phase detail reaches aggregate telemetry: '..json.encode(timed_tool))
 print('observability ok: '..cases..' assertions; zero model calls')
 print('observability_fixture_session='..run)
