@@ -6,9 +6,6 @@ local env=host.getenv
 local secret='fixture_private_value_79a0f12e_not_a_real_credential'
 local short_secret='fxt12345' -- 8 bytes -> 10-byte mask; exercises post-redaction expansion
 host.getenv=function(k)
- -- The JSON codemode tool call is what this row drives; CodeAct is the default since 17/11.
- if k=='WASM_AGENT_RAW_CODE' then return nil end
- if k=='WASM_AGENT_CODEMODE' then return 'native' end
  if k=='WASM_AGENT_LLM_API_KEY' then return secret end
  if k=='OPENAI_API_KEY' then return short_secret end
  if k=='WASM_AGENT_PROVIDER' then return 'opencode-go' end
@@ -64,16 +61,23 @@ end
 local function batch_call(names)
  return 'await tools.at("fixture-peer").read({path:'..json.encode(names[1])..'});'
 end
-local function run(name,tool,args,verify,saved_sid)
+local function code(name,source,verify,saved_sid)
  local sid=saved_sid or memory.start_session('','model boundary '..name,{user_id='master'})
  if not saved_sid then memory.set_session_workspace(sid,{required=true,state='allocated',worktree=root}) end
  local ctx={session_id=sid,user_id='master',role='master'}
  local rounds=0;local observed;local content;local events={}
- provider.complete_with=function(_,messages)
+ provider.complete_with=function(_,messages,offered)
   rounds=rounds+1
   local request=json.encode(messages);safe(request,name..' actual provider messages')
   save(name..'-request-'..rounds..'.json',request)
-  if rounds==1 then return {content='',finish_reason='tool_calls',tool_calls={{id='boundary-'..name,type='function',['function']={name=tool,arguments=json.encode(args)}}}} end
+  if rounds==1 then
+   local names={}
+   for _,schema in ipairs(offered)do names[schema['function'].name]=true end
+   check(names.run and not names.codemode and not names.tool_result and not names.read and not names.write,
+    name..' provider offers run, not direct primitives or the internal alias')
+   return {content='',finish_reason='tool_calls',tool_calls={{id='boundary-'..name,type='function',
+    ['function']={name='run',arguments=json.encode({code=source})}}}}
+  end
   check(rounds==2,'exact two mock rounds, no effect replay')
   for _,message in ipairs(messages)do if message.role=='tool' and message.tool_call_id=='boundary-'..name then content=message.content;observed=dofile('lua/core/tool_output.lua').parse_view(content) end end
   check(observed~=nil,name..' provider tool message exists')
@@ -91,13 +95,13 @@ local function run(name,tool,args,verify,saved_sid)
  local sse_tool,sse_text
  for _,encoded in ipairs(events)do
   local event=json.decode(encoded)
-  if event.type=='tool_result' and event.name==tool then
+  if event.type=='tool_result' and event.name=='run' then
    sse_text=contract.raw(encoded,at(parse(encoded),{'result'}));sse_tool=json.decode(sse_text)
   end
  end
  check(sse_tool~=nil,name..' SSE tool event present')
  -- Assert the EXACT serialized SSE JSON, not lossy ordinary json.decode/re-encode.
- if tool=='codemode' then verify(sse_tool,parse(sse_text),ctx,true) end
+ verify(sse_tool,parse(sse_text),ctx,true)
  save(name..'-sse.json','['..table.concat(events,',')..']')
  local row
  for _,message in ipairs(memory.session_messages(sid,{limit=100}))do if message.role=='tool' and message.tool_call_id=='boundary-'..name then row=message end end
@@ -114,12 +118,11 @@ local function run(name,tool,args,verify,saved_sid)
  end
  local session_content=json.decode(table.concat(session_parts)).content
  check(session_content==content,name..' session projected tool content preserved')
- if tool=='codemode' then verify(dofile('lua/core/tool_output.lua').parse_view(session_content),parse(session_content),ctx) end
+ verify(output.parse_view(session_content),parse(session_content),ctx)
  save(name..'-session.json',json.encode(session_pages))
  tool_rows[#tool_rows+1]={sid=sid,id=row.id,content=content}
  return observed,ctx
 end
-local function code(name,source,verify,sid)return run(name,'codemode',{code=source},verify,sid)end
 if env('WA_BOUNDARY_PHASE')=='restart' then
  local sid=assert(memory.meta_get('boundary-cached-session'));local cursor=assert(memory.meta_get('boundary-cached-cursor'))
  -- The cached page is a real answered batch (the routed form owns the cursor); presenting it through the
@@ -213,12 +216,17 @@ for slot_index,slot in ipairs(partial.shown[1].coverage)do
  local range=assert(slot.unread);local expected=original_bytes:sub(range.offset,range.offset+range.bytes-1)
  local pieces={};local offset=range.offset;local last=offset+range.bytes
  while offset<last do
-  local remain=last-offset;local original_page=output.read(range.sha256,offset,math.min(51200,remain))
-  local visible=run('recover'..reads,'tool_result',{sha256=range.sha256,offset=offset,limit=math.min(51200,remain)},function(r)
+  local remain=last-offset
+  local args={sha256=range.sha256,offset=offset,limit=math.min(51200,remain)}
+  local original_page=output.read(args.sha256,args.offset,args.limit)
+  local visible=code('recover'..reads,'await tools.tool_result('..json.encode(args)..'); await showCall({version:1,call:1});',function(script)
+   check(script.ok and #script.calls==1 and script.calls[1].name=='tool_result' and script.shown[1].complete,
+    'one script call shows the complete artifact page')
+   local r=script.shown[1].result
    check(r.content==clean_text(original_page.content) and r.next_offset==original_page.next_offset,'native original retrieval sanitized with original byte continuation')
    if slot_index==3 then check(r.content:find('authored-nontext-reference',1,true) and r.content:find('"type":"image"',1,true),'actual model receives recovered nontext reference, not an empty value')end
   end)
-  pieces[#pieces+1]=original_page.content:sub(1,remain);offset=visible.next_offset;reads=reads+1
+  pieces[#pieces+1]=original_page.content:sub(1,remain);offset=visible.shown[1].result.next_offset;reads=reads+1
  end
  check(table.concat(pieces)==expected and host.sha256(raw(ref))==ref.sha256,'whole original range recovered unchanged; sanitized display distinct')
 end

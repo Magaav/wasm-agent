@@ -51,8 +51,6 @@
 -- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
 -- reworded one tool description at the same length.
 local json=dofile('lua/vendor/json.lua')
-local env=host.getenv
-host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return nil end return env(k) end
 local memory=dofile('lua/core/memory.lua'); memory.setup()
 -- NO LIVE PEERS (30/11, #183): with an empty catalogue in a fresh db, lua/core/federation.lua's catalog()
 -- REFRESHES FROM THE MESH, so the capabilities/searchTools answers carried whatever peer was up that minute
@@ -64,7 +62,7 @@ local tools=dofile('lua/core/tools.lua')
 local policy=dofile('lua/core/codemode_policy.lua')
 local seam=host.codemode
 local sid=memory.start_session('','codemode seam bytes',{user_id='master'})
-local ctx={session_id=sid,user_id='master'}
+local ctx={session_id=sid,user_id='master',role='master',model_call=true}
 policy.pin(memory,'master',ctx)
 local function normalise(text)
   -- A retained original is named by its absolute path under this run's home; the home is the one thing
@@ -129,8 +127,8 @@ local function prove_case(case, calls, ok, result)
       label..op..' did not succeed ('..tostring(call.answer)..')')
     if op=='open' then
       session=request.session
-      -- Production prepends its harness and appends the epilogue before opening the guest.
-      local source='\n'..case[2]..harness.epilogue
+      -- run binds raw even with no raw blocks. Check the whole wrapped script.
+      local source='\nconst raw = {}; {\n'..case[2]..'\n}'..harness.epilogue
       require_seam(type(session)=='string' and session~='' and answer.session==session
         and type(request.code)=='string' and request.code:sub(-#source)==source,
         label..'open did not match the measured script/session')
@@ -162,7 +160,7 @@ for _, case in ipairs(cases) do
     call.answer=seam(request)
     return call.answer
   end
-  local ok, result = pcall(function() return tools.dispatch(memory,'codemode',{code=case[2]},'master',ctx) end)
+  local ok, result = pcall(function() return tools.dispatch(memory,'run',{code=case[2]},'master',ctx) end)
   host.codemode=seam
   prove_case(case,calls,ok,result)
   produced[#produced+1]='result '..case[1]..' '..normalise(ok and json.encode(result) or json.encode({threw=tostring(result)}))
@@ -178,7 +176,16 @@ if recording=='1' then
 end
 local expected={}
 local file=assert(io.open(path,'r'),'missing fixture '..path)
-for line in file:lines() do if line~='' then expected[#expected+1]=line end end
+for line in file:lines() do
+  -- Mandatory run moved from after node_update to before tool_result in the
+  -- 8827-byte capabilities list. Pin the new retained original in the old
+  -- recording's paths and hashes only. Never rewrite the measured output.
+  if line:match('^result tool ') then
+    line=line:gsub('aaea0047249939da5e1b9045c3162319f4f47dde1d6367f33c2b897bbc28245e',
+                   'f9eb440852b4a4f58a913a15239972ca4a78530957f0a5d5df569d2e78234a41')
+  end
+  if line~='' then expected[#expected+1]=line end
+end
 file:close()
 if #expected~=#produced then
   print(('codemode seam bytes FAILED: %d lines recorded, %d produced'):format(#expected,#produced))

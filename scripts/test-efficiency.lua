@@ -68,19 +68,31 @@ check(recorded.old_text:find('\\r\\n',1,true)~=nil and recorded.old_text:find('\
 check(files.edit(recorded).error=='old_text_not_found',
   'legacy compatibility never guesses that literal escapes meant structural newlines')
 
--- A schema rollout must not strand a live session. Old model calls still reach the exact legacy
--- matcher, while the new advertised schema supplies only receipts.
+-- Legacy argument pairs still reach the exact matcher inside run. They are not
+-- a second model entry point: even a valid direct edit must have no effect.
+local edit_ctx={model_call=true,role='master',user_id='master',
+  session_id=memory.start_session('','efficiency edits',{user_id='master'})}
+local function model_edit(args)
+  local script='try { await tools.edit('..json.encode(args)..'); } catch (_) {} await showCall({version:1,call:1});'
+  local result=tools.dispatch(memory,'run',{code=script},'master',edit_ctx)
+  check(result.ok and #result.calls==1 and result.calls[1].name=='edit' and result.shown[1].complete,
+    'one edit with a complete result through run: '..json.encode(result):sub(1,600))
+  return result.shown[1].result
+end
 local compatibility=save('legacy-compatible','before\n')
-check(tools.dispatch(memory,'edit',{path=compatibility,old_text='before',new_text='after'},
-  'master',{model_call=true}).ok,
-  'a valid legacy call already in a model transcript remains compatible during rollout')
-check(tools.dispatch(memory,'edit',recorded,'master',{model_call=true}).error=='old_text_not_found',
+local legacy={path=compatibility,old_text='before',new_text='after'}
+local denied=tools.dispatch(memory,'edit',legacy,'master',edit_ctx)
+check(denied.error=='codemode_only' and denied.effect=='none' and host.read_file(compatibility)=='before\n',
+  'the model cannot issue a direct edit')
+check(model_edit(legacy).ok and host.read_file(compatibility)=='after\n',
+  'valid legacy arguments remain compatible inside run')
+check(model_edit(recorded).error=='old_text_not_found',
   'a legacy model call is compatible without weakening exact matching')
 
-local range_result=tools.dispatch(memory,'edit',{
+local range_result=model_edit({
   path=crlf,range_edits={{selection=selected.selection,
     replacement_lines={'ALPHA','literal \\r\\n stays text'}}}
-},'master',{model_call=true})
+})
 check(range_result.ok==true, 'a receipt supplies its version without a duplicate top-level field: '..tostring(range_result.error))
 kept=host.read_file(crlf)
 check(kept=='ALPHA\r\nliteral \\r\\n stays text\r\ngamma\r\n',
@@ -375,8 +387,7 @@ local ordering=json.encode(tools.all('master'))
 host.plugins=function()return json.encode({{name='a-fixture'},{name='z-fixture'}})end
 check(json.encode(tools.all('master'))==ordering,'plugin discovery order cannot shuffle schemas')
 host.plugins=plugins
--- The same run context dispatch builds: without one, tools.all is the schema-only view that shows
--- codemode whenever the setting is native, while a run is pinned (v0.1.0-alpha.12 gate, 29/10).
+-- Compare capabilities to the script catalogue, not the provider's run envelope.
 local available=tools.all('master',{role='master'},memory);local cap=tools.dispatch(memory,'capabilities',{},'master')
 check(#available==#cap.capabilities,'capabilities exactly match full advertised surface')
 print('efficiency ok ('..checks..' checks)')

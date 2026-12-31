@@ -8,8 +8,8 @@
 -- Two things are proven here, model-free and without a provider:
 --   1. the stream assembly keeps a name that arrived in ANY delta (the host side of it is the Rust
 --      `tool_call_assembly_tests`, over recorded opencode-go streams);
---   2. a call that still arrives nameless is REPAIRED from its arguments when they fit exactly one
---      tool - it runs, its result carries one sentence saying which tool it became - and otherwise it
+--   2. a nameless call is repaired when its arguments identify one tool. A recovered run executes
+--      and names the repair; a recovered primitive still cannot bypass run. An unidentifiable call
 --      is refused once, not retryable, with a fix that names the shape that works and never the
 --      wrapping that caused the second half of the outage.
 local json=dofile('lua/vendor/json.lua')
@@ -17,7 +17,7 @@ local real_getenv=host.getenv
 local overrides={WASM_AGENT_PROVIDER='opencode-go',WASM_AGENT_LLM_API_KEY='fixture-only',
   WASM_AGENT_LLM_MODEL='deepseek-v4.1-flash',WASM_AGENT_PI_MODELS_STORE='missing-test-store',
   WASM_AGENT_CONTEXT_BUDGET='0',WASM_AGENT_MAX_TOOL_ROUNDS='4',
-  } -- native tool calls are what this test repairs (CodeAct is the default since 17/11)
+  }
 host.getenv=function(k) if overrides[k]~=nil then return overrides[k] end return real_getenv(k) end
 host.http=function() error('unexpected network in toolname fixture') end
 host.http_stream=function() error('no stream was stubbed for this step') end
@@ -80,12 +80,12 @@ local calls,repairs=provider.repair_calls({call('',{code='return 1'})},shown,too
 check(calls[1]['function'].name=='run','{code} is repaired to the declared door, run')
 check(repairs['call_none'].named=='run' and repairs['call_none'].name_missing,'the repair is recorded as a recovered name')
 calls,repairs=provider.repair_calls({call('',{command='echo ok'})},shown,tools.all('master'))
-check(calls[1]['function'].name=='bash','{command} is repaired to bash, the tool this turn showed')
+check(calls[1]['function'].name=='bash','{command} identifies bash in the script catalogue, not authority to call it directly')
 calls=provider.repair_calls({call('',{command='echo ok',timeout_seconds=5})},shown,tools.all('master'))
 check(calls[1]['function'].name=='bash','optional keys a tool declares do not break the match')
 -- the model's wrapped form: {name,arguments} sent as the arguments themselves
 calls,repairs=provider.repair_calls({call('',{name='bash',arguments={command='echo wrapped'}})},shown,tools.all('master'))
-check(calls[1]['function'].name=='bash','the wrapped form is unwrapped to its own tool')
+check(calls[1]['function'].name=='bash','the wrapped form identifies its target without bypassing the dispatcher')
 check(calls[1]['function'].arguments=='{"command":"echo wrapped"}','the wrapper is gone and the inner arguments are kept')
 check(repairs['call_none'].how=='wrapped','the wrapped form is recorded as such')
 -- The wrapper cannot smuggle in a tool this turn never offered: the envelope stays the boundary.
@@ -121,9 +121,6 @@ check(not tostring(error_result.fix):lower():find('arguments:{',1,true)
   'the fix never suggests wrapping {name,arguments} inside the arguments: '..tostring(error_result.fix))
 check(tostring(error_result.fix):find('in the tool call itself',1,true)~=nil,
   'the fix says the tool is named in the call itself: '..tostring(error_result.fix))
-check(tostring(error_result.fix):find('codemode',1,true)~=nil
-  and tostring(error_result.fix):find('{"code":"..."}',1,true)~=nil,
-  'the fix carries a concrete example: '..tostring(error_result.fix))
 
 -- ---- 4. the loop: a repaired call RUNS, its result says which tool it became -------------------
 local function run_loop(kind,answer_calls)
@@ -145,30 +142,37 @@ local function run_loop(kind,answer_calls)
   for _,row in ipairs(memory.session_messages(sid,{all=true})) do rows[#rows+1]=row end
   return reply,rows,events
 end
-local reply,rows=run_loop('bash',{call('',{command='echo toolname-repaired'})})
-check(reply=='fixture finished','the run finished after a repaired call')
-local assistant_row,tool_row
-for _,row in ipairs(rows) do
-  if row.role=='assistant' and type(row.tool_calls)=='table' and #row.tool_calls>0 then assistant_row=row end
-  if row.role=='tool' then tool_row=row end
+local function repaired(kind,marker,wrapped)
+  local args={code='return await tools.bash({command:"echo '..marker..'"})'}
+  local reply,rows=run_loop(kind,{call('',wrapped and {name='run',arguments=args} or args)})
+  check(reply=='fixture finished',kind..': the run finished after a repaired call')
+  local assistant_row,tool_row
+  for _,row in ipairs(rows) do
+    if row.role=='assistant' and type(row.tool_calls)=='table' and #row.tool_calls>0 then assistant_row=row end
+    if row.role=='tool' then check(not tool_row,kind..': only one result');tool_row=row end
+  end
+  local stored=assistant_row and assistant_row.tool_calls[1]['function']
+  check(stored and stored.name=='run' and json.decode(stored.arguments).code==args.code,
+    kind..': stored call carries the recovered name and exact unwrapped code')
+  check(tool_row and tool_row.tool_name=='run',kind..': the repaired call ran as run')
+  local result=json.decode(tool_row.content)
+  check(result.ok and #result.calls==1 and result.calls[1].name=='bash' and result.calls[1].status==200,
+    kind..': exactly one successful nested bash call')
+  check(result.returned.ok and result.returned.stdout:find(marker,1,true),kind..': the command really ran')
+  check(result.normalized=='repaired: the tool name was missing; the arguments fit only run',
+    kind..': the result carries the one-line note: '..tostring(result.normalized))
 end
-check(assistant_row~=nil and assistant_row.tool_calls[1]['function'].name=='bash',
-  'the stored call carries the recovered name, not the unnamed placeholder')
-check(tool_row~=nil and tool_row.tool_name=='bash','the repaired call ran as bash')
-local tool_result=json.decode(tool_row.content)
-check(tostring(tool_result.stdout):find('toolname-repaired',1,true)~=nil,'the command really ran')
-check(tool_result.normalized=='repaired: the tool name was missing; the arguments fit only bash',
-  'the result carries the one-line note: '..tostring(tool_result.normalized))
+repaired('bash','toolname-repaired',false)
+repaired('wrapped','wrapped-form',true)
 
-local reply2,rows2=run_loop('wrapped',{call('',{name='bash',arguments={command='echo wrapped-form'}})})
-check(reply2=='fixture finished','the run finished after a wrapped call')
-local wrapped_result
-for _,row in ipairs(rows2) do
-  if row.role=='tool' then wrapped_result=json.decode(row.content) end
+-- Identifying a primitive is not permission to execute it outside run.
+local direct_reply,direct_rows=run_loop('direct',{call('',{command='echo must-not-run'})})
+local denied
+for _,row in ipairs(direct_rows) do
+  if row.role=='tool' and row.tool_name=='bash' then denied=json.decode(row.content) end
 end
-check(tostring(wrapped_result.stdout):find('wrapped-form',1,true)~=nil,'the unwrapped arguments ran')
-check(wrapped_result.normalized=='repaired: the tool name was missing; the arguments fit only bash',
-  'the wrapped call carries the same note')
+check(direct_reply=='fixture finished' and denied and denied.error=='codemode_only' and denied.effect=='none',
+  'the dispatcher refuses a recovered primitive without effect')
 
 local reply3,rows3=run_loop('refused',{call('',{query='Laura'})})
 local refused_result,refused_name
@@ -178,6 +182,12 @@ end
 check(reply3=='fixture finished','the run continues after one refusal and the model answers')
 check(refused_name==provider.UNNAMED_CALL and refused_result.error=='tool_call_name_missing',
   'a call nothing identifies is still refused by name')
-check(refused_result.retryable==false,'and that refusal is not retryable')
+check(refused_result.retryable==false and refused_result.effect=='none','and that refusal is not retryable and has no effect')
+
+-- The example the model actually receives must name a callable provider tool, not the internal alias.
+check(refused_result.fix==error_result.fix,'the stored refusal keeps the concrete recovery advice')
+check(tostring(error_result.fix):find('`run`',1,true)~=nil
+  and tostring(error_result.fix):find('{"code":"..."}',1,true)~=nil,
+  'the fix carries a concrete run example: '..tostring(error_result.fix))
 
 print(string.format('toolname repair: %d checks, 0 failed, 0 skipped',checks))
