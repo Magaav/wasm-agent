@@ -3,6 +3,9 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {mount} from '../ui/omni.js';
+// Synthetic controls for scripts/tui-evidence.mjs and docs/TUI-ACCEPTANCE.md.
+// Never read or generate a reviewer's device observations here.
+import '../tests/tui-evidence.mjs';
 
 const file = name => new URL('../' + name, import.meta.url);
 const read = name => readFileSync(file(name), 'utf8');

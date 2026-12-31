@@ -4,7 +4,8 @@ import {readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 
 const required = [
-  'auto wa-term', 'auto omni-terminal', 'auto chromium',
+  'auto wa-term', 'auto omni_reference', 'auto streaming_paste',
+  'auto omni-terminal', 'auto chromium',
   'physical windows-terminal', 'physical android-termux', 'physical macos-terminal',
   'physical ios-safari', 'physical web-browser', 'physical linux-foot',
 ];
