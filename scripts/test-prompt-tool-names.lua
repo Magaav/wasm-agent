@@ -46,6 +46,13 @@ local function check_case(label, role, sections, declared, catalog, mode)
   for name in pairs(declared) do permitted[name] = true end
   local role_catalog = names_of(tools.catalog(role))
   local indexed = {}
+  local script={}
+  if declared.run then
+    local lookup=dofile('lua/core/codemode.lua').lookup(catalog,function()return {status='ready'}end)
+    for _,item in ipairs(lookup.discover({'*',{limit=200}})) do
+      if item.callable then script[item.name]=true end
+    end
+  end
   local stack = sections.stack or ""
   for name in stack:gmatch("\n%- ([%w_]+)[:\n]") do indexed[name] = true end
   -- Full mode lists every visible skill's metadata; a description names the tools its procedure
@@ -57,7 +64,7 @@ local function check_case(label, role, sections, declared, catalog, mode)
   local strict = (sections.generic or "") .. "\n" .. stack:gsub("<available_skills>.-</available_skills>", "")
   for name in pairs(mentioned(strict)) do
     local via_call = strict:find('tool_call(name="' .. name .. '"', 1, true) ~= nil
-    local reachable = declared[name] or (mode == "progressive" and (indexed[name] or via_call))
+    local reachable = declared[name] or script[name] or (mode == "progressive" and (indexed[name] or via_call))
     ok(reachable and permitted[name], label .. ": generic/stack names `" .. name .. "`, which this envelope cannot call")
   end
   local files = (sections.workflow or "") .. "\n" .. (sections.project or "")
@@ -74,7 +81,7 @@ local function check_case(label, role, sections, declared, catalog, mode)
         -- found through `tool_search` and called from a script. The item here is that no *built-in* is
         -- unreachable; the connector index completeness is `scripts/test-codemode-boundary.lua` and
         -- `scripts/test-whatsapp-one.lua`.
-        ok(indexed[name] or policy.connector(name),
+        ok(indexed[name] or script[name] or policy.connector(name) or (declared.run and dofile("lua/core/codemode.lua").DIRECT_ONLY[name]),
           label .. ": permitted tool `" .. name .. "` is missing from the on-demand index")
       end
     end

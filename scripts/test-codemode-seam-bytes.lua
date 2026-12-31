@@ -50,9 +50,9 @@
 -- RE-RECORDED 15/12 for factory-boring item 17 (worktree release reclaims ignored build scratch): one line moved,
 -- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
 -- reworded one tool description at the same length.
+-- RE-RECORDED on the candidate component with mandatory run: only the capabilities digest
+-- changes versus main with tui_refresh (same 8949 bytes; run moved before tool_result in the catalogue).
 local json=dofile('lua/vendor/json.lua')
-local env=host.getenv
-host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return nil end return env(k) end
 local memory=dofile('lua/core/memory.lua'); memory.setup()
 -- NO LIVE PEERS (30/11, #183): with an empty catalogue in a fresh db, lua/core/federation.lua's catalog()
 -- REFRESHES FROM THE MESH, so the capabilities/searchTools answers carried whatever peer was up that minute
@@ -64,7 +64,7 @@ local tools=dofile('lua/core/tools.lua')
 local policy=dofile('lua/core/codemode_policy.lua')
 local seam=host.codemode
 local sid=memory.start_session('','codemode seam bytes',{user_id='master'})
-local ctx={session_id=sid,user_id='master'}
+local ctx={session_id=sid,user_id='master',role='master',model_call=true}
 policy.pin(memory,'master',ctx)
 local function normalise(text)
   -- A retained original is named by its absolute path under this run's home; the home is the one thing
@@ -129,8 +129,8 @@ local function prove_case(case, calls, ok, result)
       label..op..' did not succeed ('..tostring(call.answer)..')')
     if op=='open' then
       session=request.session
-      -- Production prepends its harness and appends the epilogue before opening the guest.
-      local source='\n'..case[2]..harness.epilogue
+      -- run binds raw even with no raw blocks. Check the whole wrapped script.
+      local source='\nconst raw = {}; {\n'..case[2]..'\n}'..harness.epilogue
       require_seam(type(session)=='string' and session~='' and answer.session==session
         and type(request.code)=='string' and request.code:sub(-#source)==source,
         label..'open did not match the measured script/session')
@@ -162,7 +162,7 @@ for _, case in ipairs(cases) do
     call.answer=seam(request)
     return call.answer
   end
-  local ok, result = pcall(function() return tools.dispatch(memory,'codemode',{code=case[2]},'master',ctx) end)
+  local ok, result = pcall(function() return tools.dispatch(memory,'run',{code=case[2]},'master',ctx) end)
   host.codemode=seam
   prove_case(case,calls,ok,result)
   produced[#produced+1]='result '..case[1]..' '..normalise(ok and json.encode(result) or json.encode({threw=tostring(result)}))

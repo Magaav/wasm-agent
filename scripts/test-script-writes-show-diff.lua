@@ -25,9 +25,6 @@ local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
   scratch = os.getenv('GATE_ROOT') or os.getenv('TMPDIR') or '' })
 if reason then error('this test refuses to run (' .. reason .. ')') end
 
--- Code mode is a policy setting AND an asset: both are named here rather than assumed.
-local env = host.getenv
-host.getenv = function(key) if key == 'WASM_AGENT_CODEMODE' then return 'native' end return env(key) end
 local memory = dofile('lua/core/memory.lua'); memory.setup()
 local tools = dofile('lua/core/tools.lua')
 local changeset = dofile('lua/core/changeset.lua')
@@ -100,7 +97,7 @@ local function context(events, session)
     emit = events and function(event) events[#events + 1] = event end or nil }
 end
 local function dispatch(ctx, code)
-  return tools.dispatch(memory, 'codemode', { code = code }, 'master', ctx)
+  return tools.dispatch(memory, 'run', { code = code }, 'master', ctx)
 end
 local function quoted(text) return json.encode(tostring(text)) end
 
@@ -198,12 +195,20 @@ check(not json.encode(silent):find('Create(', 1, true),
 -- card that arrived while a code-mode block was still open would have been written inside it and then
 -- overwritten when the block settled. The seam is at the dispatcher, so it is pinned there: with a
 -- queue on the ctx, a change is QUEUED and not emitted; the drain is what the reader sees.
-local in_call, queue_ctx = {}, { session_id = sid, user_id = 'master', changes = changeset.new(),
-  watch_changes = true, emit = function(event) in_call[#in_call + 1] = event end, change_queue = {} }
-local wrote = tools.dispatch(memory, 'write', { path = work .. '/queued.txt', content = 'q\n' },
-  'master', queue_ctx)
-check(type(wrote) == 'table' and wrote.ok == true, 'a direct write ran through the same door')
-check(#in_call == 0, 'nothing was drawn while the call was still open (got ' .. #in_call .. ')')
+local function write_script(path, content)
+  return 'return await tools.write(' .. json.encode({ path = path, content = content }) .. ');'
+end
+local in_call = {}
+local queue_ctx = context(in_call)
+queue_ctx.change_queue = {}
+local wrote = dispatch(queue_ctx, write_script(work .. '/queued.txt', 'q\n'))
+check(type(wrote) == 'table' and wrote.ok == true and host.read_file(work .. '/queued.txt') == 'q\n',
+  'the nested write ran through the same door')
+-- Nested call progress can be live, but the card must wait for the enclosing result.
+check(#in_call > 0, 'the listener saw the nested call while the script was open')
+for _, event in ipairs(in_call) do
+  check(event.type == 'codemode_call', 'only call progress while the script is open (got ' .. tostring(event.type) .. ')')
+end
 check(#queue_ctx.change_queue == 1, 'the change waits in the run queue (got ' .. #queue_ctx.change_queue .. ')')
 local queued_event = queue_ctx.change_queue[1] or {}
 check(queued_event.type == 'change' and queued_event.path == work .. '/queued.txt' and queued_event.created == true,
@@ -247,7 +252,7 @@ check(chat ~= nil, 'chat.lua loads (its event filter is what a terminal run hand
 -- ---- 5. through the AGENT LOOP, which is what a `wa chat` turn runs ------------------------
 -- The dispatcher's card is not the product until the loop carries it: this is the path where the
 -- event used to be emitted (only for a call NAMED write or edit) and where a SECOND emitter would
--- draw every direct write twice. Both facts are pinned here, in order: the call's result row first,
+-- draw a write twice. Both facts are pinned here, in order: the call's result row first,
 -- then its card, and exactly one card.
 --
 -- The model is a fixture, never the network: the vault is refused by name (scripts/lib/test-provider.lua)
@@ -277,8 +282,7 @@ provider.complete_with = function(_, _messages)
   if rounds == 1 then
     return { content = '', finish_reason = 'tool_calls',
       tool_calls = { { id = 'loop-write', type = 'function',
-        ['function'] = { name = 'write',
-          arguments = json.encode({ path = loop_target, content = 'a\nb\n' }) } } } }
+        ['function'] = { name = 'run', arguments = json.encode({ code = write_script(loop_target, 'a\nb\n') }) } } } }
   end
   return { content = 'LOOP-DONE', finish_reason = 'stop', tool_calls = {} }
 end
@@ -289,15 +293,16 @@ provider.complete_with = real_complete
 dofile = original_dofile
 host.http, host.http_stream = real_http, real_stream
 host.getenv = fixture_env
-check(answer == 'LOOP-DONE', 'the loop finished its two mock rounds (got ' .. tostring(answer) .. ')')
+check(host.read_file(loop_target) == 'a\nb\n', 'the nested write reached the workspace')
+check(rounds == 2 and answer == 'LOOP-DONE', 'the loop finished its two mock rounds (got ' .. tostring(answer) .. ')')
 local result_at, change_at, change_count = nil, nil, 0
 for index, event in ipairs(loop_events) do
-  if event.type == 'tool_result' and event.name == 'write' then result_at = index end
+  if event.type == 'tool_result' and event.name == 'run' then result_at = index end
   if event.type == 'change' and event.path == loop_target then
     change_at = index; change_count = change_count + 1
   end
 end
-check(result_at ~= nil, 'the loop emitted the write call own result row')
+check(result_at ~= nil, 'the loop emitted the enclosing run result row')
 check(change_count == 1, 'exactly one card for that call, never two (got ' .. change_count .. ')')
 check(result_at ~= nil and change_at ~= nil and result_at < change_at,
   'and the card is drained AFTER the result row (' .. tostring(result_at) .. ' < ' .. tostring(change_at) .. ')')

@@ -155,6 +155,57 @@ do
  check(said:find('\\"callable\\":false',1,true)~=nil,'(c) and discovery says it is not callable: '..said:sub(1,500))
 end
 
+-- A parent's catalogue is not a child's. Exercise the actual sandbox and both
+-- discovery spellings with a synthetic connector. No connector call is made.
+do
+ local catalog=tools.catalog
+ tools.catalog=function(role)
+  local list=catalog(role)
+  for _,name in ipairs({'mcp_fixture_visible_1234','mcp_fixture_private_5678'}) do
+   list[#list+1]={type='function',['function']={name=name,description='Fixture',parameters={type='object',properties={}}}}
+  end
+  return list
+ end
+ for _,grant in ipairs({false,true}) do
+  local sid=memory.start_session('','judge grants',{user_id='master'})
+  local ctx={role='master',session_id=sid,user_id='master',subagent={id='orchestration-worker',
+    allowed={read=true,write=true,edit=true,bash=true,capabilities=true,run=true,codemode=true,mcp_fixture_visible_1234=grant}}}
+  policy.pin(memory,'master',ctx)
+  local r=run([[
+   const list=(await searchTools("*",{limit:200})).map(x=>x.name);
+   const grants=(await capabilities()).capabilities;
+   const a=(await searchTools("select:mcp_fixture_visible"))[0];
+   const b=await describeTool("mcp_fixture_private_5678");
+   text(JSON.stringify({list,grants,ok:a.callable===true,miss:b.found===false})); return 1
+  ]],ctx)
+  check(r.ok==true,'discovery completed: '..json.encode(r):sub(1,500))
+  local view=json.decode(printed(r))
+  check(view.ok==grant and view.miss,'exact and stem discovery respect grants: '..printed(r))
+  for _,names in ipairs({view.list,view.grants}) do
+   local set={};for _,name in ipairs(names) do set[name]=true end
+   check((set.mcp_fixture_visible_1234==true)==grant and not set.mcp_fixture_private_5678 and not set.mcp,'wildcard and capabilities match grants')
+  end
+ end
+ tools.catalog=catalog
+end
+
+-- Local children discover the layer control surface, not the operator's
+-- complete schema. Visibility never implies permission to start children.
+for _,parent in ipairs({false,true}) do
+ local sid=memory.start_session('','judge control',{user_id='master'})
+ local ctx={role='master',session_id=sid,user_id='master',subagent={id='orchestration-worker',depth=1,may_spawn=parent,
+  allowed={read=true,write=true,edit=true,bash=true,run=true,codemode=true,capabilities=true}}}
+ policy.pin(memory,'master',ctx)
+ local r=run([[const d=(await searchTools("select:subagent"))[0];
+   const caps=await capabilities();
+   text(JSON.stringify({ok:d.callable,actions:d.parameters.properties.action.enum,has:caps.capabilities.includes("subagent")})); return 1]],ctx)
+ check(r.ok,'child discovery: '..json.encode(r):sub(1,450))
+ local view=json.decode(printed(r));local actions={}
+ for _,action in ipairs(view.actions) do actions[action]=true end
+ check(view.ok and view.has and actions.report and actions.status and not actions.steer_session,'layered control, report only upwards')
+ check((actions.start==true)==parent,'only a delegating parent is shown start')
+end
+
 -- The door stays closed inside a script.
 do
  local _,ctx=session('door')

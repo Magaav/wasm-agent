@@ -136,18 +136,15 @@ do
 end
 
 -- ---------------------------------------------------------------- the two cited differences
--- A child whose profile allows code mode keeps exactly the tools its profile allows. a27490af emptied
--- this list, but not because of the mode: its A/B arm answered "fence" whenever WASM_AGENT_RAW_CODE was
--- unset, and that arm's allow-list (no tools) filtered the child; 1468bc53 made the arm read WA_AB_ARM.
--- The two rows that named a mode here described the removed codemode surface; the child that CAN run
--- code is asserted by the arm-B rows above (it declares the run tool alone). What survives is the child
--- that cannot code at all: the one door must never take its only way to act.
-
--- child's only way to act.
+-- An explore profile without a run grant still uses the same transport. This
+-- supplies no ambient permissions and does not erase the child's actual grants.
 local read_only = build({ WASM_AGENT_RAW_CODE = '', WASM_AGENT_ENVELOPE_MODE = 'full' },
-  { id = 'explore', allowed = { 'read', 'bash', 'ls' } })
-eq(names_of(read_only.tools), 'bash,ls,read', 'a native child without code mode keeps the tools it was given')
-
-
+  { id = 'explore', allowed = { 'read', 'ls' } })
+eq(names_of(read_only.tools), 'run', 'a read-only child declares only the transport')
+has(read_only.system, 'Your tools (and only these):', 'the grant index remains visible')
+eq(names_of(read_only.bot.prefix.catalog), 'ls,read', 'the grant catalogue contains only the allowed tools')
+has(read_only.system, '\n- read', 'the child keeps its read grant')
+has(read_only.system, '\n- ls', 'the child keeps its directory listing grant')
+ok(not read_only.system:find('tools.bash',1,true), 'a read-only child sees no shell advice')
 
 print('prompt golden ok (' .. checks .. ' checks)')

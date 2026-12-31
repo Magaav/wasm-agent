@@ -101,8 +101,8 @@ ctx.codemode_nested=true
 local nested=tools.dispatch(memory,'mcp_mail_list_messages_deadbeef',{},'master',ctx)
 ctx.codemode_nested=nil
 check(not tostring(nested.error):find('codemode_only',1,true),'nested connector call passes the gate')
-local off={session_id=sid,user_id='master',codemode_policy={enabled=false}}
-check(not tostring(tools.dispatch(memory,'mcp_mail_list_messages_deadbeef',{},'master',off).error):find('codemode_only',1,true),'code mode off keeps connectors ordinary')
+local off={session_id=sid,user_id='master',model_call=true,codemode_policy={enabled=false}}
+check(tools.dispatch(memory,'mcp_mail_list_messages_deadbeef',{},'master',off).error=='codemode_only','legacy off cannot bypass the model fence')
 check(not policy.connector('web_search') and not policy.connector('web_read'),'web is not gated: outer calls stay allowed')
 
 -- Prompt projection drops connectors; the hint names them.

@@ -293,7 +293,7 @@ end
 -- The mode the run worked in: code mode's own spelling (`only`, `first`, `codemode`...) because that
 -- is the switch every friction note about the harness is really about.
 -- ONE PATH (Victor 21/11): a turn's note carries the transport this build has, and there is nothing
--- left to ask - the switch and its modes are gone (lua/core/raw_code.lua, M.switch_refusal).
+-- left to ask - the switch and its modes are gone.
 function M.mode_of()
   return "native"
 end

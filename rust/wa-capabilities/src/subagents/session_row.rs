@@ -69,6 +69,15 @@ impl Sink {
         outcome
     }
 
+    // Supervision can move while a run is alive. The immutable task spec records who
+    // granted its permissions, not who now owns its inbox and completion.
+    pub fn supervises(&self, session: &str, owner: &str, caller: &str) -> Result<bool, String> {
+        let Some(path) = &self.path else { return Ok(false) };
+        let conn = wa_sqlite::open(path).map_err(|e| e.to_string())?;
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND kind='child' AND user_id=?2 AND parent_session_id=?3)",
+            [session, owner, caller], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
     fn report(&self, what: &str, id: &str, outcome: Result<usize, String>) {
         if let Err(error) = outcome {
             eprintln!("[subagents] session row {what} for {id} not written: {error}");

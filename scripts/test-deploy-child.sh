@@ -118,10 +118,9 @@ CHILD_FILE="$WORK/child-task.txt"
 printf '%s\n' "the child reads this file: child-fixture-ok" > "$CHILD_FILE"
 
 # ------------------------------------------------------------------------------ the stub model (loopback only)
-# Two behaviours, told apart by the marker the parent's own task text carries: the PARENT'S first answer asks for
-# a real `subagent start` (profile explore, the marker in the task), its second answers; the CHILD'S first answer
-# asks for a real `read` of a file this row wrote, its second answers. Both delays are files, so the row controls
-# when each call returns and can therefore write the deploy request while the child is INSIDE a call.
+# The system prompt distinguishes the two callers. Both use CodeAct: the PARENT'S first run starts a real
+# explore child, the CHILD'S first run reads a file this row wrote, and each answers after its tool result.
+# File-controlled delays let the row write the deploy request while the child is INSIDE a call.
 cat > "$WORK/model.mjs" <<'JS'
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -136,9 +135,9 @@ function chunk(delta, finish) {
     choices: [{ index: 0, delta, finish_reason: finish }],
     usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + '\n\n';
 }
-function toolCall(name, args) {
-  return chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'call-' + name + '-1', type: 'function',
-    function: { name, arguments: JSON.stringify(args) } }] }, null) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n';
+function runCall(code) {
+  return chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'call-run-1', type: 'function',
+    function: { name: 'run', arguments: JSON.stringify({ code }) } }] }, null) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n';
 }
 function answer(text) {
   return chunk({ role: 'assistant', content: text }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n';
@@ -153,7 +152,6 @@ const server = createServer((request, response) => {
     // WHO IS ASKING: the parent and the child differ in their SYSTEM prompt (the child gets its profile's own
     // instructions and child rules; the parent gets the master prompt), and in nothing else this stub can see. The
     // task marker cannot be used: the parent's own transcript quotes it in the tool call it made.
-    const transcript = JSON.stringify(messages);
     const system = String((messages.find((m) => m && m.role === 'system') || {}).content || '');
     if (!parentSystem) parentSystem = system;
     const isChild = system !== parentSystem;
@@ -168,11 +166,12 @@ const server = createServer((request, response) => {
         // continuation), and that is the only thing that distinguishes "given back" from "never stopped".
         const asked = String(([...messages].reverse().find((m) => m && m.role === 'user') || {}).content || '').replace(/\s+/g, ' ');
         appendFileSync(childPrompts, asked.slice(0, 200) + '\n');
-        response.end(withTools ? answer('child-answer-ok') : toolCall('read', { path: childFile }));
+        response.end(withTools ? answer('child-answer-ok')
+          : runCall(`return await tools.read(${JSON.stringify({ path: childFile })});`));
       } else {
         response.end(withTools ? answer('parent-ok')
-          : toolCall('subagent', { action: 'start', profile: 'explore',
-              prompt: 'CHILD-TASK-MARKER read the file and report one line' }));
+          : runCall(`return await tools.subagent({ action: 'start', profile: 'explore',
+              prompt: 'CHILD-TASK-MARKER read the file and report one line' });`));
       }
     };
     if (wait) setTimeout(send, wait); else send();

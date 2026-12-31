@@ -9,6 +9,7 @@
 //   headers  - the provider accepted the request and sent no response headers at all (30 s hold)
 //   stream   - one content chunk arrived, then ten seconds of silence mid-stream
 //   bash     - a local shell call (sleep 30) is running
+//   detached - the script is waiting on a detached shell that must outlive the stop
 //   remote   - tools.at(peer).read to a peer endpoint that accepts and never answers (P3: remote is retired)
 //   subagent - a supervised child whose own provider call is held
 //
@@ -109,31 +110,17 @@ function resetScenario(name, opts) {
   state.heldMs = state.opts.holdMs || 30000;
   peerConnections = 0;
 }
-const completions = () => state.requests.filter(entry => !entry.child);
 const childRequests = () => state.requests.filter(entry => entry.child);
-const peerCalls = () => state.requests.filter(entry => entry.path === '/node/call');
+const providerCalls = () => state.requests.filter(entry => entry.path.endsWith('/chat/completions') && !entry.child);
 
 function sse(res, chunk) { res.write('data: ' + JSON.stringify(chunk) + '\n\n'); }
 function answerChunk(text, finish) {
   return {id: 'esc-1', choices: [{index: 0, delta: finish ? {role: 'assistant'} : {role: 'assistant', content: text},
     finish_reason: finish || null}]};
 }
-function toolCallChunk(name, args) {
+function runChunk(code) {
   return {id: 'esc-1', choices: [{index: 0, delta: {role: 'assistant', tool_calls: [{index: 0, id: 'call_1',
-    type: 'function', function: {name: name, arguments: JSON.stringify(args)}}]}, finish_reason: null}]};
-}
-// The tool result of the previous round, as the model would read it back: the child's task id is in
-// there, which is how this fixture can ask for a wait on the very child it just started.
-function toolResultText(body) {
-  try {
-    const parsed = JSON.parse(body);
-    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const message = messages[i];
-      if (message && message.role === 'tool') return String(message.content || '');
-    }
-  } catch (error) { /* not a shape this fixture knows: the scenario then has no id and says so */ }
-  return '';
+    type: 'function', function: {name: 'run', arguments: JSON.stringify({code})}}]}, finish_reason: null}]};
 }
 
 const server = http.createServer((req, res) => {
@@ -144,7 +131,7 @@ const server = http.createServer((req, res) => {
     const url = String(req.url || '');
     const entry = {path: url, at: Date.now(), method: req.method, body};
     if (process.env.ESC_DEBUG) console.log('arrival +' + (Date.now() - (state.typedAt || Date.now())) + 'ms ' + req.method + ' ' + url
-      + (url.includes('completions') ? ' tools=[' + ['remote', 'subagent', 'bash'].filter(n => body.includes('"name":"' + n + '"')).join(',') + ']' : ''));
+      + (url.includes('completions') ? ' tools=[' + ['run', 'remote', 'subagent', 'bash'].filter(n => body.includes('"name":"' + n + '"')).join(',') + ']' : ''));
     if (url === '/nodes') {
       // ONE scenario needs a peer in the roster and every other one must not have any: a peer whose
       // capabilities cannot be read makes the idle prefetch and the turn's own view snapshot wait for
@@ -191,16 +178,7 @@ const server = http.createServer((req, res) => {
       // A supervised child's provider call: silent, so the parent is waiting on the child.
       return;
     }
-    const round = completions().length;
-    if (opts.reply === 'bash-tool') {
-      if (round > 1) return; // the request AFTER the shell: held, and never reached in a passing run
-      res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
-      sse(res, toolCallChunk('bash', {command: 'sleep 30'}));
-      sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
-      res.write('data: [DONE]\n\n');
-      res.end();
-      return;
-    }
+    const round = providerCalls().length;
     if (opts.reply === 'warm-tool') {
       // THE WARM-UP CALL (Fable, 25/11). The row measures a STOP, so the process's first-use costs must be
       // paid before the measurement: the harness runs a tool call through its code-mode sandbox, and the
@@ -209,7 +187,7 @@ const server = http.createServer((req, res) => {
       // ends like any turn, and the prompt comes back before the measured one starts.
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
       if (round === 1) {
-        sse(res, toolCallChunk('bash', {command: 'echo warm'}));
+        sse(res, runChunk("return await tools.bash({command: 'echo warm'});"));
         sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
       } else {
         // The shape the stream leg already proves works: the text in one chunk with NO finish, then the
@@ -222,52 +200,19 @@ const server = http.createServer((req, res) => {
       res.end();
       return;
     }
-    if (opts.reply === 'remote-tool') {
-      // `remote` is an OUTER FACADE: it is not in the declared tool list at all (measured here: the
-      // request declared bash only), and a facade is reached by pinning it with tool_search first - the
-      // same path a model takes (docs/TOOL-SURFACE.md). Round 3 is where the run is blocked on the peer,
-      // so it is held; a passing run never gets there.
-      if (round > 2) return;
+    const code = {
+      'bash-tool': "return await tools.bash({command: 'sleep 30'});",
+      'remote-tool': 'return await tools.at("ghost").read({path: "/etc/hostname"});',
+      // Keep the actual child's id in the script, not a guess from the rendered tool result.
+      'subagent-start': "const child = await tools.subagent({action: 'start', title: 'slow child', prompt: 'count very slowly'});\n"
+        + "return await tools.subagent({action: 'await', id: child.subagent_id, wait_ms: 30000});",
+      // wait_s:0 detaches at launch. Esc must end the wait, not the command it waits on.
+      'detached-await': "const h = await tools.bash({command: 'sleep 30', wait_s: 0});\nreturn await wait(h.op);",
+    }[opts.reply];
+    if (code) {
+      if (round > 1) return; // a passing run is interrupted inside the first script
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
-      if (round === 1) {
-        sse(res, toolCallChunk('tool_search', {names: ['remote']}));
-      } else {
-        sse(res, toolCallChunk('run', {code: 'return await tools.at("ghost").read({path: "/etc/hostname"});'}));
-      }
-      sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
-      res.write('data: [DONE]\n\n');
-      res.end();
-      return;
-    }
-    if (opts.reply === 'subagent-start') {
-      // `subagent` is an outer facade too: pinned by tool_search first, exactly as a model reaches it.
-      // Round 3 is the await on the child - the wait under test - so round 4 is never served.
-      if (round > 3) return;
-      res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
-      if (round === 1) {
-        sse(res, toolCallChunk('tool_search', {names: ['subagent']}));
-      } else if (round === 2) {
-        sse(res, toolCallChunk('subagent', {action: 'start', title: 'slow child', prompt: 'count very slowly'}));
-      } else {
-        const id = (toolResultText(body).match(/"(?:id|attempt_id|task_id)":\s*"([^"]+)"/) || [])[1] || '';
-        if (!id) { state.requests.push({path: 'no-child-id', at: Date.now(), body: toolResultText(body)}); }
-        sse(res, toolCallChunk('subagent', {action: 'await', id: id, wait_ms: 30000}));
-      }
-      sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
-      res.write('data: [DONE]\n\n');
-      res.end();
-      return;
-    }
-    if (opts.reply === 'detached-await') {
-      // A COMMAND THE TURN STARTED DETACHED, AND WAITS ON (week 1, item 3). Since one-command-tool (bash contract
-      // step 5) the model's one spelling is a script: `tools.bash({command, wait_s: 0})` starts the shell - the
-      // caller saying "I am not waiting for this", which the record keeps at the moment the call STARTS - and
-      // `wait(h.op)` waits on the very handle it just got, and THAT wait is what Esc ends. (The `operation` facade
-      // this used to drive is no longer in the model's list.) The command must outlive the stop: a server a person
-      // asked for is not the turn's to kill.
-      if (round > 1) return;
-      res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
-      sse(res, toolCallChunk('run', {code: "const h = await tools.bash({command: 'sleep 30', wait_s: 0});\nreturn await wait(h.op);"}));
+      sse(res, runChunk(code));
       sse(res, {id: 'esc-1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]});
       res.write('data: [DONE]\n\n');
       res.end();
@@ -482,14 +427,8 @@ async function scenario(entry) {
   const launch = tmux(['new-session', '-d', '-s', SESSION, '-x', '100', '-y', '30', command]);
   if (launch.status !== 0) throw new Error('tmux could not start the session: ' + launch.stderr);
   await waitFor(() => screen().some(row => row.includes('Type a message')), 'the prompt', 30000);
-  // A scenario that needs a PEER in the session's tool list has to let the idle roster read land
-  // before the first Enter: the first request of a session freezes the declared tool list
-  // (docs/PROMPT-CACHE.md), so a peer discovered after that freeze can never be called in this
-  // session - measured here: "remote" was absent from the frozen envelope, the call was dropped and
-  // the turn ended as an empty reply. Display-free waiting, and the assertions below prove it worked.
-  // THE ROSTER WAIT COMES FIRST, on purpose: the first request of a session freezes the declared tool list
-  // (docs/PROMPT-CACHE.md), and the warm-up call below IS the first request - a peer discovered after it
-  // could never be called in this session (the remote leg's own note, above).
+  // Allow the remote leg's roster prefetch before the first turn (the warm-up). The measured
+  // script must actually reach the ghost's read endpoint before Esc, not merely request a peer.
   if (entry.opts.promptWaitMs) await sleep(entry.opts.promptWaitMs);
   const warm = await warmUp(home, ledger);
   // The warm turn's requests are not the measured leg's: the fixture's round counters start again here.
@@ -500,7 +439,7 @@ async function scenario(entry) {
   state.panePid = panePid;
   tmux(['send-keys', '-t', SESSION, entry.opts.line || 'hi', 'Enter']);
   try {
-    await waitFor(() => entry.ready(), 'the ' + name + ' wait to be in flight', 30000);
+    await waitFor(() => entry.ready(ledger), 'the ' + name + ' wait to be in flight', 30000);
     if (process.env.ESC_DEBUG) console.log('ready +' + (Date.now() - typedAt) + 'ms');
   } catch (error) {
     const rows = screen();
@@ -804,8 +743,6 @@ function ledgerRows(ledger, statement) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-const providerCalls = () => state.requests.filter(entry => entry.path.endsWith('/chat/completions') && !entry.child);
-
 const SCENARIOS = [
   {name: 'headers', opts: {holdMs: 30000},
    what: 'Esc before the provider sent any response header (30 s hold)',
@@ -833,7 +770,12 @@ const SCENARIOS = [
    ready: () => state.peerHeld > 0},
   {name: 'subagent', opts: {reply: 'subagent-start'},
    what: 'Esc while the run waits on a supervised child (its own provider call held)',
-   ready: () => childRequests().length >= 1 && providerCalls().length >= 3},
+   // One run now starts and awaits the child. Require the held child request AND the second
+   // nested subagent call in flight, not just the parent having received the script.
+   ready: ledger => childRequests().length >= 1 && providerCalls().length === 1
+     && ledgerRows(ledger, "SELECT phase FROM harness_events WHERE kind='tool'"
+       + " AND json_extract(payload,'$.name')='subagent' AND json_extract(payload,'$.nested')=1 ORDER BY seq")
+       ?.map(row => row.phase).join(',') === 'start,end,start'},
 ];
 
 // PRECONDITIONS, NAMED (orchestrator decision, 29/11): the row refuses BY NAME when a precondition it needs is

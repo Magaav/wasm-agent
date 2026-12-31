@@ -81,10 +81,13 @@ const lines = note => Array.from({length: 10}, (_, i) =>
 const FIRST = lines('old note');
 const SECOND = lines('new note');
 const THIRD = 'alpha = 1\nbeta = 2\n';
+const writeFile = (file, content) => ({
+  code: `await tools.write({path: ${JSON.stringify(file)}, content: raw.body});`, raw: {body: content},
+});
 const PLAN = [
-  {final: 'created the demo file', calls: [['write', () => ({path: TARGET, content: FIRST})]]},
-  {final: 'changed the note', calls: [['write', () => ({path: TARGET, content: SECOND})]]},
-  {final: 'wrote another file', calls: [['write', () => ({path: OTHER, content: THIRD})]]},
+  {final: 'created the demo file', calls: [writeFile(TARGET, FIRST)]},
+  {final: 'changed the note', calls: [writeFile(TARGET, SECOND)]},
+  {final: 'wrote another file', calls: [writeFile(OTHER, THIRD)]},
 ];
 let turn = 0;
 let step = 0;
@@ -93,10 +96,10 @@ function sse(res, id, delta) {
   res.write('data: ' + JSON.stringify({id, choices: [{index: 0, delta}]}) + '\n\n');
 }
 function answerCall(res, at, index) {
-  const [name, args] = at.calls[index];
+  const args = at.calls[index];
   sse(res, 'c', {role: 'assistant', content: null,
-    tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name, arguments: ''}}]});
-  sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args())}}]});
+    tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name: 'run', arguments: ''}}]});
+  sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args)}}]});
   sse(res, 'c', {});
   res.write('data: ' + JSON.stringify({id: 'c', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]}) + '\n\n');
 }

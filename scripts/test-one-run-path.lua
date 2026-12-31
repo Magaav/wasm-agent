@@ -1,7 +1,7 @@
 -- ONE RUN PATH (Victor 21/11): run(code=...) is the only way to act.
 --
 -- This row judges the three things that keep it one path, on the real modules:
---   1. the SWITCH is refused by name - every value, known or not - and read as nothing else;
+--   1. the obsolete switch is gone;
 --   2. the PROVIDER door is refused by name when it cannot answer with a tool call, so a node is never
 --      quietly moved to another path;
 --   3. a THREAD frozen in a removed mode moves to the run tool with ONE note that names the mode, and
@@ -18,42 +18,12 @@ local scratch_root = os.getenv('GATE_ROOT') or os.getenv('TMPDIR') or ''
 local guard_reason = home_guard.reason({ home = test_home, scratch = scratch_root })
 if guard_reason then error('this test writes a ledger: it refuses to run (' .. guard_reason .. ')') end
 
-local real_getenv = host.getenv
-local switch_value = nil
-host.getenv = function(key)
-  if key == 'WASM_AGENT_RAW_CODE' then return switch_value end
-  return real_getenv(key)
-end
-
 local checks = 0
 local function check(ok, label) assert(ok, label); checks = checks + 1 end
 
 local raw_code = dofile('lua/core/raw_code.lua')
 
--- ---- 1. the switch is gone, and every value says so --------------------------------------------
-switch_value = nil
-check(raw_code.switch_refusal() == nil, 'an unset switch is the ordinary case and refuses nothing')
-for _, value in ipairs({'only', 'first', 'stop', 'on', '1', 'true', 'e2', 'e3', 'bash', 'native',
-    'codemode', 'off', '0', 'false', 'no', 'something-nobody-ever-wrote'}) do
-  switch_value = value
-  local refusal = raw_code.switch_refusal()
-  check(refusal and refusal.name == 'run_switch_removed', 'the switch value ' .. value .. ' is refused by name')
-  check(refusal.value == value, 'and the refusal names the value it read: ' .. tostring(refusal.value))
-  check(refusal.text:find('WASM_AGENT_RAW_CODE=' .. value, 1, true) ~= nil,
-    'the sentence names the variable and its value: ' .. value)
-  check(refusal.text:find('run(code=...) is the only way to act', 1, true) ~= nil,
-    'and says the switch is gone and one path is left: ' .. value)
-  check(refusal.text:find('no mode to set', 1, true) ~= nil,
-    'it never reads the value as "off": ' .. value)
-end
--- A known value also says which door it used to open; an unknown one says no build ever had it.
-switch_value = 'only'
-check(raw_code.switch_refusal().text:find('the fenced run block as the only way to act', 1, true) ~= nil,
-  'a removed value names the door it named')
-switch_value = 'something-nobody-ever-wrote'
-check(raw_code.switch_refusal().text:find('no build ever had that value', 1, true) ~= nil,
-  'an unknown value is refused as unknown, not passed')
-switch_value = nil
+check(raw_code.switch_refusal==nil, 'no obsolete switch can disable a turn')
 
 -- ---- 2. the provider door: native tool calls, or a refusal by name -----------------------------
 check(raw_code.transport_refusal('opencode-go', 'deepseek-v4.1-flash') == nil,
@@ -234,7 +204,6 @@ for _, mode in ipairs({ 'only', 'first' }) do
     return json.encode({ status = 200, content = 'The command ran after the move.', finish_reason = 'stop', tool_calls = {} })
   end
   host.getenv = function(key)
-    if key == 'WASM_AGENT_RAW_CODE' then return nil end
     if env_fixture[key] ~= nil then return env_fixture[key] end
     return real_getenv(key)
   end

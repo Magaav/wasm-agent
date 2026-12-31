@@ -40,12 +40,8 @@ local forwarded, admitted = {}, {}
 local owner = 'message-contract-owner'
 local child_sid = memory.start_session('', 'subagent', {user_id = owner})
 local main_sid = memory.start_session('', 'chat', {user_id = owner})
--- THE CHILD THIS FIXTURE MODELS WAS GRANTED THE steer LOCK (docs/EVOLUTION-PLAN.md section 1): the law
--- refuses a steer on a child whose parent did not grant it, and this row is about the KEY - a keyed
--- steer is accepted and deduplicated - not about the grant. The refusal by name for an ungranted child
--- is asserted in scripts/test-spawn-locks.lua, so both halves of the law stay proved.
 local receipt = {subagent_id = 'fixture-child', session_id = child_sid, profile = 'explore',
-  parent_session_id = 'fixture-parent', state = 'running', settled = false, steer = true}
+  parent_session_id = 'fixture-parent', state = 'running', settled = false}
 host.subagent = function(action, raw)
   native_calls = native_calls + 1
   local args = json.decode(raw)
@@ -135,12 +131,10 @@ local foreign = {user_id = 'foreign', role = 'master', session_id = 'foreign-par
 check(api.control({action = 'steer_session', session_id = main_sid, text = 'not allowed', idempotency_key = 'foreign'}, foreign).error == 'forbidden_steering_session', 'steering_owner_check_unchanged')
 local before = native_calls
 check(api.control({action = 'message', id = receipt.subagent_id, idempotency_key = 'nested', text = 'no'},
-  {user_id = owner, role = 'master', subagent = {depth = 1}}).error == 'subagent_recursion_forbidden', 'child_recursion_check_unchanged')
+  {user_id = owner, role = 'master', subagent = {depth = 1}}).error == 'forbidden_subagent', 'unidentified_child_denied')
 check(native_calls == before, 'recursion_refusal_precedes_native_lookup')
 receipt.profile = 'orchestration-worker'
--- A running worker gets no NEXT TURN before its report, but a requirement for the turn it runs is a steer
--- (factory-boring item 34: refusing it forced three cancel+restart cycles on 14/12).
-check(api.control({action = 'message', id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx).error == 'worker_followup_requires_report', 'active_worker_message_still_refused')
+check(api.control({action = 'message', id = receipt.subagent_id, text = 'next turn', idempotency_key = 'active-worker'}, ctx).state == 'accepted', 'active_worker_accepts_queued_message')
 local appended = api.control({action = 'steer', id = receipt.subagent_id, text = 'also cover the cancel path', idempotency_key = 'active-worker-steer'}, ctx)
 check(appended.error == nil and appended.state == 'queued', 'active_worker_steer_appends_a_requirement')
 receipt.profile = 'explore'
@@ -151,4 +145,73 @@ for _, session in ipairs({child_sid, 'missing-session'}) do
 end
 check(tools.dispatch(memory, 'subagent', {action = 'lookup_session', conversation_id = ''}, 'master', ctx).error == 'conversation_id_required', 'real_native_empty_session_refusal')
 host.subagent, dofile = real_native, original_dofile
+
+-- No native runs: exercise the second-process row path and real SQLite history/steering.
+local function actor(sid, depth, user)
+  return {user_id=user or owner,role='master',session_id=sid,subagent=depth and {depth=depth,
+    allowed={sessions=true,session=true,search_messages=true,read=true},may_spawn=true} or nil}
+end
+local function fixture(id,parent,depth,user)
+  local sid=memory.start_session('', 'subagent',{user_id=user or owner,parent_session_id=parent})
+  local grant=json.encode({role='master',owner_user=user or owner,depth=depth,allowed_tools={'read'},limits={}})
+  local changed=json.decode(host.sql_exec([[UPDATE sessions SET kind='child',child_id=?,child_spec=?,
+    state='completed',result='{"reply":"yes"}' WHERE id=?]],json.encode({id,grant,sid})))
+  check(changed.changes==1,'fixture writes '..id)
+  memory.append_turn(sid,{id=host.uuid(),role='user',content='layerneedle '..id})
+  return sid
+end
+local top=actor(main_sid)
+local other=actor(memory.start_session('','chat',{user_id=owner}))
+local one=actor(fixture('one',main_sid,1),1)
+local two=actor(fixture('two',one.session_id,2),2)
+local peer=actor(fixture('peer',one.session_id,2),2)
+local lower=actor(fixture('lower',peer.session_id,3),3)
+local outsider=fixture('outsider',main_sid,3,'bob')
+local function call(c,action,id,extra)
+  local args=extra or {};args.action=action;args.id=id
+  return api.control(args,c)
+end
+check(call(other,'status','two').session_id==two.session_id,'different operator session sees all branches')
+check(call(two,'result','peer').result.reply=='yes','read same layer result')
+check(not memory.session(peer.session_id).delivered_at,'peer read never consumes delivery')
+check(call(two,'result','lower').result.reply=='yes','read across branches below')
+check(call(two,'status','one',{layer=0,owner_user='bob'}).error,'cannot read up')
+check(call(two,'lookup_session',nil,{conversation_id=one.session_id}).found==false,'lookup hides parent')
+for _,action in ipairs({'steer','message','cancel','respin','takeover','recover','reroute'}) do
+  check(call(two,action,'peer').error=='forbidden_subagent','no sideways '..action)
+  check(call(two,action,'one').error=='forbidden_subagent','no upward '..action)
+end
+check(call(top,'status','outsider').error and call(top,'takeover','outsider').error,'foreign owner denied')
+for _,field in ipairs({'remote','peer_call','peer'}) do
+  local restricted=actor(other.session_id);restricted[field]=true
+  check(call(restricted,'takeover','two').error and call(restricted,'status','two').error,'no broad '..field)
+end
+local guest=actor(other.session_id);guest.role='guest'
+check(call(guest,'takeover','two').error and call(guest,'status','two').error,'guest remains scoped')
+check(#call(two,'search',nil,{query='layerneedle'}).matches==3,'subagent search is layer restricted')
+check(#call(top,'search',nil,{query='layerneedle'}).matches==4,'top search across branches, same principal only')
+local hits=tools.dispatch(memory,'search_messages',{query='layerneedle'},'master',two)
+check(#hits.matches==3,'search filters above and foreign before ranking: '..json.encode(hits))
+check(#tools.dispatch(memory,'sessions',{},'master',two).sessions==3,'sessions layer filtering')
+for _,sid in ipairs({one.session_id,main_sid,outsider}) do
+  check(tools.dispatch(memory,'session',{session_id=sid},'master',two).error=='forbidden','session denied')
+end
+check(not tools.dispatch(memory,'session',{session_id=peer.session_id},'master',two).error,'peer session readable')
+check(call(top,'note','one',{text='new info',idempotency_key='note'}).state=='queued','parent note queued')
+check(call(top,'note','one',{text='new info',idempotency_key='note'}).deduplicated,'parent note deduplicated')
+check(call(one,'report',nil,{text='progress',idempotency_key='first'}).state=='queued','report to parent')
+check(call(one,'report',nil,{text='progress',idempotency_key='first'}).deduplicated,'report once')
+check(call(one,'report',nil,{session_id=other.session_id,text='bad',idempotency_key='bad'}).error,'no other upward address')
+check(call(top,'reroute','one',{to_session_id=lower.session_id}).error=='supervision_cycle','cycle refused')
+local before_spec=memory.session(lower.session_id).child_spec
+local restricted=actor(two.session_id,2);restricted.subagent.allowed.read=nil
+check(call(restricted,'takeover','lower').error=='forbidden_subagent','cannot adopt a wider permission set')
+check(call(two,'takeover','lower').ok,'senior can adopt narrower task')
+check(call(peer,'recover','lower').error,'old parent no longer controls')
+check(call(two,'recover','lower').reconciled,'new parent can recover without replay')
+check(call(other,'takeover','lower').ok and call(other,'takeover','lower').unchanged,'takeover idempotent')
+check(call(other,'reroute','lower',{to_session_id=main_sid}).ok,'reroute')
+local after=memory.session(lower.session_id)
+check(after.parent_session_id==main_sid and after.child_spec==before_spec and after.state=='completed','only routing changed')
+
 print(string.format('subagent message contract ok (%d checks, 0 skipped)', checks))

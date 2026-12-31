@@ -78,7 +78,7 @@ createServer((request, response) => {
       // tool gives this row a window to write the marker between two step boundaries.
       send({ id: 'stub', object: 'chat.completion.chunk', model: 'stub-model',
         choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function',
-          function: { name: 'bash', arguments: JSON.stringify({ command: 'sleep 8' }) } }] }, finish_reason: null }],
+          function: { name: 'run', arguments: JSON.stringify({ code: 'return await tools.bash({command: "sleep 8"});' }) } }] }, finish_reason: null }],
         usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } });
       send({ id: 'stub', object: 'chat.completion.chunk', model: 'stub-model',
         choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });

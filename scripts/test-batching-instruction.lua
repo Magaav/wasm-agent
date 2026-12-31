@@ -28,11 +28,11 @@ ok(raw.BATCHING == SENT, 'M.BATCHING is the sentence verbatim:\n  got: ' .. tost
 ok(raw.run_tool_schema().description:find(SENT, 1, true) ~= nil,
   'the run tool description carries the sentence')
 
--- (b) the CodeAct guidance, for BOTH transports - the model is offered one of them, so both must say it
-ok(raw.guidance_for('tool_call'):find(SENT, 1, true) ~= nil,
-  'the tool-call guidance carries the sentence')
-ok(raw.guidance_for('block'):find(SENT, 1, true) ~= nil,
-  'the block guidance carries the sentence')
+-- (b) Both grant projections of the same CodeAct transport must carry it.
+ok(raw.guidance_for():find(SENT, 1, true) ~= nil,
+  'the default guidance carries the sentence')
+ok(raw.guidance_for(true):find(SENT, 1, true) ~= nil and not raw.guidance_for(true):find('tools.bash',1,true),
+  'the restricted guidance carries the sentence without shell advice')
 
 -- (c) since 19c773a03 (27/11, "the catalogue declares run only, and the codemode tool is gone") there is no
 -- codemode tool description left to carry a variant: the catalogue must not declare it, so (a) is the one tool

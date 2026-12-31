@@ -18,7 +18,7 @@
 --   4. a plugin's `_images` is not promoted (and a call that is not the built-in read promotes nothing);
 --   5. a model declared text-only gets one honest sentence per picture - path, pixel size, bytes - and no
 --      image part, no base64 and no reference table;
---   6. a DIRECT read of a picture still reaches the model (the one-line-script route must carry it).
+--   6. a one-line run returning the read result carries the picture without leaking references.
 --
 -- Run: scripts/test-run-images.lua under the node (this row needs host.quickjs and a scratch home).
 if not host then error('this test runs under the node (WA_SCRIPT), not plain Lua') end
@@ -31,8 +31,6 @@ local json = dofile('lua/vendor/json.lua')
 local real_getenv = host.getenv
 local flags = { images = nil }
 host.getenv = function(key)
-  if key == 'WASM_AGENT_RAW_CODE' then return nil end
-  if key == 'WASM_AGENT_CODEMODE' then return 'native' end
   -- A fixed route, so no vault, no pin and no route table decides what this row measures.
   if key == 'WASM_AGENT_LLM_API_KEY' then return 'fixture_key_not_a_credential' end
   if key == 'WASM_AGENT_PROVIDER' then return 'opencode-go' end
@@ -128,15 +126,15 @@ end
 
 -- One real turn. Round one answers with the tool call under test; round two is where the assertions read
 -- the messages the loop actually built for the provider.
-local function drive(tool, args)
-  local sid = memory.start_session('', 'run images ' .. tool, { user_id = 'master' })
+local function drive(code)
+  local sid = memory.start_session('', 'run images', { user_id = 'master' })
   local rounds, captured = 0, nil
   provider.complete_with = function(_, messages)
     rounds = rounds + 1
     if rounds == 1 then
       return { content = '', finish_reason = 'tool_calls', tool_calls = {
-        { id = 'rui-' .. tostring(rounds), type = 'function', ['function'] = { name = tool,
-          arguments = json.encode(args) } } } }
+        { id = 'rui-' .. tostring(rounds), type = 'function', ['function'] = { name = 'run',
+          arguments = json.encode({code = code}) } } } }
     end
     captured = messages
     return { content = 'RUN-IMAGES-DONE', finish_reason = 'stop', tool_calls = {} }
@@ -164,7 +162,7 @@ local MAX_IMAGES = 4
 
 -- 1. A picture read inside a run block reaches the model as an image.
 do
-  local turn = drive('run', { code = 'const shot = await tools.read({path:' .. quoted(RED) .. '}); return {mime: shot.mime, bytes: shot.bytes}' })
+  local turn = drive('const shot = await tools.read({path:' .. quoted(RED) .. '}); return {mime: shot.mime, bytes: shot.bytes}')
   eq(turn.rounds, 2, 'a run block reading a picture completes its turn')
   eq(#turn.parts, 1, 'the provider request carries exactly one image part for the picture the script read')
   local part = turn.parts[1] or {}
@@ -183,7 +181,7 @@ end
 do
   local code = 'const a = await tools.read({path:' .. quoted(RED) .. '}); '
     .. 'const b = await tools.read({path:' .. quoted(BLUE) .. '}); return {ok: true}'
-  local turn = drive('run', { code = code })
+  local turn = drive(code)
   eq(#turn.parts, 2, 'two pictures read in one run arrive as two image parts')
   eq(turn.parts[1] and turn.parts[1].bytes, RED_BYTES, 'the first part is the first picture read')
   eq(turn.parts[2] and turn.parts[2].bytes, BLUE_BYTES, 'the second part is the second picture read')
@@ -197,7 +195,7 @@ do
   for index = 1, 5 do
     reads[#reads + 1] = 'await tools.read({path:' .. quoted(RED) .. '})'
   end
-  local turn = drive('run', { code = table.concat(reads, '; ') .. '; return {read: 5}' })
+  local turn = drive(table.concat(reads, '; ') .. '; return {read: 5}')
   eq(#turn.parts, MAX_IMAGES, 'at most ' .. MAX_IMAGES .. ' pictures ride out of one run result')
   ok(turn.tool_text:find('red-64x48.png', 1, true) ~= nil,
     'the picture that did not fit is named by its file in the result text')
@@ -233,42 +231,30 @@ do
     'and the model reads it as text, never as an image part')
 end
 
--- 4b. At the model boundary: a call that is not read/run/codemode promotes nothing either.
+-- 4b. At the model boundary: a nested call other than read promotes nothing either.
 do
   local saved = tools.dispatch
   local fake = { name = 'fake.png', mime = 'image/png', sha256 = string.rep('e', 64), bytes = 12,
     path = '/elsewhere/fake.png' }
-  tools.dispatch = function(m, name, args, role, ctx, cwd, same)
-    if name == 'grep' then return { _images = { fake }, count = 0, matches = {} } end
-    return saved(m, name, args, role, ctx, cwd, same)
-  end
-  local sid = memory.start_session('', 'run images grep', { user_id = 'master' })
-  local rounds, captured = 0, nil
-  provider.complete_with = function(_, messages)
-    rounds = rounds + 1
-    if rounds == 1 then
-      return { content = '', finish_reason = 'tool_calls', tool_calls = {
-        { id = 'rui-grep', type = 'function', ['function'] = { name = 'grep',
-          arguments = json.encode({ pattern = 'x' }) } } } }
+  local greps = 0
+  tools.dispatch = function(m, name, args, role, ctx, ...)
+    if name == 'grep' and ctx.codemode_nested then
+      greps = greps + 1
+      return { _images = { fake }, count = 0, matches = {} }
     end
-    captured = messages
-    return { content = 'DONE', finish_reason = 'stop', tool_calls = {} }
+    return saved(m, name, args, role, ctx, ...)
   end
-  local bot = agent.new(sid, function() end, 'master', 'master', '')
-  bot:run('grep for it')
+  local turn = drive('return await tools.grep({pattern:"x"})')
   tools.dispatch = saved
-  eq(#image_parts(captured or {}), 0, 'a grep result carrying _images is not promoted into an image')
-  local text = ''
-  for _, message in ipairs(captured or {}) do
-    if message.role == 'tool' then text = tostring(message.content) end
-  end
-  ok(text:find('/elsewhere/fake.png', 1, true) ~= nil, 'and it stays visible as the JSON it is')
+  eq(greps, 1, 'the script received the grep result')
+  eq(#turn.parts, 0, 'a grep result carrying _images is not promoted into an image')
+  ok(turn.tool_text:find('/elsewhere/fake.png', 1, true) ~= nil, 'and it stays visible as the JSON it is')
 end
 
 -- 5. A model that declares it takes no image input: one honest sentence per picture, nothing to decode.
 do
   flags.images = 'off'
-  local turn = drive('run', { code = 'await tools.read({path:' .. quoted(BLUE) .. '}); return {ok: true}' })
+  local turn = drive('await tools.read({path:' .. quoted(BLUE) .. '}); return {ok: true}')
   eq(#turn.parts, 0, 'a model declared text-only is sent no image part')
   local sentence = nil
   for _, text in ipairs(turn.texts) do
@@ -286,11 +272,11 @@ do
   flags.images = nil
 end
 
--- 6. A DIRECT read of a picture still reaches the model: it runs as a one-line script, and the wrap must
--- carry the picture out (this is the regression the fix above exists for).
+-- 6. Return the read itself, not a selected subset of its fields as in case 1.
 do
-  local turn = drive('read', { path = RED })
-  eq(#turn.parts, 1, 'a direct read of a picture still reaches the model as one image part')
+  local turn = drive('return await tools.read({path:' .. quoted(RED) .. '})')
+  ok(not turn.tool_text:find('_images', 1, true), 'the returned read omits private references')
+  eq(#turn.parts, 1, 'a one-line read of a picture reaches the model as one image part')
   eq(turn.parts[1] and turn.parts[1].bytes, RED_BYTES, 'and it is that picture')
 end
 

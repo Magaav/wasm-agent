@@ -288,6 +288,16 @@ function M.enforce(ctx,current)
  -- ONE path (Victor 21/11): a thread frozen in a mode this build removed is told, by name, in the same
  -- note that reports the tool list change - and only once, because the note is durable.
  local gone=removed_mode(record)
+ -- Legacy engine-off and read-only threads also recorded raw_mode=native,
+ -- but froze primitive schemas (sometimes *beside* run). Never replay those
+ -- to a provider. Keep the normal prefix freeze for compatible sessions.
+ if not gone and now.raw_decided and now.raw_mode=='native' then
+  local before,after=index(frozen.tools),index(now.tools)
+  if after.run and not before.run then gone='off' end
+  for name in pairs(before) do
+   if not after[name] and name~='session_worktree' then gone='off';break end
+  end
+ end
  report.removed_mode=gone
  if report.changed or report.note_required then
   local reasons,detail=M.classify(record,now)
@@ -398,7 +408,9 @@ local function compose(report,frozen,opts)
     ..'running keeps running: collect it with subagent action="status" or "await".')
   end
  end
- if set.native then
+ if set.native and report.removed_mode=='off' then
+  add('This session had direct tools (code mode off). Use run({code: ...}) with await tools.<name>(args) and searchTools(query) instead. Earlier direct-tool instructions no longer apply.')
+ elseif set.native then
   add('This session was started in the mode '..string.format('%q',tostring(report.removed_mode or 'unknown'))
    ..', and this node no longer has it: the fenced run block and the switch that chose between code '
    ..'paths are gone, so run(code=...) is the only way to act. The instructions above still describe '
@@ -420,11 +432,11 @@ local function compose(report,frozen,opts)
    ..(added and ('; added: '..added) or '')..(removed and ('; removed: '..removed) or '')
    ..(redefined and ('; redefined: '..redefined) or '')
    ..'. The declared list above is frozen, and it grants nothing: permission and executability are '
-   ..'rechecked at every call, so find a current definition with tool_search.')
+   ..'rechecked at every call, so find a current definition with searchTools inside run.')
  end
  if set.policy then
   add('The node\'s tool policy or guidelines changed since this session started; the copy in your '
-   ..'instructions is the old one. Use capabilities or tool_search for what is permitted and '
+   ..'instructions is the old one. Use searchTools inside run for what is permitted and '
    ..'executable now, and treat a refusal as the current rule.')
  end
  if set.instructions then

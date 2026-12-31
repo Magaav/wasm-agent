@@ -125,8 +125,8 @@ check(seen['l-1']=='lost' and seen['l-2']=='running' and seen['d-1']=='completed
 local cancel=subagents.control({action='cancel',id='l-2'},ctx)
 check(cancel.error=='subagent_runs_in_another_process','cancel of another process child says so by name')
 local foreign=memory.start_session('','other',{user_id='master'})
-check(subagents.control({action='status',id='l-1'},{user_id='master',role='master',session_id=foreign}).state~='lost',
-  'another session cannot read this session child from its row')
+check(subagents.control({action='status',id='l-1'},{user_id='master',role='master',session_id=foreign}).state=='lost',
+  'another local top-level session of this operator reads the child row')
 completions.watch('l-1',ctx)
 completions.tick(subagents);completions.tick(subagents)
 check(per_child['l-1']==1,'a lost child is delivered once')
@@ -235,7 +235,13 @@ local t0=host.now() while host.now()-t0<120 do host.sleep(200) end
   end
   check(a.own.state=='running' or a.own.state=='accepted','A sees its own child live')
   local listed_b=subagents.control({action='list'},actx)
-  check(#listed_b.subagents==1 and listed_b.subagents[1].subagent_id==id,'B lists the child A runs: '..json.encode(listed_b))
+  -- Same-operator supervisors see other branches too; the child must still
+  -- be listed exactly once with the right parent, including across processes.
+  local found=0
+  for _,item in ipairs(listed_b.subagents) do
+    if item.subagent_id==id and item.parent_session_id==a.parent then found=found+1 end
+  end
+  check(found==1,'B lists the child A runs exactly once: '..json.encode(listed_b))
   local looked=subagents.control({action='lookup_session',conversation_id=a.receipt.session_id},actx)
   check(looked.found==true and looked.task.subagent_id==id,'B finds the child session A runs')
   host.sleep(1500)

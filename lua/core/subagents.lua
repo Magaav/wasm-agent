@@ -101,10 +101,10 @@ local BUILTIN = {
   },
   ['orchestration-worker'] = {
     schema_version=1,id='orchestration-worker',builtin=true,operator_authorized=true,
-    description='Explicit orchestration-mode task owner: implement, focused self-review, integrate and report. No nested workers or Sentinel.',
+    description='Explicit orchestration-mode task owner: implement, focused self-review, integrate and report. Delegation only when granted. No Sentinel.',
     -- THE ONE BRIEF a task owner runs with (factory-boring item 35: the old text said "integrate ... push ... verify
     -- remote" while lane policy and the build lock let a child do neither). agent.lua no longer adds a second paragraph.
-    instructions='Own the assigned task in your allocated worktree (session_worktree status names it). Read the project docs and relevant skills, implement with write/edit, self-review honestly and run focused checks. Commit locally with Agent provenance and hand off: do not push, and do not land unless the task explicitly says to land (then integrate is the only way) - the landing lane owns pushes. No build lock: never take it, never run a full build, suite or release gate. Run one check at a time: a Lua row is WASM_AGENT_LUA_ROOT=<worktree> WA_SCRIPT=scripts/test-<name>.lua wa --db <scratch db>; named rows through the fast path are WA_FAST_ALONE=1 WA_FAST_ROWS=<file> bash scripts/fast.sh (checks: WA_FAST_CHECKS=<file>); Rust is cargo test --manifest-path rust/Cargo.toml -p <crate> with a target dir inside your worktree, deleted after. Do not edit canonical files, bypass hooks or force push; never invent verification. If a conflict cannot be resolved safely, report the exact blocker and preserve the work. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Do not spawn children; no polling loop. Report what you committed, what you checked and what you could not; the coordinator lands, installs and follows up.',
+    instructions='Own the assigned task in your allocated worktree (session_worktree status names it). Read the project docs and relevant skills, implement with write/edit, self-review honestly and run focused checks. Commit locally with Agent provenance and hand off: do not push, and do not land unless the task explicitly says to land (then integrate is the only way) - the landing lane owns pushes. No build lock: never take it, never run a full build, suite or release gate. Run one check at a time: a Lua row is WASM_AGENT_LUA_ROOT=<worktree> WA_SCRIPT=scripts/test-<name>.lua wa --db <scratch db>; named rows through the fast path are WA_FAST_ALONE=1 WA_FAST_ROWS=<file> bash scripts/fast.sh (checks: WA_FAST_CHECKS=<file>); Rust is cargo test --manifest-path rust/Cargo.toml -p <crate> with a target dir inside your worktree, deleted after. Do not edit canonical files, bypass hooks or force push; never invent verification. If a conflict cannot be resolved safely, report the exact blocker and preserve the work. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. No polling loop. Report what you committed, what you checked and what you could not; the coordinator lands, installs and follows up.',
     allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','session_worktree','tool_result','integrate','run'},
     resources={},limits={max_depth=DEPTH_MAX,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
     -- THE LANDING PRESET (subagent redesign step 4, GOAL "Decisions" 5). This used to be a rule in
@@ -239,7 +239,7 @@ local function as_set(value)
   for key, entry in pairs(value) do
     if type(key) == "number" then
       set[tostring(entry)] = true
-    else
+    elseif entry == true then
       set[tostring(key)] = true
     end
   end
@@ -310,7 +310,8 @@ function M.resolve(id, ctx)
     -- names the tool without may_spawn would hand a child a door it has no right to open.
     if name == "spawn" and profile.may_spawn ~= true then return nil, "profile_spawn_requires_may_spawn" end
     if not ceiling[name] then return nil, "profile_exceeds_caller:" .. name end
-    if (BROAD[name] or name=='mcp' or name:sub(1,4)=='mcp_') and profile.operator_authorized ~= true then
+    -- MCP calls are granted per start through locks.mcp, never saved in a profile.
+    if name=='mcp' or name:sub(1,4)=='mcp_' or BROAD[name] and profile.operator_authorized ~= true then
       return nil, "profile_not_authorized:" .. name
     end
     if not allowed_set[name] then
@@ -409,7 +410,7 @@ end
 -- ================================================================================================
 -- LOCKS. THE MODEL SURFACE IS spawn(prompt, locks) (subagent redesign step 4, GOAL.md "Model" 2).
 --
--- A parent chooses its child's locks out of six kinds - `tools`, `paths`, `nodes`, `budget`
+-- A parent chooses its child's locks from `tools`, `mcp`, `paths`, `nodes`, `budget`
 -- (time_seconds/tokens/model), `may_land`, `may_spawn` - and a lock can only NARROW what the parent
 -- holds: nothing in this file derives a child's authority from the request, and a request that tries to
 -- widen is refused by name, with what the parent actually holds. That refusal is the point: delegation
@@ -424,9 +425,10 @@ end
 -- again here against M.holds (a preset that says may_land = true grants nothing to a caller that does not
 -- hold may_land). An explicit `locks` argument narrows the preset further, and a lock naming a tool the
 -- preset does not save is refused by name rather than dropped: a child that asked for `write` and got no
--- write is the same lie as one that was told it may write.
+-- write is the same lie as one that was told it may write. MCP calls are a separate per-start lock:
+-- no preset or ordinary tools list grants them; only exact held names survive admission.
 --
--- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3, as amended by step 6): `tools`, `budget`,
+-- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3, as amended by step 6): `tools`, `mcp`, `budget`,
 -- `may_land` and `may_spawn` are enforced at admission and in the child's own tool dispatch. `paths` is
 -- enforced for write and edit by name (lua/core/tools.lua), and ENFORCED for `bash` by containment
 -- (lua/core/bash_containment.lua): a child with a paths lock runs its shell in a mount namespace whose only
@@ -437,19 +439,16 @@ end
 -- `nodes` narrows the destinations a placement may choose from; it never chooses one.
 -- THE LAW (docs/EVOLUTION-PLAN.md section 1): DEFAULT-DENY, PARENT-GRANTABLE, RECORDED. Every restriction
 -- starts as a default the layer ABOVE may lift for the layer BELOW - operator over master, master over
--- session, session over subagent - one step, never sideways, never for itself. `build` and `steer` are that
--- law's two additions beside the six kinds that were already here, and both are false unless granted:
+-- session, session over subagent - one step, never sideways, never for itself. `build` is false unless granted:
 --   * `build` buys the right to QUEUE for the node-wide build lock, never a bypass of it. The lock still
 --     serialises heat; a child that was not granted it is refused BY NAME by the lock itself
 --     (`build_lock_not_granted`, scripts/lib/build-target.sh) instead of queueing on a permission nobody
 --     gave it. The grant reaches the child's shell as WASM_AGENT_BUILD_LOCK=queue (refuse without it),
 --     stamped by the node beside the provenance (rust/wa-capabilities/src/operations.rs).
---   * `steer` buys the right for the parent to steer the child mid-run; without it the refusal is
---     `steer_not_granted`, named here rather than left as a mystery.
-local LOCK_KINDS = { tools = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true,
-  build = true, steer = true }
+local LOCK_KINDS = { tools = true, mcp = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true,
+  build = true }
 M.LOCK_KINDS = LOCK_KINDS
-M.LOCK_ORDER = { 'tools', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build', 'steer' }
+M.LOCK_ORDER = { 'tools', 'mcp', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build' }
 local BUDGET_KINDS = { time_seconds = true, tokens = true, model = true }
 
 local function names_of(names, limit)
@@ -609,12 +608,16 @@ local function budget_held(ctx)
   if child and child.approved_models then
     for _, name in ipairs(available_models(route, ctx.model, child)) do models[name] = true end
   end
-  return { time_seconds = (time and time > 0) and time or nil,
+  -- A model chosen for a turn need not be a lock. Only an explicit pin travels.
+  local budget = child and child.locks and child.locks.budget
+  local pin = budget and budget.model
+  if pin then models = { [pin] = true } end
+  return { model = pin, time_seconds = (time and time > 0) and time or nil,
     tokens = (tokens and tokens > 0) and tokens or nil, models = models }
 end
 
--- WHAT THIS CALLER HOLDS, in the six lock kinds. The one read of "what may I give away".
-function M.holds(ctx)
+-- WHAT THIS CALLER HOLDS, in each lock kind. The one read of "what may I give away".
+function M.holds(ctx, include_mcp)
   ctx = ctx or {}
   local child = type(ctx.subagent) == 'table' and ctx.subagent or nil
   local held = {}
@@ -622,13 +625,13 @@ function M.holds(ctx)
   -- parent's (a child runs as `master`), so reading the role catalogue here would hand a child the shell
   -- its profile never granted - the reason this branch comes first.
   if child then
-    held.tools = {}
-    for name in pairs(type(child.allowed) == 'table' and child.allowed or {}) do held.tools[tostring(name)] = true end
-    for _, name in ipairs(type(child.allowed_tools) == 'table' and child.allowed_tools or {}) do
-      held.tools[tostring(name)] = true
-    end
+    held.tools = as_set(child.allowed or child.allowed_tools)
   else
     held.tools = as_set(ctx.ceiling ~= nil and ctx.ceiling or ceiling_for(ctx.role or 'master'))
+  end
+  held.mcp, held.mcp_ids = {}, {}
+  if include_mcp ~= false and not ctx.remote and users.is_master(ctx.role or 'master') then
+    held.mcp, held.mcp_ids = tools.mcp_holds(held.tools)
   end
   -- paths: nil is "no path lock" - the caller writes wherever its own tools reach - so any list narrows it.
   -- It is the one lock that also changes HOW a command runs: a child holding it gets a contained shell
@@ -642,11 +645,7 @@ function M.holds(ctx)
   if child then
     held.may_land = child.may_land == true
     held.may_spawn = child.may_spawn == true
-    -- build / steer (docs/EVOLUTION-PLAN.md section 1): held only when THIS child's own locks say so, so a
-    -- child cannot widen itself and a sibling cannot widen a sibling. A granted build buys the QUEUE, not
-    -- the lock; a granted steer buys the parent's right to steer this child mid-run.
     held.build = child.build == true
-    held.steer = child.steer == true
   else
     -- The root of the chain is the operator's own session: it holds every lock, which is what lets it grant
     -- one to the child it starts. A peer's call holds none of them (remote is not the operator).
@@ -654,7 +653,6 @@ function M.holds(ctx)
     held.may_land = operator
     held.may_spawn = operator
     held.build = operator
-    held.steer = operator
   end
   return held
 end
@@ -670,6 +668,7 @@ function M.preset(profile, held)
   return {
     id = tostring(profile.id or ''),
     tools = set_of_list(profile.allowed_tools),
+    mcp = {}, -- no implicit grant from a preset
     tools_list = profile.allowed_tools or {},
     paths = profile.paths,
     nodes = profile.nodes,
@@ -678,31 +677,47 @@ function M.preset(profile, held)
       model = profile.model },
     may_land = profile.may_land == true and held.may_land == true,
     may_spawn = profile.may_spawn == true and held.may_spawn == true,
-    -- The two law locks are never saved by a preset: a profile is a saved shape of the six, and building on
-    -- the node or being steered mid-run is granted per child by the layer above, not carried in data.
     build = profile.build == true and held.build == true,
-    steer = profile.steer == true and held.steer == true,
   }
 end
 
 -- MAY THIS CALLER GRANT THIS LOCK REQUEST? Returns the narrowed lock set, or a refusal that names the
 -- lock that widened and what the caller actually holds. `preset` is the profile's saved lock set, when a
 -- profile was named: an explicit lock narrows the preset and may not reach outside it.
-function M.narrow(request, ctx, preset)
-  if request == nil then return {} end
+function M.narrow(request, ctx, preset, held)
+  if request == nil then request = {} end
   if type(request) ~= 'table' then return nil, invalid_lock('', 'an object with some of ' .. table.concat(M.LOCK_ORDER, ', ')) end
   for key in pairs(request) do
     if not LOCK_KINDS[tostring(key)] then return nil, invalid_lock(tostring(key), 'one of ' .. table.concat(M.LOCK_ORDER, ', ')) end
   end
-  local held = M.holds(ctx)
-  local locks = {}
+  held = held or M.holds(ctx)
+  local locks = { mcp = {} }
+  if request.mcp ~= nil then
+    local entries, selected = request.mcp, {}
+    local expected = 'an array of exact callable MCP names or connector IDs'
+    if type(entries) ~= 'table' then return nil, invalid_lock('mcp', expected) end
+    for i, entry in pairs(entries) do
+      if type(i) ~= 'number' or i%1 ~= 0 or i < 1 or i > #entries or type(entry) ~= 'string' or entry == '' then
+        return nil, invalid_lock('mcp', expected)
+      end
+    end
+    for i = 1, #entries do
+      local entry = entries[i]
+      if not entry then return nil, invalid_lock('mcp', expected) end
+      if held.mcp[entry] then selected[entry] = true
+      elseif entry ~= 'mcp' and held.mcp_ids[entry] then
+        for _, name in ipairs(held.mcp_ids[entry]) do selected[name] = true end
+      else return nil, widening('mcp', entry, names_of(held.mcp)) end
+    end
+    locks.mcp = lock_names(selected)
+  end
   if request.tools ~= nil then
     local list = lock_names(request.tools)
     if not list or #list == 0 then return nil, invalid_lock('tools', 'a non-empty list of tool names') end
     local widened, outside = {}, {}
     for _, name in ipairs(list) do
       if not held.tools[name] then widened[#widened + 1] = name
-      elseif name == 'subagent' then outside[#outside + 1] = name
+      elseif name == 'subagent' or name == 'mcp' or name:sub(1,4) == 'mcp_' then outside[#outside + 1] = name
       elseif name == 'spawn' and request.may_spawn ~= true then outside[#outside + 1] = name
       elseif name == 'spawn' and request.may_spawn == true then
         -- spawn travels with may_spawn: a preset need not name the door the lock opens.
@@ -717,8 +732,12 @@ function M.narrow(request, ctx, preset)
     end
     locks.tools = list
   end
-  if request.paths ~= nil then
-    local list = lock_names(request.paths)
+  -- Omission is not an unlock: check even a preset's defaults against the parent.
+  local child = ctx and ctx.subagent
+  local paths = request.paths
+  if paths == nil then paths = (preset and preset.paths) or held.paths end
+  if paths ~= nil then
+    local list = lock_names(paths)
     if not list or #list == 0 then return nil, invalid_lock('paths', 'a non-empty list of absolute path roots') end
     for _, entry in ipairs(list) do
       if entry == '' or entry:sub(1, 1) ~= '/' then
@@ -747,12 +766,20 @@ function M.narrow(request, ctx, preset)
     end
     locks.paths = list
   end
-  if request.nodes ~= nil then
-    local list = lock_names(request.nodes)
+  local destinations = request.nodes
+  if destinations == nil then destinations = (preset and preset.nodes) or (child and child.nodes) end
+  if destinations ~= nil then
+    local list = lock_names(destinations)
     if not list or #list == 0 then return nil, invalid_lock('nodes', 'a non-empty list of node names or ids') end
     local widened = {}
     for _, entry in ipairs(list) do if not held.nodes[entry] then widened[#widened + 1] = entry end end
     if #widened > 0 then return nil, widening('nodes', table.concat(widened, ', '), names_of(held.nodes)) end
+    if preset and preset.nodes then
+      local saved = set_of_list(preset.nodes)
+      for _, entry in ipairs(list) do
+        if not saved[entry] then return nil, exceeds_preset('nodes', entry, preset.id, names_of(saved)) end
+      end
+    end
     locks.nodes = list
   end
   if request.budget ~= nil then
@@ -764,14 +791,14 @@ function M.narrow(request, ctx, preset)
     local narrowed = {}
     if budget.time_seconds ~= nil then
       local value = tonumber(budget.time_seconds)
-      if not value or value ~= value or value <= 0 then return nil, invalid_lock('budget.time_seconds', 'a positive number of seconds') end
+      if not value or value%1 ~= 0 or value < 1 then return nil, invalid_lock('budget.time_seconds', 'a positive number of seconds') end
       local cap = held.budget.time_seconds
       if cap and value > cap then return nil, widening('budget.time_seconds', math.floor(value) .. 's', math.floor(cap) .. 's') end
       narrowed.time_seconds = math.floor(value)
     end
     if budget.tokens ~= nil then
       local value = tonumber(budget.tokens)
-      if not value or value ~= value or value <= 0 then return nil, invalid_lock('budget.tokens', 'a positive token count') end
+      if not value or value%1 ~= 0 or value < 1 then return nil, invalid_lock('budget.tokens', 'a positive token count') end
       local cap = held.budget.tokens
       if cap and value > cap then return nil, widening('budget.tokens', math.floor(value) .. ' tokens', math.floor(cap) .. ' tokens') end
       narrowed.tokens = math.floor(value)
@@ -787,7 +814,14 @@ function M.narrow(request, ctx, preset)
     end
     locks.budget = narrowed
   end
-  for _, kind in ipairs({ 'may_land', 'may_spawn', 'build', 'steer' }) do
+  if child then
+    local budget = locks.budget or {}
+    budget.time_seconds = budget.time_seconds or held.budget.time_seconds
+    budget.tokens = budget.tokens or held.budget.tokens
+    budget.model = budget.model or held.budget.model
+    if next(budget) then locks.budget = budget end
+  end
+  for _, kind in ipairs({ 'may_land', 'may_spawn', 'build' }) do
     if request[kind] ~= nil then
       if type(request[kind]) ~= 'boolean' then return nil, invalid_lock(kind, 'true or false') end
       if request[kind] == true and not held[kind] then return nil, permission_widening(kind) end
@@ -849,7 +883,7 @@ end
 
 local function derive_ctx(ctx)
   ctx = ctx or {}
-  local role = tostring(ctx.role or "master")
+  local role = tostring(ctx.role or "guest")
   -- A child caller is detected by the profile snapshot the agent carries, never
   -- by anything the request said; depth therefore cannot be spoofed upward.
   local depth = 1
@@ -869,7 +903,8 @@ local function derive_ctx(ctx)
     -- run is using and not merely whatever is configured globally.
     model = ctx.model,
     reasoning = ctx.reasoning,
-    remote = ctx.remote,
+    remote = ctx.remote or ctx.peer or ctx.peer_call,
+    local_dispatch = ctx.local_dispatch,
     run_origin = (json.decode(host.runtime_info()) or {}).run_origin,
     placement = ctx.placement,
   }
@@ -947,7 +982,9 @@ local function running_children(ctx, sid)
       -- A SETTLED ROW FREES THE SLOT even when this runtime's map still reads the task unsettled (14/12: the guard
       -- counted children whose cancel never took effect in the map). The session row is the one truth.
       local rok, row = pcall(child_state().row, id)
-      if not (rok and row and child_state().SETTLED[tostring(row.state or '')]) then ids[#ids + 1] = id end
+      if not (rok and row and (row.parent_session_id~=sid or child_state().SETTLED[tostring(row.state or '')])) then
+        ids[#ids + 1] = id
+      end
     end
   end
   local ok, rows = pcall(function() return child_state().live_children(sid) end)
@@ -965,9 +1002,11 @@ end
 -- record another boot left (`unknown`, never a model-facing state). Status/result/await/cancel answer from the row;
 -- an await or a result that returns a SETTLED child claims its delivery (the one compare-and-set on
 -- `delivered_at`), so the completion outbox does not tell the parent a second time.
-local function claim(view, via)
+local function claim(view, via, ctx)
   if type(view) ~= 'table' or view.settled ~= true or not view.subagent_id then return view end
-  local ok, claimed, row = pcall(function() return child_state().claim_delivery(view.subagent_id, via) end)
+  -- Reading across branches must not consume the parent's one completion.
+  local parent = ctx and ctx.session_id or ''
+  local ok, claimed, row = pcall(function() return child_state().claim_delivery(view.subagent_id, via, nil, parent) end)
   if ok and row then
     view.delivered_at = tonumber(row.delivered_at)
     view.delivered_via = row.delivered_via ~= '' and row.delivered_via or nil
@@ -986,12 +1025,16 @@ end
 local function from_row(action, id, result, ctx, wait_ms)
   local foreign = type(result) ~= 'table' or result.error == 'unknown_subagent' or result.state == 'unknown'
   if not foreign then
-    if action == 'await' or action == 'result' then return claim(result, action) end
+    if result.session_id and result.subagent_id then
+      local row = child_state().row_by_session(result.session_id)
+      if row and row.user_id == ctx.user_id then result.parent_session_id = row.parent_session_id end
+    end
+    if action == 'await' or action == 'result' then return claim(result, action, ctx) end
     return result
   end
   local cs = child_state()
   local ok, row = pcall(cs.row, tostring(id or ''))
-  if not ok or not row or not cs.in_tree(row, ctx.user_id, ctx.session_id) then return never_unknown(result) end
+  if not ok or not row or not cs.visible(row, ctx) then return never_unknown(result) end
   row = cs.reap(row)
   if action == 'events' then return result end
   if action == 'await' then
@@ -1027,7 +1070,7 @@ local function from_row(action, id, result, ctx, wait_ms)
       note = 'This child is executed by another process (pid ' .. tostring(row.host_pid) .. '); only that process can cancel it.' }
   end
   local view = cs.view(row, action ~= 'status' and action ~= 'cancel')
-  if action == 'await' or action == 'result' then claim(view, action) end
+  if action == 'await' or action == 'result' then claim(view, action, ctx) end
   return view
 end
 M.from_row = from_row
@@ -1041,15 +1084,16 @@ local function merge_list(listed, ctx)
     local id = tostring(task.subagent_id or '')
     if task.state == 'unknown' then
       local ok, row = pcall(cs.row, id)
-      if ok and row and cs.in_tree(row, ctx.user_id, ctx.session_id) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
+      if ok and row and cs.visible(row, ctx) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
     end
-    seen[id] = true
+    seen[id] = task
     out[#out + 1] = task
   end
-  local ok, rows = pcall(cs.list, ctx.user_id, ctx.session_id)
+  local ok, rows = pcall(cs.list, ctx.user_id, ctx.session_id, ctx.layer)
   if ok then
     for _, view in ipairs(rows) do
-      if not seen[tostring(view.subagent_id)] then out[#out + 1] = view end
+      local existing = seen[tostring(view.subagent_id)]
+      if existing then existing.parent_session_id = view.parent_session_id else out[#out + 1] = view end
     end
   end
   table.sort(out, function(a, b) return (tonumber(a.created_at) or 0) > (tonumber(b.created_at) or 0) end)
@@ -1234,6 +1278,12 @@ function M.start(args, ctx)
     local fleet = dofile("lua/core/orchestrator.lua")
     if fleet.enabled(ctx.user_id) then
       if args.sibling then return {error='sibling_local_only',effect='none',not_started=true} end
+      -- Never queue a live connector ID for expansion against a later/different registry.
+      if type(args.locks) == 'table' and args.locks.mcp ~= nil then
+        local locks, refusal = M.narrow(args.locks, ctx)
+        if not locks then return refusal end
+        args.locks = locks
+      end
       return fleet.enqueue(args, ctx)
     end
   end
@@ -1253,9 +1303,9 @@ function M.start(args, ctx)
   -- THE LOCKS (spawn(prompt, locks)). The profile is the PRESET - a resolved profile is what that id is
   -- worth to THIS caller - and the explicit locks may only narrow it. A request that widens what the caller
   -- holds, or names something the preset does not save, is refused here, before a child session exists.
-  local held = M.holds(ctx)
+  local held = M.holds(ctx, type(args.locks) == 'table' and args.locks.mcp ~= nil)
   local preset = M.preset(profile, held)
-  local locks, lock_refusal = M.narrow(args.locks, ctx, preset)
+  local locks, lock_refusal = M.narrow(args.locks, ctx, preset, held)
   if not locks then return lock_refusal end
   -- THE CHILD'S AUTHORITY IS THE INTERSECTION, NEVER THE UNION: what this caller holds, AND what an explicit
   -- `tools` lock names (a name outside the preset was refused above, so a lock cannot empty the set either).
@@ -1271,6 +1321,10 @@ function M.start(args, ctx)
         kept_set[name] = true
       end
     end
+    for _, name in ipairs(locks.mcp) do
+      kept_tools[#kept_tools + 1] = name
+      kept_set[name] = true
+    end
     profile.allowed_tools, profile.allowed = kept_tools, kept_set
   end
   -- may_land / may_spawn: the lock's own value, else the preset's (already clamped against the caller).
@@ -1278,7 +1332,6 @@ function M.start(args, ctx)
   local may_spawn = M.locked(locks, preset, 'may_spawn')
   -- The law's two locks (docs/EVOLUTION-PLAN.md section 1): false unless this parent granted them here.
   local build = M.locked(locks, preset, 'build')
-  local steer = M.locked(locks, preset, 'steer')
   -- `spawn` travels with may_spawn: a child that may not spawn keeps no door to it, even when the preset
   -- or the lock named the tool; and a child that HOLDS may_spawn keeps the door, even when its preset did
   -- not name it (the lock is the grant, and the depth cap still bounds how far the chain goes).
@@ -1307,11 +1360,17 @@ function M.start(args, ctx)
       if not own or own <= 0 or locks.budget.tokens <= own then limits_now.max_tokens = locks.budget.tokens end
     end
     if locks.budget.model then
+      if held.budget.model and args.model and args.model ~= '' and args.model ~= held.budget.model then
+        return widening('budget.model', tostring(args.model), held.budget.model)
+      end
       local with_model = {}
       for key, value in pairs(args) do with_model[key] = value end
       with_model.model = locks.budget.model
       args = with_model
     end
+    -- Report the actual ceilings if the preset is tighter than the inherited budget.
+    locks.budget.time_seconds = limits_now.timeout_seconds > 0 and limits_now.timeout_seconds or nil
+    locks.budget.tokens = limits_now.max_tokens
     profile.limits = limits_now
   end
 
@@ -1344,7 +1403,11 @@ function M.start(args, ctx)
   end
   if idempotency ~= "" then
     local existing = json.decode(host.subagent("resolve", json.encode({
-      owner_user = ctx.user_id, idempotency_key = idempotency })))
+      owner_user = ctx.user_id, session = ctx.session_id, idempotency_key = idempotency })))
+    if existing and existing.error then return existing end
+    if existing and existing.subagent_id and existing.parent_session_id ~= ctx.session_id then
+      return {error='idempotency_conflict',effect='none'}
+    end
     if type(existing) == "table" and existing.subagent_id then
       existing.deduplicated = true
       dofile('lua/core/completions.lua').watch(existing.subagent_id,{user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=existing.parent_session_id})
@@ -1449,8 +1512,9 @@ function M.start(args, ctx)
   if predecessor then
     workspace, detail = workspaces.inherit(memory, session_id, predecessor.id, base, predecessor.worktree)
   elseif needs_workspace then
+    -- The local worker passed the mode and role checks above. A checkout is not a landing grant.
     workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,
-      {orchestration_owner = may_land == true and dofile('lua/core/orchestration_mode.lua').read(ctx.session_id).enabled})
+      {orchestration_owner = profile_id == 'orchestration-worker' and not ctx.remote and users.is_master(ctx.role)})
     if workspace and base then
       local head, why = workspaces.check_child_head(workspace, base)
       if not head then workspace, detail = nil, why end
@@ -1491,6 +1555,7 @@ function M.start(args, ctx)
     node_id = ctx.node_id,
     event_node_id = (nodes.identity() or {}).node_id,
     role = ctx.role,
+    remote = ctx.remote and not ctx.local_dispatch or nil,
     depth = ctx.depth,
     depth_cap = depth_cap,
     timeout_seconds = limits.timeout_seconds,
@@ -1508,9 +1573,8 @@ function M.start(args, ctx)
     -- The grant rides the durable spec, so the child's own shell reads what its parent wrote rather than
     -- anything it could derive for itself, and the runtime parses it into the shell's environment.
     build = build == true or nil,
-    steer = steer == true or nil,
-    paths = locks.paths or preset.paths or nil,
-    nodes = locks.nodes or preset.nodes or nil,
+    paths = locks.paths,
+    nodes = locks.nodes,
     locks = locks,
   }
   -- THE TURN'S INPUT GOES ON THE ROW BEFORE THE RUNTIME IS ASKED (subagent redesign step 5). What the child
@@ -1582,10 +1646,12 @@ function M.start(args, ctx)
   -- not the request, so "who allowed this, and who allowed that" always has an answer afterwards.
   receipt.locks = {
     tools = profile.allowed_tools,
-    paths = locks.paths or preset.paths,
-    nodes = locks.nodes or preset.nodes,
+    mcp = locks.mcp,
+    paths = locks.paths,
+    nodes = locks.nodes,
+    budget = locks.budget,
     may_land = may_land == true, may_spawn = may_spawn == true,
-    build = build == true, steer = steer == true,
+    build = build == true,
   }
   -- `SubagentStart`: the child is admitted and about to run. A hook cannot change what the child is
   -- (its profile, tools and budget are already pinned by the admission) - it is told, and its
@@ -1607,6 +1673,102 @@ local function mark_unadmitted(result)
 end
 
 -- The single control facade. `ctx` is server-built for every caller.
+local reads = {list=true, search=true, lookup_session=true, status=true, result=true, await=true, events=true, session=true}
+local parent_actions = {note=true, message=true, steer=true, steering_status=true, cancel=true, recover=true, respin=true}
+local function refused(code) return {error=code or 'forbidden_subagent',effect='none'} end
+
+-- Authority is not inferred from the model's arguments or the shape of a session id.
+local function layer(ctx)
+  if (ctx.remote and not ctx.local_dispatch) or not users.is_master(ctx.role) or not nodes.is_master() then return nil end
+  if not ctx.subagent then
+    -- HTTP and internal callers can name an existing child as a parent. That
+    -- doesn't turn that session into a top-level operator.
+    local current = ctx.session_id~='' and memory.session(ctx.session_id)
+    if current and (current.user_id~=ctx.user_id or current.kind=='child' or current.objective=='subagent'
+      or current.objective=='remote' or current.parent_session_id) then return nil end
+    return 0
+  end
+  if ctx.subagent.remote or ctx.session_id=='' then return nil end
+  local depth=tonumber(ctx.subagent.depth)
+  if depth and depth>=1 and depth%1==0 then return depth end
+end
+
+-- A transfer never grants a new tool or reruns the task. For a nested supervisor,
+-- recheck the *effective* grant, including the absence of limits, not just locks requested.
+local function can_hold(spec, ctx)
+  if not ctx.subagent then return true end
+  local child, limits = ctx.subagent, spec.limits or {}
+  if not child.may_spawn or not spec.allowed_tools or not spec.limits then return false end
+  if child.depth_cap and (spec.depth_cap or math.huge)>child.depth_cap then return false end
+  if child.paths and #child.paths>0 and not spec.paths then return false end
+  if child.nodes and #child.nodes>0 and not spec.nodes then return false end
+  for name, cap in pairs(child.limits or {}) do
+    if type(cap)=='number' and cap>0 and (not tonumber(limits[name]) or limits[name]<=0 or limits[name]>cap) then return false end
+  end
+  -- The receipt lists effective tools together; the spawn locks deliberately
+  -- separate connector grants from ordinary capabilities. Recheck each exact
+  -- name: a handoff must never expand a connector id against a newer registry.
+  local ordinary, held = {}, M.holds(ctx)
+  for _,name in ipairs(spec.allowed_tools) do
+    if name:sub(1,4)=='mcp_' then
+      if not held.mcp[name] then return false end
+    else ordinary[#ordinary+1]=name end
+  end
+  return M.narrow({tools=#ordinary>0 and ordinary or nil, paths=spec.paths, nodes=spec.nodes, build=spec.build,
+    may_land=spec.may_land, may_spawn=spec.may_spawn, budget={model=spec.model}},ctx,nil,held) ~= nil
+end
+
+local function transfer(args,ctx,id)
+  local destination = args.action=='takeover' and ctx.session_id or tostring(args.to_session_id or '')
+  if ctx.layer==nil or destination=='' or ctx.session_id=='' then return refused() end
+  local cs=child_state()
+  return memory.transaction(function()
+    local row, parent = cs.row(id), memory.session(destination)
+    if not cs.visible(row,ctx) or not parent or parent.user_id~=ctx.user_id then return refused() end
+    local spec=cs.spec(row)
+    if not spec or spec.remote or not users.is_master(spec.role) or type(spec.depth)~='number'
+      or spec.depth<=ctx.layer or not can_hold(spec,ctx) then return refused() end
+    if destination==row.id or cs.in_tree(parent,ctx.user_id,row.id) then return refused('supervision_cycle') end
+    if destination~=ctx.session_id then
+      -- Only the operator can assign a different supervisor. Child destinations have
+      -- to be strictly senior too, and able to hold the original grant.
+      if ctx.layer~=0 then return refused() end
+      if parent.kind=='child' then
+        local target = cs.spec(parent)
+        if not target or target.remote or not users.is_master(target.role) or not target.depth or target.depth>=spec.depth
+          or not can_hold(spec,{subagent=target,role=target.role,user_id=ctx.user_id,session_id=destination}) then return refused() end
+      elseif parent.parent_session_id or parent.objective=='subagent' or parent.objective=='remote' then return refused() end
+    end
+    return cs.transfer(row,destination)
+  end)
+end
+
+-- Notes and upward reports are data for the next turn, not operator instructions.
+-- They start no turn. Recheck the routing edge in the same write as the inbox insert.
+local function leave_note(ctx, sid, args, label)
+  local key=tostring(args.idempotency_key or '')
+  if key=='' or #key>200 then return refused('idempotency_key_required') end
+  local inbox=dofile('lua/core/session_inbox.lua')
+  inbox.setup()
+  return memory.transaction(function()
+    local target=memory.session(sid)
+    if not target or target.user_id~=ctx.user_id then return refused() end
+    if label=='report' then
+      local row=child_state().row_by_session(ctx.session_id)
+      if not row or row.user_id~=ctx.user_id or row.parent_session_id~=sid then return refused() end
+    elseif ctx.subagent and target.parent_session_id~=ctx.session_id then return refused() end
+    local receipt=inbox.note(sid,args.text,{by=ctx.session_id,label=label,request_key=key})
+    if not receipt.ok then return refused(receipt.reason) end
+    return {state='queued',turn_started=false,deduplicated=receipt.deduplicated,cut=receipt.cut}
+  end)
+end
+
+local function report_parent(args,ctx)
+  local row=child_state().row_by_session(ctx.session_id)
+  if not row or not row.parent_session_id or (args.session_id and args.session_id~=row.parent_session_id) then return refused() end
+  return leave_note(ctx,row.parent_session_id,args,'report')
+end
+
 function M.control(args, ctx)
   args = args or {}
   if args.sibling ~= nil and args.sibling ~= false then return mark_unadmitted(M.start(args, ctx)) end
@@ -1624,6 +1786,29 @@ function M.control(args, ctx)
   end
   ctx = derive_ctx(ctx)
   local action = tostring(args.action or "list")
+  local id = tostring(args.id or args.subagent_id or '')
+  ctx.layer = layer(ctx)
+  if ctx.subagent then
+    if action=='start' or action=='spawn' or action=='profiles' then
+      if not ctx.subagent.may_spawn then return refused('subagent_recursion_forbidden') end
+    elseif not ctx.layer then return refused()
+    elseif action=='report' or action=='message_parent' or (action=='message' and (id=='' or id=='parent')) then
+      if id~='' and id~='parent' then return refused() end
+      return report_parent(args,ctx)
+    elseif parent_actions[action] then
+      local row=child_state().row(id)
+      if not child_state().visible(row,ctx) or row.parent_session_id~=ctx.session_id
+        or child_state().spec(row).depth<=ctx.layer then return refused() end
+    elseif not reads[action] and action~='takeover' and action~='reroute' then return refused() end
+  end
+  if action=='search' then
+    if ctx.layer==nil or ctx.user_id=='' then return refused() end
+    return dofile('lua/core/history_search.lua').search(memory,{query=args.query,session_id=args.conversation_id,
+      limit=args.limit,offset=args.offset,byte_limit=args.byte_limit},ctx.user_id,ctx.layer>0 and ctx.layer or nil)
+  end
+  if action=='takeover' or action=='reroute' then return transfer(args,ctx,id) end
+  if (action=='recover' or action=='respin') and (ctx.layer==nil or id:sub(1,9)=='dispatch:') then return refused() end
+  if action=='recover' then action='reconcile' end
   if action=='orchestration_mode' then return dofile('lua/core/orchestration_mode.lua').control(args,ctx) end
   -- GIVING A PAUSED CHILD BACK (24/11). Owned by the NODE, never by a model or a client: the completion outbox calls
   -- it from the node's own tick, once nothing waits for a deploy (`lua/core/completions.lua`). The child's session is
@@ -1632,19 +1817,9 @@ function M.control(args, ctx)
   if action=='resume' then
     if ctx.subagent then return { error = 'subagent_recursion_forbidden' } end
     return json.decode(host.subagent('resume', json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or '') })))
+      owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = tostring(args.id or args.subagent_id or '') })))
   end
-  if ctx.subagent then
-    -- A child holds the control surface only far enough to SPAWN (its own lock says may_spawn) and to read
-    -- the presets it may choose from. Everything else stays refused: every session on this node carries the
-    -- operator's credential, so `list`/`cancel`/`session` from a child would reach its siblings.
-    local asked = tostring(args.action or 'list')
-    if ctx.subagent.may_spawn ~= true or (asked ~= 'start' and asked ~= 'spawn' and asked ~= 'profiles') then
-      return { error = "subagent_recursion_forbidden" }
-    end
-  end
-
-  if not ctx.remote then
+  if not ctx.remote and not ctx.subagent then
     local fleet = dofile("lua/core/orchestrator.lua")
     local handled, result = fleet.control(args, ctx, M)
     if handled then return result end
@@ -1652,78 +1827,40 @@ function M.control(args, ctx)
 
   if action == 'lookup_session' then
     local found = json.decode(host.subagent('lookup_session', json.encode({
-      owner_user=ctx.user_id, session=ctx.session_id, conversation_id=tostring(args.conversation_id or '') })))
+      owner_user=ctx.user_id, session=ctx.session_id, layer=ctx.layer, conversation_id=tostring(args.conversation_id or '') })))
     -- Another process's child is found on its session row.
     if type(found) == 'table' and not found.error and (found.found ~= true or (type(found.task) == 'table' and found.task.state == 'unknown')) then
       local cs = child_state()
       local ok, row = pcall(cs.row_by_session, tostring(args.conversation_id or ''))
-      if ok and row and tostring(row.child_id or '') ~= '' and cs.in_tree(row, ctx.user_id, ctx.session_id) then
+      if ok and row and tostring(row.child_id or '') ~= '' and cs.visible(row, ctx) then
         return { found = true, task = cs.view((cs.reap(row)), false) }
       end
       if found.task then never_unknown(found.task) end
+    end
+    if found and found.task then
+      local row=child_state().row_by_session(found.task.session_id)
+      if row and row.user_id==ctx.user_id then found.task.parent_session_id=row.parent_session_id end
     end
     return found
   end
 
   if action=='steer_session' or (action=='steering_status' and not args.id and not args.subagent_id) then
     if ctx.remote then return {error='explicit_child_target_required'} end
-    if action=='steer_session' then
-      local target=json.decode(host.subagent('lookup_session',json.encode({owner_user=ctx.user_id,session=ctx.session_id,conversation_id=tostring(args.session_id or '')})))
-      if target.found and target.task and target.task.profile=='orchestration-worker' then
-        return {error='worker_followup_requires_report',effect='none',next='Steer the worker by its id (action=steer; it needs the steer lock), or message it after its terminal report.'}
-      end
-    end
     return dofile('lua/core/steering.lua').control(args,ctx)
   end
-  if action == "session" or action == "message" or action=='steer' or action=='steering_status' then
+  if action == "session" or action == "message" or action=="note" or action=="respin" or action=='steer' or action=='steering_status' then
     local receipt = from_row('status', tostring(args.id or args.subagent_id or ""), json.decode(host.subagent("status", json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or "") }))), ctx)
+      owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = tostring(args.id or args.subagent_id or "") }))), ctx)
     -- An owned task view carries its terminal failure in `error`. It is still
     -- inspectable/continuable; native lookup refusals have no task/session identity.
     if not receipt or (receipt.error and not (receipt.subagent_id and receipt.session_id)) then
       return receipt or { error = "subagent_runtime_error" }
     end
-    -- THE TASK OWNER'S REPORT CONTRACT: a running worker is not sent a NEXT TURN (message) before it reports. A requirement
-    -- for the turn it is running is a steer (14/12: refusing that too forced three cancel+restart cycles); the steer
-    -- grant below still decides whether this parent may steer it.
-    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and action=='message' then
-      return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id,
-        next='steer it now (action=steer, needs the steer lock), or message it after its report'}
+    if action=='note' then
+      if ctx.layer==nil then return refused() end
+      return leave_note(ctx,receipt.session_id,args,'supervisor')
     end
     if action=='steer' or action=='steering_status' then
-      -- THE STEER GRANT (docs/EVOLUTION-PLAN.md section 1): a child is steered mid-run only when the parent
-      -- that started it granted steer, and the refusal keeps its name. The grant is read from the child's
-      -- durable spec (what its parent wrote), never from the request a caller is making now.
-      if action=='steer' then
-        -- A REQUEST THAT CANNOT BE RECORDED IS REFUSED BEFORE ANY LOCK IS CONSULTED: the key check
-        -- comes first, so the grant never steals an answer the contract already owns
-        -- (scripts/test-subagent-message-contract.lua asserts idempotency_key_required).
-        if tostring(args.idempotency_key or '') == '' then
-          return { error = 'idempotency_key_required', effect = 'none', subagent_id = receipt.subagent_id,
-            message = 'steer requires a non-empty idempotency_key; nothing was queued.',
-            note = 'steer requires a non-empty idempotency_key; nothing was queued.' }
-        end
-        local granted = receipt.steer == true
-        local cs_ok, cs = pcall(dofile, 'lua/core/child_state.lua')
-        if cs_ok and type(cs) == 'table' then
-          local row = cs.row(tostring(receipt.subagent_id or '')) or cs.row_by_session(tostring(receipt.session_id or ''))
-          local spec = row and cs.spec(row) or nil
-          -- THE SPEC CAN ONLY ADD TO A GRANT, NEVER TAKE IT BACK: the receipt is what the runtime
-          -- returned for this child, and the spec is the durable record of what its parent wrote. A row
-          -- that grants steer in its receipt (a fixture, or a runtime that answers the grant directly)
-          -- must not be refused because the durable row has not caught up - the two are read as OR, so a
-          -- grant from either side stands and only a child granted by neither is refused.
-          if type(spec) == 'table' then
-            granted = granted or spec.steer == true or (type(spec.locks) == 'table' and spec.locks.steer == true)
-          end
-        end
-        if not granted then
-          local message = 'this child was not granted the `steer` lock, so its parent may not steer it mid-run; nothing was queued.'
-          return { error = 'steer_not_granted', effect = 'none', subagent_id = receipt.subagent_id,
-            message = message, note = message,
-            fix = 'start the child with locks={steer=true} (only a session that holds steer can grant it), or send it a turn with message after it reports.' }
-        end
-      end
       local request={}
       for k,v in pairs(args) do request[k]=v end
       request.session_id=receipt.session_id
@@ -1733,6 +1870,9 @@ function M.control(args, ctx)
       return dofile('lua/core/session_view.lua').get(memory,receipt.session_id,args,receipt)
     end
     if tostring(args.idempotency_key or "") == "" then return { error = "idempotency_key_required" } end
+    if action=='respin' and (receipt.settled~=true or receipt.state=='lost' or receipt.state=='unknown') then
+      return refused('respin_requires_settled_tail')
+    end
     for attempt = 1, 3 do
       -- Same split as the start above: the guard is its own write unit, and the child-process
       -- call after it is never made while this node holds the ledger write lock.
@@ -1740,10 +1880,11 @@ function M.control(args, ctx)
         return dofile('lua/core/wave_autoflush.lua').admission_guard({session_id=receipt.parent_session_id,user_id=ctx.user_id,role=ctx.role})
       end)
       local result = blocked or json.decode(host.subagent("continue", json.encode({
-          owner_user = ctx.user_id, session = ctx.session_id, id = receipt.subagent_id, run_origin=ctx.run_origin, text = tostring(args.text or ""),
+          owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = receipt.subagent_id, run_origin=ctx.run_origin, text = tostring(args.text or ""), settled_only=action=="respin",
           new_id = host.uuid(), idempotency_key = tostring(args.idempotency_key) })))
       if result.error ~= "session_tail_changed" then
         if result.subagent_id then
+          result.parent_session_id=receipt.parent_session_id
           local parent_ctx={user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=receipt.parent_session_id}
           dofile('lua/core/completions.lua').watch(result.subagent_id,parent_ctx)
         end
@@ -1818,16 +1959,14 @@ function M.control(args, ctx)
     local id = tostring(args.id or args.subagent_id or '')
     if id == '' then return { error = 'subagent_id_required', effect = 'none' } end
     local view = from_row('status', id, json.decode(host.subagent('status', json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = id }))), ctx)
+      owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = id }))), ctx)
     if type(view) ~= 'table' then return { error = 'subagent_runtime_error' } end
     if view.subagent_id then view.reconciled = 'native: state re-read from the runtime and the session row; nothing retried' end
     return view
   end
 
-  -- WHICH SESSION is asking. Every session on this node carries the operator's credential, so the user
-  -- cannot tell one session's children from another's: the session tree decides who may read, message,
-  -- steer or cancel a child (session isolation, finding 4).
-  local call = { owner_user = ctx.user_id, session = ctx.session_id }
+  -- Only the authenticated context supplies layer. Guests and peers retain tree scope.
+  local call = { owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer }
   -- `subagent_id`/`timeout_ms` are the agreed acceptance aliases for the same
   -- fields; a caller may use either name.
   local target = args.id or args.subagent_id
@@ -1840,7 +1979,7 @@ function M.control(args, ctx)
   end
   if action == "await" then call.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000 end
   if action == "list" then
-    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer }))), ctx)
     -- THIS SESSION'S SLOTS IN THE SAME ANSWER (14/12: reading them took a status per child): what the slot guard
     -- counts - running children and starts being admitted - against the limit, so "may I start one" is this read.
     local sid = tostring(ctx.session_id or '')
@@ -1954,6 +2093,7 @@ function wa_subagent_run(receipt_json)
       merged.prompt, merged.context = receipt.prompt, ''
     end
     merged.session_id = tostring(row.id)
+    merged.parent_session_id = row.parent_session_id
     merged.profile = tostring(row.profile ~= '' and row.profile or from_row.profile or 'explore')
     -- What the row does not carry yet: the runtime's continuation prompt for a child it is giving back (step 5's
     -- second slice moves the pause onto the row too).
@@ -2069,7 +2209,7 @@ function wa_subagent_run(receipt_json)
       model = profile.model, reasoning = profile.reasoning,
       -- The child's session starts from its parent's selection, with the route and model it was
       -- admitted on laid over it, in ITS row only (provider.pin -> state.adopt).
-      parent_session_id = receipt.parent_session_id,
+      parent_session_id = receipt.parent_session_id, remote = receipt.remote,
       selection = (function()
         local route, values = tostring(receipt.provider or ""), {}
         if route == "" then return nil end
@@ -2084,10 +2224,7 @@ function wa_subagent_run(receipt_json)
       -- (everything a grandchild may be given).
       may_land = receipt.may_land == true,
       may_spawn = receipt.may_spawn == true,
-      -- The law's two locks (docs/EVOLUTION-PLAN.md section 1), read off the receipt its parent wrote: a
-      -- grandchild may be granted them only because this child holds them (M.holds reads these two fields).
       build = receipt.build == true,
-      steer = receipt.steer == true,
       paths = receipt.paths,
       nodes = receipt.nodes,
       locks = receipt.locks,

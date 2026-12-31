@@ -2,7 +2,7 @@
 -- whoever armed the timer. Use the real wake, agent and dispatch; fake only the model.
 local getenv = host.getenv
 local fixture = {
-  WASM_AGENT_CODEMODE = 'native', WASM_AGENT_LLM_API_KEY = 'test-only',
+  WASM_AGENT_LLM_API_KEY = 'test-only',
   WASM_AGENT_PROVIDER = 'opencode-go', WASM_AGENT_LLM_MODEL = 'deepseek-v4.1-flash',
   WASM_AGENT_PI_MODELS_STORE = 'missing-test-store',
 }
@@ -48,11 +48,15 @@ provider.complete_with = function(_, messages)
     -- The command is harmless even if the gate regresses.
     return { content = '', finish_reason = 'tool_calls', usage = usage,
       tool_calls = {{ id = 'wake-forbidden-call', type = 'function',
-        ['function'] = { name = 'bash', arguments = '{"command":"true"}' } }} }
+        ['function'] = { name = 'run', arguments = json.encode({code='return await tools.bash({command:"true"})'}) } }} }
   end
   for _, message in ipairs(messages) do
-    if message.role == 'tool' and tostring(message.content):find('forbidden_for_role:guest', 1, true) then
-      denied = true
+    if message.role == 'tool' and message.tool_call_id == 'wake-forbidden-call' then
+      -- The guest catalogue denies bash before the script can dispatch even one call.
+      local result = json.decode(message.content)
+      denied = result.ok == false and result.code == 'TypeError'
+        and tostring(result.error):find('tools.bash is not a tool here', 1, true) ~= nil
+        and #result.attempts == 0 and #result.calls == 0
     end
   end
   return { content = 'Checkpoint recovered.', tool_calls = {}, finish_reason = 'stop', usage = usage }
@@ -64,5 +68,5 @@ end
 local answer = selfloop.run_wake({ id = claimed.id, owner = owner, session_id = sid })
 dofile = load
 assert(answer.ok, json.encode(answer))
-assert(calls == 2 and denied, 'the wake must use the guest dispatch gate')
+assert(calls == 2 and denied, 'the wake must use the guest CodeAct catalogue')
 print('wake mission context: saved history recovered; master-only call refused')

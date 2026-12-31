@@ -157,8 +157,7 @@ check(record.command:find('env %-i') ~= nil, 'the child is started with env -i a
 check(record.command:find('WASM_AGENT_HOME=.', 1) ~= nil, 'and its own home travels in that allowlist')
 -- Code mode is ON, as in a replay: since the nested-dispatch fix every call inside a script crosses the
 -- same sink, so it cannot perform an effect this run would not see (825ce08f, docs/HOOKS.md).
-check(record.command:find('WASM_AGENT_CODEMODE=.native.', 1) ~= nil,
-  'code mode is on as in a replay, and the command says so')
+check(not record.command:find('WASM_AGENT_CODEMODE=',1,true),'no engine switch in the command')
 check(record.command:find('WASM_AGENT_LLM_MODEL=.deepseek%-v4%.1%-flash.', 1) ~= nil, 'the model is the pinned one')
 check(record.command:find('timeout 60', 1, true) ~= nil, 'the review is bounded')
 -- ONE argument, `--once`, and stdin closed: a prompt on a valve is read line by line, one turn per line

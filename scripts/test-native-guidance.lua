@@ -5,9 +5,6 @@
 -- JavaScript...", "Calling a tool directly also works"): this node offers one door, and a model reads every
 -- door it is shown. Asserted on the REAL built system prompt (agent:build_context), never on a rebuilt
 -- block, for both envelopes and a subagent.
---
--- There is no mode switch to set here any more: a node that sets WASM_AGENT_RAW_CODE refuses at start
--- (lua/core/raw_code.lua, M.switch_refusal), which scripts/test-one-run-path.lua pins separately.
 if not host then error('this test runs under the node (WA_SCRIPT), not plain Lua') end
 local guard = dofile('scripts/lib/test-home-guard.lua')
 local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
@@ -79,8 +76,8 @@ local function build(envelope, subagent)
       { user_id = 'master', title = 'native guidance' })
     local opts = {}
     if subagent == 'explore' then
-      opts.subagent = { id = 'explore', allowed = { read = true, bash = true, run = true },
-        allowed_tools = { 'read', 'bash', 'run' } }
+      opts.subagent = { id = 'explore', allowed = { read = true },
+        allowed_tools = { 'read' } }
     elseif subagent then
       opts.subagent = { id = 'orchestration-worker',
         allowed = { read = true, bash = true, run = true, codemode = true, write = true, edit = true },
@@ -112,9 +109,6 @@ for _, envelope in ipairs({ 'progressive', 'full' }) do
     has_not(master.system, forbidden, envelope .. ': the codemode guidance is not sent beside it')
   end
 
-  -- The child case is `orchestration-worker`: it is the ONE subagent profile code mode enables
-  -- (codemode_policy.eligible), so it is the one that acts through a run tool at all. A profile with
-  -- no code mode gets no guidance of either kind, which the control below pins.
   local child = build(envelope, true)
   eq(child.tools, 'run', envelope .. ': a child that can run code declares the run tool alone')
   eq(count(child.system, 'Work in code'), 1, envelope .. ': the child gets one guidance sentence too')
@@ -125,13 +119,11 @@ for _, envelope in ipairs({ 'progressive', 'full' }) do
   end
 end
 
--- The control for the child: a profile whose boundary does not enable code mode gets no guidance of
--- either kind, so the child assertions above measure the one door rather than a prompt that would have
--- carried a sentence for every child.
+-- A read-only profile needs neither a run grant nor shell guidance.
 local plain_child = build('progressive', 'explore')
-eq(plain_child.tools, 'bash,read,run', 'a profile without code mode keeps exactly the tools it allows')
-has_not(plain_child.system, '<codemode>', 'a plain child does not get code-mode instructions')
-eq(count(plain_child.system, 'Work in code'), 0, 'and gets no code-mode guidance')
+eq(plain_child.tools, 'run', 'a read-only profile also gets the transport')
+has_not(plain_child.system, 'tools.bash(', 'no shell guidance for a read-only child')
+eq(count(plain_child.system, 'Work in code'), 1, 'one code-mode guidance')
 
 -- ---------------------------------------------------------------- item 2: nothing measures a second door
 -- A measured profile whose rates favour the fenced block (acts_in_answer over uses_run_tool) used to be

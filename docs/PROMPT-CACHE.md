@@ -8,10 +8,14 @@ Known breakers, before this rule: toggling orchestration mode added `subagent`/`
 declared tools (`envelope.lua`, `ORCHESTRATION_FIRST_CLASS`) and flipped the orchestration section of
 the system prompt (`agent.lua`, `workflow_for_mode`); a skill installed or an instruction file edited
 changed the skills/instructions blocks; a policy reload (`WASM_AGENT_GUIDELINES`,
-`WASM_AGENT_CODEMODE`, `WASM_AGENT_TOOL_SNIPPETS`), a new platform/time-zone line, or a node update
+`WASM_AGENT_TOOL_SNIPPETS`), a new platform/time-zone line, or a node update
 changed the environment and guideline text.
 
 ## The rule
+
+A legacy declaration that exposes ordinary tools or lacks `run` is migrated once,
+even when the old transport was recorded as `native`. The cache cannot restore a
+removed model door. Earlier transcript rows are unchanged.
 
 `lua/core/prompt_cache.lua` is the whole mechanism.
 

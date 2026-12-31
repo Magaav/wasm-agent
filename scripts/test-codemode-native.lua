@@ -23,7 +23,7 @@ local root=dofile('lua/core/paths.lua').data()..'/work';assert(host.write_file(r
 local ctx={session_id=sid,user_id='master',role='master'}
 local checks=0;local function check(v,label)assert(v,label);checks=checks+1 end
 local function call(code,c)return tools.dispatch(memory,'codemode',{code=code},'master',c or ctx)end
-local boot=tools.envelope('master',ctx);check(#boot==11,'opt-in adds one tool, direct tools retained')
+local boot=tools.envelope('master',ctx);check(#boot==1 and boot[1]['function'].name=='run','only run declared')
 local r=call('const r=await tools.read({path:'..json.encode(root..'/a.txt')..'}); text(r.content); return 42;')
 check(r.ok and r.backend==backend and r.items[1].text=='alpha','native guest calls real read and filters output')
 check(#r.calls==1 and r.calls[1].evidence and host.read_file(r.calls[1].evidence.path)~=nil and r.calls[1].evidence.sha256==host.sha256(host.read_file(r.calls[1].evidence.path)),'complete nested original retained with its exact hash')
@@ -31,7 +31,7 @@ r=call('await tools.write({path:'..json.encode(root..'/b.txt')..',content:"beta"
 check(r.ok and r.value=='"beta"' and host.read_file(root..'/b.txt')=='beta' and #r.calls==2,'effectful write/read chain executes through dispatcher')
 r=call('await tools.read({path:42}); return 0;')
 check(not r.ok and #r.calls==0 and #r.attempts==1 and not r.attempts[1].admitted and host.read_file(r.attempts[1].result.path)~=nil,'typed refusal retains complete failure before tool dispatch')
-r=call('const m=("tool_call" in tools)+"/"+("codemode" in tools)+"/"+("subagent" in tools)+"/"+typeof process+"/"+typeof fetch; let fenced=false; try{ await tools.subagent({}); }catch(e){ fenced=/Direct call only/.test(String((e&&e.message)||e)); } return m+"/"+fenced;')
+r=call('const m=("tool_call" in tools)+"/"+("run" in tools)+"/"+("session_worktree" in tools)+"/"+typeof process+"/"+typeof fetch; let fenced=false; try{ await tools.session_worktree({}); }catch(e){ fenced=/Direct call only/.test(String((e&&e.message)||e)); } return m+"/"+fenced;')
 check(r.ok and r.value=='"true/true/true/undefined/undefined/true"','control plane is visible and refuses by name; native host, Node or ambient network absent')
 r=call('store("cursor",{id:7}); return load("cursor").id;')
 check(r.ok and r.value=='7','store commits on success')
@@ -123,7 +123,8 @@ local paused=control('start',{owner=owner,tools=spec.tools,globals={},store={},c
 check(paused.ok,'restart fixture leaves only a not-admitted guest call')
 memory.meta_set('codemode-proof-active',paused.id)
 on=false;local off_ctx={session_id=sid,user_id='master',role='master'}
-local disabled=tools.dispatch(memory,'codemode',{code='return 1'},'master',off_ctx)
-check(disabled.error=='codemode_not_enabled' and #tools.envelope('master',off_ctx)==11,'explicit-off declaration and dispatch unchanged')
+local legacy=tools.dispatch(memory,'run',{code='return 1'},'master',off_ctx)
+local declared=tools.envelope('master',off_ctx)
+check(legacy.ok and #declared==1 and declared[1]['function'].name=='run','legacy off cannot restore direct tools')
 check(call('return 1').ok,'active run remains native after configuration changes')
 print(json.encode({ok=true,checks=checks,skipped=skips,paid_calls=0,backend=backend}))

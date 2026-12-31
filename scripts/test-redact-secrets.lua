@@ -104,15 +104,12 @@ local memory = dofile("lua/core/memory.lua")
 memory.setup()
 local telemetry = dofile("lua/core/telemetry.lua")
 telemetry.setup()
--- The secret sits in a file the call reads, so the leak is real process output on either route: a
--- direct bash (host.exec, stubbed below) or, under code mode, the one-line script whose bash runs as a
--- real process (14/11) - and the command line itself never carries the value.
+-- Only the real nested shell prints the secret; the command carries the path, not the value.
 local leak_file = os.tmpname()
 do local f = assert(io.open(leak_file, "w")); f:write("=== env ===\nWASM_AGENT_LLM_API_KEY=" .. SECRET .. "\n"); f:close() end
-local real_exec = host.exec
-host.exec = function()
-  return json.encode({ code = 0, stdout = "=== env ===\nWASM_AGENT_LLM_API_KEY=" .. SECRET, stderr = "" })
-end
+local command = "cat " .. string.format("%q", leak_file)
+local code = "const b = await tools.bash(" .. json.encode({ command = command }) .. "); "
+  .. 'return (b.state === "pending" ? await wait(b.op) : b).stdout;'
 local step = 0
 local real_stream = host.http_stream
 local requests = {}
@@ -122,7 +119,7 @@ host.http_stream = function(_, _, _, body)
   if step == 1 then
     return json.encode({ status = 200, content = "", finish_reason = "tool_calls",
       tool_calls = { { id = "c1", type = "function",
-        ["function"] = { name = "bash", arguments = json.encode({ command = "cat " .. leak_file }) } } } })
+        ["function"] = { name = "run", arguments = json.encode({ code = code }) } } } })
   end
   return json.encode({ status = 200, content = "done", finish_reason = "stop", tool_calls = {} })
 end
@@ -130,12 +127,14 @@ local sid = memory.ensure_session("redact-e2e", "local", "redact")
 local agent = agentlib.new(sid, function() end, "master", "redact-e2e", "local")
 agent.stream = true
 local ran = pcall(agent.run, agent, "run env with " .. pasted)
-host.exec = real_exec
 host.http_stream = real_stream
 os.remove(leak_file)
 ok(ran, "the end-to-end turn must run")
 ok(requests[1] and requests[1]:find('run env with [...masked]', 1, true), 'the provider sees the marker in user prose')
+ok(#requests == 2 and requests[2]:find('WASM_AGENT_LLM_API_KEY=[...masked]', 1, true),
+  'the second request includes the real shell output with the configured value masked')
 for _, body in ipairs(requests) do
+  ok(not body:find(SECRET, 1, true), 'no provider round gets the configured secret')
   ok(not body:find(pasted, 1, true), 'no provider round gets the pasted value')
 end
 local leaked = false
@@ -145,7 +144,8 @@ end
 ok(not leaked, "the stored transcript must not contain the secret")
 local saw = false
 for _, event in ipairs(telemetry.events(sid, 0, 200).events) do
-  if event.kind == "secret_redacted" then saw = true end
+  if event.kind == "secret_redacted" and event.payload.tool == "run"
+      and event.payload.names.WASM_AGENT_LLM_API_KEY then saw = true end
 end
 ok(saw, "the node must record that it saw a secret, not redact it silently")
 

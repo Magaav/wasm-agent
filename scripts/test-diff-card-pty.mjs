@@ -77,12 +77,16 @@ function check(name, condition, detail = '') {
 const SHORT = Array.from({length: 10}, (_, i) => 'line_' + String(i + 1).padStart(2, '0') + ' = ' + (i + 1)).join('\n') + '\n';
 const SHORT2 = SHORT.replace('line_01 = 1', 'line_01 = 1  # one');
 const BIG = Array.from({length: 60}, (_, i) => 'big_' + String(i + 1).padStart(2, '0') + ' = ' + (i + 1)).join('\n') + '\n';
+// Keep file bodies out of the visible script: only the diff can reveal a folded line.
+const writeFile = (file, content) => ({
+  code: `await tools.write({path: ${JSON.stringify(file)}, content: raw.body});`, raw: {body: content},
+});
 const PLAN = [
-  {final: 'created the demo file', calls: [['write', () => ({path: TARGET, content: SHORT})]]},
-  {final: 'changed the first line', calls: [['write', () => ({path: TARGET, content: SHORT2})]]},
-  {final: 'wrote the big file', calls: [['write', () => ({path: LONG, content: BIG})]]},
-  {final: 'removed the demo file', calls: [['write', () => ({path: TARGET, content: SHORT})],
-    ['bash', () => ({command: 'rm -f ' + TARGET})]]},
+  {final: 'created the demo file', calls: [writeFile(TARGET, SHORT)]},
+  {final: 'changed the first line', calls: [writeFile(TARGET, SHORT2)]},
+  {final: 'wrote the big file', calls: [writeFile(LONG, BIG)]},
+  {final: 'removed the demo file', calls: [writeFile(TARGET, SHORT),
+    {code: 'await tools.bash({command: "rm -f demo.py"});'}]},
 ];
 let requests = 0;
 let turn = 0;
@@ -92,10 +96,10 @@ function sse(res, id, delta) {
   res.write('data: ' + JSON.stringify({id, choices: [{index: 0, delta}]}) + '\n\n');
 }
 function answerCall(res, at, index) {
-  const [name, args] = at.calls[index];
+  const args = at.calls[index];
   sse(res, 'c', {role: 'assistant', content: null,
-    tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name, arguments: ''}}]});
-  sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args())}}]});
+    tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name: 'run', arguments: ''}}]});
+  sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args)}}]});
   sse(res, 'c', {});
   res.write('data: ' + JSON.stringify({id: 'c', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]}) + '\n\n');
 }
@@ -289,8 +293,10 @@ try {
   launch(['--continue']);
   await waitFor(() => screen().includes('Type a message'), 'the prompt of the continued session');
   await sleep(1500);
-  check('a continued session replays the turns it holds', screen().includes('Write') && screen().includes('continued'),
-    screen());
+  const replay = screen();
+  check('a continued session replays the turns it holds',
+    replay.includes('continued here') && replay.includes('✓ write') && replay.includes('✓ bash') &&
+      PLAN.every(at => replay.includes(at.final)), replay);
   check('and draws NO card: a card is built from the live change event, not stored (measured; not this mission)',
     !screen().includes('\u250c\u2500'), screen());
 } catch (error) {

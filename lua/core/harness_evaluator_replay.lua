@@ -348,14 +348,6 @@ local function child_env(scratch, opts, bindir)
     { "GIT_CONFIG_NOSYSTEM", "1" },
     { "GIT_CONFIG_GLOBAL", "/dev/null" },
     { "GIT_CONFIG_SYSTEM", "/dev/null" },
-    -- Code mode stays ON in a replay, because a nested tool call inside a script now crosses the same
-    -- hook boundary everything else does (`tools.dispatch` fires for every nested dispatch, with the
-    -- inner name and arguments - docs/HOOKS.md, "nested dispatch is a hook boundary"). It used to be
-    -- forced off here for exactly the opposite reason: measured 12/11, the model reached `remote` from
-    -- inside a script and the sink never saw it, so a replay that left code mode on could perform an
-    -- effect while reporting none. Turning it off made a replay measure the direct tool loop only,
-    -- which is not how the node is worked; the boundary was fixed instead.
-    { "WASM_AGENT_CODEMODE", "native" },
     { "WA_EVAL_SINK_DIR", scratch .. "/sink" },
     { "WA_EVAL_DECISIONS", scratch .. "/decisions" },
   }

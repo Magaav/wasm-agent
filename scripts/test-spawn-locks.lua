@@ -44,8 +44,8 @@ host.subagent = function(action, payload)
     local row = { subagent_id = id, task_id = id, session_id = args.session_id,
       parent_session_id = args.parent_session_id, state = 'running', settled = false, profile = args.profile,
       -- The runtime's record carries the spec the child was admitted with, which is how a grant reaches the
-      -- parent again through status (section (g) below reads build/steer off it).
-      build = args.build, steer = args.steer }
+      -- parent again through status (section (g) below reads build off it).
+      build = args.build }
     children[id] = row
     return json.encode(row)
   elseif action == 'status' then
@@ -166,7 +166,7 @@ check(held.error ~= 'landing_requires_may_land',
 -- ============================================================ (d) may_spawn: THE ONE NESTING PERMISSION
 local function child(may_spawn, depth_cap)
   local sub = { id = 'explore', allowed = { read = true, spawn = may_spawn == true }, allowed_tools = { 'read' },
-    depth = 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = may_spawn }
+    depth = 1, limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = may_spawn }
   if depth_cap ~= nil then sub.depth_cap = depth_cap end
   return { session_id = sid, user_id = 'master', role = 'master', subagent = sub }
 end
@@ -191,7 +191,7 @@ local bad_depth = subagents.start({ prompt = 'x', profile = 'explore', depth = 0
 check(bad_depth.error == 'depth_invalid', 'depth 0 is refused by name: ' .. show(bad_depth))
 local function level_session(level, cap)
   local sub = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read' },
-    depth = level - 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = true }
+    depth = level - 1, limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = true }
   if cap ~= nil then sub.depth_cap = cap end
   return { session_id = sid, user_id = 'master', role = 'master', subagent = sub }
 end
@@ -235,7 +235,7 @@ check(no_door.subagent_id ~= nil and not nd_allowed.spawn, 'a child not granted 
 local before_grand = #specs
 local nesting = { session_id = sid, user_id = 'master', role = 'master',
   subagent = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read' }, depth = 0,
-    limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = true } }
+    limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = true } }
 local grand = subagents.start({ prompt = 'read only', profile = 'orchestration-worker' }, nesting)
 check(grand and grand.subagent_id ~= nil, 'a spawning child is admitted and its preset is clamped: ' .. show(grand))
 local gspec = specs[#specs]
@@ -251,7 +251,7 @@ check(#specs == before_grand + 1, 'exactly one grandchild was admitted')
 -- before the facade is reached at all (lua/core/tools.lua).
 local with_tool = { session_id = sid, user_id = 'master', role = 'master',
   subagent = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read', 'spawn' },
-    depth = 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = false } }
+    depth = 1, limits = { timeout_seconds = 60, max_tokens = 50000 }, may_spawn = false } }
 local fenced = tools.dispatch(memory, 'spawn', { prompt = 'x' }, 'master', with_tool)
 check(fenced.error == 'may_spawn_not_held' and fenced.effect == 'none',
   'the tool fence names the permission the child lacks: ' .. show(fenced))
@@ -279,10 +279,7 @@ check(unlocked_write.error ~= 'path_lock_outside',
   'a session with no paths lock is not held to one: ' .. show(unlocked_write))
 
 
--- ============================================================ (f) CODE MODE IS A LOCK, NOT A PROFILE ID
--- The child below is an operator's OWN authorized preset: the one shape an id branch could answer for, because
--- every builtin but orchestration-worker lacks `bash` and `run` (explore and guest), so the primitives above it
--- already refuse them. The locks are what decide; the id is a name.
+-- ============================================================ (f) RUN IS TRANSPORT, NOT A GRANT
 local policy = dofile('lua/core/codemode_policy.lua')
 local function held(names)
   local allowed = {}
@@ -293,35 +290,21 @@ local function child_with(id, names)
   return { session_id = sid, user_id = 'master', role = 'master',
     subagent = { id = id, allowed = held(names), allowed_tools = names } }
 end
-local five = { 'read', 'write', 'edit', 'bash', 'run' }
-check(policy.eligible(memory, 'master', child_with('orchestration-worker', five), 'native') == true,
-  'the task owner holds the five primitives and gets code mode')
-check(policy.eligible(memory, 'master', child_with('auditor', five), 'native') == true,
-  'and a preset with any other NAME gets it too when its locks hold the same five: the lock is the rule')
-check(policy.eligible(memory, 'master', child_with('auditor', { 'read', 'write', 'edit', 'run' }), 'native') == false,
-  'a child missing one of the primitives (no bash) gets none of it, whatever it is called')
-check(policy.eligible(memory, 'master', child_with('guarded', { 'read', 'write', 'edit', 'bash' }), 'native') == false,
-  'and a child with no `run` does not either')
+for _,id in ipairs({'orchestration-worker','auditor','explore'})do
+ local child=child_with(id,{'read'})
+ check(policy.eligible(memory,'master',child) and not child.subagent.allowed.bash,
+  'transport grants no shell regardless of profile name: '..id)
+end
+check(not policy.eligible(memory,'master',child_with('empty',{})), 'empty profile stays reasoning-only')
 
--- ============================================================ (g) THE LAW: build AND steer ARE LOCKS
--- docs/EVOLUTION-PLAN.md section 1: DEFAULT-DENY, PARENT-GRANTABLE, RECORDED. Both are false unless the
--- calling layer grants them, for the child it starts. A granted build buys the QUEUE for the node-wide
--- build lock, never a bypass of it; a refusal keeps its name, so an ungranted attempt is legible.
-local held_operator = subagents.holds(ctx)
-check(held_operator.build == true and held_operator.steer == true,
-  'the operator session is the root of the chain and holds both law locks, which is what lets it grant them: ' .. show(held_operator))
-local held_child = subagents.holds(child_ctx)
-check(held_child.build == false and held_child.steer == false,
-  'a child holds neither unless its own locks say so: ' .. show(held_child))
+-- (g) Build is a grant. Steering is a parent action, not a grant.
+check(subagents.holds(ctx).build == true, 'the operator holds build')
+check(subagents.holds(child_ctx).build == false, 'a child does not hold build by default')
 local _, build_widened = subagents.narrow({ build = true }, child_ctx)
 check(build_widened.error == 'spawn_lock_widens' and build_widened.lock == 'build',
   'a child cannot grant itself the build lock: ' .. show(build_widened))
-local _, steer_widened = subagents.narrow({ steer = true }, child_ctx)
-check(steer_widened.error == 'spawn_lock_widens' and steer_widened.lock == 'steer',
-  'nor the steer lock: ' .. show(steer_widened))
-local law_locks = subagents.narrow({ build = true, steer = true }, ctx)
-check(law_locks and law_locks.build == true and law_locks.steer == true,
-  'the calling layer may grant both, for the child it starts: ' .. show(law_locks))
+local _, retired = subagents.narrow({ steer = true }, ctx)
+check(retired.error == 'spawn_locks_invalid', 'steer is not a lock')
 local _, unknown_law = subagents.narrow({ buildable = true }, ctx)
 check(type(unknown_law) == 'table' and unknown_law.error == 'spawn_locks_invalid',
   'and an unknown key beside them is still refused, not ignored: ' .. show(unknown_law))
@@ -330,28 +313,15 @@ check(type(unknown_law) == 'table' and unknown_law.error == 'spawn_locks_invalid
 local law_child = tools.dispatch(memory, 'spawn', { prompt = 'build it', locks = { build = true } }, 'master', ctx)
 check(type(law_child) == 'table' and law_child.error == nil, 'spawn grants build: ' .. show(law_child))
 check(specs[#specs].build == true, 'the durable spec carries the grant: ' .. show(specs[#specs].build))
-check(type(law_child.locks) == 'table' and law_child.locks.build == true and law_child.locks.steer == false,
+check(type(law_child.locks) == 'table' and law_child.locks.build == true and law_child.locks.steer == nil,
   'and the receipt prints what the child actually holds: ' .. show(law_child.locks))
 check(law_child.locks.may_land == false and law_child.locks.may_spawn == false,
   'the receipt is the EFFECTIVE set, not the request: ' .. show(law_child.locks))
 local plain_child = tools.dispatch(memory, 'spawn', { prompt = 'read it' }, 'master', ctx)
 check(specs[#specs].build == nil and specs[#specs].steer == nil,
   'nothing granted means nothing on the spec (the default is false): ' .. show(specs[#specs].build))
-check(type(plain_child.locks) == 'table' and plain_child.locks.build == false and plain_child.locks.steer == false,
+check(type(plain_child.locks) == 'table' and plain_child.locks.build == false and plain_child.locks.steer == nil,
   'and the receipt says so plainly: ' .. show(plain_child.locks))
-
--- STEER: refused BY NAME for a child that was not granted it; a granted child is not refused by the lock.
-local steer_refusal = subagents.control({ action = 'steer', id = law_child.subagent_id, text = 'change it',
-  idempotency_key = 'steer-fixture-1' }, ctx)
-check(type(steer_refusal) == 'table' and steer_refusal.error == 'steer_not_granted',
-  'a child without the steer lock answers steer_not_granted: ' .. show(steer_refusal))
-check(steer_refusal.effect == 'none', 'and nothing was queued: ' .. show(steer_refusal))
-local steered_child = tools.dispatch(memory, 'spawn', { prompt = 'steer me', locks = { steer = true } }, 'master', ctx)
-check(type(steered_child) == 'table' and steered_child.error == nil, 'spawn grants steer: ' .. show(steered_child))
-local steer_answer = subagents.control({ action = 'steer', id = steered_child.subagent_id,
-  text = 'change it', idempotency_key = 'steer-fixture-2' }, ctx)
-check(type(steer_answer) == 'table' and steer_answer.error ~= 'steer_not_granted',
-  'a granted steer is not refused by the lock; what happens next is the steering machinery own answer: ' .. show(steer_answer))
 
 -- THE SHELL SIDE, measured on the node-wide build lock itself (scripts/lib/build-target.sh): the marker the
 -- node stamps from the grant is what the lock reads, and a granted child still QUEUES behind another build.

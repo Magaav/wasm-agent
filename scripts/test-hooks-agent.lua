@@ -158,14 +158,17 @@ write(config .. '/hooks.json', json.encode({ hooks = { PreToolUse = {
     hookEventName = 'PreToolUse', permissionDecision = 'deny',
     permissionDecisionReason = 'shell access is off in this fixture' } })) } } } }))
 hooks.reset()
+local marker = home .. '/denied-bash.marker'
+local command = 'echo SHOULD-NOT-RUN | tee ' .. string.format('%q', marker)
+local code = 'return await tools.bash(' .. json.encode({ command = command }) .. ');'
 answers = {
-  called_tool({ { id = 'call-1', type = 'function', ['function'] = { name = 'bash',
-    arguments = json.encode({ command = 'echo SHOULD-NOT-RUN' }) } } }),
+  called_tool({ { id = 'call-1', type = 'function', ['function'] = { name = 'run',
+    arguments = json.encode({ code = code }) } } }),
   final('the tool was refused, here is the answer'),
 }
 local denied_reply, denied_requests, denied_events, denied_session = run('run a shell command')
 ok(denied_reply == 'the tool was refused, here is the answer', 'the run continued after the refusal')
-ok(#denied_requests == 2, 'the model was asked again with the refusal as the tool result')
+ok(#denied_requests == 2 and last_request_has(denied_requests, 'hook_denied'), 'the model was asked again with the refusal as the tool result')
 local tool_rows = {}
 for _, row in ipairs(memory.session_messages(denied_session, { all = true })) do
   if row.role == 'tool' then tool_rows[#tool_rows + 1] = row end
@@ -173,6 +176,7 @@ end
 ok(#tool_rows == 1, 'one tool result was recorded')
 ok(tostring(tool_rows[1].content):find('hook_denied', 1, true) ~= nil, 'and it is the hook refusal')
 ok(tostring(tool_rows[1].content):find('SHOULD-NOT-RUN', 1, true) == nil, 'the refused command never ran')
+ok(host.path_kind(marker) == 'missing', 'the denied bash never created its marker')
 
 if failed > 0 then
   print(string.format('hooks agent: %d failed of %d checks', failed, checks))

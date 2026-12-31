@@ -63,7 +63,7 @@ ledger() { sqlite3 "$LEDGER" "$1" 2>/dev/null; }
 requests() { wc -l < "$COUNT" | tr -d ' '; }
 
 # ---------------------------------------------------------------------------------------- the loopback model
-# Every request is counted. The answer keeps each turn going for a SECOND round (a bash tool that sleeps 3 s), because
+# Every request is counted. The answer keeps each turn going for a SECOND round (a run that awaits a 3 s bash command), because
 # a turn pauses at a step boundary and round 1 has none: with a tool result as the last message the turn is answered
 # and ends. That is what makes a pause observable as "one request, then no more".
 cat > "$WORK/model.mjs" <<'JS'
@@ -103,7 +103,7 @@ createServer((request, response) => {
     if (lastRole !== 'tool' && !resume) {
       send({ id: 'stub', object: 'chat.completion.chunk', model: 'stub-model',
         choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function',
-          function: { name: 'bash', arguments: JSON.stringify({ command: 'sleep 3' }) } }] }, finish_reason: null }],
+          function: { name: 'run', arguments: JSON.stringify({ code: 'return await tools.bash({command: "sleep 3"});' }) } }] }, finish_reason: null }],
         usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } });
       send({ id: 'stub', object: 'chat.completion.chunk', model: 'stub-model',
         choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });

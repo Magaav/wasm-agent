@@ -18,26 +18,25 @@ host.getenv=function(key)
   if key=="WASM_AGENT_LLM_API_KEY" then return "fixture-only" end
   return real_getenv(key)
 end
+local function call(id,name,args)
+  local code="return await tools."..name.."("..json.encode(args)..");"
+  return json.encode({status=200,content="",finish_reason="tool_calls",tool_calls={{
+    id=id,type="function",["function"]={name="run",arguments=json.encode({code=code})}}}})
+end
 local round,audits=0,0
 host.http_stream=function()
   round=round+1
   if round==1 then
-    return json.encode({status=200,content="",finish_reason="tool_calls",tool_calls={{
-      id="patch-write",type="function",["function"]={name="write",
-        arguments=json.encode({path=source,content="function M.changed() return 2 end\n"})}}}})
+    return call("patch-write","write",{path=source,content="function M.changed() return 2 end\n"})
   elseif round==2 then
     return json.encode({status=200,content="done",finish_reason="stop",tool_calls={}})
   elseif round==3 then
-    return json.encode({status=200,content="",finish_reason="tool_calls",tool_calls={{
-      id="caller-read",type="function",["function"]={name="read",
-        arguments=json.encode({path=caller})}}}})
+    return call("caller-read","read",{path=caller})
   elseif round==4 then
-    return json.encode({status=200,content="",finish_reason="tool_calls",tool_calls={{
-      id="audit-assess",type="function",["function"]={name="graph",
-        arguments=json.encode({action="audit_assess",grade=2,
-          reason="The caller read confirmed the changed function is still used",
-          critique="The graph did not show whether the caller has test coverage",
-          evidence="caller.lua:1"})}}}})
+    return call("audit-assess","graph",{action="audit_assess",grade=2,
+      reason="The caller read confirmed the changed function is still used",
+      critique="The graph did not show whether the caller has test coverage",
+      evidence="caller.lua:1"})
   end
   return json.encode({status=200,content="audited",finish_reason="stop",tool_calls={}})
 end
@@ -59,7 +58,7 @@ agent.stream=true
 local ok, reply=pcall(agent.run,agent,"change the function")
 host.getenv,host.http_stream,host.graph_patch_audit=real_getenv,real_stream,real_audit
 assert(ok,tostring(reply))
-assert(reply=="audited",tostring(reply))
+assert(host.read_file(source)=="function M.changed() return 2 end\n", "first write did not reach source.lua")
 assert(round==5 and audits==2,string.format("rounds=%d audits=%d",round,audits))
 local assessment=dofile("lua/core/patch_audit.lua").report(48).self_assessment
 assert(assessment.steps==1 and assessment.recorded==1 and assessment.missing==0)
@@ -76,9 +75,7 @@ end
 host.http_stream=function()
   round=round+1
   if round==1 then
-    return json.encode({status=200,content="",finish_reason="tool_calls",tool_calls={{
-      id="second-write",type="function",["function"]={name="write",
-        arguments=json.encode({path=source,content="function M.changed() return 3 end\n"})}}}})
+    return call("second-write","write",{path=source,content="function M.changed() return 3 end\n"})
   end
   return json.encode({status=200,content="done without assessment",finish_reason="stop",tool_calls={}})
 end
@@ -92,7 +89,10 @@ second.stream=true
 local second_ok,second_reply=pcall(second.run,second,"change it again")
 host.getenv,host.http_stream,host.graph_patch_audit=real_getenv,real_stream,real_audit
 assert(second_ok,tostring(second_reply))
+assert(host.read_file(source)=="function M.changed() return 3 end\n", "second write did not reach source.lua")
 assert(round==4 and audits==3,string.format("rounds=%d audits=%d",round,audits))
 assert(second_reply:find("self-assessment missing",1,true),tostring(second_reply))
 assert(dofile("lua/core/patch_audit.lua").report(48).self_assessment.missing==1)
+-- Judge the first reply after checking both paths: a read must close the lead, not just earn a grade.
+assert(reply=="audited", "expected no remaining lead after caller-read, got: "..tostring(reply))
 print("patch audit agent ok")

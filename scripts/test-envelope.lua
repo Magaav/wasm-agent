@@ -17,23 +17,6 @@ check(retired.error and retired.error:find('tool_not_available',1,true)==1,'old 
 local found_tables=json.decode(host.sql_query("SELECT name FROM sqlite_master WHERE name IN ('done_gates','done_checks')",'[]'))
 check(not found_tables.error and #found_tables==0,'no acceptance-check tables created in a fresh ledger')
 check(mode=='progressive','empty session progressive')
--- The lean set by name (13 since web_search/web_read joined it, 7703ce23; 14 with time, so the clock
--- rule never names an undeclared tool), plus codemode only when this run admits it.
-local LEAN_NAMES={'time','remember','recall','skill','tool_search','tool_call','read','write','edit','bash','session_worktree','web_search','web_read'}
-local function lean_exact(list)
-  local declared={};for _,item in ipairs(list)do declared[(item['function'] or item).name or '']=true end
-  for _,name in ipairs(LEAN_NAMES)do if not declared[name] then return false end end
-  local known={codemode=true};for _,name in ipairs(LEAN_NAMES)do known[name]=true end
-  for name in pairs(declared)do if not known[name] then return false end end
-  return true
-end
--- Code mode (14/11, one way to act): codemode plus the control plane only; otherwise the lean set.
-local function code_mode_exact(list)
-  local declared={};for _,item in ipairs(list)do declared[(item['function'] or item).name or '']=true end
-  if not declared.codemode or declared.read or declared.bash or declared.tool_call or declared.tool_search then return false end
-  for name in pairs(declared)do if name~='codemode' and name~='session_worktree' then return false end end
-  return true
-end
 local declared_names={}
 for _,item in ipairs(bootstrap) do declared_names[(item['function'] or {}).name or '']=true end
 check(declared_names.run==true and #bootstrap==1 and #all>#bootstrap,
@@ -79,12 +62,7 @@ do
  local empty=examples()
  check(not empty:find('tools.bash(',1,true) and not empty:find('tools.edit(',1,true) and not empty:find('tools.read(',1,true),'no examples for missing tools')
 end
--- Without code mode there is no in-guest discovery to point at, so the on-demand index returns intact.
-local without=agent.system_prompt('master',nil,nil,tools.envelope('master',ctx),'progressive',
-  {codemode=false,catalog=tools.all('master',ctx,memory),workdir='/work'})
-check(without:find('are called with tool_call(name, arguments)',1,true)~=nil
-  and without:find('\n- memories: ',1,true)~=nil,'without code mode the on-demand index is still listed')
-check(not first:find('done_criteria',1,true) and not without:find('done_criteria',1,true),'no acceptance-tool instructions in either prompt')
+check(not first:find('done_criteria',1,true),'no acceptance-tool instructions')
 check(not first:find('web_search -',1,true),'no full optional tool index')
 local second=agent.new(sid,function()end,'master','master',''):build_context()[1].content
 check(first==second,'stable system before/after discovery')
@@ -132,11 +110,7 @@ check(peers.tools[1] and peers.tools[1].name=='nodes','tool_search finds nodes')
 check(table.concat(peers.guidance,' '):find('tools.at(node).<tool>(args)',1,true) and table.concat(peers.guidance,' '):find('take node',1,true),'nodes guidance names tools.at and peer history')
 local history=tools.dispatch(memory,'tool_search',{query='search_messages',limit=1},'master',ctx)
 check(history.tools[1].schema['function'].parameters.properties.node,'search_messages declares node')
--- ---------------------------------------------------------------- code mode OFF keeps a way to act
--- This row was in scripts/test-codeact-default.lua, which died with the CodeAct mode; the rule it
--- guarded is still the node's (18/11): a node whose code mode is OFF declares the ordinary tools, so a
--- run that cannot execute a script still has a way to work (review r1, item 6 asks whether it survives -
--- it does, and it is judged here now).
+-- A legacy installation cannot restore direct model tools.
 local env_real=host.getenv
 host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return 'off' end return env_real(k) end
 local off_sid=session('code mode off')
@@ -144,7 +118,6 @@ local off_list=tools.envelope('master',{session_id=off_sid,user_id='master',role
 host.getenv=env_real
 local off_names={}
 for _,item in ipairs(off_list or {}) do off_names[(item['function'] or {}).name or '']=true end
-check(#(off_list or {})>0 and (off_names.read==true or off_names.bash==true),
-  'code mode off: the ordinary tools stay declared ('..tostring(#(off_list or {}))..'), so the node still has a way to act')
+check(#off_list==1 and off_names.run,'legacy off still declares only run')
 
 print('envelope ok ('..checks..' checks)')

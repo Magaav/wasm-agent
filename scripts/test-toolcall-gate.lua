@@ -1,5 +1,5 @@
--- tool_call resolves a permitted name from the registry directly: discovery is a search
--- convenience, not a precondition, so a model that already knows a tool calls it in one step.
+-- The internal tool_call route resolves permitted names without discovery. Models
+-- call known tools in run instead; neither path needs a prior search.
 -- The fence is unchanged - role, subagent profile, workspace binding and effect class - and this
 -- file pins that too: a tool blocked for a workspace or a role still refuses, with the same named
 -- error a direct call gets. No model, no network: the web tools are in the catalogue but never
@@ -63,11 +63,22 @@ check(routed.error~=nil,'the routed call is still refused')
 check(routed.error==direct.error,'routed refusal is identical to the direct named refusal')
 check(client_calls==0,'neither refusal reached the client')
 
--- The relaxation and the memory correction are visible to the model: the prompt says a known name
--- is called directly, and that a stored fact is corrected by id rather than forgotten and re-added.
-local prompt=dofile('lua/core/agent.lua').system_prompt('master',nil,nil,all,'progressive')
-check(prompt:find('are called with tool_call(name, arguments)',1,true)~=nil,'the prompt teaches calling a known name directly')
-check(prompt:find('tool_search(query) finds one you do not know',1,true)~=nil,'the prompt keeps discovery for unknown tools')
-check(prompt:find("call `remember` with its `id`",1,true)~=nil,'the prompt teaches correcting a stored fact by id')
+-- Neither the discovery facade nor its dispatcher is a model entry point.
+local model={session_id=sid,user_id='master',role='master',model_call=true}
+local offered,mode=tools.envelope('master',model)
+local names={}
+for _,schema in ipairs(offered) do names[schema['function'].name]=true end
+check(names.run and not names.tool_call and not names.tool_search and not names.capabilities,'only run exposes the script catalogue')
+local blocked=tools.dispatch(memory,'tool_call',{name='client',arguments={action='status'}},'master',model)
+check(blocked.error=='codemode_only' and blocked.effect=='none' and client_calls==0,'a direct model facade call cannot reach the client')
+local known=tools.dispatch(memory,'run',{code='return await tools.capabilities({})'},'master',model)
+check(known.ok and #known.calls==1 and known.calls[1].name=='capabilities'
+  and #json.decode(known.value).capabilities==#all,'a known name runs without discovery inside run')
+
+-- Render the same split as the agent: the provider envelope plus the script catalogue.
+local prompt=dofile('lua/core/agent.lua').system_prompt('master',nil,nil,offered,mode,{catalog=all})
+check(prompt:find('Work through run:',1,true) and prompt:find('return await tools.bash(',1,true),'the prompt teaches calling a known name inside run')
+check(prompt:find('`searchTools(query)` returns an array',1,true)~=nil,'the prompt keeps discovery for unknown tools')
+check(prompt:find('call `tools.remember()` with its `id`',1,true)~=nil,'the prompt teaches correcting a stored fact by id')
 
 print('tool-call gate ok ('..checks..' checks)')

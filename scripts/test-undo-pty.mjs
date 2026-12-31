@@ -112,9 +112,10 @@ const server = http.createServer((req, res) => {
     } else {
       writes += 1;
       const content = fs.existsSync(TARGET) ? V2 : V1;
-      const args = JSON.stringify({path: TARGET, content});
+      const write = JSON.stringify({path: TARGET, content});
+      const args = JSON.stringify({code: `return await tools.write(${write});`});
       res.write('data: ' + JSON.stringify({id: 'u1', choices: [{index: 0, delta: {role: 'assistant', content: null,
-        tool_calls: [{index: 0, id: 'call_undo_' + writes, type: 'function', function: {name: 'write', arguments: ''}}]}}]}) + '\n\n');
+        tool_calls: [{index: 0, id: 'call_undo_' + writes, type: 'function', function: {name: 'run', arguments: ''}}]}}]}) + '\n\n');
       res.write('data: ' + JSON.stringify({id: 'u1', choices: [{index: 0, delta: {tool_calls: [{index: 0,
         function: {arguments: args}}]}}]}) + '\n\n');
       res.write('data: ' + JSON.stringify({id: 'u1', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]}) + '\n\n');

@@ -61,9 +61,19 @@ local function role_of(ctx)
 end
 
 -- The row that applies to this caller, or nil for a tool this table does not govern.
+-- A local child can report up and inspect its own or a deeper layer. The
+-- control facade checks the durable owner, target and action independently.
+function M.supervision(ctx)
+  local child=ctx and ctx.subagent
+  local depth=child and tonumber(child.depth)
+  return depth and depth>=1 and depth%1==0 and ctx.role=='master' and not child.remote
+    and not ctx.remote and not ctx.peer_call and not ctx.peer and child.id=='orchestration-worker'
+end
+
 function M.row(name, ctx)
   local fact = M.FACTS[name]
   if not fact then return nil end
+  if name=='subagent' and M.supervision(ctx) then return M.FACTS.spawn.worker end
   return fact[role_of(ctx)]
 end
 

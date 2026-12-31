@@ -1,12 +1,15 @@
 # Native code-mode implementation contract
 
-Native Rust/Wasmtime code mode is on by default for MASTER (including legacy admin),
-including unbound sessions. Children also need `run` (or legacy `codemode`), read,
-write, edit and bash in their approved set; profile name alone grants nothing.
-`WASM_AGENT_CODEMODE` unset, empty or `native` selects this policy. `off` disables
-it; other settings, including `default`, are refused. Configuration and assets are
-pinned per run. Current role, profile, catalogue, schema, workspace and effect
-checks still apply to nested calls. No task classifier is used.
+Every model session uses native Rust/Wasmtime code mode, including guests, children and
+unbound sessions. There is no installation, system or session switch. Legacy
+`WASM_AGENT_CODEMODE` and `WASM_AGENT_RAW_CODE` values (including `off`) have no effect.
+Missing or invalid assets stop the turn before inference; direct tools are not a fallback.
+
+`run` is transport, not a grant. The script catalogue and every dispatch are limited to
+the current role and child profile. A read-only child needs no additional grants; an
+empty profile stays reasoning-only. Schema, workspace, effect and execution limits still
+apply. Control-plane actions such as `session_worktree` and worker `integrate` stay separate
+where authorized. Operator and support protocols still use their own dispatch routes.
 
 The declared entry is `run(code)`. JavaScript uses Pi1.2's unchanged prelude and QuickJS-WASI3.6.2's actual wasm artifact. Native Rust/Wasmtime provides VM/ABI/resource capabilities; all target policy remains Lua/native dispatch. V1 `benchmarks/codemode/node-reference.mjs` hosts Pi's actual VM driver for comparison only, never production fallback.
 
@@ -34,31 +37,12 @@ so the parent cannot race it in the same script). Put effects BEFORE the start, 
 This rule was kept, not widened to "independent calls", because which effect is independent of a child's work
 is not something the fence can know.
 
-## A run block, and the fences that are only text
+## Text is not a tool call
 
-A turn acts by writing a fence: a line-initial `js run` (or `javascript run`) block, which the loop turns into one
-code-mode call. Nothing else in a reply runs, and a reply that ends without one is the answer. `lua/core/raw_code.lua`
-decides which fences are actions; everything else in a reply is the model's prose, and the loop must not fail an
-answer because of a sample in it.
-
-Three shapes are TEXT and are deliberately neither executed nor reported as a miss (review of 18/11, finding 4;
-each is a case in `scripts/test-raw-code-answer.lua`):
-
-1. **a fence inside a block the parser already read** - a `js run` example inside an `md` block is that block's
-   content, so the answer is decided by `M.parse`, not by a line scan;
-2. **a fence inside a list item** - valid CommonMark, where a block sits up to three spaces inside its container.
-   The parser does not track containers, and `list_content_column` answers that question for the one reader that
-   needs it;
-3. **a plain `js` fence when the node's code mode is off** - nothing could run it, so it was never an action
-   (`M.only(policy)`, not `M.mode()`).
-
-**The list-item case is an accepted trade-off, stated so it is not a surprise.** A model that writes a list item
-and then an indented `js run` block under it means the block as an action, and this loop will neither run it nor
-flag it: the turn ends with that block as its answer. The other choice is worse - it fails every answer that
-contains an indented example, which was the measured defect (a normal answer with an `md` sample was refused as
-`run_block_not_executed`), and a sample is far more common in prose than an action is inside a list item. What is
-still flagged is a fence the parser could have seen and did not: indented four or more spaces at the top level, or
-never closed. That is the shape of a real miss, and it keeps its named refusal.
+Call `run` with a JavaScript `code` string and optional `raw` text bindings. Use
+`searchTools(query)` for discovery and `await tools.<name>(args)` for calls.
+Fenced code in a reply is never executed. A direct model call to a primitive,
+`tool_search`, `tool_call` or the internal `codemode` alias is refused without effect.
 
 ## Natural promises (11/11, #119)
 

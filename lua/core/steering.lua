@@ -100,6 +100,12 @@ function M.control(args,ctx,target,closed)
     if not stored_images then return {error=image_problem} end
   end
   return memory.transaction(function()
+    if ctx.subagent then
+      local current=memory.session(sid)
+      if not current or current.user_id~=owner or current.parent_session_id~=ctx.session_id then
+        return {error='forbidden_steering_session'}
+      end
+    end
     local active=recover(owner,sid)
     if args.action=='steering_status' then
       return {target=active,receipts=query('SELECT id,ordinal,run_id,state,created_at,read_at,message_seq,detail FROM steering_inbox WHERE owner=? AND session_id=? AND ordinal>? ORDER BY ordinal LIMIT 100',{owner,sid,tonumber(args.after) or 0}),note='read means durable context, not verified compliance'}

@@ -64,7 +64,9 @@ check(tools.dispatch(memory,'skill',{query='nevermatchfixturezzzz'},'master',ctx
 check(tools.dispatch(memory,'skill',{query='humanonlyfixturetoken'},'master',ctx).matches==0,'hidden metadata never discovered')
 check(tools.dispatch(memory,'skill',{name='discovery-hidden'},'master',ctx).content~=nil,'explicit hidden load compatibility')
 local schemas=tools.envelope('master',ctx)
-local first=agent.system_prompt('master','PROJECT POLICY — WhatsApp consent stays mandatory.','fixture/AGENTS.md',schemas,'progressive')
+-- As in build_context: run is the transport, not evidence of a shell grant.
+local prompt_options={catalog=tools.all('master',ctx,memory)}
+local first=agent.system_prompt('master','PROJECT POLICY — WhatsApp consent stays mandatory.','fixture/AGENTS.md',schemas,'progressive',prompt_options)
 check(not first:find('<available_skills>',1,true) and not first:find('discovery-whatsapp',1,true),'optional catalogue absent from progressive bootstrap')
 check(first:find('WhatsApp consent stays mandatory',1,true)~=nil,'project policy never keyword-filtered away')
 check(first:find(skills.usage(),1,true)~=nil,'complete shared skill policy retained once')
@@ -72,7 +74,7 @@ check(first:find('skill(query=',1,true) and first:find('skill(name=',1,true),'ex
 check(first:find('final answer so `rg` can be installed',1,true),'ripgrep shell fallback disclosure rule')
 fixture('discovery-added','A newly installed procedure with large metadata '..string.rep('more ',300))
 check(tools.dispatch(memory,'skill',{query=query,offset=3,snapshot=one.snapshot},'master',ctx).error=='skill_catalogue_changed','changed catalogue refuses stale continuation')
-check(first==agent.system_prompt('master','PROJECT POLICY — WhatsApp consent stays mandatory.','fixture/AGENTS.md',schemas,'progressive'),'prefix independent of catalogue growth/discovery')
+check(first==agent.system_prompt('master','PROJECT POLICY — WhatsApp consent stays mandatory.','fixture/AGENTS.md',schemas,'progressive',prompt_options),'prefix independent of catalogue growth/discovery')
 local full=agent.system_prompt('master','PROJECT','fixture/AGENTS.md',tools.all('master'),'full')
 check(full:find('<available_skills>',1,true) and full:find('discovery-whatsapp',1,true),'full rollback retains metadata')
 local child=agent.subagent_system_prompt({role='master',subagent={allowed={skill=true}}},tools.all_for({skill=true},'master'))

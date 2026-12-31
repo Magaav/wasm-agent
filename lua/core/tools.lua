@@ -347,16 +347,17 @@ M.shared = {
   -- spawn(prompt, locks): THE MODEL SURFACE of the subagent capability (subagent redesign step 4,
   -- GOAL.md "Model" 2). One call, two things: the task, and the locks the parent chooses for the child -
   -- `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land`, `may_spawn`, and the
-  -- law's two (`build`, `steer`, docs/EVOLUTION-PLAN.md section 1) - each of
+  -- build queue permission - each of
   -- which may only NARROW what the parent holds. A request that widens is refused by name, and the refusal
   -- says what the parent holds. `profile` is a SAVED LOCK PRESET and `locks` narrows it further: nothing
   -- about a profile grants more than the caller has, because a preset is data and M.preset clamps it.
   -- Collecting the child stays on `subagent` (status/await/result/...), and so does the control surface a
   -- model may not script (lua/core/tool_policy.lua: one start per script, and it ends the script's effects).
-  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn, build, steer; a request that widens is refused by name, with what you actually hold. build lets the child QUEUE for the node-wide build lock (never bypass it): without the grant its shell is refused by name, build_lock_not_granted. steer lets you steer it mid-run; without the grant the answer is steer_not_granted. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. `depth` sets how many nested layers the child's tree may use (default 2, max 5: 1 means the child may not spawn; 2 means its children may not spawn). Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
+  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, mcp, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn, build; a request that widens is refused by name, with what you actually hold. build lets the child QUEUE for the node-wide build lock (never bypass it): without the grant its shell is refused by name, build_lock_not_granted. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. `depth` sets how many nested layers the child's tree may use (default 2, max 5: 1 means the child may not spawn; 2 means its children may not spawn). Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
     prompt = { type = "string", description = "The bounded task for the child session. Required." },
     locks = { type = "object", description = "The child's locks. Each may only narrow what this session holds; an unknown key is refused, and nothing here grants deploy, Sentinel or /update.", properties = {
       tools = { type = "array", items = { type = "string" }, description = "Exact tool names the child may use: a subset of yours and of the preset's." },
+      mcp = { type = "array", items = { type = "string" }, description = "Exact callable MCP tool names or connector IDs (snapshot of your held tools only). None by default; never registry management." },
       paths = { type = "array", items = { type = "string" }, description = "Absolute path roots the child may write and edit under, and the only writable places in a bash command's mount namespace. Outside them the write fails in the command; the rest of the node stays readable (read is a `tools` lock's business), and a node that cannot start that sandbox refuses the command by name." },
       nodes = { type = "array", items = { type = "string" }, description = "Nodes the child may be placed on: a subset of the ones you can reach." },
       budget = { type = "object", description = "The child's budget, which can only come down from the preset's own numbers.", properties = {
@@ -366,7 +367,6 @@ M.shared = {
       may_land = { type = "boolean", description = "May the child land its own branch through integrate. Only if you hold may_land yourself." },
       may_spawn = { type = "boolean", description = "May the child spawn children of its own. Only if you hold may_spawn yourself; the depth cap still applies." },
       build = { type = "boolean", description = "May the child QUEUE for the node-wide build lock, which still serialises builds and is never bypassed. Default false: without the grant a build in the child's shell is refused by name (build_lock_not_granted). Only if you hold build yourself." },
-      steer = { type = "boolean", description = "May you steer the child mid-run. Default false: without the grant a steer answers steer_not_granted, and message after it reports still works. Only if you hold steer yourself." },
     } },
     profile = { type = "string", description = "Saved lock preset id, e.g. explore (read-only, the default) or orchestration-worker (the task owner that may land). A preset is data, not authority." },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
@@ -376,8 +376,10 @@ M.shared = {
     model = { type = "string", description = "Approved model override; inherits the caller's model when absent." },
     reasoning = { type = "string", description = "Approved reasoning level override; inherits the caller's when absent." },
   }, { "prompt" }),
-  schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
-    action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet" } },
+  schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn even while running; `steer` amends the active turn. Children can read peers and deeper layers, control direct children and `report` to their parent only. `note` and `report` leave a keyed inbox note for the next turn without starting one. `takeover` assumes supervision of a junior task; `reroute` moves it to another authorized senior session. `recover` checks native state without replay. `respin` sends new text after known settlement under the same grants. Report and respin require text and an idempotency_key. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
+    action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet", "search", "note", "report", "takeover", "reroute", "recover", "respin" } },
+    query = { type = "string", description = "search: local transcript terms at your layer and below; optionally narrow with conversation_id." },
+    to_session_id = { type = "string", description = "reroute: exact local supervisor session ID." },
     text = { type = "string", description = "message: queue a follow-up; steer: amend active child; steer_session: amend active main session. Steering fences calls not yet admitted, never undoes in-flight effects." },
     conversation_id = { type = "string", description = "lookup_session only: required, non-empty exact child session ID (including child: prefix). Read-only owner-scoped latest continuation summary; remote state is recorded, not refreshed. No global task array." },
     session_id = { type = "string", description = "steer_session / steering_status: owned main session." },
@@ -393,13 +395,14 @@ M.shared = {
     message_version = { type = "string" },
     profile = { type = "string", description = "Approved profile id, e.g. explore. Defaults to explore (read-only)." },
     depth = { type = "integer", minimum = 1, maximum = 5, description = "start: nesting layers the child's tree may use (default 2, max 5): 1 means the child may not spawn; 2 means its children may not spawn. A child can only narrow the depth its parent granted." },
-    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, paths, nodes, budget, may_land, may_spawn, build, steer; each narrows what this session holds.", properties = {
+    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, mcp, paths, nodes, budget, may_land, may_spawn, build; each narrows what this session holds.", properties = {
       tools = { type = "array", items = { type = "string" } },
+      mcp = { type = "array", items = { type = "string" }, description = "Exact callable MCP tool names or connector IDs (snapshot of your held tools only). None by default; never registry management." },
       paths = { type = "array", items = { type = "string" } },
       nodes = { type = "array", items = { type = "string" } },
       budget = { type = "object", properties = { time_seconds = { type = "integer", minimum = 1 }, tokens = { type = "integer", minimum = 1 }, model = { type = "string" } } },
       may_land = { type = "boolean" }, may_spawn = { type = "boolean" },
-      build = { type = "boolean" }, steer = { type = "boolean" } } },
+      build = { type = "boolean" } } },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
@@ -878,11 +881,17 @@ end
 -- separate projection (`M.all`), because advertising a tool the principal cannot execute
 -- is not the same as authorizing it - and hiding one from the prompt must not revoke the
 -- authority to delegate it.
+local function run_schema()
+  local tool=dofile('lua/core/raw_code.lua').run_tool_schema()
+  return schema(tool.name,tool.description,tool.schema.properties,tool.schema.required)
+end
+
 function M.catalog(role)
 
   role = role or "admin"
   local list = {}
   for _, item in ipairs(M.shared) do list[#list + 1] = item end
+  list[#list+1]=run_schema()
   if is_master(role) then
     list[#list+1]=schema("tool_result","Retrieve an exact byte range of a full tool result saved after output truncation. Use the full_result.sha256 from the result, then follow next_offset until eof.",{
       sha256={type="string"},offset={type="integer",minimum=1},limit={type="integer",minimum=1,maximum=51200}
@@ -895,14 +904,6 @@ function M.catalog(role)
       reason={type='string',description='One line: why this route - a quick answer, read-only or short one-step work, or a concrete implementation or multi-step change.'}
     },{'route','task'})
     for _, item in ipairs(M.admin) do list[#list + 1] = item end
-    if host.quickjs then
-      -- The native transport of the same action (docs/AGENT-SEAT.md, principle 2): the run tool is the
-      -- fenced js run block as a tool call, so a model that prefers tool calls acts the same way and its
-      -- results come back through the same pathway.
-      local run_tool=dofile('lua/core/raw_code.lua').run_tool_schema()
-      list[#list+1]=schema(run_tool.name,run_tool.description,run_tool.schema.properties,run_tool.schema.required)
-  -- list[#list+1]=schema('codemode','JavaScript sandbox that calls approved native tools: await tools.<name>(args), text(value), return. Preferred for multi-step programmatic work. Connector tools (MCP servers such as mail and WhatsApp, peers) are callable only here; peers are read with tools.remote. searchTools("text"|"*") finds tools (searchTools("select:a,b") adds their schemas). Await every call; effectful calls run serially. A call still running after wait_s (default 60) returns {state:"pending", op}; wait(op | [ops]) resumes it and batches with other calls. No filesystem, network or Node APIs. '..dofile('lua/core/raw_code.lua').BATCHING:gsub('run%(code%)','codemode')..'',{code={type='string'},timeout_ms={type='integer',minimum=1,maximum=300000}},{'code'})
-    end
     for _, item in ipairs(mcp.schemas()) do list[#list+1]=item end
     -- Every online peer's connectors, run on that peer (lua/core/federation.lua). Masters only.
     if is_master(role) then
@@ -937,6 +938,22 @@ function M.catalog(role)
   return list
 end
 
+-- Only locally callable MCP tools, not peer-only entries or arbitrary mcp_ spellings.
+-- An ID selects from this caller's intersection, never the whole connector.
+function M.mcp_holds(allowed)
+  local owners, held, ids = {}, {}, {}
+  mcp.schemas(owners)
+  for name in pairs(allowed) do
+    local id = owners[name]
+    if id then
+      ids[id] = ids[id] or {}
+      ids[id][#ids[id]+1] = name
+    end
+    if id or whatsapp_lib.tool(name) then held[name] = true end
+  end
+  return held, ids
+end
+
 -- Tools the prompt must not offer, though the catalog keeps them executable; a child still
 -- receives them through `all_for`, which reads the catalog.
 local PROMPT_HIDDEN = {}
@@ -945,11 +962,6 @@ PROMPT_HIDDEN.route_task=true -- Optional, telemetry only (Phase 6): never decla
 
 -- The schemas a role's prompt shows, and what `capabilities` reports.
 local codemode_policy=dofile('lua/core/codemode_policy.lua')
-local function show_codemode(role,ctx,memory)
-  if ctx then return codemode_policy.pin(memory,role,ctx).enabled end
-  -- Schema-only legacy callers cannot establish default workspace eligibility.
-  return codemode_policy.setting()=='native' and host.quickjs~=nil
-end
 -- The email index tools answer only where a wa-email service is stored and enabled (the dispatcher
 -- refuses them elsewhere with email_component_absent). A tool the node cannot run is not offered: 17/11 on
 -- work the model saw five email_* tools that could only fail. Read once a minute - it is a local read.
@@ -988,11 +1000,11 @@ end
 
 function M.all(role,ctx,memory)
   local shown = {}
-  local code=show_codemode(role,ctx,memory)
+  if ctx then codemode_policy.pin(memory,role,ctx) end
   local email=nil
   for _, item in ipairs(M.catalog(role)) do
     local name=item['function'].name
-    local visible=not PROMPT_HIDDEN[name] and (name~='codemode' or code)
+    local visible=not PROMPT_HIDDEN[name]
     if visible and EMAIL_TOOLS[name] then
       if email==nil then email=email_served() end
       visible=email
@@ -1017,16 +1029,6 @@ function M.envelope(role,ctx)
     end
     list=kept
   end
-  -- With code mode on, connectors are reached through it alone; the prompt names them in its hint.
-  if codemode_policy.enforced(ctx) then
-    local outer={}
-    for _,item in ipairs(list) do if not codemode_policy.connector(item['function'].name) then outer[#outer+1]=item end end
-    list=outer
-  end
-  -- ONE PATH (Victor 21/11): no mode empties the declared surface any more, so the ordinary tools are
-  -- always declared beside the run tool. A list that hides some tools only moves the shortcut to the
-  -- next one (measured 17/11: bash hidden, the model called `session_worktree` three times and the
-  -- repetition guard stopped the turn).
   return envelope.schemas(list,ctx),envelope.mode(ctx)
 end
 
@@ -1034,15 +1036,45 @@ end
 -- schema list is one half of the boundary; `dispatch` re-checks the same set. It reads the
 -- catalog, not the prompt projection, so a tool hidden from a parent can still be
 -- delegated to the child whose profile names it.
+-- Project the control schema rather than advertising the operator's complete
+-- action enum, especially to a leaf. Never mutate the shared master schema.
+local function child_controls(item,ctx)
+  local parent=ctx.subagent.may_spawn==true
+  local actions={'list','search','lookup_session','status','result','await','events','session','report'}
+  if parent then
+    for _,action in ipairs({'profiles','start','message','note','steer','steering_status','cancel','takeover','recover','respin'}) do
+      actions[#actions+1]=action
+    end
+  end
+  local fields={action={type='string',enum=actions}}
+  local leaf={id=true,query=true,conversation_id=true,text=true,idempotency_key=true,limit=true,offset=true,
+    view=true,before_seq=true,after_seq=true,byte_limit=true,byte_offset=true,message_id=true,message_version=true,wait_ms=true}
+  for key,field in pairs(item['function'].parameters.properties) do
+    if key~='action' and key~='sibling' and key~='to_session_id' and key~='session_id' and (parent or leaf[key]) then fields[key]=field end
+  end
+  return schema('subagent','Inspect your own layer and deeper within this operator. Report to your parent with action=report, text and idempotency_key.'
+    ..(parent and ' Supervise your own children by exact subagent id. A new child can only receive grants you hold.' or ''),fields,{'action'})
+end
+
 function M.all_for(allowed, role,ctx,memory)
   local out = {}
-  local code=show_codemode(role,ctx,memory)
   for _, item in ipairs(M.catalog(role or "master")) do
     local name = item["function"].name
-    if allowed and allowed[name] and (name~='codemode' or code) then out[#out + 1] = item end
+    if name=='subagent' and tool_policy.supervision(ctx) then
+      out[#out+1]=child_controls(item,ctx)
+    elseif allowed and allowed[name] then out[#out + 1] = item end
   end
   table.sort(out, function(a, b) return tostring(a["function"].name) < tostring(b["function"].name) end)
   return out
+end
+
+-- Add transport only to the provider-facing list, never to the profile or
+-- the catalogue used by a script. Keep allowed session controls beside it.
+function M.child_surface(allowed,role,ctx,memory)
+  local list=M.all_for(allowed,role,ctx,memory)
+  if #list==0 then return {} end
+  if not allowed.run then list[#list+1]=run_schema() end
+  return envelope.native_surface(list,allowed,false)
 end
 
 local function shell_quote(value)
@@ -1311,6 +1343,16 @@ end
 
 local WORKSPACE_UNSUPPORTED={shell=true,client=true,surface=true,[AT]=true,spell_run=true}
 local WORKSPACE_FIXED={write=true,edit=true,bash=true,codemode=true}
+-- Only the exact MCP names the spawner recorded can cross the non-read workspace
+-- fence. An ordinary allow-list, a connector ID or management never qualifies.
+local function delegated_mcp(ctx,name)
+  local child = ctx.subagent
+  if type(child) ~= 'table' or name:sub(1,4) ~= 'mcp_' or not (child.allowed and child.allowed[name]) then return false end
+  for _, tool in ipairs(child.locks and child.locks.mcp or {}) do
+    if tool == name then return true end
+  end
+  return false
+end
 local function workspace_effectful(name,args)
   return WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name]
     -- A put PROBES at creation (mission mcp-creation-is-boring), so it starts the connector's process exactly as a probe
@@ -1351,10 +1393,11 @@ function M.discovery_execution(memory,ctx)
         reason='served by '..table.concat(served,', ')..', not this node',
         next='Call it there: '..dofile('lua/core/federation.lua').spelling(served[1],name)..'(args).'}
     end
-    local conditional=name=='mcp' or name:sub(1,4)=='mcp_'
-    local affected=WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name] or conditional
+    local delegated=delegated_mcp(ctx,name)
+    local conditional=name=='mcp' or name:sub(1,4)=='mcp_' and not delegated
+    local affected=WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name] or conditional or delegated
     local binding=WORKSPACE_UNSUPPORTED[name] and 'unsupported'
-      or conditional and 'action_dependent' or WORKSPACE_FIXED[name] and 'supported' or 'not_applicable'
+      or conditional and 'action_dependent' or (WORKSPACE_FIXED[name] or delegated) and 'supported' or 'not_applicable'
     local result={scope='workspace_policy_only',workspace_binding=binding,status='not_blocked'}
     if not affected then return result end
     if unreadable then result.status='unknown';result.reason='workspace_metadata_unreadable';return result end
@@ -1383,7 +1426,8 @@ function M.discovery_execution(memory,ctx)
 end
 
 local function required_workspace_error(memory, ctx, name, args)
-  local writes_files=workspace_effectful(name,args)
+  local delegated=delegated_mcp(ctx,name)
+  local writes_files=delegated or workspace_effectful(name,args)
   if not writes_files or not memory or not ctx.session_id or not memory.session_workspace then return nil end
   local workspace = memory.session_workspace(ctx.session_id)
   if not workspace or not workspace.required then return nil end
@@ -1391,7 +1435,7 @@ local function required_workspace_error(memory, ctx, name, args)
     return {error="session_workspace_unavailable",state=workspace.state or "unknown",
       detail=workspace.error or "required workspace has no durable binding"}
   end
-  if WORKSPACE_UNSUPPORTED[name] or name=='mcp' or name:sub(1,4)=='mcp_' then
+  if WORKSPACE_UNSUPPORTED[name] or name=='mcp' or name:sub(1,4)=='mcp_' and not delegated then
     return {error="workspace_execution_context_unsupported",tool=name,
       detail="this capability does not yet accept an enforced session worktree binding"}
   end
@@ -1403,6 +1447,7 @@ local function required_workspace_error(memory, ctx, name, args)
       return {error="session_workspace_unavailable",state="binding_missing",detail="bound workspace directory is unavailable"}
     end
   end
+  if delegated then return nil, workspace.worktree end
   if name == "write" or name == "edit" then
     local target = resolve_path(memory, ctx, args.path)
     local scratch = workspaces.scratch_root(ctx.session_id)
@@ -1871,6 +1916,18 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   ctx = ctx or {}
   local user_id = ctx.user_id or "master"
   ctx.role=role
+  local history_layer
+  if ctx.subagent then
+    if name=='session' or name=='search_messages' or name=='sessions' or name=='resume_session' or name=='session_fixture' then
+      history_layer=tonumber(ctx.subagent.depth)
+      if not history_layer or history_layer<1 or not ctx.user_id or ctx.user_id=='' or not is_master(role)
+        or ctx.subagent.remote or ctx.peer_call or ctx.remote or ctx.peer or args.all_owners or args.node then return {error='forbidden'} end
+      if name~='sessions' and name~='search_messages' and not memory.layer_visible(args.session_id or ctx.session_id,user_id,history_layer) then
+        return {error='forbidden'}
+      end
+    elseif name=='session_debug' or name=='session_park' or name=='session_release' or name=='session_handover'
+      or (name=='session_worktree' and args.session_id and args.session_id~=ctx.session_id) then return {error='forbidden'} end
+  end
   -- A retired batch name is answered before any other check, so every route - an ordinary call, a
   -- `tool_call`, a peer capability and a script's `tools.<name>` - gets the same one sentence, with no
   -- effect and no uncertainty record: nothing ran, so nothing is unknown.
@@ -1890,6 +1947,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- the profile check could answer only `capability_not_in_profile` (lua/core/tool_policy.lua).
     local withheld = tool_policy.fence(name, ctx)
     if withheld then return { error = "not_granted_to_workers: " .. withheld, tool = tostring(name), effect = "none" } end
+    if name == 'mcp' then return {error='mcp_management_forbidden_for_subagent',effect='none'} end
     local allowed = ctx.subagent.allowed or {}
     -- A call on another node was the retired `remote` tool, which no built-in profile names: a child still makes
     -- none (P3 changes the spelling, not the authority).
@@ -1897,8 +1955,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return { error = "capability_not_in_profile:at", tool = tostring(args.capability), node = tostring(args.node),
         effect = "none", note = "a call on another node (tools.at) is not in this session's profile; nothing was sent." }
     end
-    if not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
-    if name == "subagent" then return { error = "subagent_recursion_forbidden" } end
+    local controls = name=='subagent' and tool_policy.supervision(ctx)
+    local transport = name=='run' and not ctx.codemode_nested and next(allowed)~=nil
+    if not controls and not transport and not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
+    if name == "subagent" and not controls then return { error = "subagent_recursion_forbidden" } end
     -- A child spawns only when its own locks hold may_spawn: the tool travels with the permission
     -- (lua/core/subagents.lua drops it otherwise at admission), and this names the reason if one asks for
     -- a door it was not given.
@@ -1928,24 +1988,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- before a call that must be refused without contacting the peer.
   local argument_refusal = name ~= AT and tool_arguments.refusal(name, args, M.parameters(name, role), ctx)
   if argument_refusal then return argument_refusal end
-  -- Connectors run only inside code mode when this run has it; a direct or routed call is pointed there.
-  -- One pathway (operator 14/11): under code mode a tool the MODEL calls directly runs as the one-line
-  -- script it stands for, so its inputs, outputs, waits and errors are exactly the in-script ones - no
-  -- refusal, and no second route to keep in sync. Connectors from every caller (they were script-only);
-  -- any other script member only when the call is the model's own (`tool_call_id` + `tool_call_name`, set
-  -- by the tool loop; a facade's inner calls share the ctx but not the name),
-  -- so an internal or peer caller keeps the answer shape it was built on. DIRECT_ONLY stays direct.
-  -- `DIRECT_ONLY` is checked HERE, not only in the branch below: a tool the table names is never a script
-  -- step, and `run` is the code-mode door itself - wrapping it made the script call `tools.run`, which drove
-  -- the same script a second time (measured 28/11: two sessions, two component opens, per call).
-  if fence_wraps(name, ctx) then
-    local wrap = codemode_policy.connector(name)
-    if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not codemode_lib.DIRECT_ONLY[name] then
-      for _, schema in ipairs(M.all(role, ctx)) do
-        if schema['function'] and schema['function'].name == name then wrap = true; break end
-      end
-    end
-    if wrap then
+  -- A support call to a connector still goes through the sandbox. Model calls
+  -- are checked before hooks and never translated into scripts implicitly.
+  if fence_wraps(name, ctx) and codemode_policy.connector(name) then
       -- Same output as inside: the value `await tools.<name>(args)` gives the script - the tool's own
       -- result - not the script envelope around it; a failure keeps the script's one-sentence error.
       local ran = M.dispatch(memory, 'codemode', {code = codemode_policy.one_line(name, args)}, role, ctx, cwd_provenance)
@@ -1967,7 +2012,6 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         return { value = value }
       end
       return ran
-    end
   end
   -- Orchestration mode is permission only (Phase 6): no effect is gated on a route. route_task still
   -- records one for telemetry (one release); only the subagent start below reads the mode.
@@ -2050,7 +2094,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- plugin_not_found:wave_autoflush (scripts/test-wave-autoflush-dispatch.lua). control() decides who may act.
   if name=='wave_autoflush' then return dofile('lua/core/wave_autoflush.lua').control(args,ctx) end
   if name=='integrate' then return dofile('lua/core/integrate.lua').run(memory,ctx) end
-  local workspace_error = required_workspace_error(memory, ctx, name, args)
+  local workspace_error, bound_mcp_cwd = required_workspace_error(memory, ctx, name, args)
   if workspace_error then return workspace_error end
   if name=="resource" then
     if args.action=="list" then return resources.inspect() end
@@ -2190,7 +2234,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   if name:sub(1,4)=='mcp_' then
     if not is_master(role) then return {error='forbidden_for_role:'..role} end
     -- Admission and execution must use the very same registry snapshot (mcp.call).
-    ctx.cwd=session_cwd(memory,ctx);return mcp.call(name,args,ctx)
+    ctx.cwd=bound_mcp_cwd or session_cwd(memory,ctx);return mcp.call(name,args,ctx)
   end
   if name == "node_update" then
     -- Distance update (lua/core/remote_update.lua, docs/REMOTE-UPDATE.md). Master only, and the peer
@@ -2301,7 +2345,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     end
     return { id = args.id, forgotten = memory.forget(args.id) and true or false }
   elseif name == 'run' or name == 'codemode' then
-    if not is_master(role) then return {error='forbidden_for_role:'..role} end
+    if name=='codemode' and not is_master(role) then return {error='forbidden_for_role:'..role} end
     -- One pathway (docs/AGENT-SEAT.md, principle 2): a run call becomes the codemode call a fenced
     -- run block forms, and everything after this line is the same code for both transports.
     if name == 'run' then
@@ -2827,7 +2871,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       owner = nil
     end
     local path = type(args.path) == "string" and args.path ~= "" and args.path or nil
-    return { sessions = memory.history_details(memory.list_sessions(owner, args.limit or 30, { path = path })),
+    return { sessions = memory.history_details(memory.list_sessions(owner, args.limit or 30, { path = path, layer=history_layer })),
       filter = { all_owners = owner == nil, path = path } }
   elseif name == "session" then
     local session = memory.session(args.session_id)
@@ -2847,8 +2891,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     return dofile('lua/core/session_park.lua').tool(name, args, ctx)
   elseif name == "search_messages" then
     local owner
-    if not is_master(role) then owner=user_id end
-    return dofile('lua/core/history_search.lua').search(memory,args,owner)
+    if not is_master(role) or history_layer then owner=user_id end
+    return dofile('lua/core/history_search.lua').search(memory,args,owner,history_layer)
   elseif name == "resume_session" then
     local target = memory.session(args.session_id)
     if not target then return { error = "unknown_session" } end
@@ -3346,6 +3390,7 @@ function M.has_effect(name, args)
   if name:sub(1,4)=='mcp_' then return not mcp.is_read(name) end;return READ_ONLY[name] ~= true end
 
 function M.start_parallel_bash(calls, memory, role, ctx)
+  if ctx and ctx.model_call then return nil end -- never launch before the run-only fence
   -- A hook layer that must see every call cannot be skipped by the parallel path: while hooks are
   -- configured, bash calls run one at a time through `dispatch`, where PreToolUse and PostToolUse fire
   -- (docs/HOOKS.md, "what a hook cannot see"). With no configured hooks this is one cached lookup and
@@ -3568,6 +3613,14 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
     if type(value)~="table" or value.error==nil then return value end
     return refusal.finalize(value,{tool=name,role=role,args=args,input=ctx.tool_arguments_json,
       parameters=parameters_of(name,role),site="the tool dispatcher"})
+  end
+  -- Provider calls cannot select a primitive, the legacy internal alias or a
+  -- routing facade. Control-plane receipts stay direct; support calls and
+  -- nested script calls keep the normal per-target dispatch checks below.
+  if ctx.model_call and not ctx.codemode_nested and
+      (not codemode_lib.DIRECT_ONLY[name] or name=='codemode' or name=='tool_call' or name=='tool_search') then
+    return refuse({error='codemode_only',effect='none',tool=name,
+      note='Use run({code: ...}) with await tools.<name>(args); use searchTools(query) for discovery.'})
   end
   if where~=nil and (type(node)~='string' or node=='' or node:find('%c')) then
     return refuse({error='at_node_required',effect='none',note='tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}); tools.nodes() lists them.'})

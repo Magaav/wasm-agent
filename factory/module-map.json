@@ -62722,6 +62722,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "test-spawn-mcp",
+      "kind": "test",
+      "paths": [
+        "scripts/test-spawn-mcp.lua"
+      ],
+      "checks": [
+        "scripts/test-spawn-mcp.lua"
+      ],
+      "note": "Exact connector grants, nested restrictions and bound worktree dispatch"
+    },
+    {
       "id": "test-spawn-locks",
       "kind": "test",
       "paths": [

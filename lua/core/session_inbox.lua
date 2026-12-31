@@ -192,6 +192,14 @@ function M.note(session_id, text, opts)
   if cut then stored = stored .. " [note cut at " .. M.NOTE_MAX_BYTES .. " bytes]" end
   M.setup()
   local source = M.NOTE_PREFIX .. tostring(host.uuid())
+  if opts.request_key then
+    source = M.NOTE_PREFIX .. json.encode({by,label,opts.request_key})
+    local old=query('SELECT id,body FROM session_inbox WHERE session_id=? AND source=?',{session_id,source})[1]
+    if old then
+      if old.body~=stored then return {ok=false,reason='idempotency_conflict'} end
+      return {ok=true,id=old.id,deduplicated=true,turn_started=false,cut=cut}
+    end
+  end
   exec([[INSERT INTO session_inbox(session_id, kind, source, scope, quiet, created_at, body, author, label)
     VALUES (?,?,?,NULL,1,?,?,?,?)]], { session_id, M.KIND_NOTE, source, now_of(opts), stored, by, label })
   local row = query("SELECT id FROM session_inbox WHERE session_id=? AND source=?", { session_id, source })[1]

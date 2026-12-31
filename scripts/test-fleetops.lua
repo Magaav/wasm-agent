@@ -85,7 +85,7 @@ for _, prompt in ipairs({system, coordinated, guest_system}) do
   ok(not (prompt:match('<workflow.-</workflow>') or ''):find('Sentinel', 1, true), 'deployment is outside workflow')
 end
 for _, prompt in ipairs({system, coordinated}) do
-  ok(prompt:match('</workflow>%s*<pipeline>.-</pipeline>%s*<project'), 'pipeline follows workflow before project')
+  ok(prompt:match('</workflow>%s*<orchestration>.-</orchestration>%s*<pipeline>.-</pipeline>%s*<project'), 'pipeline follows workflow before project')
 end
 ok(count(guest_system, '<habits>') == 1, 'a guest gets the same habits, once')
 ok(agent.system_prompt('master', 'PROJECT INSTRUCTIONS', nil, nil, 'full') == system,
