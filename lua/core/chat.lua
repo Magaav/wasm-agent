@@ -460,6 +460,8 @@ function M.run(argv)
   local function attach_context()
     local_views.forget('/context')
     agent.tui = input.editor
+    -- One in-memory slot per editor, never the node-wide cli-restart.request file.
+    agent.tui_refresh = input.editor and {} or nil
     agent.show_context = input.editor and function(event)
       if not view.turn_hidden then view:context_event(event) end
     end or nil
@@ -1065,10 +1067,11 @@ function M.run(argv)
     local now = host.now()
     if now - restart_checked < cli_restart.CHECK_SECONDS then return end
     restart_checked = now
-    local reason = cli_restart.reason()
+    local reason = cli_restart.reason(agent.tui_refresh, agent.session_id)
     local refused = restart_refused
     local settled = not refused or refused.reason ~= reason or now - refused.at > cli_restart.WINDOW
     if reason and settled and cli_restart.idle() then
+      if agent.tui_refresh then agent.tui_refresh.session_id = nil end
       restart_pending = reason
       view:session_draw()
       restart(reason)
@@ -1285,7 +1288,7 @@ function M.run(argv)
       if not following or now - maintained >= cli_restart.CHECK_SECONDS then
         maintained = now
         record_interrupt()
-        restart_if_due()
+        if not following then restart_if_due() end
         update_owed.due()
         attach()
         if not following then catch_up() end

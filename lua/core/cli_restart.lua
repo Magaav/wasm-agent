@@ -6,8 +6,8 @@
 -- for them. Between runs - never during one, and never over a draft, a panel, a queued line or a
 -- mouse selection (`host.input_idle`) - the REPL asks whether there is a reason to restart:
 --   * the binary this process was started from was replaced on disk (`host.binary_changed`);
---   * someone asked: `/restart`, or a request file at `M.request_path()` (the agent can `touch` it,
---     with a reason as its content).
+--   * someone asked: `/restart`, a request file at `M.request_path()`, or this editor's own
+--     session queued a refresh.
 -- It then gives the terminal back and execs the binary at its own path as `wa chat --resume <id>`;
 -- the new process draws the transcript again (chat.lua's replay) and says why it restarted.
 --
@@ -40,8 +40,28 @@ function M.budget(raw, now)
   return true, string.format("%d:%d", count + 1, math.floor(first)), nil
 end
 
+-- Only the attached editor supplies a slot. A request belongs to its turn's session even if the
+-- reader switches away mid-turn. Repeated calls before the idle check need just one re-exec.
+function M.queue_refresh(ctx)
+  if not ctx.tui_refresh or ctx.subagent or not ctx.session_id or ctx.session_id == "" then
+    return { error = "tui_not_attached", effect = "none",
+      message = "Only a session running in its own interactive TUI can refresh it." }
+  end
+  if not host.cli_reexec or not host.input_idle then
+    return { error = "tui_refresh_unsupported", effect = "none" }
+  end
+  local ok, _, refusal = M.budget(host.getenv("WA_CLI_RESTARTS"), host.now())
+  if not ok then return { error = "tui_refresh_limit", effect = "none", message = refusal } end
+  ctx.tui_refresh.session_id = ctx.session_id
+  return { ok = true, queued = true, session_id = ctx.session_id,
+    message = "TUI refresh queued for after this turn, when the editor is idle." }
+end
+
 -- Why the CLI should restart now, or nil. Reads the request file's text as the reason.
-function M.reason()
+function M.reason(refresh, session_id)
+  if refresh and refresh.session_id and refresh.session_id == session_id then
+    return "TUI refresh requested by this session"
+  end
   local ok, raw = pcall(host.binary_changed)
   if ok and type(raw) == "string" then
     local decoded, value = pcall(json.decode, raw)
@@ -78,9 +98,9 @@ end
 function M.idle()
   if not host.input_idle then return true end
   local ok, raw = pcall(host.input_idle)
-  if not ok or type(raw) ~= "string" then return true end
+  if not ok or type(raw) ~= "string" then return false end
   local decoded, value = pcall(json.decode, raw)
-  return not decoded or type(value) ~= "table" or value.idle ~= false
+  return decoded and type(value) == "table" and value.idle == true
 end
 
 -- A restart is where a run can be cut. This CLI restarts only between runs, but the binary can be
