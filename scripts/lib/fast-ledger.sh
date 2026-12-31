@@ -29,6 +29,8 @@ wa_ledger_never_lua() { # <script> -> 0 when this Lua row is never taken from th
 
 # Build the two instruments once per version of their sources, outside every tree, and export what the rows need.
 wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefixes...]
+  # Even disabled/nested runners must not consume the parent proof's diagnostics.
+  unset WA_LEDGER_SHADOW_DIR WA_LEDGER_SHADOW_KEY
   [ "${WA_LEDGER:-1}" = 1 ] || return 0
   # A RUN INSIDE A ROW IS NOT A SECOND LEDGER (measured 06/12: prove-environment starts a fast path of its own, and
   # its rows were recorded against the outer run's scratch). The outer row is the unit; what it starts just runs.
@@ -110,7 +112,23 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
   fi
   export WA_LEDGER_IGNORES WA_LEDGER_LUA_COPY
   mkdir -p "$1/ledger-trace" 2>/dev/null; export WA_LEDGER_TRACES="$1/ledger-trace"
+  wa_ledger_shadow_prepare "$src" "$1"
   echo "fast: ledger ON: store $WA_LEDGER_STORE, instruments $key"
+}
+
+# One projection for the proof. No graph, dirty tree, missing tools or unknown
+# environment means no prediction, never a weaker check. No shared journal.
+wa_ledger_shadow_prepare() {
+  unset WA_LEDGER_SHADOW_KEY WA_LEDGER_SHADOW_DIR
+  [ "${WA_LEDGER_SHADOW:-1}" = 1 ] && [ "$WA_LEDGER_BIN_MODE" = tree ] || return 0
+  local stamp
+  if stamp=$(cd "$ROOT" && timeout 8 python3 -IB "$1/shadow.py" "$2/env.tsv" 2>/dev/null) &&
+      [[ $stamp =~ ^[0-9a-f]{64}:[0-9a-f]{64}$ ]] && mkdir -p "$2/ledger-shadow"; then
+    export WA_LEDGER_SHADOW_KEY=$stamp WA_LEDGER_SHADOW_DIR="$2/ledger-shadow"
+  else
+    echo 'fast: ledger shadow unavailable; no predictions' >&2
+  fi
+  return 0
 }
 
 # The runner's code: a script with its full-line comments, blank lines and check lines left out. A heredoc's
@@ -248,6 +266,16 @@ wa_ledger_check() { # <row name>
 wa_ledger_trace_file() { # <row name>
   wa_ledger_on || return 0
   local file="$WA_LEDGER_TRACES/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').$$.$RANDOM"
+  # Both ordinary lookup and single-flight recheck have already missed here.
+  # stdout of this function is the recorder path, NEVER a shadow verdict.
+  if [ -n "${WA_LEDGER_SHADOW_DIR:-}" ] && [[ $1 =~ ^lua:scripts/test-[a-zA-Z0-9_.-]{1,140}\.lua$ ]] &&
+      [ -n "${WA_RETRY:-}" ] && [ ! -f "$WA_RETRY/${1//\//%}" ]; then
+    # Bind the final verdict to this attempt, not just the row name. A
+    # crashed, timed-out or retried worker cannot leave a partial prediction.
+    local target="$WA_LEDGER_SHADOW_DIR/${file##*/}"
+    timeout 2 "$WA_LEDGER_TOOL" shadow --tree "$WA_LEDGER_TREE" --name "$1" \
+      2>/dev/null > "$target.tmp" && mv "$target.tmp" "$target" || :
+  fi
   rm -f "$file" 2>/dev/null; printf '%s' "$file"
 }
 

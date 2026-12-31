@@ -133,6 +133,101 @@ same 'artifact misses distinguish sources, embeds, fallback and full key' \
   $'artifact-sources changed\nartifact-non-lua-embeds changed\nartifact-mode changed\nbin changed' \
   "$(artifact | sed -n 's/^ledger: MISS lua:artifact - \([^ ]* changed\).*/\1/p')"
 
+# A prediction is made on the old green BEFORE the new verdict. Drive the real
+# worker seam, not an alternate lookup that could accidentally authorise a hit.
+if command -v timeout >/dev/null && command -v node >/dev/null && python3 -IBc 'import tomllib' 2>/dev/null; then
+  shadow_fixture() (
+    set -e
+    . "$ledger_lib"
+    ROOT="$base/closure"; mkdir -p "$ROOT"; cd "$ROOT"
+    git init -q -b main; git config user.email t@t; git config user.name t
+    mkdir -p scripts lua/core rust/{wa-host,bridge,leaf,other}/src
+    for crate in wa-host bridge leaf other; do
+      printf '[package]\nname="%s"\n' "$crate" > "rust/$crate/Cargo.toml"
+      echo one > "rust/$crate/src/lib.rs"
+    done
+    printf 'version=4\n[[package]]\nname="wa-host"\ndependencies=["bridge"]\n[[package]]\nname="bridge"\ndependencies=["leaf"]\n[[package]]\nname="leaf"\n[[package]]\nname="other"\n' > rust/Cargo.lock
+    f=scripts/test-shadow.lua; echo one > "$f"; echo two > scripts/test-helper.lua; echo green > lua/core/child.lua
+    git add .; git commit -qm baseline
+    export WA_LEDGER_TOOL="$L" WA_LEDGER_TREE="$ROOT" WA_LEDGER_STORE="$work/shadow-store" WA_LEDGER=1
+    export WA_LEDGER_TRACES="$work/traces" WA_LEDGER_BIN_MODE=tree WA_LEDGER_RUNNER_SHA="$digest" WA_LEDGER_NOTES="$digest"
+    unset FAST_COMPONENT_SOURCE WA_LEDGER_SHADOW_KEY WA_LEDGER_SHADOW WA_LEDGER_SHADOW_PROOF_ID WA_REDS WA_FAST_STOP ROW_SCRATCH_ROOT
+    mkdir -p "$WA_LEDGER_TRACES" "$work/retry"; WA_RETRY="$work/retry" WA_LEDGER_LUA_COPY='' WA_LEDGER_IGNORES=''
+    printf 'node\tv1\nnode_sqlite\tyes\nlua\tabsent\ncargo\tv1\nwasi_sdk\tabsent\n' > "$work/env.tsv"
+    stamp() {
+      export WA_LEDGER_COMPILED=$(git rev-parse HEAD | sha256sum | cut -d' ' -f1)
+      export WA_LEDGER_BIN_SHA=$(printf 'compiled=%s\nnotes=%s\n' "$WA_LEDGER_COMPILED" "$WA_LEDGER_NOTES" | sha256sum | cut -d' ' -f1)
+      WA_LEDGER_EMBEDDED_SHA=$WA_LEDGER_BIN_SHA
+      wa_ledger_shadow_prepare "$here" "$work"
+    }
+    # A different proof scratch must not erase every comparison. Only the
+    # exact row-bin prefix inserted by fast.sh is local to this run.
+    mkdir -p "$work/row-bin" "$work/next/row-bin"
+    cp "$work/env.tsv" "$work/next/env.tsv"
+    PATH="$work/row-bin:$PATH" stamp
+    first_stamp=${WA_LEDGER_SHADOW_KEY:?}
+    PATH="$work/next/row-bin:$PATH" wa_ledger_shadow_prepare "$here" "$work/next"
+    [ "${WA_LEDGER_SHADOW_KEY:-}" = "$first_stamp" ] || exit 1
+    PATH="$work/row-bin:$PATH" wa_ledger_shadow_prepare "$here" "$work/next"
+    [ "${WA_LEDGER_SHADOW_KEY:?}" != "$first_stamp" ] || exit 1
+    stamp
+    trace=$(wa_ledger_trace_file "lua:$f")
+    # Exercise the real preload trace with a small dynamic stand-in for wa.
+    # A script read by a helper alone is insufficient on a static host.
+    cp "$(command -v cat)" "$work/wa"
+    WA_LEDGER_IGNORES=$work
+    LC_ALL=C WA_TRACE_FILE="$trace" LD_PRELOAD="$WA_LEDGER_TRACER" "$work/wa" "$f" lua/core/child.lua >/dev/null
+    wa_ledger_store "lua:$f" "$trace" 100
+    wa_ledger_check "lua:$f" >/dev/null
+    trace=$(wa_ledger_trace_file lua:scripts/test-helper.lua)
+    LC_ALL=C WA_TRACE_FILE="$trace" LD_PRELOAD="$WA_LEDGER_TRACER" cat scripts/test-helper.lua lua/core/child.lua >/dev/null
+    wa_ledger_store lua:scripts/test-helper.lua "$trace" 100
+    predict() {
+      if wa_ledger_check "lua:$f" >/dev/null; then echo HIT; return; fi
+      trace=$(wa_ledger_trace_file "lua:$f")
+      cat "$work/ledger-shadow/${trace##*/}"
+    }
+    echo two > rust/other/src/lib.rs; git commit -qam unrelated; stamp; predict
+    LANG=shadow-environment stamp; predict; stamp
+    (f=scripts/test-helper.lua; predict)
+    touch "$WA_RETRY/lua:scripts%test-shadow.lua"
+    trace=$(wa_ledger_trace_file "lua:$f")
+    test ! -e "$work/ledger-shadow/${trace##*/}"
+    rm "$WA_RETRY/lua:scripts%test-shadow.lua"
+    # Deliberate false positive: the actual Lua worker must still execute the
+    # payload, preserve its red and report the disagreement, never a hit.
+    . "$here/../lib/fast-environment.sh"; . "$here/../lib/fast-watchdog.sh"
+    for fn in run_lua record_row fast_now_ms first_error_of; do
+      eval "$(sed -n "/^$fn() {/,/^}/p" "$here/../fast.sh")"
+    done
+    wa_fast_stopped() { return 1; }; wa_fast_stop() { :; }
+    FAST_WORK=$work RESULT_ROWS="$work/results" NAMED_SKIPS="$work/holes"
+    mkdir -p "$FAST_WORK/logs" "$RESULT_ROWS"
+    lua_run() { echo 'FAIL fixture'; return 17; }
+    export WA_LEDGER_SHADOW_PROOF_ID=worker
+    run_lua "$f" >/dev/null || exit 1
+    node "$here/../fast-result.mjs" --results "$RESULT_ROWS/scripts_test-shadow.lua.row" \
+      --ledger-shadow "$work/ledger-shadow" --out "$work/worker.json" >/dev/null
+    node -e 'const r=require(process.argv[1]); if (r.checks[0].exit !== 17 || r.checks[0].reused ||
+      r.ledger_shadow.disagreements !== 1 || r.ledger_shadow.last_prediction !== "reuse") process.exit(1)' "$work/worker.json"
+    node "$here/../../factory/ledger-misses.mjs" worker "$work/worker.json" "$work/worker.json.ledger.jsonl" > "$work/report.json"
+    node -e 'const r=require(process.argv[1]); if (r.counts.fresh !== 1 || r.fresh_reasons.changed !== 1 ||
+      r.rows[0].changed.join() !== "artifact-sources,bin" || r.rows[0].unknown.length) process.exit(1)' "$work/report.json"
+    unset WA_LEDGER_SHADOW_PROOF_ID
+    # A missing recorded input is not evidence, even if everything else matches.
+    mv lua/core/child.lua child; predict; mv child lua/core/child.lua
+    echo red > lua/core/child.lua; predict; git restore lua/core/child.lua
+    echo two > rust/leaf/src/lib.rs; git commit -qam linked; stamp; predict
+    echo 'dependencies=["missing"]' >> rust/Cargo.lock; git commit -qam unresolved; stamp 2> "$work/unresolved"
+    grep -q "shadow unavailable" "$work/unresolved"
+    test -z "${WA_LEDGER_SHADOW_KEY:-}"
+  )
+  digest=$(printf fixture | sha256sum | cut -d' ' -f1)
+  measured=$(shadow_fixture); rc=$?
+  same 'shadow is still a MISS; trace leaf, transitive crate and unresolved graph rerun' \
+    $'reuse\nunknown\nunknown\nunknown\nchanged\nlinked:0' "$measured:$rc"
+else echo 'SKIP ledger-shadow: python tomllib, timeout or node unavailable'; fi
+
 # The diagnostic reads explicit snapshots, including legacy records with no environment.
 compare_row=lua:scripts/test-example.lua
 prior="$work/prior.rec"; current="$work/current.rec"
