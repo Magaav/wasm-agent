@@ -68,7 +68,14 @@ def environment(table):
             raise ValueError('unknown environment')
         digest.update(facts[key].encode() + b'\0')
     for key in ('LANG', 'LC_ALL', 'TZ', 'PATH', 'WA_FAST_CLEARED'):
-        digest.update(repr(os.getenv(key)).encode() + b'\0')
+        value = os.getenv(key)
+        if key == 'PATH' and value is not None:
+            # fast.sh prepends this proof's unique scratch directory. Preserve
+            # whether wa was pinned and the entire caller search path.
+            prefix = str(table.parent / 'row-bin') + os.pathsep
+            if value.startswith(prefix):
+                value = ('pinned-wa', value[len(prefix):])
+        digest.update(repr(value).encode() + b'\0')
     if source := os.getenv('FAST_COMPONENT_SOURCE'):
         for file in sorted(Path(source).iterdir()):
             if not file.is_file():

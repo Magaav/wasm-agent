@@ -160,6 +160,16 @@ if command -v timeout >/dev/null && command -v node >/dev/null && python3 -IBc '
       WA_LEDGER_EMBEDDED_SHA=$WA_LEDGER_BIN_SHA
       wa_ledger_shadow_prepare "$here" "$work"
     }
+    # A different proof scratch must not erase every comparison. Only the
+    # exact row-bin prefix inserted by fast.sh is local to this run.
+    mkdir -p "$work/row-bin" "$work/next/row-bin"
+    cp "$work/env.tsv" "$work/next/env.tsv"
+    PATH="$work/row-bin:$PATH" stamp
+    first_stamp=${WA_LEDGER_SHADOW_KEY:?}
+    PATH="$work/next/row-bin:$PATH" wa_ledger_shadow_prepare "$here" "$work/next"
+    [ "${WA_LEDGER_SHADOW_KEY:-}" = "$first_stamp" ] || exit 1
+    PATH="$work/row-bin:$PATH" wa_ledger_shadow_prepare "$here" "$work/next"
+    [ "${WA_LEDGER_SHADOW_KEY:?}" != "$first_stamp" ] || exit 1
     stamp
     trace=$(wa_ledger_trace_file "lua:$f")
     printf 'o\t1\t1\t%s/%s\no\t1\t2\t%s/lua/core/child.lua\n' "$ROOT" "$f" "$ROOT" > "$trace"
