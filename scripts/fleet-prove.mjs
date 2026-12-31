@@ -115,17 +115,30 @@ async function proveOne(taken) {
   current = null; idleSince = Date.now();
 }
 
-let reconcileAt = Date.now() + 60000;
+// Keep claim heartbeats moving even through a slow disk walk or a long proof. One pass at a time.
+const reconcileMs = Number(opt('--reconcile-ms', 60000));
+if (pool && (!Number.isSafeInteger(reconcileMs) || reconcileMs < 100 || reconcileMs > 2147483647)) {
+  throw Error('expected --reconcile-ms between 100 and 2147483647');
+}
+let sweeping = false;
+const sweep = pool && setInterval(() => {
+  if (sweeping) return;
+  sweeping = true;
+  const child = spawn('python3', [...pool, 'reconcile', '--apply'], {stdio: ['ignore', 'ignore', 'pipe']});
+  let output = '';
+  child.stderr.on('data', chunk => { output += chunk; });
+  child.on('error', error => { output += error; });
+  child.on('close', code => {
+    sweeping = false;
+    say(`reconcile (${code}): ${output.trim()}`);
+  });
+}, reconcileMs);
 for (;;) {
-  if (pool && Date.now() >= reconcileAt) {
-    const r = spawnSync('python3', [...pool, 'reconcile', '--apply'], {encoding: 'utf8'});
-    say(`reconcile: ${r.stderr || r.error}`);
-    reconcileAt = Date.now() + 60000;
-  }
   const taken = B.take(node, accepts);
   if (taken) { await proveOne(taken); continue; }
   if (idleExit && Date.now() - idleSince > idleExit * 1000) break;
   await new Promise(r => setTimeout(r, 200));
 }
 clearInterval(beat);
+clearInterval(sweep);
 say('idle; exiting');

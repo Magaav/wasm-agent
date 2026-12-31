@@ -1,4 +1,5 @@
 """Real detached worktrees, tiny synthetic outputs, no outside repo or board."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -48,12 +49,45 @@ class Fixture(unittest.TestCase):
         self.assertEqual(r.returncode, code, r.stderr + r.stdout)
         return json.loads(r.stderr.splitlines()[-1])
 
-    def init(self, slots=1, peak=1048576, cap=65536):
-        self.call('init', '--slots', str(slots), '--peak', str(peak), '--floor', '1', '--cache-bytes', str(cap))
+    def init(self, slots=1, peak=1048576, cap=65536, idle=None):
+        self.call('init', '--slots', str(slots), '--peak', str(peak), '--floor', '1', '--cache-bytes', str(cap),
+                  *(['--idle-seconds', str(idle)] if idle else []))
 
-    def job(self, script, tip=None):
+    def job(self, script, tip=None, owner='fixture'):
         return ['run', '--repo', str(self.repo), '--commit', tip or self.tip,
-                '--owner', 'fixture', '--', 'bash', '-ec', script]
+                '--owner', owner, '--', 'bash', '-ec', script]
+
+    def test_inventory(self):
+        # Match the real build-target key for a registered, dirty, unmerged authoring tree.
+        tree = self.state / 'worktrees/change.one'
+        self.git('worktree', 'add', '-qb', 'change/held', str(tree), self.draft)
+        (tree / 'value').write_text('dirty')
+        script = HERE.parent / 'scripts/lib/build-target.sh'
+        name = sp.check_output(['bash', '-c', 'source "$1"; wa_build_tree_name "$2"', '_', script, tree],
+                               env=self.env, text=True).strip()
+        target = self.state / 'build/target' / name
+        target.mkdir(parents=True)
+        (target / 'object').write_bytes(b'x' * 65536)
+        os.link(target / 'object', target / 'link')
+        queue = self.repo / '.git/wa-landing-queue'
+        queue.mkdir()
+        (queue / 'proof-receipt.json').write_text('retained')
+        facts = self.repo / '.git/wa-factory'
+        facts.mkdir()
+        (facts / 'items.tsv').write_text('proof')
+        report = self.call('report', '--inventory', '--repo', str(self.repo))
+        def du(path):
+            return int(sp.check_output(['du', '-s', '-B1', path], env=self.env).split()[0])
+        self.assertEqual(report['by_owner']['worktrees/change.one'], du(tree) + du(target))
+        self.assertEqual(report['by_lifecycle']['build'], du(target))
+        self.assertEqual(report['by_lifecycle']['evidence'], du(queue) + du(facts / 'items.tsv'))
+        self.assertFalse(self.pool.exists())
+        self.init()
+        self.call('reconcile', '--apply')
+        self.assertEqual((tree / 'value').read_text(), 'dirty')
+        self.assertEqual(self.git('rev-parse', 'change/held'), self.draft)
+        self.assertEqual((queue / 'proof-receipt.json').read_text(), 'retained')
+        self.assertEqual(du(target), report['by_lifecycle']['build'])
 
     def test_account_before_admission(self):
         receipt = self.state / 'proof.json'
@@ -64,24 +98,56 @@ class Fixture(unittest.TestCase):
         self.assertFalse(self.pool.exists())
 
     def test_plateau(self):
-        self.init()
-        sizes = []
-        for i in range(8):
-            tip = self.tip if i % 2 == 0 else self.draft
-            r = self.call(*self.job('test "$(git rev-parse HEAD)" = ' + tip + '''
-                test ! -e "$TMPDIR/waste"
-                head -c 8192 /dev/zero > "$TMPDIR/waste"
-                head -c 16384 /dev/zero > "$CARGO_TARGET_DIR/cache-''' + str(i) + '"', tip))
-            self.assertGreaterEqual(r['reclaimed_bytes'], 8192)
-            row = self.call('report')['slots'][0]
-            self.assertEqual(row['owner'], 'fixture')
-            self.assertLessEqual(row['cache_bytes'], 65536)
-            sizes.append(row['tree_bytes'] + row['scratch_bytes'] + row['cache_bytes'])
-        print('8 alternating jobs; bytes retained:', sizes, flush=True)
-        self.assertLessEqual(max(sizes) - min(sizes), 65536)
+        # Real compile + run, two simultaneous leases, distinct outputs on every build.
+        mib = 1024 * 1024
+        cap = 3 * mib
+        self.init(slots=2, peak=8 * mib, cap=cap)
+        retained = []
+        released = 0
+        for batch in range(6):
+            with ExitStack() as stack:
+                workers = []
+                for n in range(2):
+                    tip = (self.tip, self.draft)[(batch + n) % 2]
+                    owner = f'build-{batch}-{n}'
+                    cmd = f'''test "$(git rev-parse HEAD)" = {tip}
+                        test ! -e "$TMPDIR/waste"
+                        printf 'int main(void) {{return 0;}}' > "$TMPDIR/probe.c"
+                        cc -o "$CARGO_TARGET_DIR/{owner}" "$TMPDIR/probe.c"
+                        "$CARGO_TARGET_DIR/{owner}"
+                        head -c {mib} /dev/zero > "$TMPDIR/waste"
+                        head -c {mib} /dev/zero > "$CARGO_TARGET_DIR/{owner}.bin"
+                        echo ready; read release'''
+                    workers.append(stack.enter_context(sp.Popen(self.cli + self.job(cmd, tip, owner),
+                        env=self.env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, text=True)))
+                try:
+                    for worker in workers:
+                        if worker.stdout.readline().strip() != 'ready':
+                            self.fail(worker.stderr.read())
+                    live = self.call('report')
+                    self.assertEqual(live['reserved_bytes'], 16 * mib)
+                    self.assertEqual({r['owner'] for r in live['slots']}, {f'build-{batch}-0', f'build-{batch}-1'})
+                    self.assertGreaterEqual(live['by_lifecycle']['scratch'], 2 * mib)
+                    self.assertEqual(self.call(*self.job('exit 23'), code=75)['refused'], 'no_slot')
+                finally:
+                    for worker in workers:
+                        _, err = worker.communicate('release\n', timeout=10)
+                        self.assertEqual(worker.returncode, 0, err)
+                        released += json.loads(err.splitlines()[-1])['reclaimed_bytes']
+            report = self.call('report')
+            self.assertEqual(report['reserved_bytes'], 0)
+            self.assertEqual(len(report['slots']), 2)
+            for row in report['slots']:
+                self.assertLessEqual(row['cache_bytes'], cap)
+                self.assertEqual(row['phase'], 'idle')
+                self.assertFalse(any((self.pool / row['slot'] / 'scratch').iterdir()))
+            retained.append(sum(report['by_owner'].values()))
+        print('12 builds, concurrency 2; retained:', retained, 'reclaimed:', released, flush=True)
+        self.assertGreaterEqual(released, 24 * mib)
+        self.assertLessEqual(max(retained) - min(retained), 2 * cap)
         self.assertEqual(self.git('rev-parse', 'draft'), self.draft)
         self.assertEqual((self.repo / 'value').read_text(), 'uncommitted')
-        self.assertEqual(self.git('worktree', 'list').count('detached'), 1)
+        self.assertEqual(self.git('worktree', 'list').count('detached'), 2)
 
     def test_concurrent(self):
         self.init(2)
@@ -138,6 +204,38 @@ class Fixture(unittest.TestCase):
         self.assertGreater(r['shortfall_bytes'], 0)
         self.assertFalse((self.slot / 'tree').exists())
 
+    def test_periodic_local(self):
+        self.init()
+        with sp.Popen(self.cli + ['reconcile', '--apply', '--interval-seconds', '1'],
+                      env=self.env, stderr=sp.PIPE, text=True) as timer:
+            try:
+                self.assertEqual(json.loads(timer.stderr.readline())['reclaimed_bytes'], 0)
+                self.call(*self.job('echo ok > "$TMPDIR/note"'))
+                self.assertEqual(json.loads(timer.stderr.readline())['reclaimed_bytes'], 0)
+            finally:
+                timer.terminate()
+                timer.wait(timeout=5)
+
+    def test_periodic_recovery(self):
+        self.init()
+        # No more jobs arrive: the worker's timer alone must converge after supervisor death.
+        crashed = sp.run(self.cli + self.job('head -c 8192 /dev/zero > "$TMPDIR/waste"; kill -KILL "$PPID"'),
+                         env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(crashed.returncode, -9)
+        self.assertTrue((self.slot / 'scratch/waste').exists())
+        worker = HERE.parent / 'scripts/fleet-prove.mjs'
+        r = sp.run(['node', worker, '--board', self.home / 'board', '--node', 'fixture', '--mirror', self.repo,
+                    '--verification-state', self.state, '--cmd', 'exit 23', '--idle-exit-s', '1.5', '--reconcile-ms', '200'],
+                   env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        passes = [json.loads(line.split('reconcile (0): ')[1]) for line in r.stdout.splitlines() if 'reconcile (0): ' in line]
+        self.assertGreaterEqual(len(passes), 2, r.stdout)
+        self.assertEqual(passes[0]['slots'][0]['transition'], 'recovered')
+        self.assertGreaterEqual(passes[0]['reclaimed_bytes'], 8192)
+        self.assertTrue(all(not p['reclaimed_bytes'] and not p['reserved_bytes'] for p in passes[1:]))
+        self.assertFalse((self.slot / 'scratch/waste').exists())
+        self.call(*self.job('true'))
+
     def test_crash(self):
         self.init()
         with sp.Popen(self.cli + self.job('head -c 8192 /dev/zero > "$TMPDIR/waste"; kill -KILL "$PPID"; echo held; read release; echo done'),
@@ -173,6 +271,48 @@ class Fixture(unittest.TestCase):
         self.call('reconcile', '--apply')
         self.assertTrue((self.slot / 'scratch/receipt.json').exists())
 
+    def test_idle_eviction(self):
+        self.init(idle=3600)
+        self.call(*self.job('head -c 8192 /dev/zero > "$CARGO_TARGET_DIR/warm"'))
+        cache = self.slot / 'cache/warm'
+        self.assertEqual(self.call('reconcile', '--apply')['reclaimed_bytes'], 0)
+        fact = self.slot / 'state.json'
+        fact.write_text(json.dumps(dict(json.loads(fact.read_text()), released=1)))
+        dry = self.call('reconcile')
+        self.assertEqual(dry['slots'][0]['eviction'], 'idle')
+        for marker in (self.state / '.wa-pin', self.pool / '.wa-pin', self.slot / '.wa-pin'):
+            marker.touch()
+            self.assertEqual(self.call('reconcile', '--apply')['slots'][0]['refused'], 'pinned')
+            marker.unlink()
+            self.assertTrue(cache.exists())
+        applied = self.call('reconcile', '--apply')
+        self.assertGreaterEqual(applied['slots'][0]['reclaimed']['cache'], 8192)
+        self.assertFalse(cache.exists())
+        self.assertEqual(self.call('reconcile', '--apply')['reclaimed_bytes'], 0)
+
+    def test_nested_marker(self):
+        self.init(cap=0)
+        self.call(*self.job('mkdir "$CARGO_TARGET_DIR/d"; touch "$CARGO_TARGET_DIR/d/.wa-pin"'), code=75)
+        self.assertIn('protected', self.call('reconcile', '--apply')['slots'][0]['refused'])
+        self.assertTrue((self.slot / 'cache/d/.wa-pin').exists())
+
+    def test_external_hardlink(self):
+        self.init(cap=0)
+        self.call(*self.job('ln "$HOME/repo/value" "$CARGO_TARGET_DIR/build"'), code=75)
+        self.assertIn('external hard link', self.call('reconcile', '--apply')['slots'][0]['refused'])
+        self.assertEqual((self.slot / 'cache/build').read_text(), 'uncommitted')
+
+    def test_crashed_dirty_slot_under_pressure(self):
+        self.init()
+        self.call(*self.job('echo save > "$TMPDIR/note"; echo new > value'), code=75)
+        cfg = self.pool / 'config.json'
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), floor=10**18)))
+        result = self.call('reconcile', '--apply')
+        self.assertEqual(result['slots'][0]['refused'], 'dirty checkout')
+        self.assertEqual(result['reclaimed_bytes'], 0)
+        self.assertGreater(result['shortfall_bytes'], 0)
+        self.assertEqual((self.slot / 'scratch/note').read_text(), 'save\n')
+
     def test_queue(self):
         self.init()
         # No manager, even when an ancestor would normally place a proof in a unit.
@@ -192,7 +332,15 @@ class Fixture(unittest.TestCase):
             `);
             const tree = f.WORK + '/draft';
             f.git(f.CANONICAL,'worktree','add','-q',tree,'change/pool');
-            const r = f.q(['prove','--branch','change/pool','--worktree',tree,'--owner',f.SESSION]);
+            const fs = await import('node:fs');
+            const args = ['prove','--branch','change/pool','--worktree',tree,'--owner',f.SESSION];
+            const pin = process.env.WA_VERIFICATION_STATE + '/.wa-pin';
+            fs.writeFileSync(pin, 'keep');
+            const denied = f.q(args);
+            if (denied.status !== 75 || !/verification planning failed.*no_slot/.test(denied.stdout + denied.stderr)
+                || fs.existsSync(process.env.HOME + '/ran')) throw Error(denied.stdout + denied.stderr);
+            fs.unlinkSync(pin);
+            const r = f.q(args);
             console.log(r.stdout, r.stderr);
             process.exitCode = r.status;
         '''], cwd=HERE.parent, env=env, capture_output=True, text=True, timeout=20)

@@ -4,14 +4,20 @@ The unit is a **node**, not a job or a shared fleet board. Use one explicit abso
 `--state` (the node's `.wasm-agent` directory) on local storage with flock and `/proc`.
 No service, timer, migration, default change or permission to clean a live node is implied.
 
-1. Start with `python3 factory/verification-pool.py --state STATE report`. Add `--backlog PATH`
-   and `--evidence PATH` once per historical owner / durable store, using disjoint paths.
-   These arguments are measurement only; not an adoption or deletion list. Reports give
-   allocated bytes (`st_blocks * 512`, hard links counted once per resource, no following
-   symlinks), not guaranteed free-space deltas on compressed or shared storage. Live counts
-   can race. The board, Git database and queue logs/receipts remain separately owned.
+1. Start with `python3 factory/verification-pool.py --state STATE report --inventory --repo REPO`.
+   No initialized pool required. `--inventory` scans session and `worktrees/` trees, maps
+   `build/target` islands by the one-build-root key and separates legacy, unmatched and
+   node-wide stores. `--repo` includes Git-common `wa-landing-queue` evidence, `wa-factory`
+   files and its unclassified directories. Add `--backlog PATH` or `--evidence PATH` for
+   other disjoint roots (old clones, board, custom queue). Nothing discovered is adopted.
+   JSON `backlog` and `evidence` are path rows; `by_owner` and `by_lifecycle` sum allocated
+   bytes (`st_blocks * 512`, each inventory inode charged once, no symlink traversal).
+   Slot totals cover checkout, scratch and cache, not manifests or shared Git metadata.
+   The slot owns reused data; `slots[].owner` is the current or last job label. Live counts
+   can race and may be `incomplete`. Attribution never proves a tree can be retired.
 2. In a **scratch fixture**, provision with `init --slots N --peak BYTES --floor BYTES
-   --cache-bytes BYTES`. This creates a new private `factory/verification-v1` or refuses.
+   --cache-bytes BYTES [--idle-seconds N]`. This creates a new private `factory/verification-v1`
+   or refuses. No idle age eviction by default. N is a positive number of seconds after release.
    Choose a measured worst-case incremental peak including checkout, build and temporary
    output, plus a node-specific floor (see `scripts/check-disk-floor.sh`). No implicit zero.
    Before launching, available bytes must cover floor + full peak for each active slot +
@@ -29,16 +35,24 @@ No service, timer, migration, default change or permission to clean a live node 
    child inherit an exclusive slot descriptor. A recorded live process group also blocks
    reuse, even if a runtime closed inherited descriptors. No heartbeat age or board expiry
    grants authority. Admission reconciles idle slots and completion releases scratch and
-   evicts over-cap cache. Pressure also evicts idle reproducible cache. Schedule reconciliation
-   separately for idle local pools if authorized; the opt-in fleet prover does it every minute
-   between jobs. JSON on stderr reports reclamation, refusals and reservation pressure;
-   refusal exits 75 on `run`. Review per-slot refusals even on successful inventory passes.
+   evicts over-cap cache. Free-space pressure or optional idle age can select an **already
+   verified inactive** cache. Neither permits deleting a tree, a lease or unknown output.
+   `reconcile --interval-seconds N` repeats in the foreground (still dry without `--apply`).
+   The opt-in fleet prover runs non-overlapping passes asynchronously every minute, including
+   during proofs (`--reconcile-ms` changes this); no timer is installed on a node.
+
+JSON on stderr includes `reclaimed_bytes`, per-slot `reclaimed` by resource, `refused` reasons,
+`transition` (`released` or `recovered`), and `free_bytes`, `reserved_bytes`, `request_bytes`,
+`floor_bytes`, `initial_shortfall_bytes`, `shortfall_bytes`. A successful run keeps preflight
+facts under `admission` and reports release at top level. Reclamation is a change in allocated
+blocks, not a guaranteed free-space delta. Refusal exits 75 on `run`; review per-slot refusals
+even on successful inventory passes. Fleet mode reserves stdout for the JSON reply.
 
 The pool is for **trusted, synchronous** proof commands, not a security sandbox. No other
 writers, editors, daemonization, nested mounts or lock-bypassing users in these directories.
 Only `TMPDIR`/`TEMP`/`TMP` and `CARGO_TARGET_DIR` are disposable; never route durable evidence
 there. The cache is sealed by metadata while idle; unexpected changes, nested Git stores,
-receipt markers, `.pin` and overlapping `clean/pins` block cleanup. Do not change pins during
+external hard links, receipt markers, `.pin`, `.wa-pin` and overlapping `clean/pins` block cleanup. Do not change pins during
 a run. A crash during checkout or partial eviction may need manual inspection rather than
 an unsafe retry. There is **no** branch/worktree retirement: historical cleanup needs separate
 ownership, inactivity, draft/pin and exact remote-main ancestry checks and a reviewed dry run.
@@ -49,7 +63,9 @@ No transport or remote provisioning. The worker checks the exact ref and SHA, us
 for shard inputs/failure names and returns them to the board before reporting a verdict.
 Resource failure returns the claim without a code verdict. No fallback to the legacy tree.
 
-Offline proof: `bash factory/test-all.sh verification-pool`. The eight-job fixture alternates
-commits with 8 KiB scratch and 16 KiB new cache per job under a 64 KiB cap. On the original
-fixture filesystem, one tree + scratch + cache retained 8–72 KiB, cycling after job five.
-This measures disposable space, not production throughput, Git history or durable evidence.
+Offline proof: `bash factory/test-all.sh verification-pool` (Linux, `cc`, Git, Node with
+`node:sqlite`). The fixed-concurrency fixture compiles and runs two probes at a time, checks
+two exact commits, writes a fresh MiB each of cache and scratch per build, and holds both
+leases while checking that a third job is refused. It measures after each pair, across two
+cache-cap cycles. This is a retained working-set bound under the fixture workload, **not**
+a production peak estimate or a bound on Git history, receipts, or external build roots.

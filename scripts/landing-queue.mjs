@@ -2269,6 +2269,13 @@ async function commandProve(options) {
       '--state', env.WA_VERIFICATION_STATE, 'run', '--repo', canonical, '--commit', head, '--owner', branch, '--'] : [];
     const [planner, ...args] = [...pool, 'bash', 'scripts/ship-check.sh', '--plan'];
     const planRun = spawnSync(planner, args, {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
+    if (pool.length && planRun.status !== 0) {
+      // A failed admission isn't a red plan or permission to retry in the authoring tree.
+      const why = 'verification planning failed: ' + String(planRun.error || planRun.stderr || planRun.status).trim().slice(-2000);
+      finishProof(items, {...proofFacts, sha: head, ended_at: now(), verdict: 'died', why, logFacts: parseProofLog('')});
+      quiet(why);
+      return {ok: false, exit: 75, branch, tree: head, base, why};
+    }
     const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
     const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
     const log = path.join(dir, 'prove-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.log');
