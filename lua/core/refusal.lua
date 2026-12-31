@@ -623,7 +623,7 @@ local CODES={
   -- The fix names the shape that works, in the tool call itself. It must never suggest putting
   -- `{name,arguments}` *inside* the arguments: measured 13/11 (session 400c7145), the previous
   -- wording taught the model exactly that, and every later call of the run was the same fault again.
-  fix='call the tool by name in the tool call itself, e.g. `codemode` with `{"code":"..."}`; `searchTools("*")` lists the names.'},
+  fix='call the tool by name in the tool call itself, e.g. `run` with `{"code":"..."}`; inside the script, `searchTools("*")` lists the names.'},
  tool_call_forms_are_exclusive={message='`tool_call` was given two forms of the same call ({origin}).',
   fix='send one form: `{name,arguments}`, or the tool\'s name as the form\'s own field, never both.'},
  skill_forms_are_exclusive={message='`skill` was given both a name and a query ({origin}).',

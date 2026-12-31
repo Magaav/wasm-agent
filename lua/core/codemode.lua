@@ -941,6 +941,7 @@ local function start_call(s,call)
      finish_tool=function()
       if deferred then called,result=pcall(deferred) end
       local live_ms=math.floor(((tonumber(host.now()) or live_started)-live_started)*1000)
+      local execution_timing
       if called then pending_now=pending_calls.open_view(result) end
       -- The stop's sentence, kept on this run's ctx for the cancel error below (see cancel_error).
       if called and type(result)=='table' and type(result.stop_note)=='string' and type(ctx)=='table' then
@@ -951,11 +952,22 @@ local function start_call(s,call)
        -- slimmed a DIRECT call; this one is the same shape built from the operation record by the pending
        -- layer (a script's bash IS a managed operation, lua/core/codemode_pending.lua), so it is slimmed
        -- here - one function, two producers, one shape for the script and for the evidence showCall reads.
-       -- The phase breakdown of a command leaves the answer here, and it is AGGREGATE EVIDENCE, not
-       -- context: it travels to the tool span through the context (lua/core/agent.lua), keyed by the
-       -- operation so it can never be attached to another call.
-       if type(result)=="table" and type(result.timing)=="table" and type(ctx)=="table" then
-         ctx.execution_timing={operation_id=result.operation_id,timing=result.timing}
+       -- The outer run has no operation id. Keep phase evidence on this command's
+       -- span, not the next call or the script result. A direct dispatch may have
+       -- slimmed the result already; only accept the matching operation's timing.
+       if call.tool=='bash' and type(result)=='table' then
+         local saved=ctx.execution_timing
+         execution_timing=type(result.timing)=='table' and result.timing or nil
+         if not execution_timing and saved and result.operation_id and saved.operation_id==result.operation_id then
+           execution_timing=saved.timing
+         end
+         ctx.execution_timing=nil
+       end
+       -- The patch audit belongs to the local turn, not to peers or pending handles.
+       if call.tool=='read' and ctx.reviewed_paths and type(params.path)=='string'
+           and not at_node and not params.node and not pending_now and type(result)=='table'
+           and output.outcome('read',result) then
+         ctx.reviewed_paths[params.path]=true
        end
        result=bash_result.slim_for(call.tool,params,result)
        value=result;success=type(value)~='table' or (not value.error and value.ok~=false)
@@ -1034,7 +1046,8 @@ local function start_call(s,call)
       s.shapes=s.shapes or {}
       s.shapes[#s.calls]=run_answer.shape_of(value)
       if span then
-        telemetry.finish(span,{ok=success,name=call.tool,nested=true,codemode_call=call.id,result_bytes=#encoded,result_hash=host.sha256(encoded)})
+        telemetry.finish(span,{ok=success,name=call.tool,nested=true,codemode_call=call.id,execution_timing=execution_timing,
+          result_bytes=#encoded,result_hash=host.sha256(encoded)})
       end
      end
     end

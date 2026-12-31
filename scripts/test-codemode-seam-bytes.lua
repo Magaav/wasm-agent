@@ -50,6 +50,8 @@
 -- RE-RECORDED 15/12 for factory-boring item 17 (worktree release reclaims ignored build scratch): one line moved,
 -- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
 -- reworded one tool description at the same length.
+-- RE-RECORDED on the candidate component with mandatory run: only the capabilities digest
+-- changes (same 8827 bytes; run moved before tool_result in the catalogue).
 local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua'); memory.setup()
 -- NO LIVE PEERS (30/11, #183): with an empty catalogue in a fresh db, lua/core/federation.lua's catalog()
@@ -176,16 +178,7 @@ if recording=='1' then
 end
 local expected={}
 local file=assert(io.open(path,'r'),'missing fixture '..path)
-for line in file:lines() do
-  -- Mandatory run moved from after node_update to before tool_result in the
-  -- 8827-byte capabilities list. Pin the new retained original in the old
-  -- recording's paths and hashes only. Never rewrite the measured output.
-  if line:match('^result tool ') then
-    line=line:gsub('aaea0047249939da5e1b9045c3162319f4f47dde1d6367f33c2b897bbc28245e',
-                   'f9eb440852b4a4f58a913a15239972ca4a78530957f0a5d5df569d2e78234a41')
-  end
-  if line~='' then expected[#expected+1]=line end
-end
+for line in file:lines() do if line~='' then expected[#expected+1]=line end end
 file:close()
 if #expected~=#produced then
   print(('codemode seam bytes FAILED: %d lines recorded, %d produced'):format(#expected,#produced))
