@@ -21,6 +21,15 @@ function M.accepted(result,schema_hash)
  end
  return false,'unsettled'
 end
+-- For writes a transport or RPC error alone is not a tool result.
+function M.write_answered(result,schema_hash)
+ local accepted,kind=M.accepted(result,schema_hash)
+ if not accepted then return false end
+ if kind=='not_submitted' then return true end
+ if kind~='verified' or not schema_hash or not result.evidence then return false end
+ local reply=decode(result.result_json)
+ return reply~=nil and (result.ok or reply.isError==true)
+end
 -- Settling a reservation that was left behind is done from its evidence, never by replaying it.
 --
 -- A marker outlives the process that wrote it, so a session that died after issuing a read leaves that
