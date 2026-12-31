@@ -610,7 +610,6 @@ return {
   ['subscribe_invalid_reason']='selfloop.lua',
   ['summary_input_exceeds_capacity']='agent.lua',
   ['superseded_by_steering']='agent.lua, tools.lua',
-  ['surface_client_unavailable']='surface.lua',
   ['surface_invalid']='surface.lua',
   ['surface_local_only']='tools.lua',
   ['surface_not_owned']='surface.lua',

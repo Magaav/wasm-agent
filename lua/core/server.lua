@@ -448,45 +448,9 @@ function wa_reply(text, session, node)
   return json.encode({ reply = reply })
 end
 
--- Only the initiating local SSE request can opt in. The random page nonce
--- correlates frames; it grants nothing. Never expose it or the credential to
--- the model. An agent can be cached, but this closure belongs to one turn.
-local function surface_channel(bot, credential, thread, client)
-  if type(client)~='string' or #client~=32 or not client:match('^%x+$') or
-     type(thread)~='string' or #thread>128 or thread~=bot.session_id or bot.role~='master' then return end
-  local owner, seq, next_at = bot.user, 0, 0
-  local function refuse(reason) return {error='surface_'..reason,effect='none'} end
-  local function send(ctx, scene)
-    if bot.surface_send~=send or ctx.session_id~=thread or ctx.user_id~=owner or bot.session_id~=thread then
-      return refuse('client_unavailable')
-    end
-    local user = users.resolve(credential)
-    local record = user and memory.session(thread)
-    if not user or user.id~=owner or effective_role(user)~='master' or not record or record.user_id~=owner
-      or record.ended_at or record.objective=='subagent' then return refuse('client_forbidden') end
-    local now = math.floor(host.now()*1000)
-    if now<next_at or seq>=64 then return refuse('backpressure') end
-    local payload=json.encode({client=client,thread=thread,seq=seq+1,sent=now,scene=scene})
-    if #payload>8192 then return refuse('frame_too_large') end
-    next_at=now+100
-    local ok,raw=pcall(host.stream,nil,thread,owner,payload)
-    local decoded,r=pcall(json.decode,ok and raw or '')
-    local status=decoded and type(r)=='table' and r.surface
-    if status=='busy' then return refuse('backpressure') end
-    if status~='sent' then
-      bot.surface_send=nil
-      if status=='closed' or status=='invalid' or (ok and raw==nil) then return refuse('client_unavailable') end
-      return {error='surface_delivery_unknown'}
-    end
-    seq=seq+1
-    return {sent=true,seq=seq}
-  end
-  return send
-end
-
 -- Streaming turn: events are pushed to the SSE client as the agent runs.
 -- When a peer is selected, its stream is relayed here unchanged.
-function wa_reply_stream(text, session, node, client)
+function wa_reply_stream(text, session, node)
   local prompt, images, problem, thread, resume_seq, operator = parse_run_body(text)
   if problem then
     emit({ type = "error", error = redact.text(problem) })
@@ -520,11 +484,7 @@ function wa_reply_stream(text, session, node, client)
     emit({ type = "error", error = reason })
     return ""
   end
-  if operator and resume_seq==nil and (node=='' or node=='local') then
-    bot.surface_send = surface_channel(bot, session, thread, client)
-  end
   local ok, reply = pcall(bot.run, bot, prompt or "", images)
-  bot.surface_send = nil -- cached agent; revoke even if run threw
   if not ok then emit({ type = "error", error = redact.text(tostring(reply)) }) end
   return ""
 end
