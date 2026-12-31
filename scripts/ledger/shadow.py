@@ -28,7 +28,8 @@ def unlinked():
             local.add(name)
     if any(deps - graph.keys() for deps in graph.values()):
         raise ValueError('unresolved dependency')
-    if 'wa-host' not in local:
+    if ('wa-host' not in local or
+            tomllib.loads(Path('rust/wa-host/Cargo.toml').read_text())['package']['name'] != 'wa-host'):
         raise ValueError('missing root')
     reached, pending = set(), {'wa-host'}
     while pending:
@@ -44,18 +45,27 @@ def unlinked():
 
 
 def projection():
+    # Never mix a dirty or untracked graph with the committed projection.
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], timeout=3):
+        raise ValueError('dirty tree')
     ignored = unlinked()
     listing = subprocess.check_output(['git', 'ls-tree', '-rz', '--full-tree', 'HEAD'], timeout=5)
     if not listing or not listing.endswith(b'\0'):
         raise ValueError('missing tree')
+    required = {b'rust/Cargo.lock', b'rust/wa-host/Cargo.toml'}
+    required.update(f'rust/{name}/Cargo.toml'.encode() for name in ignored)
     digest = hashlib.sha256()
     for entry in listing[:-1].split(b'\0'):
         meta, path = entry.split(b'\t', 1)
+        if meta.startswith(b'100644 blob '):
+            required.discard(path)
         parts = path.decode().split('/')
         if (len(parts) >= 4 and parts[0] == 'rust' and parts[1] in ignored and parts[2] == 'src'
                 and path.endswith(b'.rs') and meta.startswith(b'100644 blob ')):
             continue
         digest.update(entry + b'\0')
+    if required:
+        raise ValueError('untracked or unsupported graph input')
     return digest.hexdigest()
 
 
@@ -67,7 +77,7 @@ def environment(table):
         if facts[key] in ('', 'unknown'):
             raise ValueError('unknown environment')
         digest.update(facts[key].encode() + b'\0')
-    for key in ('LANG', 'LC_ALL', 'TZ', 'PATH', 'WA_FAST_CLEARED'):
+    for key in ('LANG', 'LC_ALL', 'TZ', 'PATH', 'WA_FAST_CLEARED', 'FAST_COMPONENT_NAMES'):
         value = os.getenv(key)
         if key == 'PATH' and value is not None:
             # fast.sh prepends this proof's unique scratch directory. Preserve

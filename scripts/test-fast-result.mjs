@@ -141,14 +141,14 @@ const shadowDir = path.join(WORK, 'shadow');
 fs.mkdirSync(shadowDir);
 const cases = ['pass', 'fail', 'hole', 'machine', 'hit', 'unknown', 'linked'];
 for (const name of cases) {
-  fs.writeFileSync(path.join(shadowDir, `test-${name}.lua`),
+  fs.writeFileSync(path.join(shadowDir, `lua_scripts_test-${name}.lua.33.2`),
     name === 'unknown' ? 'junk\n' : name === 'linked' ? 'linked\n' : 'reuse\n');
 }
 const inputs = {
   results: cases.map((name, i) => [name === 'fail' || name === 'machine' ? 'fail' : 'pass', 'lua',
     `scripts/test-${name}.lua`, name === 'fail' ? 17 : name === 'machine' ? 125 : 0,
     name === 'hit' ? 0 : 100, name === 'machine' ? 1 : 0, '', 1000 + (i === 1 ? 50 : 0),
-    name === 'hit' ? 'hit' : ''].join('\t')).join('\n'),
+    name === 'hit' ? 'hit' : '', `lua_scripts_test-${name}.lua.33.2`].join('\t')).join('\n'),
   skips: 'scripts/test-hole.lua\tmissing tool', summary: 'exit_code\t1',
 };
 const control = buildResult(inputs);
@@ -162,9 +162,11 @@ check('worker milliseconds are not the Lua wall span or the critical tail',
   && report.predicted_worker_ms === 200 && report.lua_span_ms === 150
   && report.critical_tail_ms === 50 && report.last_finisher === 'scripts/test-fail.lua');
 check('no predictions from another proof', buildResult({...inputs, shadowDir: WORK}).ledger_shadow.predicted_reuse === 0);
+check('a different attempt cannot inherit a prediction',
+  buildResult({...inputs, results: inputs.results.replaceAll('.33.2', '.33.3'), shadowDir}).ledger_shadow.predicted_reuse === 0);
 const reds = Array.from({length: 12}, (_, i) => {
-  fs.writeFileSync(path.join(shadowDir, `test-red-${i}.lua`), 'reuse\n');
-  return `fail\tlua\tscripts/test-red-${i}.lua\t1\t1\t0\tprivate error\t1000`;
+  fs.writeFileSync(path.join(shadowDir, `lua_scripts_test-red-${i}.lua.33.2`), 'reuse\n');
+  return `fail\tlua\tscripts/test-red-${i}.lua\t1\t1\t0\tprivate error\t1000\t\tlua_scripts_test-red-${i}.lua.33.2`;
 });
 const many = buildResult({results: reds.join('\n'), shadowDir}).ledger_shadow;
 check('disagreement counts exact, diagnostics bounded and no false critical winner on ties',

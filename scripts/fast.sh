@@ -625,7 +625,7 @@ record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first 
       checks) wa_retry_red "check:$3" ;;
     esac || echo "fast: cannot remember failure of $3" >&2
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" "${9:-}" \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" "${9:-}${10:+$'\t'${10}}" \
     > "$file" 2>/dev/null || true
 }
 # The FIRST line that looks like the failure, not the last line of the log: a suite's last line is often
@@ -1012,11 +1012,11 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   fi
   ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
-    record_row pass lua "$f" "$c" "$ms" 0 '' "$s"
+    record_row pass lua "$f" "$c" "$ms" 0 '' "$s" '' "${ledger_trace##*/}"
     # Stored only when the row said nothing it could not check: a pass with a named hole runs again.
     if [ -n "$ledger_trace" ] && ! grep -q '^SKIP ' "$out" 2>/dev/null; then wa_ledger_store "lua:$f" "$ledger_trace" "$ms"; fi
   else
-    record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")" "$s"
+    record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")" "$s" '' "${ledger_trace##*/}"
     FAST_STOP_ROW=$f; wa_fast_stop "$f"
   fi
   if [ -n "$flight_fd" ]; then wa_ledger_release; fi

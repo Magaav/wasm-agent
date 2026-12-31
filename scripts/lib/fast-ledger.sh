@@ -265,14 +265,17 @@ wa_ledger_check() { # <row name>
 # The file the recorder writes for this row; empty when the ledger is off.
 wa_ledger_trace_file() { # <row name>
   wa_ledger_on || return 0
+  local file="$WA_LEDGER_TRACES/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').$$.$RANDOM"
   # Both ordinary lookup and single-flight recheck have already missed here.
   # stdout of this function is the recorder path, NEVER a shadow verdict.
   if [ -n "${WA_LEDGER_SHADOW_DIR:-}" ] && [[ $1 =~ ^lua:scripts/test-[a-zA-Z0-9_.-]{1,140}\.lua$ ]] &&
       [ -n "${WA_RETRY:-}" ] && [ ! -f "$WA_RETRY/${1//\//%}" ]; then
+    # Bind the final verdict to this attempt, not just the row name. A
+    # crashed, timed-out or retried worker cannot leave a partial prediction.
+    local target="$WA_LEDGER_SHADOW_DIR/${file##*/}"
     timeout 2 "$WA_LEDGER_TOOL" shadow --tree "$WA_LEDGER_TREE" --name "$1" \
-      2>/dev/null > "$WA_LEDGER_SHADOW_DIR/${1##*/}" || :
+      2>/dev/null > "$target.tmp" && mv "$target.tmp" "$target" || :
   fi
-  local file="$WA_LEDGER_TRACES/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').$$.$RANDOM"
   rm -f "$file" 2>/dev/null; printf '%s' "$file"
 }
 

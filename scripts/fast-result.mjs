@@ -24,6 +24,7 @@
 // The env file is key/value per line, as the runner measured it: node, node_sqlite, cargo, wasi_sdk,
 // lua, root, commit, branch, bin, bin_sha256. An absent tool is the string "absent", never an empty
 // value: "" and "not installed" must not look the same to a reader.
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {isMain} from './lib/main-module.mjs';
@@ -39,14 +40,46 @@ function rows(text) {
 
 // Only the final verdict table is authoritative. Never infer a pass from a store,
 // shared journal, zero duration, missing row or another worker's ledger hit.
-function shadowReport(checks, skips, dir) {
+// The tenth TSV field is scratch-only. Bind a prediction to exactly one final
+// attempt; a missing or malformed file (including an old format) is unknown.
+function predictionFor(dir, name, attempt, comparisons) {
+  if (!/^scripts\/test-[\w.-]{1,140}\.lua$/.test(name) || !attempt) return;
+  const prefix = `lua_${name.replace('/', '_')}.`;
+  if (!attempt.startsWith(prefix) || !/^\d+\.\d+$/.test(attempt.slice(prefix.length))) return;
+  try {
+    const file = path.join(dir, attempt);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024) return;
+    const text = readIfPresent(file);
+    if (!text.endsWith('\n')) return;
+    const [header, ...pairs] = rows(text);
+    const [reason, baseline] = header;
+    if (!['reuse', 'linked', 'changed', 'unknown'].includes(reason)) return;
+    if (header.length === 1 && !pairs.length) return reason;
+    if (header.length !== 2 || !/^\d{20}-[0-9a-f]{16}$/.test(baseline)) return;
+    const prior = {}, current = {};
+    for (const pair of pairs) {
+      const [key, before, after] = pair;
+      if (pair.length !== 3 || Object.hasOwn(prior, key)
+          || !/^(X:(artifact-mode|artifact-sources|artifact-non-lua-embeds|bin|runner|row|env)|(A|T0|T1):[a-f0-9]{64})$/.test(key)
+          || ![before, after].every(s => /^(\?|[a-f0-9]{64})$/.test(s))) return;
+      prior[key] = before;
+      current[key] = after;
+    }
+    if (!prior['X:env'] || !prior['X:bin']) return;
+    comparisons?.push({row: `lua:${name}`, baseline, prior, current});
+    return reason;
+  } catch { return; }
+}
+
+function shadowReport(checks, skips, dir, table, comparisons) {
   const holes = new Set(skips.map(s => s.check));
   const report = {mode: 'shadow', binary_only_rows: 0, binary_only_worker_ms: 0,
     predicted_reuse: 0, predicted_worker_ms: 0,
     disagreements: 0, examples: [], excluded: 0, reasons: {},
     lua_span_ms: null, critical_tail_ms: null, last_finisher: null};
   let first = Infinity, last = -Infinity, second = -Infinity, lastStart, complete = true;
-  for (const row of checks) {
+  for (const [index, row] of checks.entries()) {
     if (row.section !== 'lua') continue;
     if (row.reused || row.status === 'skip') { report.excluded++; continue; }
     const timed = [row.started_ms, row.ms].every(n => Number.isSafeInteger(n) && n >= 0);
@@ -61,16 +94,7 @@ function shadowReport(checks, skips, dir) {
     } else complete = false;
     if (row.environment || holes.has(row.name) || !timed || !Number.isInteger(row.exit)
         || (row.exit === 0) !== (row.status === 'pass')) { report.excluded++; continue; }
-    const file = /^scripts\/(test-[\w.-]{1,140}\.lua)$/.exec(row.name)?.[1];
-    let prediction;
-    if (file) {
-      try {
-        const target = path.join(dir, file);
-        const stat = fs.lstatSync(target);
-        if (stat.isFile() && stat.size <= 16) prediction = readIfPresent(target);
-      } catch { /* absent prediction is unknown */ }
-    }
-    const reason = ['reuse\n', 'linked\n', 'changed\n'].includes(prediction) ? prediction.trim() : 'unknown';
+    const reason = predictionFor(dir, row.name, table[index][9], comparisons) ?? 'unknown';
     report.reasons[reason] = (report.reasons[reason] || 0) + 1;
     if (row.started_ms + row.ms === last) report.last_prediction = reason;
     // The broad binary-only observation is not the narrower reuse prediction.
@@ -97,12 +121,13 @@ function shadowReport(checks, skips, dir) {
 }
 
 /** Build the result object from the runner's three tab-separated tables. Optional shadow files are diagnostics only. */
-export function buildResult({results = '', env = '', summary = '', skips = '', shadowDir} = {}) {
+export function buildResult({results = '', env = '', summary = '', skips = '', shadowDir, comparisons} = {}) {
   const environment = {};
   for (const [key, value] of rows(env)) if (key) environment[key.replace(/:$/, '')] = value ?? '';
   const totals = {};
   for (const [key, value] of rows(summary)) if (key) totals[key.replace(/:$/, '')] = value ?? '';
-  const checks = rows(results).map(([status, section, name, exit, ms, machine, firstError, startedMs, source] = []) => ({
+  const table = rows(results);
+  const checks = table.map(([status, section, name, exit, ms, machine, firstError, startedMs, source] = []) => ({
     name: name ?? '',
     section: section || 'checks',
     status: status === 'pass' || status === 'skip' ? status : 'fail',
@@ -145,7 +170,7 @@ export function buildResult({results = '', env = '', summary = '', skips = '', s
     },
     // Holes inside passing rows: a suite that could not run half of itself says so on its own stdout
     // (`SKIP <test>: <reason>`), and a green row with thirty skips is not the same fact as a green row.
-    ...(shadowDir ? {ledger_shadow: shadowReport(checks, named, shadowDir)} : {}),
+    ...(shadowDir ? {ledger_shadow: shadowReport(checks, named, shadowDir, table, comparisons)} : {}),
     named_skips: named,
     checks,
   };
@@ -164,7 +189,10 @@ function main(argv) {
     options[arg.slice(2)] = argv[++i];
   }
   if (!options.out) throw new Error('usage: fast-result.mjs --results <tsv> --env <tsv> [--skips <tsv>] [--summary <tsv>] --out <file>');
+  const proof = options['ledger-shadow'] && process.env.WA_LEDGER_SHADOW_PROOF_ID;
+  const comparisons = proof && /^[\w.-]{1,128}$/.test(proof) ? [] : null;
   const result = buildResult({
+    comparisons,
     results: readIfPresent(options.results),
     env: readIfPresent(options.env),
     skips: readIfPresent(options.skips),
@@ -172,7 +200,18 @@ function main(argv) {
     summary: readIfPresent(options.summary),
   });
   fs.mkdirSync(path.dirname(path.resolve(options.out)), {recursive: true});
-  fs.writeFileSync(options.out, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
+  if (comparisons) result.proof_id = proof;
+  const bytes = `${JSON.stringify(result, null, 2)}\n`;
+  fs.writeFileSync(options.out, bytes, 'utf8');
+  // Opt in with a unique WA_LEDGER_SHADOW_PROOF_ID and WA_FAST_RESULT per run.
+  // node factory/ledger-misses.mjs ID RESULT RESULT.ledger.jsonl
+  if (comparisons) {
+    const result_sha256 = createHash('sha256').update(bytes).digest('hex');
+    try {
+      const lines = comparisons.map(c => JSON.stringify({proof_id: proof, result_sha256, ...c}));
+      fs.writeFileSync(`${options.out}.ledger.jsonl`, lines.join('\n') + '\n', {flag: 'wx', mode: 0o600});
+    } catch { console.error('fast-result: comparison file NOT written (use a unique result path)'); }
+  }
   // One line on stdout, so a caller that only reads the log knows where the artifact is.
   process.stdout.write(`fast result ${result.summary.ok ? 'ok' : 'FAILED'} (${result.summary.checks} checks, `
     + `${result.summary.failed} failed, ${result.summary.skipped} skipped): ${options.out}\n`);
