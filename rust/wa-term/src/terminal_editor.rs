@@ -576,16 +576,21 @@ impl Editor {
         if self.bash { self.bash = false; return true; }
         false
     }
-    /// The box's bottom border: the row above the footer, one higher while the session-status-content
-    /// line has something to say - the line sits between the box and the footer (Victor, 08/11).
+    /// A landscape keyboard can leave four or five rows in Termux. Keep a transcript
+    /// row and the footer; give the dividers and auxiliary rows to the draft.
+    fn compact(&self) -> bool { matches!(self.row, 3 | 4) && self.width >= 12 && self.height > 0 }
+    fn divider(&self) -> usize { usize::from(!self.compact()) }
+
+    /// Last row of the box, including the divider when present.
     pub fn bottom(&self) -> usize {
+        if self.compact() { return self.row; }
         self.row.saturating_sub(self.session_rows() + self.wakes_rows() + self.children_rows())
     }
     /// The footer row: the last row of the screen, which is the CLI's session status bar.
     pub fn footer_row(&self) -> usize { self.row + 1 }
     /// Inside a paste: an Esc here is the start of the paste's end marker, never the Esc key.
     pub fn pasting(&self) -> bool { self.paste }
-    /// The input's top divider: as many rows above the bottom one as the draft shows.
+    /// First row of the box, including the divider when present.
     fn top(&self) -> usize {
         let (lines, cursor) = self.layout();
         self.frame_geometry(lines.len(), cursor.0).2
@@ -747,6 +752,7 @@ impl Editor {
     /// status line and the queued-steer rows are taken out of the chat here; the session-status-content
     /// row is below the box, so it costs the chat nothing.
     pub fn out_bottom(&self) -> usize {
+        if self.compact() { return self.status_row(); }
         self.status_row().saturating_sub(usize::from(self.status) + self.queued_count())
     }
     /// How many rows the queued steers take above the status line (only while a run is in flight).
@@ -961,8 +967,9 @@ impl Editor {
         if !self.drawable() { return None; }
         let (lines, cursor) = self.layout();
         let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
-        if row <= top || row > top + shown { return None; }
-        let visual = first + (row - top - 1);
+        let text_top = top + self.divider();
+        if row < text_top || row >= text_top + shown { return None; }
+        let visual = first + (row - text_top);
         let starts = self.line_starts();
         let start = *starts.get(visual)?;
         let end = starts.get(visual + 1).copied().unwrap_or(self.chars.len());
@@ -1036,6 +1043,7 @@ impl Editor {
     /// the footer, so `row + 1` is the window's height: the limit follows a resize with no other state.
     /// Never more than the rows above the box's bottom border leave for it and its top border.
     pub fn max_rows(&self) -> usize {
+        if self.compact() { return self.height.min(self.row - 1); }
         if self.height < 3 { return self.height; }
         self.height.max((self.row + 1) * 3 / 10).min(self.bottom().saturating_sub(2).max(self.height))
     }
@@ -1050,15 +1058,18 @@ impl Editor {
         }
         lines
     }
-    /// Whether the draft has more rows than the box shows: then the box's last column is the
-    /// scrollbar's, and the text wraps one cell earlier so no character sits under it.
+    fn text_width(&self) -> usize {
+        // Leave a cell for the caret even at the end of a full compact line.
+        self.width.saturating_sub(BOX_CHROME + usize::from(self.compact()))
+    }
+    /// If the draft overflows, wrap one cell earlier to leave room for the scrollbar.
     pub fn overflows(&self) -> bool {
-        self.wrapped_lines(self.width.saturating_sub(BOX_CHROME)) > self.max_rows()
+        self.wrapped_lines(self.text_width()) > self.max_rows()
     }
     fn wrap_width(&self) -> usize {
-        self.width.saturating_sub(BOX_CHROME + usize::from(self.overflows()))
+        self.text_width().saturating_sub(usize::from(self.overflows()))
     }
-    /// The box's rows on screen, borders included: `(top border, bottom border)`. None when not drawn.
+    /// Inclusive screen rows of the box. None when not drawn.
     pub fn box_rows(&self) -> Option<(usize, usize)> {
         if !self.drawable() { return None; }
         Some((self.top(), self.bottom()))
@@ -1096,18 +1107,17 @@ impl Editor {
         (lines, cursor)
     }
 
-    /// The box: `row` is its bottom border, `height` the most draft rows it shows. It grows upward
-    /// with the draft, inside the `height + 2` rows the view reserved for it, and the reserved rows
-    /// above it stay blank - the status line sits on the row above the reservation.
-    /// Returns (first visible draft line, visible rows, top border row).
+    /// (First visible draft line, visible rows, first screen row including any divider).
     fn frame_geometry(&self, lines: usize, cursor_line: usize) -> (usize, usize, usize) {
         let shown = lines.clamp(1, self.max_rows().max(1));
         let follow = cursor_line.saturating_sub(shown - 1).min(lines.saturating_sub(shown));
         let first = self.scroll.map(|first| first.min(lines.saturating_sub(shown))).unwrap_or(follow);
-        (first, shown, self.bottom().saturating_sub(shown + 1))
+        (first, shown, self.bottom().saturating_sub(shown - 1 + 2 * self.divider()))
     }
 
-    fn drawable(&self) -> bool { self.bottom() > self.height.min(3) + 1 && self.width >= 12 && self.height > 0 }
+    fn drawable(&self) -> bool {
+        self.width >= 12 && self.height > 0 && (self.compact() || self.bottom() > self.height.min(3) + 1)
+    }
 
     /// Explicit placement avoids saved cursors moving with Windows scrollback.
     pub fn cursor_frame(&self) -> String {
@@ -1116,36 +1126,12 @@ impl Editor {
         let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
         // The wheel moved the cursor's line out of the box: nothing to place (render hid the cursor).
         if cursor.0 < first || cursor.0 >= first + shown { return String::new(); }
-        format!("\x1b[{};{}H", top + 1 + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1)
+        format!("\x1b[{};{}H", top + self.divider() + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1)
     }
     /// Where a draft line's text starts: after `❯ ` on the first line, and under it on the others.
     fn left(&self, _line: usize) -> usize { BOX_LEFT }
 
-    /// The input box below the status line: a rounded border, `❯ ` on the first draft row, the
-    /// draft wrapped inside it. Only the reserved rows are erased; the output scroll region never
-    /// moves when Enter is pressed.
-    pub fn render(&self) -> String {
-        if !self.drawable() {
-            // A CONSOLE TOO SHORT FOR THE BOX STILL HAS ITS STATUS BAR (Fable, 03/12). Below the rows
-            // the frame needs, this used to return nothing at all: the node wrote a 40-row frame into
-            // a 3-row terminal, the terminal clamped every row past the last onto the last, and
-            // whichever writer went last owned the session status bar - measured idle, no key sent,
-            // the bar rewritten at row 40 / column 77 of a 60x3 window every two seconds.
-            //
-            // The frame is laid out for the rows the console HAS now, so the ONE row that must
-            // survive is drawn here at every height: the bar, at the last row and the console's
-            // width. Nothing else of the box is: the rows above it are the transcript's (the pinned
-            // request on the first of them), the session-status line and the self-wake row have no
-            // row of their own down there, and the run's status line gives way (the host's ticker is
-            // gated on the same floor, `wa-capabilities`'s `status_line_has_a_row`).
-            return format!("\x1b[?25l{}", self.footer_frame());
-        }
-        let (lines, cursor) = self.layout();
-        let starts = self.line_starts();
-        let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
-        let bottom = self.bottom();
-        let items = self.menu_items();
-        let mut frame = String::from("\x1b[?25l");
+    fn render_surroundings(&self, frame: &mut String, top: usize) {
         for (offset, row) in self.queued_rows().iter().enumerate() {
             frame.push_str(&format!("\x1b[{};1H\x1b[2K{row}", self.out_bottom() + 1 + offset));
         }
@@ -1180,12 +1166,42 @@ impl Editor {
             if row.is_empty() || at == 0 || at > self.footer_row() { continue; }
             frame.push_str(&format!("\x1b[{at};1H\x1b[2K{row}"));
         }
+    }
+
+    /// The input box below the status line: a rounded border, `❯ ` on the first draft row, the
+    /// draft wrapped inside it. Only the reserved rows are erased; the output scroll region never
+    /// moves when Enter is pressed.
+    pub fn render(&self) -> String {
+        if !self.drawable() {
+            // A CONSOLE TOO SHORT FOR THE BOX STILL HAS ITS STATUS BAR (Fable, 03/12). Below the rows
+            // the frame needs, this used to return nothing at all: the node wrote a 40-row frame into
+            // a 3-row terminal, the terminal clamped every row past the last onto the last, and
+            // whichever writer went last owned the session status bar - measured idle, no key sent,
+            // the bar rewritten at row 40 / column 77 of a 60x3 window every two seconds.
+            //
+            // The frame is laid out for the rows the console HAS now, so the ONE row that must
+            // survive is drawn here at every height: the bar, at the last row and the console's
+            // width. Nothing else of the box is: the rows above it are the transcript's (the pinned
+            // request on the first of them), the session-status line and the self-wake row have no
+            // row of their own down there, and the run's status line gives way (the host's ticker is
+            // gated on the same floor, `wa-capabilities`'s `status_line_has_a_row`).
+            return format!("\x1b[?25l{}", self.footer_frame());
+        }
+        let (lines, cursor) = self.layout();
+        let starts = self.line_starts();
+        let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
+        let items = self.menu_items();
+        let mut frame = String::from("\x1b[?25l");
         let border = if self.bash { BASH } else { BORDER };
-        frame.push_str(&format!("\x1b[{top};1H\x1b[2K{border}{}{RESET}", "\u{2500}".repeat(self.width)));
+        if !self.compact() {
+            self.render_surroundings(&mut frame, top);
+            frame.push_str(&format!("\x1b[{top};1H\x1b[2K{border}{}{RESET}", "\u{2500}".repeat(self.width)));
+        }
+        let text_top = top + self.divider();
         for visual in 0..shown {
             let index = first + visual;
             let text = lines.get(index).map(String::as_str).unwrap_or("");
-            frame.push_str(&format!("\x1b[{};1H\x1b[2K", top + 1 + visual));
+            frame.push_str(&format!("\x1b[{};1H\x1b[2K", text_top + visual));
             if index == 0 && self.bash { frame.push_str(&format!("{BASH}\x1b[1m!{RESET} ")); }
             else { frame.push_str(if index == 0 { PROMPT } else { "  " }); }
             if self.chars.is_empty() && index == 0 {
@@ -1213,15 +1229,17 @@ impl Editor {
         if lines.len() > shown {
             let bar = crate::scroll::bar::Bar::new(shown, lines.len(), first);
             for (visual, (glyph, colour)) in bar.cells().into_iter().enumerate() {
-                frame.push_str(&format!("\x1b[{};{}H{colour}{glyph}{RESET}", top + 1 + visual, self.width));
+                frame.push_str(&format!("\x1b[{};{}H{colour}{glyph}{RESET}", text_top + visual, self.width));
             }
         }
-        frame.push_str(&format!("\x1b[{};1H\x1b[2K{border}{}{RESET}", bottom, "\u{2500}".repeat(self.width)));
+        if !self.compact() {
+            frame.push_str(&format!("\x1b[{};1H\x1b[2K{border}{}{RESET}", self.bottom(), "\u{2500}".repeat(self.width)));
+        }
         // The footer under the box, and the slash menu above the input, opening upward toward the chat.
         frame.push_str(&self.footer_frame());
         if !items.is_empty() { self.menu_plan(&items, top).paint(&mut frame, &self.menu); }
         if cursor.0 >= first && cursor.0 < first + shown {
-            frame.push_str(&format!("\x1b[{};{}H", top + 1 + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1));
+            frame.push_str(&format!("\x1b[{};{}H", text_top + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1));
             frame.push_str("\x1b[?25h");
         }
         frame
