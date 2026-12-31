@@ -499,11 +499,16 @@ fn run(args: Args) -> ! {
 
 /// Write the record of one green run: its inputs as they are now, from the trace the recorder left.
 fn keep(trace: &Path, args: &Args, seconds: f64) -> Result<usize, String> {
-    let inputs = record_from(trace, args)?;
+    let (inputs, observed) = record_from(trace, args)?;
     let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
     let mut body = format!("name\t{}\nsecs\t{:.3}\nat\t{}\n", args.name, seconds, now());
     for (key, value) in &inputs { body.push_str(&format!("i\t{}\t{}\n", key, value)); }
+    // Metadata only. Not an `i` line: neither the presence nor the value can
+    // satisfy (or add) a lookup input. Old records simply have no prediction.
+    if args.name.starts_with("lua:scripts/") {
+        if let Some(key) = shadow_key() { body.push_str(&format!("shadow-v2\t{key}:{observed}\n")); }
+    }
     // Named by time and content, so two worktrees storing at once never collide and newest sorts last.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let file = dir.join(format!("{:020}-{}.rec", nanos, &sha_bytes(body.as_bytes())[..16]));
@@ -542,7 +547,7 @@ fn prune(dir: &Path) {
     while files.len() > 24 { let _ = fs::remove_file(files.remove(0)); }
 }
 
-fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, String> {
+fn record_from(trace: &Path, args: &Args) -> Result<(BTreeMap<String, String>, bool), String> {
     let text = fs::read(trace).map_err(|_| "the recorder left no trace (no $WA_LEDGER_TRACER, or the command cannot be preloaded)".to_string())?;
     let text = String::from_utf8_lossy(&text);
     let tree = args.tree.to_string_lossy().into_owned();
@@ -555,6 +560,9 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let mut git_refused: Option<String> = None;
     let mut product_pids: BTreeSet<String> = BTreeSet::new(); // processes that ARE the product binary (`wa`)
     let mut read_tree_lua: BTreeSet<String> = BTreeSet::new(); // ... and the ones that opened the tree's own Lua
+    let script = args.name.strip_prefix("lua:").map(|s| format!("{tree_prefix}{s}"));
+    let mut script_reads = BTreeSet::new();
+    let mut lua_reads = BTreeSet::new();
     let tree_lua = format!("{}/lua/", tree);
     // Two passes: a git process's own line is written by its constructor, before any path it asks about.
     for line in text.lines() {
@@ -601,6 +609,12 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             }
             None => path,
         };
+        // Static wa cannot be observed by LD_PRELOAD. Even when a helper
+        // opened the script, it cannot vouch for the actual Lua interpreter.
+        if kind == "o" && _ok == "1" {
+            if script.as_ref() == Some(&path) { script_reads.insert(pid.to_string()); }
+            if path.starts_with(&tree_lua) && path.ends_with(".lua") { lua_reads.insert(pid.to_string()); }
+        }
         if kind == "o" && path.starts_with(&tree_lua) { read_tree_lua.insert(pid.to_string()); }
         if kind == "x" {
             if path.rsplit('/').next().unwrap_or("") == "wa" { product_pids.insert(pid.to_string()); }
@@ -668,19 +682,24 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
         for (name, value) in &args.maybe { inputs.insert(format!("X:{}", name), value.clone()); }
     }
     if git_asked { for question in &questions { inputs.insert(format!("Q:{}", question), git_answer(question, &args.tree)); } }
-    Ok(inputs)
+    let observed = product_pids.iter().any(|pid| script_reads.contains(pid) && lua_reads.contains(pid));
+    Ok((inputs, observed))
 }
 
 // Compare explicit snapshots, not cache candidates. In particular this must not
 // call lookup/current: the report neither searches for a hit nor replays Git questions.
 fn comparison_record(path: &str) -> Result<(String, BTreeMap<String, String>), String> {
     let body = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    comparison_body(&body)
+}
+
+fn comparison_body(body: &str) -> Result<(String, BTreeMap<String, String>), String> {
     let mut name = None;
     let mut inputs = BTreeMap::new();
     for line in body.lines() {
         match line.splitn(3, '\t').collect::<Vec<_>>().as_slice() {
             ["name", value] if name.is_none() => name = Some(*value),
-            ["secs" | "at", _] => (),
+            ["secs" | "at" | "shadow-v1" | "shadow-v2", _] => (),
             ["i", key, value] if !key.is_empty() => {
                 if inputs.insert((*key).to_owned(), (*value).to_owned()).is_some() {
                     return Err("duplicate input key".into());
@@ -723,6 +742,95 @@ fn compare_lua(argv: &[String]) {
     }
 }
 
+fn digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn shadow_key() -> Option<String> {
+    let key = std::env::var("WA_LEDGER_SHADOW_KEY").ok()?;
+    let (host, environment) = key.split_once(':')?;
+    (digest(host) && digest(environment)).then_some(key)
+}
+
+// Called separately, AFTER a real miss, never by lookup. Ask only about
+// the latest stored green. Don't promote records, replay Git, journal, or
+// let the hypothetical answer affect the exit status of `check`.
+fn shadow(args: &Args) -> Option<String> {
+    let key = shadow_key()?;
+    let (host, environment) = key.split_once(':')?;
+    let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
+    let mut newest = None;
+    for (i, entry) in fs::read_dir(dir).ok()?.enumerate() {
+        if i >= 64 { return None; }
+        let file = entry.ok()?.path();
+        if file.extension().is_some_and(|e| e == "rec") { newest = newest.max(Some(file)); }
+    }
+    let file = newest?;
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > 512 * 1024 { return None; }
+    let body = fs::read_to_string(&file).ok()?;
+    // In particular, never trust a truncated set of reads.
+    if !file.file_stem()?.to_str()?.ends_with(&format!("-{}", &sha_bytes(body.as_bytes())[..16])) { return None; }
+    let (row, inputs) = comparison_body(&body).ok()?;
+    let mut stamps = body.lines().filter_map(|line| line.strip_prefix("shadow-v2\t"));
+    let mut stamp = stamps.next()?.split(':');
+    let (prior_host, prior_env, observed) = (stamp.next()?, stamp.next()?, stamp.next()?);
+    if stamps.next().is_some() || stamp.next().is_some() || !digest(prior_host) || !digest(prior_env)
+        || row != args.name || inputs.len() > 1024 { return None; }
+    let script = row.strip_prefix("lua:")?;
+    let env = |name| std::env::var(name).ok().filter(|s| digest(s));
+    let compiled = env("WA_LEDGER_COMPILED")?;
+    let notes = env("WA_LEDGER_NOTES")?;
+    let previous = inputs.get("X:artifact-sources")?;
+    let bin = |src: &str| sha_bytes(format!("compiled={src}\nnotes={notes}\n").as_bytes());
+    if inputs.get("X:artifact-mode")? != "tree" || inputs.get("X:row")? != "none"
+        || !digest(previous) || previous == &compiled || inputs.get("X:artifact-non-lua-embeds")? != &notes
+        || inputs.get("X:bin")? != &bin(previous) || env("WA_LEDGER_BIN_SHA")? != bin(&compiled)
+        || inputs.get("X:runner")? != &env("WA_LEDGER_RUNNER_SHA")? { return None; }
+
+    // Optional complete comparison for Factory, even for inconclusive measurements.
+    // Pseudonymize paths and values, retaining categories, equality and unknowns.
+    // Unsupported inputs suppress the comparison. Never replay Git questions.
+    let export = std::env::var_os("WA_LEDGER_SHADOW_PROOF_ID").is_some();
+    let mut evidence = String::new();
+    if export {
+        evidence = format!("\t{}\nX:env\t{prior_env}\t{environment}", file.file_stem()?.to_str()?);
+    }
+    let mut unknown = observed != "true" || environment != prior_env
+        || !inputs.get(&format!("T0:{script}")).and_then(|s| s.strip_prefix("f:")).is_some_and(digest);
+    let mut changed = false;
+    for (k, was) in &inputs {
+        let (key, now) = match k.as_str() {
+            "X:artifact-mode" | "X:row" | "X:artifact-non-lua-embeds" | "X:runner" => (k.clone(), was.clone()),
+            "X:artifact-sources" => (k.clone(), compiled.clone()),
+            "X:bin" => (k.clone(), bin(&compiled)),
+            _ if k.starts_with("T0:") || k.starts_with("T1:") || k.starts_with("A:") => {
+                if unknown && !export { return None; }
+                let (prefix, path) = k.split_once(':')?;
+                let path = Path::new(path);
+                if path.is_absolute() != (prefix == "A") || path.components().any(|c| c == std::path::Component::ParentDir) { return None; }
+                let now = current(k, &args.tree, &args.extra);
+                let supported = |s: &str| s == "D" || s.starts_with("m:") || s.starts_with("f:") || s.starts_with("d:");
+                if !supported(was) || !supported(&now) { unknown = true; }
+                match comparison_status(k, Some(was), Some(&now)) {
+                    "same" => (), "changed" => changed = true, _ => unknown = true,
+                }
+                (if export { format!("{prefix}:{}", sha_bytes(k.as_bytes())) } else { String::new() }, now)
+            }
+            _ => return None,
+        };
+        if export {
+            let encode = |s: &String| if comparison_status(k, Some(s), Some(s)) == "same" {
+                sha_bytes(s.as_bytes())
+            } else { "?".into() };
+            evidence.push_str(&format!("\n{key}\t{}\t{}", encode(was), encode(&now)));
+        }
+    }
+    let prediction = if unknown { "unknown" } else if changed { "changed" }
+        else if prior_host == host { "reuse" } else { "linked" };
+    Some(format!("{prediction}{evidence}"))
+}
+
 fn why(args: Args) -> ! {
     match lookup(&args, false) {
         Ok(record) => { println!("ledger: {} would be a HIT ({} input(s) unchanged, {:.1} s)", args.name, record.inputs.len(), record.seconds); exit(0) }
@@ -751,6 +859,7 @@ fn main() {
         "run" => run(parse(argv)),
         "why" => why(parse(argv)),
         "compare-lua" => compare_lua(&argv),
+        "shadow" => println!("{}", shadow(&parse(argv)).as_deref().unwrap_or("unknown")),
         "check" => check(parse(argv)),
         "store" => store_verb(parse(argv)),
         "stats" => stats(),
