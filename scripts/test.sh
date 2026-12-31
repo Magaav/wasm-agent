@@ -380,6 +380,8 @@ gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-te
 # The live region (TUI polish 2, items 1-3): every row it draws is one SCREEN row at 60/80/120/200
 # columns - a 300-column code line included - and twenty ticks of the running call move nothing.
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-term --test live_region
+# Shared TUI fixtures: virtual screens, not physical-device evidence.
+gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-term --test omni_reference --test streaming_paste
 # The transcript is the chat itself: item G's repaint-from-state - a chat resized 120 -> 60 -> 120
 # is the view a session at that width shows, and a long session draws one screenful and re-measures
 # nothing at an unchanged width.
