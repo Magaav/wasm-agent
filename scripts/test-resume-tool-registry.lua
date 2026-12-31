@@ -6,18 +6,13 @@
 -- proves the parity half against the real catalogue, so a resumed thread can never quietly come back
 -- with a different (or absent) loadout and look like the same bug again.
 --
--- The second half is the refusal. A tool list is frozen with the session's prompt prefix
--- (lua/core/prompt_cache.lua), so ONE turn that resolved no tools freezes "no tools" for that thread,
--- and every later `--resume` of it is a run that cannot dispatch anything: the model asks, the harness
--- answers plugin_not_found, the reader sees a dead agent. Built here through the real freeze path
--- (`prompt_cache.enforce` with an empty list), so the record under test is the record a bad first turn
--- would have written.
+-- A frozen empty list now migrates to run when the registry can supply it. Exercise both
+-- the refusal while the catalogue is genuinely empty and recovery of that same thread.
 --
 -- Run: WA_SCRIPT=scripts/test-resume-tool-registry.lua wa --db /tmp/wa-resume-tools.db
 local env = {}
 local real_getenv = host.getenv
 host.getenv = function(key)
-  if key == "WASM_AGENT_RAW_CODE" then return nil end -- declared tools are what this test counts (CodeAct is the default since 17/11)
   if key == "WASM_AGENT_LLM_API_KEY" then return "test-only" end
   if key == "WASM_AGENT_VAULT_URL" or key == "WASM_AGENT_VAULT_DIR"
       or key == "WASM_AGENT_VAULT_KEYSTORE" or key == "WASM_AGENT_VAULT_PASSPHRASE" then return nil end
@@ -28,10 +23,17 @@ host.sleep = function() end
 host.http = function() error("network forbidden") end
 
 local json = dofile("lua/vendor/json.lua")
-local agentlib = dofile("lua/core/agent.lua")
 local memory = dofile("lua/core/memory.lua")
 local prompt_cache = dofile("lua/core/prompt_cache.lua")
 local tools = dofile("lua/core/tools.lua")
+-- Share the registry with the agent so the outage below affects the real envelope and freeze path.
+local load = dofile
+dofile = function(path)
+  if path == "lua/core/tools.lua" then return tools end
+  return load(path)
+end
+local agentlib = load("lua/core/agent.lua")
+dofile = load
 memory.setup()
 
 local checks = 0
@@ -76,7 +78,7 @@ local first, first_id = fresh_agent(nil, "a thread that will be resumed")
 local first_answer = first:run("check the tree")
 check(tostring(first_answer):find("answered", 1, true) ~= nil, "the first turn answers: " .. tostring(first_answer))
 local first_names = names(json.decode(bodies[1] or "{}").tools)
-check(#first_names > 0, "a fresh run offers tools at all (this node's catalogue)")
+check(#first_names == 1 and first_names[1] == "run", "a fresh unbound session declares only run")
 
 bodies = {}
 local resumed, resumed_sid = fresh_agent(first_id, "a thread that will be resumed")
@@ -94,9 +96,7 @@ for _, name in ipairs(resumed_names) do
   check(found, "every tool the resumed run offers is in the catalogue dispatch reads: " .. name)
 end
 
--- The legacy rule stays as designed: a conversation that predates the envelope key keeps its original
--- surface (lua/core/envelope.lua, "existing conversations retain their original surface"), so a thread
--- with history and no recorded mode is offered the full catalogue - and never nothing.
+-- History without a recorded mode still selects the full layout, not direct primitives.
 local legacy_id = session("a conversation older than this build")
 memory.append_turn(legacy_id, { role = "user", content = "check the tree" })
 memory.append_turn(legacy_id, { role = "assistant", content = "it is clean" })
@@ -104,7 +104,8 @@ bodies = {}
 local legacy, _ = fresh_agent(legacy_id)
 legacy:build_context()
 local legacy_names = names(legacy.tool_list)
-check(#legacy_names > 0, "a conversation with history is offered its full catalogue, not an empty list")
+check(legacy.envelope_mode == "full", "history selects the full layout")
+check(#legacy_names == 1 and legacy_names[1] == "run", "legacy conversations declare only run too")
 for _, name in ipairs(legacy_names) do
   local found = false
   for _, offered in ipairs(catalog) do if offered == name then found = true break end end
@@ -114,10 +115,6 @@ end
 -- --------------------------------------------------------------- 2. a run with zero tools refuses
 -- The freeze path, exactly as a first turn that resolved nothing would have written it.
 local bricked_id = session("frozen with no tools")
--- The fixture is the record a BAD FIRST TURN writes in THIS build: it freezes the empty list together
--- with the raw-code mode the turn started in (rel review r3, item 1 - the mode is decided once and
--- recorded). A record with NEITHER field is a pre-release thread, and that thread keeps only, which is
--- a different case and is covered by scripts/test-raw-mode-small.lua.
 local frozen = prompt_cache.enforce({ session_id = bricked_id, user_id = "master", role = "master" },
   { system = "a prompt frozen by a turn that resolved no tools", tools = {},
     raw_mode = 'native', raw_decided = true })
@@ -125,12 +122,15 @@ check(type(frozen) == "table" and type(frozen.tools) == "table" and #frozen.tool
   "the frozen prefix holds an empty tool list (the record this row is about)")
 
 bodies = {}
+local real_catalog = tools.catalog
+tools.catalog = function() return {} end
 local bricked, _ = fresh_agent(bricked_id)
 bricked:build_context()
 check(#(bricked.tool_list or {}) == 0, "the resumed run resolves the frozen empty list, as a resumed run would")
 
 bodies = {}
 local ok, reply = pcall(bricked.run, bricked, "are you there?")
+tools.catalog = real_catalog
 check(ok, "the refusal is a named outcome, not a crash: " .. tostring(reply))
 check(tostring(reply):find("no_dispatchable_tools", 1, true) ~= nil,
   "a run with zero dispatchable tools refuses by name: " .. tostring(reply):sub(1, 200))
@@ -152,6 +152,17 @@ local rows = memory.session_messages(bricked_id, { all = true }) or {}
 local last = rows[#rows] or {}
 check(last.role == "assistant" and tostring(last.content):find("no_dispatchable_tools", 1, true) ~= nil,
   "the refusal is in the transcript, so it can be read after the fact")
+
+-- The restored registry must repair the very prefix that just refused to run, not just a new session.
+bodies = {}
+local recovered = fresh_agent(bricked_id)
+local recovery = recovered:run("try again")
+check(tostring(recovery):find("answered", 1, true) and #bodies == 1, "the restored thread answers once")
+check(table.concat(names(json.decode(bodies[1]).tools), ",") == "run", "the empty prefix migrates to run")
+local reopened = fresh_agent(bricked_id)
+reopened:build_context()
+check(table.concat(names(reopened.tool_list), ",") == "run" and not reopened.prefix.report.moved,
+  "the repaired declaration persists without another migration")
 
 -- A child whose profile names no tool is NOT refused. Its loadout is its own profile's decision, and a
 -- call it should not make is answered `capability_not_in_profile` - corrective, not the dead end this

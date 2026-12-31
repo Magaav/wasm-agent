@@ -128,10 +128,11 @@ end
 local calls = 0
 local DOWN_SECONDS = 120
 local outage_started = nil
-provider.complete_with = function()
+provider.complete_with = function(_, messages)
   calls = calls + 1
   if calls == 1 then
-    return {content='', tool_calls={{id='read-1', type='function', ['function']={name='read', arguments=json.encode({path='DESIGN.md'})}}},
+    return {content='', tool_calls={{id='read-1', type='function', ['function']={name='run',
+      arguments=json.encode({code='return await tools.read({path:"DESIGN.md"})'})}}},
       finish_reason='tool_calls', usage=usage}
   end
   -- Every attempt during the outage fails exactly as the vault did, and the clock advances with the
@@ -141,6 +142,9 @@ provider.complete_with = function()
     clock = clock + 30
     error(VAULT_502_DNS)
   end
+  local result = messages[#messages]
+  check(result.role == 'tool' and result.tool_call_id == 'read-1' and result.content:find('file body', 1, true),
+    'the recovered request still carries the original read result')
   return {content='the answer after the outage', tool_calls={}, finish_reason='stop', usage=usage}
 end
 local reply = bot:run('read DESIGN.md and answer')

@@ -8,11 +8,7 @@ local overrides={WASM_AGENT_PROVIDER='opencode-go',WASM_AGENT_LLM_API_KEY='fixtu
   WASM_AGENT_LLM_MODEL='deepseek-v4.1-flash',WASM_AGENT_PI_MODELS_STORE='missing-test-store',
   WASM_AGENT_CONTEXT_BUDGET='0',WASM_AGENT_MAX_TOOL_ROUNDS='3',WASM_AGENT_ENVELOPE_MODE='full',
   }
--- The row names its surface: codemode for the cases below (the declared tool surface the guideline
--- was written against), and nil - the node's default, CodeAct - for the variant in section 7. A pin
--- that covered the whole file left the default surface untested (review of 18/11, item 3).
-local raw_surface='codemode'
-host.getenv=function(k) if k=='WASM_AGENT_RAW_CODE' then return nil end if overrides[k]~=nil then return overrides[k] or nil end return real_getenv(k) end
+host.getenv=function(k) if overrides[k]~=nil then return overrides[k] or nil end return real_getenv(k) end
 host.http=function() error('network forbidden in this fixture') end
 host.http_stream=host.http
 local memory=dofile('lua/core/memory.lua');memory.setup()
@@ -136,15 +132,7 @@ check(has(timed_out.fix,'wait(op)') and has(timed_out.fix,'cancel(op)') and has(
 check(nodes.RELAY_PEER_BUDGET_MS>0 and nodes.RELAY_PEER_BUDGET_MS<nodes.RELAY_DEADLINE_SECONDS*1000,
   'the hold a serving peer answers its handle by is inside the relay deadline ('..nodes.RELAY_PEER_BUDGET_MS..' ms)')
 
--- The DEFAULT surface, through a real run (review of 18/11, row 2's CodeAct variant): CodeAct declares
--- nothing and the run block is the only way to act, so the step-preamble rule is exactly what a run of
--- bare tool lines lacks - the red this row fixed was a live session, not a property of the declared-tool
--- surface. A prompt assembled by hand is not that surface: this runs the real loop with a stubbed
--- provider and reads the system message it was given.
--- rel r1 R2: the surface this run is about is pinned BEFORE the run, not after it (re-applied onto
--- main's version, review r5 item 4). An unset switch now resolves from the provider, so the CodeAct
--- surface has to be asked for explicitly - 'nil' here would run the node's own mode, not CodeAct.
-raw_surface='only'
+-- Inspect the mandatory CodeAct surface on the provider wire, not just the assembled prompt.
 local codeact_sent={}
 local previous_stream=host.http_stream
 host.http_stream=function(_,_,_,body)
@@ -172,7 +160,8 @@ host.http_stream=function(_,_,_,body)
   step=step+1;sent[step]=json.decode(body)
   if step==1 then return json.encode({status=200,content='Reading the note to confirm the fixture.',stream_complete=true,
     finish_reason='tool_calls',usage={prompt_tokens=10,completion_tokens=5,total_tokens=15},
-    tool_calls={{id='trunc',type='function',['function']={name='read',arguments='{"path":'..json.encode(file)}}}}) end
+    tool_calls={{id='trunc',type='function',['function']={name='run',
+      arguments='{"code":'..json.encode('return await tools.read('..readargs..')')}}}}) end
   return json.encode({status=200,content='done',stream_complete=true,finish_reason='stop',usage={prompt_tokens=10,completion_tokens=5,total_tokens=15},tool_calls={}})
 end
 local run=memory.start_session('','commentary',{user_id='master',node_id='',title='commentary'})
@@ -189,5 +178,7 @@ check(phased,'preamble emitted live as commentary')
 local replayed=false;for _,m in ipairs(sent[2].messages)do if m.role=='assistant' and m.content=='Reading the note to confirm the fixture.' then replayed=true end end
 check(replayed,'preamble replayed to the provider, not dropped')
 local out=json.decode(tool_row.content)
-check(out.content=='remote-ok\n' and out.normalized:find('appended }',1,true),'truncated call ran once completed, and says so')
+check(out.ok and #out.calls==1 and out.calls[1].name=='read' and out.calls[1].status==200,
+  'the repaired run dispatched exactly one successful read')
+check(out.returned.content=='remote-ok\n' and out.normalized:find('appended }',1,true),'truncated call ran once completed, and says so')
 print('remote call shape ok ('..checks..' checks, 0 skipped)')

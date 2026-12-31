@@ -24,18 +24,30 @@ local bot=agent.new(sid,function() end,'master','owner','')
 local calls,dispatches=0,0
 local dispatch=tools.dispatch
 tools.dispatch=function(...) dispatches=dispatches+1;return dispatch(...) end
+local function run(id,code)
+  return {id=id,type='function',['function']={name='run',arguments=json.encode({code=code})}}
+end
+local root=dofile('lua/core/paths.lua').data()..'/steering/'
+local probe=root..'probe.txt'
+local stale=root..'stale-probe.txt'
+local forbidden=root..'NEVER-WRITTEN.txt'
+assert(host.write_file(probe,'steering read'))
+local read_code='return await tools.read({path:'..json.encode(probe)..'})'
+local function write_code(path,text)
+  return 'return await tools.write('..json.encode({path=path,content=text})..')'
+end
 local receipt
 provider.complete_with=function(_,messages)
   calls=calls+1
   if calls==1 then
     receipt=steering.control({session_id=sid,text='Use the corrected requirement',idempotency_key='one'},ctx)
     assert(receipt.state=='queued',json.encode(receipt))
-    return {content='',tool_calls={{id='stale',type='function',['function']={name='write',arguments='{"path":"stale-probe.txt","content":"SHOULD-NOT-RUN"}'}}},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
+    return {content='',tool_calls={run('stale',write_code(stale,'SHOULD-NOT-RUN'))},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
   end
   assert(messages[#messages].content=='Use the corrected requirement','next call sees exact steering')
   return {content='corrected',tool_calls={},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
 end
-assert(bot:run('original')=='corrected' and calls==2 and dispatches==0,'stale effect fenced')
+assert(bot:run('original')=='corrected' and calls==2 and dispatches==0 and host.path_kind(stale)=='missing','stale effect fenced')
 local status=steering.control({action='steering_status',session_id=sid},ctx)
 assert(status.receipts[1].state=='read' and status.target.state=='settled','durable receipt settled')
 local again=steering.control({session_id=sid,text='Use the corrected requirement',idempotency_key='one'},ctx)
@@ -63,32 +75,47 @@ steering.control({session_id=sid,text='interrupted',idempotency_key='third'},ctx
 host.sql_exec("UPDATE steering_runs SET boot='old-boot' WHERE session_id=?",json.encode({sid}))
 status=steering.control({action='steering_status',session_id=sid},ctx)
 assert(status.target.state=='unknown' and status.receipts[#status.receipts].state=='deferred','restart does not replay')
--- The other half of the fence: a read has no effect for steering to undo, and voiding one costs a
--- whole model round - a live batch of reads was re-issued verbatim one round later. The same
--- stale plan, one read instead of one write, must reach the tool.
-local sid2=memory.start_session('','steering-read',{user_id='owner'})
-local bot2=agent.new(sid2,function() end,'master','owner','')
-local calls2,read_dispatches=0,0
-local dispatch2=tools.dispatch
--- Counts the model's read only: under code mode it runs as a one-line script (read -> codemode -> read).
-tools.dispatch=function(memory,name,args,role,ctx,...) if name=='read' and not (type(ctx)=='table' and ctx.codemode_nested) then read_dispatches=read_dispatches+1 end;return dispatch2(memory,name,args,role,ctx,...) end
-local receipt2
-provider.complete_with=function(_,messages)
-  calls2=calls2+1
-  if calls2==1 then
-    receipt2=steering.control({session_id=sid2,text='Use the corrected requirement',idempotency_key='read-one'},ctx)
+-- A run can contain arbitrary effects: before admission even a read-only script has to be
+-- fenced. Once admitted, queue steering BEFORE the nested read and prove it still runs once.
+local function check_read(before_run)
+  local sid2=memory.start_session('','steering-read',{user_id='owner'})
+  local bot2=agent.new(sid2,function() end,'master','owner','')
+  local calls2,read_dispatches=0,0
+  local dispatch2=tools.dispatch
+  local function queue()
+    local receipt2=steering.control({session_id=sid2,text='Use the corrected requirement',idempotency_key='read-one'},ctx)
     assert(receipt2.state=='queued',json.encode(receipt2))
-    return {content='',tool_calls={{id='stale-read',type='function',['function']={name='read',arguments='{"path":"AGENTS.md"}'}}},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
   end
-  assert(messages[#messages].content=='Use the corrected requirement','the read case must still see the exact steering')
-  return {content='corrected',tool_calls={},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
+  tools.dispatch=function(memory_,name,args,role,context,...)
+    if name=='run' and not before_run then queue() end
+    if name=='read' and context.codemode_nested then read_dispatches=read_dispatches+1 end
+    return dispatch2(memory_,name,args,role,context,...)
+  end
+  provider.complete_with=function(_,messages)
+    calls2=calls2+1
+    if calls2==1 then
+      if before_run then queue() end
+      return {content='',tool_calls={run('stale-read',read_code)},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
+    end
+    assert(messages[#messages].content=='Use the corrected requirement','the read case must still see the exact steering')
+    local tool=messages[#messages-1]
+    assert(tool.role=='tool' and tool.tool_call_id=='stale-read','received the run result')
+    if before_run then
+      local result=json.decode(tool.content)
+      assert(result.error=='superseded_by_steering' and result.executed==false,'an unadmitted script is fenced')
+    else
+      assert(tool.content:find('steering read',1,true),'the admitted read reached the provider: '..tool.content)
+    end
+    return {content='corrected',tool_calls={},usage={prompt_tokens=10,completion_tokens=10,total_tokens=20}}
+  end
+  assert(bot2:run('original')=='corrected' and calls2==2,'one steering correction without reissuing the read')
+  tools.dispatch=dispatch2
+  assert(read_dispatches==(before_run and 0 or 1),'unexpected nested read count: '..read_dispatches)
 end
-assert(bot2:run('original')=='corrected' and calls2==2 and read_dispatches==1,
-  'a read must not be voided by queued steering, got ' .. read_dispatches .. ' dispatch(es)')
-tools.dispatch=dispatch2
+check_read(true)
+check_read(false)
 
--- The counter is per scenario: the read case above dispatched once, legitimately, and this batch
--- must not dispatch at all.
+-- The internal parallel launcher must fence both effects before dispatch.
 dispatches=0
 local batch=tools.start_parallel_bash({
  {id='a',['function']={name='bash',arguments='{"command":"echo SHOULD-NOT-RUN"}'}},
@@ -113,23 +140,33 @@ assert(tools.has_effect(nil),'a nameless call must default to effectful')
 local sid3=memory.start_session('','steering-midbatch',{user_id='owner'})
 local events3={};local bot3=agent.new(sid3,function(e) events3[#events3+1]=e end,'master','owner','')
 local rounds3=0
-provider.complete_with=function()
+provider.complete_with=function(_,messages)
   rounds3=rounds3+1
   if rounds3==1 then return {content='',tool_calls={
-    {id='read-before-fence',type='function',['function']={name='read',arguments='{"path":"AGENTS.md"}'}},
-    {id='write-after-fence',type='function',['function']={name='write',arguments='{"path":"NEVER-WRITTEN.txt","content":"forbidden"}'}}
+    run('read-before-fence',read_code),
+    run('write-after-fence',write_code(forbidden,'forbidden'))
   },usage={prompt_tokens=10,completion_tokens=1}} end
+  local tool=messages[#messages-1]
+  assert(tool.role=='tool' and tool.tool_call_id=='write-after-fence' and
+    json.decode(tool.content).error=='superseded_by_steering','the provider sees the cancelled write block')
+  assert(messages[#messages].content=='Stop stale write','mid-batch steering delivered')
   return {content='corrected',tool_calls={},usage={prompt_tokens=10,completion_tokens=1}}
 end
 local saved_dispatch=tools.dispatch
-tools.dispatch=function(memory_,name,args,role,context)
-  local value=saved_dispatch(memory_,name,args,role,context)
-  if name=='read' then steering.control({session_id=sid3,text='Stop stale write',idempotency_key='midbatch'},ctx) end
+local reads,writes=0,0
+tools.dispatch=function(memory_,name,args,role,context,...)
+  if name=='write' then writes=writes+1 end
+  local value=saved_dispatch(memory_,name,args,role,context,...)
+  if name=='read' and context.codemode_nested and value.content=='steering read' then
+    reads=reads+1
+    steering.control({session_id=sid3,text='Stop stale write',idempotency_key='midbatch'},ctx)
+  end
   return value
 end
-assert(bot3:run('original')=='corrected');tools.dispatch=saved_dispatch
+assert(bot3:run('original')=='corrected' and rounds3==2);tools.dispatch=saved_dispatch
+assert(reads==1 and writes==0 and host.path_kind(forbidden)=='missing','read completed once and stale write never dispatched')
 local fenced_event
-for _,event in ipairs(events3) do if event.type=='tool_result' and event.name=='write' then fenced_event=event end end
+for _,event in ipairs(events3) do if event.type=='tool_result' and event.name=='run' then fenced_event=event end end
 assert(fenced_event and fenced_event.cancelled==true and fenced_event.failed==false and fenced_event.result.executed==false,'typed neutral cancelled event')
 local totals=dofile('lua/core/telemetry.lua').snapshot(sid3)
 assert(totals.tool_cancelled==1 and totals.tool_failures==0,'actual loop cancellation separated from failure totals')
