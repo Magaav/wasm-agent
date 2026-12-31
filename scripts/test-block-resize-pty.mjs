@@ -81,7 +81,7 @@ const WIDE = 140;
 // 115 cells: with the card's own lead (`\u2502  4 + `) and `    line = "..."` around it the changed row is
 // 136 cells - cut at 60, whole at 140.
 const LONG = 'value_' + 'x'.repeat(100) + '_end';
-const COMMAND = "for f in $(ls -la /tmp | head -40); do printf '%s\\n' \"$f\"; done | sort -u | wc -l";
+const COMMAND = "for f in $(ls -la . | head -40); do printf '%s\\n' \"$f\"; done | sort -u | wc -l";
 const PROSE = 'Wrote the demo file, and the sentence it opens with is long enough to be wrapped at sixty columns.';
 // The words a row of that paragraph carries at ANY width: a resize re-wraps it, so a matcher on the
 // row's first words would fail at one width and pass at another for a reason that is not the block's.
@@ -96,22 +96,22 @@ const TABLE = ['| Setting | What it does | Default |', '| --- | --- | --- |',
 const ANSWER = [PROSE, '', TABLE, '', '---', '', 'All done.'].join('\n');
 const PLAN = [
   {calls: [
-    ['bash', () => ({command: COMMAND})],
-    ['run', () => ({code: 'const out = []; for (let i = 0; i < 2; i++) out.push("row " + i + " " + "y".repeat(110)); return out.join("\\n");'})],
-    ['write', () => ({path: TARGET, content: FILE})],
+    {code: `await tools.bash({command: ${JSON.stringify(COMMAND)}});`},
+    {code: 'const out = []; for (let i = 0; i < 2; i++) out.push("row " + i + " " + "y".repeat(110)); return out.join("\\n");'},
+    {code: `await tools.write({path: ${JSON.stringify(TARGET)}, content: raw.body});`, raw: {body: FILE}},
   ], final: ANSWER},
   {calls: [], final: 'Nothing else to do.'},
 ];
 let requests = 0, turn = 0, step = 0;
 function sse(res, id, delta) { res.write('data: ' + JSON.stringify({id, choices: [{index: 0, delta}]}) + '\n\n'); }
 function answerCall(res, at, index) {
-  const [name, args] = at.calls[index];
+  const args = at.calls[index];
   // NO reasoning here: a thought block is a `prose` row like any other, and three of them at 60 columns
   // pushed the oldest kinds off a 56-row frame - measured, in the suite run that failed this row with
   // `status at 60 columns: is on screen`. The fixture draws one of every REGISTERED kind and no more.
   sse(res, 'c', {role: 'assistant', content: null});
-  sse(res, 'c', {tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name, arguments: ''}}]});
-  sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args())}}]});
+  sse(res, 'c', {tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name: 'run', arguments: ''}}]});
+  sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args)}}]});
   sse(res, 'c', {});
   res.write('data: ' + JSON.stringify({id: 'c', choices: [{index: 0, delta: {}, finish_reason: 'tool_calls'}]}) + '\n\n');
 }
@@ -322,7 +322,7 @@ try {
     BIN, '--db', path.join(WORK, 'ledger.db'), 'chat',
   ].join(' ');
   tmux(['kill-server']);
-  const started = tmux(['new-session', '-d', '-s', SESSION, '-x', '80', '-y', String(ROWS), command]);
+  const started = tmux(['new-session', '-d', '-s', SESSION, '-x', '80', '-y', String(ROWS), '-c', WORK, command]);
   if (started.status !== 0) throw new Error('tmux could not start the session: ' + started.stderr);
 
   // The reader's own turn is TYPED, so its block exists and the pinned row can stand for it once it
