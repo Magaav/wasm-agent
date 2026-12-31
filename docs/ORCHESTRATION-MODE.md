@@ -98,7 +98,8 @@ gate unless explicitly requested. Remote protection remains authoritative.
 
 Local top-level masters may supervise the operator’s fleet across branches. Children can inspect
 peers and deeper layers, never ancestors. `report` sends a note only to the current parent. Parents
-can `steer` a running child or send a `message` without a separate lock. Use exact IDs and stable
+can `steer` a running child or send a `note` without a separate lock. Follow-up work uses
+`message`; unlike a note it queues a turn. Use exact IDs and stable
 idempotency keys; reconcile uncertain effects before any takeover, reroute or respin. The coordinator alone decides installation
 readiness and owns `/update`, UI asset publication and Sentinel. Worker profile
 instructions and tool admission exclude these effects; child shells also retain

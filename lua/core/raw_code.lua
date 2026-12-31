@@ -33,8 +33,8 @@ Use Promise.allSettled() for independent exploration, Promise.all() when every r
 </codemode>]]
 
 function M.guidance_for(no_shell)
-  if no_shell then
-    return 'Work in code: call run with JavaScript in code. Use await tools.<name>(args). searchTools("*") lists your tools; searchTools("select:name") gives the schema. Return what you need. vars persists across steps.'
+  if no_shell == true then
+    return 'Work in code: call run with JavaScript in code. Use await tools.<name>(args). searchTools("*") lists your tools; searchTools("select:name") gives the schema. Return what you need. vars persists across steps. ' .. M.BATCHING
   end
   return M.GUIDANCE
 end

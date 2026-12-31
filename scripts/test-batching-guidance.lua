@@ -46,13 +46,15 @@ local root=dofile('lua/core/paths.lua').data()..'/batching/'
 local first,second=root..'first.txt',root..'second.txt'
 assert(host.write_file(first,'alpha\nbeta\n'));assert(host.write_file(second,'second\n'))
 local requests={{path=first,offset=2,limit=1},{path=second},{path=root..'missing.txt'}}
--- One batch of three independent reads is the `tool_call` calls form (the `*_many` tools are retired;
--- code mode is the batch, and this form is the outer facade's own 1-8 read page).
-local grouped={}
-for _,request in ipairs(requests) do grouped[#grouped+1]={name='read',arguments=request} end
+-- Run three independent reads in one CodeAct script and a second script in
+-- the same response. Keep each error with its input, not just a failure count.
+local function run(id,code)
+  return {id=id,type='function',['function']={name='run',arguments=json.encode({code=code})}}
+end
 local calls={
-  {id='range-group',type='function',['function']={name='tool_call',arguments=json.encode({calls=grouped})}},
-  {id='single-range',type='function',['function']={name='read',arguments=json.encode({path=first,offset=1,limit=1})}},
+  run('range-group','const requests='..json.encode(requests)..[[;
+    return await Promise.all(requests.map(r=>tools.read(r)));]]),
+  run('single-range','return await tools.read('..json.encode({path=first,offset=1,limit=1})..');'),
 }
 local function execute(mode)
   local step,sent=0,{}
@@ -69,36 +71,39 @@ local function execute(mode)
   local results={}
   for _,row in ipairs(memory.session_messages(sid,{all=true})) do if row.role=='tool' then results[#results+1]=row end end
   check(#results==2 and results[1].tool_call_id=='range-group' and results[2].tool_call_id=='single-range','group keeps original call ids and result order')
+  local output=dofile('lua/core/tool_output.lua')
   local batch=json.decode(results[1].content)
-  -- The reason is the HOST's, not a bare "not_found": `host.read_file` answers (text, why) and
-  -- `lua/core/file_tools.lua` returns the host's own code with its detail (`read_file_missing:<path>`),
-  -- keeping `not_found` only as the fallback for a host that reports no reason (the comment there,
-  -- measured 10/11, is the reason that changed). Pinning the reason and the path is what separates a
-  -- missing file from one too large or not text.
-  check(batch.failed==1 and #batch.results==3 and batch.results[1].content=='beta\n' and batch.results[2].content=='second\n'
-    and batch.results[3].error=='read_file_missing'
-    and tostring(batch.results[3].detail):find('missing.txt',1,true)~=nil,
+  local sibling=output.parse_view(results[2].content)
+  check(batch.code=='read_file_missing' and #batch.calls==3 and #sibling.calls==1,'request group retains all four receipts')
+  -- CodeAct preserves each nested original by hash even when a script fails.
+  local raw={}
+  for _,receipt in ipairs({batch.calls[1],batch.calls[2],batch.calls[3],sibling.calls[1]}) do
+    raw[#raw+1]=assert(output.load(receipt.sha256))
+  end
+  local missing=json.decode(raw[3])
+  check(json.decode(raw[1]).content=='beta\n' and json.decode(raw[2]).content=='second\n'
+    and missing.error=='read_file_missing' and tostring(missing.detail):find('missing.txt',1,true)~=nil,
     'all ranges and partial failures survive batching')
-  check(json.decode(results[2].content).content=='alpha\n','sibling exact result retained')
-  local starts,ends={},{}
+  check(json.decode(raw[4]).content=='alpha\n','sibling exact result retained')
+  local starts,ends,reads={},{},{}
   for _,e in ipairs(telemetry.events(sid,0,100).events) do
-    -- The model's own calls: under code mode a direct read runs as a one-line script, whose inner
-    -- call is telemetry marked nested (14/11, one pathway) - not a second model-level call.
-    local nested=type(e.payload)=='table' and e.payload.nested
-    if e.kind=='tool' and e.phase=='start' and not nested then starts[#starts+1]=e.payload end
-    if e.kind=='tool' and e.phase=='end' and not nested then ends[#ends+1]=e.payload end
+    if e.kind=='tool' and e.phase=='start' and not e.payload.nested then starts[#starts+1]=e.payload end
+    if e.kind=='tool' and e.phase=='end' then
+      if e.payload.nested then reads[#reads+1]=e.payload else ends[#ends+1]=e.payload end
+    end
   end
   check(#starts==2 and #ends==2,'tool telemetry has matched boundaries')
   check(starts[1].tool_group_id==starts[2].tool_group_id and starts[1].tool_group_size==2
     and starts[1].tool_group_index==1 and starts[2].tool_group_index==2,'response group identity/count/order measured')
-  check(starts[1].batch_items==3 and starts[2].batch_items==nil,'batch item count distinct from tool call count')
+  check(#reads==4 and reads[3].codemode_call==3 and reads[3].ok==false and reads[4].codemode_call==1 and reads[4].ok,
+    'nested reads and the failed item are distinct from the two outer calls')
   check(starts[1].batching_guidance=='control'
     and ends[1].batching_guidance==starts[1].batching_guidance,'both telemetry boundaries name actual treatment')
   check(ends[1].ok==false,'partial read failure not disguised as group success')
   check(not results[1].content:find('batching_guidance',1,true),'instrumentation does not enter tool results')
-  return sent[1].messages[1].content,results
+  return sent[1].messages[1].content,raw
 end
 local a,ar=execute('a');local b,br=execute('b')
 check(a==b,'serialized system prompt is stable across runs')
-check(ar[1].content==br[1].content and ar[2].content==br[2].content,'read outputs byte-identical across runs')
+check(json.encode(ar)==json.encode(br),'read outputs byte-identical across runs')
 print('batching guidance ok ('..checks..' checks; zero paid model calls)')
