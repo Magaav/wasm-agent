@@ -519,14 +519,40 @@ is returned by lookup; chat watch loops should use it instead of global discover
 `subagents` object:
 
 ```json
-{ "queued": 0, "running": 0, "active": 0,
+{ "queued": 0, "running": 0, "active": 0, "paused": 0, "tasks": [],
   "settled": {"completed":0,"failed":0,"cancelled":0,"unknown":0},
   "recovery_error": null }
 ```
 
 `active` is `queued + running`. `queued` counts admitted children waiting for a
-execution slot; everything else that is not settled counts as `running`, so a
-cancellation that has been requested but whose execution has not stopped is still
+execution slot; paused children hold no slot. A running child with a
+pending cancellation whose execution has not stopped is still
 active. `recovery_error` is non-null when a durable record could not be read; in
 that state new admission is refused (a lost record also lost the idempotency key
 that prevents a replay). No prompts, transcripts or credentials are included.
+
+### Live execution snapshot
+
+Native `status`, discovery and `subagents.tasks[]` expose `execution` only for a
+running task (otherwise null). It belongs to the named **task and dispatch**, not
+just the session. `generation` changes on resume, even within the same boot and
+millisecond. A session-row fallback cannot report these process-local samples:
+`last_progress_at` on that row remains a lifecycle/lease stamp, not evidence of
+model output. Do not compare clocks or carry samples between generations.
+
+- `step` is the agent round (0 before the first). `elapsed_ms` starts at dispatch;
+  `phase_ms` is time in `unknown`, `agent`, `provider`, `stream`, `backoff`, `tool`
+  or `wait`. `phase_samples_ms` retains at most 32 completed `[phase, duration_ms]`
+  pairs, oldest first. No prompts, arguments, tool names, IDs or errors in samples.
+- `heartbeat_expected` is true in agent code. `heartbeat_age_ms` measures silence
+  since any captured event. `progress_age_ms` measures time since meaningful work
+  (from dispatch if none). `last_progress_elapsed_ms` and `last_progress_kind`
+  are null until a nonblank model fragment, completed reply or successful tool
+  result (`fragment`, `reply`, `tool`). Keepalives, retries, deferred waits,
+  failures and cancellations do not advance that clock.
+- `deadline_elapsed_ms` is the observed phase horizon on the same monotonic clock
+  or null if unspecified. It is **not** a worker timeout. `attempts` counts provider
+  boundaries including summaries and observed reconnects; `retry_count` counts
+  announced retries. The existing sampler supplies `health`, `consecutive_stalls`,
+  `cause` and `episode` ([calibration](CHILD-STALLS.md)). Reading status neither
+  samples again nor schedules work.

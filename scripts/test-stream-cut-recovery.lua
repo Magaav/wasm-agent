@@ -105,6 +105,54 @@ ok = pcall(agent.run, agent, "go")
 check(not ok and #bodies == 1, "with 0 the first cut ends the run")
 env.WASM_AGENT_PROVIDER_STREAM_CUT_RETRIES = nil
 
+-- Child-only observations surround actual calls, not local refusal. A cut costs an
+-- attempt and its exact backoff, but is not a completed decision. No payloads.
+do
+  local events = {}
+  local function capture(event)
+    if event.type:match('^execution_') or event.provider_retry == 'attempt' then
+      events[#events+1] = event
+    end
+  end
+  local child = agentlib.new(memory.start_session('', 'cut child', {user_id='master'}), capture,
+    'master', 'master', '', {subagent={id='fixture',allowed={},allowed_tools={},limits={}}})
+  bodies, script = {}, {
+    {status=200, content='private partial', stream_complete=false, tool_calls={}},
+    {status=200, content='private answer', stream_complete=true, finish_reason='stop', tool_calls={}},
+  }
+  check(child:run('private input') == 'private answer' and #bodies == 2, 'unlimited child continues')
+  check(#events == 5 and events[1].type == 'execution_attempt' and events[1].timeout_ms > 0
+    and events[2].type == 'execution_end' and events[2].meaningful == false
+    and events[3].wait_ms == provider.stream_cut_backoff_ms(1)
+    and events[4].type == 'execution_attempt' and events[5].meaningful == true,
+    'expected attempt, cut, backoff, attempt, reply; got ' .. json.encode(events))
+  check(not json.encode(events):find('private', 1, true), 'observations never carry payloads')
+  events = {}
+  local refused = pcall(provider.complete_with, nil, {{role='user',content='private'}}, nil, true,
+    {child_health=capture,on_call_start=function() error('local refusal') end})
+  check(not refused and #events == 0 and #bodies == 2, 'pre-transport refusal is not an attempt')
+  -- Messages tool arguments are normally consumed by the CLI forwarder. Only
+  -- a real fragment gets a marker, not an SSE keepalive or argument padding.
+  local sse = host.http_sse
+  host.http_sse = function(_, _, _, _, line)
+    line(': keepalive')
+    line('data: {"type":"ping"}')
+    for _, fragment in ipairs({'', '  ', 'private argument'}) do
+      line('data: ' .. json.encode({type='content_block_delta',
+        delta={type='input_json_delta',partial_json=fragment}}))
+    end
+    return json.encode({status=200})
+  end
+  provider.messages_stream({from_stream=function() return {} end}, {}, 'fixture', '', {}, '', {child_health=capture})
+  host.http_sse = sse
+  check(#events == 1 and events[1].type == 'execution_delta' and not json.encode(events):find('private'),
+    'only a payload-free fragment marker reaches child health')
+  events = {}
+  local regular = agentlib.new(memory.start_session('', 'control', {user_id='master'}), capture,
+    'master', 'master', '')
+  check(regular:run('control') == 'fallback' and #events == 0, 'no health markers in ordinary runs')
+end
+
 -- ------------------------------------------------------------------ recovery policy
 local now = 1000000
 local function st(state, detail, at) return { state = state, detail = detail or "", at = at or now - 10 } end

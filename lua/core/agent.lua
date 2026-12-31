@@ -1951,6 +1951,7 @@ function M:compact_now(messages, opts)
   -- cache = false: a one-off prompt must not read or write the conversation's
   -- cache (pi does the same, to avoid paying a cache-write premium for nothing).
   local summary_opts={cache=false,session_id=self.session_id,run_id=self.run_id,kind='summary',max_output=math.floor(reserve*.8),
+    child_health=self.subagent and self.emit or nil,
     on_call_start=self.on_call_start,on_call_end=self.on_call_end}
   if self.reserve_summary then self.reserve_summary(prompt,summary_opts,self:summary_model()) end
   local ok, result = pcall(provider.complete_with, self:summary_model(), prompt, nil, false,summary_opts)
@@ -3722,7 +3723,7 @@ function M:run_body(text, images)
         self.stream_cuts=self.stream_cuts+1
         local wait_ms=provider.stream_cut_backoff_ms(self.stream_cuts)
         local partial=provider.visible_text(result.content or "")
-        self.emit({type="status",provider_retry="attempt",text=string.format(
+        self.emit({type="status",provider_retry="attempt",wait_ms=wait_ms,text=string.format(
           "the provider cut the reply mid-stream - asking it to continue in %ds (%d/%d); no partial tool call was run",
           math.floor(wait_ms/1000),self.stream_cuts,provider.stream_cut_retries())})
         telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{
@@ -4150,8 +4151,10 @@ function M:run_body(text, images)
       -- default unless `timeout_seconds` overrides it; the host resolves the effective bound,
       -- including a child run's remaining budget, so the trace reports the same limit it enforces.
       local emitted = { type = "tool", call_id = call.id, name = function_.name, arguments = args }
-      if self.subagent and type(args)=="table" and args.action=="await" then
-        emitted.wait_ms=tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000
+      if self.subagent and type(args) == 'table' and args.action == 'await' then
+        emitted.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000
+        -- The runtime caps this one wait, not the lifetime of the waiting worker.
+        if function_.name == 'subagent' then emitted.wait_ms = math.min(600000, emitted.wait_ms) end
       end
       if function_.name == "bash" or function_.name == "shell" then
         if host.exec_timeout then
@@ -4413,6 +4416,7 @@ function M:run_body(text, images)
       trace[#trace + 1] = { kind = "tool", name = function_.name, ok = ok_tool, cancelled=cancelled or nil, round = round,
         ms = math.floor((host.now() - tool_started) * 1000) }
       self.emit({ type = "tool_result", name = function_.name, result = output,
+        waiting = self.subagent and call_waiting or nil,
         failed = not ok_tool and not cancelled, cancelled = cancelled })
       -- The file changes this call made, in the order they happened, drawn UNDER its own result row:
       -- a card that arrived while the call's block was open would have been written inside it. One
