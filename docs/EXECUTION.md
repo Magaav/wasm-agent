@@ -242,3 +242,26 @@ retry an ambiguous model submission or external effect.
 
 See [JOBS.md](JOBS.md), [OPERATIONS.md](OPERATIONS.md), and [MEMORY.md](MEMORY.md) for
 existing queue, process-lifetime and transcript evidence contracts.
+
+## Supervised sibling chats
+
+From a local master chat, use `subagent` with
+`{"action":"start","sibling":true,"profile":"explore","prompt":"Review the checklist"}`.
+Without the flag the ordinary child path is unchanged. In Sessions choose **chats**
+to see top-level conversations and supervised siblings together. Open the sibling
+for its own transcript. Send text after settlement to continue in that same chat.
+
+Top-level here describes navigation, **not operator authority**. The ledger keeps
+`objective=subagent` and the supervisor edge. The generated `sibling:` session ID
+is a display marker, never a credential. Admission, tool locks, workspaces, quotas,
+completion notices and authorization use the existing supervised runtime. Neither
+ordinary `/run` nor automatic master-session selection resumes this conversation.
+The composer resolves the exact session to a native attempt and uses `message`;
+missing identity or a live attempt is not permission to start another run.
+
+Keep the receipt's `subagent_id` for `status`, `await`, `result` and `message`.
+Each continuation requires a fresh request key (reuse only for identical retries)
+and returns its own attempt handle. `session_id` stays fixed across turns; use
+`lookup_session` with `conversation_id` to recover the current handle. A sibling
+start is fresh only: no owner-wide idempotency key, delivery, adopted worktree,
+placement or existing target. Do not replay a start after an ambiguous response.

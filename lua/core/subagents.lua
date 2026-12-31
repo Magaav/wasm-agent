@@ -1161,8 +1161,32 @@ local function predecessor_of(args, ctx)
 end
 M.predecessor_of = predecessor_of
 
+-- Sibling is a chat placement, not a principal. Check before derive_ctx fills
+-- absent credentials or drops peer provenance. Never adopt an existing thread
+-- or resolve an owner-wide key which could belong to a different supervisor.
+local function sibling_guard(args, ctx)
+  if args.sibling == nil or args.sibling == false then return end
+  local function refuse(code) return {error=code, effect='none', not_started=true} end
+  if args.sibling ~= true or args.action ~= 'start' or args.idempotency_key or args.delivery_id
+      or args.continue_from or args.worktree or args.session_id or args.parent_session_id then
+    return refuse('invalid_sibling_start')
+  end
+  if not ctx or ctx.subagent or ctx.remote or ctx.peer or ctx.placement or ctx.parent_session_id
+      or not users.is_master(ctx.role) or not nodes.is_master() or not ctx.user_id or ctx.user_id == ''
+      or type(ctx.session_id) ~= 'string' or ctx.session_id == '' then
+    return refuse('sibling_owner_required')
+  end
+  local row = memory.session(ctx.session_id)
+  if not row or row.ended_at or row.user_id ~= ctx.user_id or row.child_id and row.child_id ~= ''
+      or not dofile('lua/core/authority.lua').top_level_master_record(row) then
+    return refuse('sibling_owner_required')
+  end
+end
+
 function M.start(args, ctx)
   args = args or {}
+  local denied = sibling_guard(args, ctx)
+  if denied then return denied end
   ctx = derive_ctx(ctx)
   -- NESTING IS A LOCK (GOAL "Decisions" 1). A child may start a session only when its own locks hold
   -- may_spawn, granted by a parent that held it; the depth cap M.resolve applies still bounds how far the
@@ -1174,7 +1198,10 @@ function M.start(args, ctx)
   end
   if not ctx.subagent and not ctx.remote and not ctx.placement and args.profile~='orchestration-worker' then
     local fleet = dofile("lua/core/orchestrator.lua")
-    if fleet.enabled(ctx.user_id) then return fleet.enqueue(args, ctx) end
+    if fleet.enabled(ctx.user_id) then
+      if args.sibling then return {error='sibling_local_only',effect='none',not_started=true} end
+      return fleet.enqueue(args, ctx)
+    end
   end
   local raw_prompt = tostring(args.prompt or "")
   if raw_prompt == "" then return { error = "prompt_required" } end
@@ -1363,7 +1390,8 @@ function M.start(args, ctx)
     session_id = shell_id
   else
     session_id = memory.start_session(ctx.node_id, "subagent", {
-      id = shell_id,
+      -- Presentation only: every authority check still sees a child.
+      id = args.sibling and ('sibling:' .. host.uuid()) or shell_id,
       user_id = ctx.user_id,
       node_id = ctx.node_id,
       title = tostring(args.title or prompt):gsub('%s+',' '):sub(1,100),
@@ -1507,6 +1535,7 @@ function M.start(args, ctx)
     dofile('lua/core/completions.lua').watch(receipt.subagent_id,{user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=receipt.parent_session_id})
     return receipt
   end
+  if args.sibling then receipt.sibling = true end
   receipt.profile = profile.id
   -- THE GRANT IS PRINTED IN THE CHILD'S RECEIPT (docs/EVOLUTION-PLAN.md section 1): an effective lock set,
   -- not the request, so "who allowed this, and who allowed that" always has an answer afterwards.
@@ -1539,6 +1568,7 @@ end
 -- The single control facade. `ctx` is server-built for every caller.
 function M.control(args, ctx)
   args = args or {}
+  if args.sibling ~= nil and args.sibling ~= false then return mark_unadmitted(M.start(args, ctx)) end
   local native_after
   if args.action=='events' then
     local value=args.after

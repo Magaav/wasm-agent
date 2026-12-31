@@ -567,6 +567,7 @@ return {
   ['share_too_many_files']='federation.lua',
   ['showCall_requires_version_1_and_admitted_call_index']='codemode_view.lua',
   ['showCall_unknown_option']='codemode_view.lua',
+  ['sibling_local_only']='subagents.lua',
   ['sign_failed']='nodes.lua',
   ['skill_catalogue_changed']='skills.lua',
   ['skill_forms_are_exclusive']='tools.lua',

@@ -10381,6 +10381,26 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-supervised-sibling",
+      "kind": "test",
+      "paths": [
+        "scripts/test-supervised-sibling.lua"
+      ],
+      "checks": [
+        "scripts/test-supervised-sibling.lua"
+      ]
+    },
+    {
+      "id": "shell-test-supervised-sibling-ui",
+      "kind": "test",
+      "paths": [
+        "scripts/test-supervised-sibling-ui.cjs"
+      ],
+      "checks": [
+        "scripts/test-supervised-sibling-ui.cjs"
+      ]
+    },
+    {
       "id": "row-subagent-selection",
       "kind": "test",
       "paths": [

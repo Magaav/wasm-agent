@@ -402,6 +402,7 @@ M.shared = {
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
     base_commit = { type = "string", description = "start: require this full Git SHA as the writable checkout's HEAD before dispatch. Never resets a worktree." },
+    sibling = { type = "boolean", description = "start only: show a fresh supervised session alongside top-level chats. Local master chat only; omit idempotency_key and worktree reuse. Same restricted profile and subagent_id controls." },
     continue_from = { type = "string", description = "start: a settled child of this session (subagent or child session ID) whose worktree the new child is bound to, so a replacement continues its predecessor's tree." },
     worktree = { type = "string", description = "start: bind a write-capable child to this existing worktree path instead of a fresh one - the way to tell a child to work in a given tree (a prompt cannot: its writes would be refused). Accepted: the tree of a settled child of this session, or of any settled session of yours that no live session holds; otherwise refused by name (continue_from_*)." },
     id = { type = "string", description = "Exact recorded subagent/dispatch or native task/attempt ID, not a child session ID. Reuse unchanged for status/result/await/cancel/session/message/steer/events/reconcile; never guess, strip child:, or auto-resolve a mutating target." },
