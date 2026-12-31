@@ -22,6 +22,8 @@
 #      WA_SHIP_RESULT - a file the caller names: this run's own fast result json (scripts/fast-result.mjs) is copied
 #                       there before the temp dir goes, because that file is where the seconds of the checks and the
 #                       seconds of the Lua rows are told apart (mission every-proof-leaves-a-record, job 1).
+#                       A shadow-enabled primary run also saves WA_SHIP_RESULT.ledger.jsonl,
+#                       bound to the exact result and WA_LEDGER_SHADOW_PROOF_ID (default: per-run ID).
 # --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
 # --handoff [--ref <branch>] - THE WORKER'S OWN CHECK (EVOLUTION-PLAN section 4, FACTORY-PLAN P3). A worker's own
 #      check is SECONDS, and it is not a proof: the files the branch changed PARSE (scripts/parse-check.mjs, the one list
@@ -170,6 +172,11 @@ if [ "$handoff" = 1 ]; then
   say "handoff red in ${handoff_secs}s (exit $code): the rows above are this branch's own failures; fix them, commit, then hand off"
   exit $code
 fi
+# Request comparisons for this primary attempt only. The queue reuses result
+# paths on retries, so give even two attempts at the same tree distinct IDs.
+if [ -n "${WA_SHIP_RESULT:-}" ]; then
+  export WA_LEDGER_SHADOW_PROOF_ID="${WA_LEDGER_SHADOW_PROOF_ID:-${work##*/}}"
+fi
 phase select
 # A NARROW PLAN NEVER WAITS ON THE SUITE LOCK (Fable 01/12; scripts/factory-locks.tsv suite: whole-suite runs only).
 # Two workers' narrow ship-checks sat 15 min in 'flock -o ~/Work/missions/.suite.lock' behind health's whole suite.
@@ -224,7 +231,15 @@ else
 fi
 # THE RUN'S OWN RESULT, KEPT FOR THE CALLER (mission every-proof-leaves-a-record, job 1): the proof's record is the
 # only place the checks' seconds and the Lua rows' can be compared, and neither a kept log nor a phase second has it.
-[ -n "${WA_SHIP_RESULT:-}" ] && cp -f "$work/here.json" "$WA_SHIP_RESULT" 2>/dev/null
+unset WA_LEDGER_SHADOW_PROOF_ID
+if [ -n "${WA_SHIP_RESULT:-}" ] && cp -f "$work/here.json" "$WA_SHIP_RESULT" 2>/dev/null; then
+  # Keep fast-result's exact bytes, binding and private file mode. A ledger
+  # diagnostic never decides a ship verdict, including when it cannot be saved.
+  if [ -f "$work/here.json.ledger.jsonl" ]; then
+    mv -fT "$work/here.json.ledger.jsonl" "$WA_SHIP_RESULT.ledger.jsonl" 2>/dev/null ||
+      say 'ledger comparisons could not be saved'
+  fi
+fi
 phase run
 if [ "$code" = 0 ]; then say "green in $(( $(date +%s) - started ))s"; exit 0; fi
 if [ "$code" = 3 ]; then say "the machine could not run the checks (exit 3)"; exit 3; fi
