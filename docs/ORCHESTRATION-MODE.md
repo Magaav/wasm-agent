@@ -8,9 +8,16 @@ is a spelling alias. Each node keeps its own default and starts with it ON and a
 limit of 1 running subagent per session (08/12); a new top-level `wa chat`
 session (and `/new`) takes the default as its own setting, while a resumed thread,
 a child, a peer's call or a session an internal caller starts keeps what it had.
-The limit is shared by a start inside a code-mode script and a direct start
-(`lua/core/tool_policy.lua`). The command
-menu shows the last authoritative on/off state; unavailable state is unknown,
+
+The local owner can type `/orchestration limit 12` (whole numbers 1–12; the
+screen offers shortcuts for 1–4). Open `/orchestration` again to verify the
+saved limit. Unlike the on/off default, this node setting applies to the next
+start in **each session**, including existing ones. Direct and code-mode starts
+share that session's slots (`lua/core/tool_policy.lua`). This does not reserve
+workers or raise the native runtime's separate execution and queue limits
+([CONCURRENCY.md](CONCURRENCY.md)).
+
+The command menu shows the last authoritative on/off state; unavailable state is unknown,
 never guessed off. Mode changes are deterministic, owner-checked and revisioned.
 Mode is not placement policy: no fleet policy, scheduler ceiling or job is enabled.
 Task-owned workers stay local to the selected node and inherit its provider/model.
