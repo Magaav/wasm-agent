@@ -489,7 +489,7 @@ impl Task {
             "execution": self.execution.as_ref().filter(|_| self.state=="running").map(|h| h.view()),
             "event_epoch": self.boot, "event_node_id": self.spec["event_node_id"],
             "node_id": self.node_id, "state": self.state, "settled": self.settled,
-            "profile": self.profile, "title": self.spec["title"], "run_origin": self.spec["run_origin"],
+            "depth": self.depth, "remote": self.spec["remote"] == true, "profile": self.profile, "title": self.spec["title"], "run_origin": self.spec["run_origin"],
             "model": self.spec["model"], "reasoning": self.spec["reasoning"],
             "parent_session_id": self.parent_session_id, "parent_run_id": self.parent_run_id,
             "created_at": self.created_at, "started_at": self.started_at,
@@ -660,14 +660,14 @@ impl Manager {
     }
 
     /// A durable child task in `session` that this process does not know about and
-    /// that has not settled - the one thing the in-memory chain cannot see.
+    /// that is still running or already succeeded the named predecessor.
     ///
     /// The directory name is the task id (a record whose id does not match its
     /// directory is refused as corrupt at boot), so the name identifies the
     /// occupant without parsing. The session id filters the file before it is
     /// parsed, which keeps a runtime home with many records to one read per record
     /// and a parse only for the records that name this session.
-    fn unaccounted_session_task(&self, session: &str, tasks: &HashMap<String, Task>) -> Option<String> {
+    fn unaccounted_session_task(&self, session: &str, after: &str, tasks: &HashMap<String, Task>) -> Option<String> {
         if session.is_empty() { return None; }
         let needle = format!("\"{session}\"");
         let entries = std::fs::read_dir(&self.inner.root).ok()?;
@@ -678,7 +678,7 @@ impl Manager {
             if !text.contains(&needle) { continue; }
             let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
             if value["session_id"].as_str() != Some(session) { continue; }
-            if value["settled"].as_bool().unwrap_or(true) { continue; }
+            if value["settled"].as_bool().unwrap_or(false) && value["spec"]["after_id"].as_str() != Some(after) { continue; }
             return Some(name);
         }
         None
@@ -722,6 +722,12 @@ impl Manager {
                 .cloned();
             if let Some(existing_id) = existing {
                 if let Some(task) = tasks.get(&existing_id) {
+                    // The owner-wide index is not a capability to read another session's receipt.
+                    if task.parent_session_id != spec["parent_session_id"].as_str().unwrap_or_default()
+                        || (spec["after_id"].is_string() && (task.session_id != spec["session_id"].as_str().unwrap_or_default()
+                            || task.spec["prompt"] != spec["prompt"] || !task.spec["after_id"].is_string())) {
+                        return Err("idempotency_conflict".into());
+                    }
                     let mut view = task.view(true);
                     view["deduplicated"] = json!(true);
                     return Ok(view);
@@ -742,12 +748,18 @@ impl Manager {
                 return Err("node_full".into());
             }
         }
+        // One successor per predecessor, including two processes with the same stale map.
+        // A file lock dies with its process. A settled successor is still a successor.
+        let _tail_lock;
         if let Some(after) = spec["after_id"].as_str() {
             let previous = tasks.get(after).ok_or("unknown_subagent")?;
             if previous.owner_user != owner || previous.session_id != spec["session_id"].as_str().unwrap_or_default() {
                 return Err("forbidden_subagent".into());
             }
-            if previous.state == "unknown" { return Err("predecessor_unknown".into()); }
+            _tail_lock = std::fs::File::options().create(true).append(true)
+                .open(self.inner.root.join(after).join("continuation.lock")).map_err(|e| format!("session_lock:{e}"))?;
+            _tail_lock.try_lock().map_err(|_| "session_tail_changed")?;
+            if previous.state == "unknown" || previous.state == "lost" { return Err("predecessor_unknown".into()); }
             if tasks.values().any(|task| task.spec["after_id"].as_str() == Some(after)) {
                 return Err("session_tail_changed".into());
             }
@@ -760,7 +772,7 @@ impl Manager {
             // this session that this process cannot account for refuses the
             // second writer instead of duplicating it.
             let session = spec["session_id"].as_str().unwrap_or_default();
-            if let Some(occupant) = self.unaccounted_session_task(session, &tasks) {
+            if let Some(occupant) = self.unaccounted_session_task(session, after, &tasks) {
                 return Err(format!("session_tail_unobserved:{occupant}"));
             }
         }
@@ -893,8 +905,18 @@ impl Manager {
         let mut task = tasks.get(id).ok_or("unknown_subagent")?;
         if !in_session_tree(&tasks, task, owner, args["session"].as_str().unwrap_or_default()) { return Err("forbidden_subagent".into()); }
         // Follow the chain so messages from different windows serialize.
+        let mut remaining = tasks.len();
         while let Some(next) = tasks.values().find(|item| item.spec["after_id"].as_str() == Some(task.id.as_str())) {
+            if remaining == 0 || next.owner_user != owner || next.session_id != task.session_id {
+                return Err("invalid_continuation_chain".into());
+            }
+            remaining -= 1;
             task = next;
+        }
+        if args["settled_only"] == true && (!task.settled || task.id != id) {
+            let same = task.idempotency_key == args["idempotency_key"].as_str().unwrap_or_default()
+                && task.spec["after_id"].as_str() == Some(id) && task.spec["prompt"] == text;
+            if !same { return Err("respin_requires_settled_tail".into()); }
         }
         if text.len() > task.spec["limits"]["max_prompt_bytes"].as_u64().unwrap_or(262144) as usize {
             return Err("prompt_too_large".into());
@@ -1549,11 +1571,38 @@ pub fn set_runner(runner: Runner) {
 /// The host interface. `action` is one of the public verbs; `args` carries the
 /// caller-derived owner, never an owner the model supplied.
 pub fn control(action: &str, args: &Value) -> Result<Value, String> {
-    let manager = manager();
-    let session = args["session"].as_str().unwrap_or_default();
+    control_for(manager(), action, args)
+}
+
+// Lua supplies the authenticated local operator layer, never a model argument. No layer
+// (jobs, guests, peers) retains the existing session tree. A read floor is not control:
+// only a direct supervisor, verified on the shared ledger, can act from below layer zero.
+fn control_for(manager: &Manager, action: &str, args: &Value) -> Result<Value, String> {
+    let caller = args["session"].as_str().unwrap_or_default();
+    let owner = args["owner_user"].as_str().unwrap_or_default();
+    let layer = args["layer"].as_u64();
+    let session = if layer.is_some() { "" } else { caller };
+    let floor = layer.unwrap_or(0);
+    if floor > 0 && !matches!(action, "list" | "lookup_session") {
+        let id = args["id"].as_str().unwrap_or_default();
+        let mut tasks = manager.inner.tasks.lock().map_err(|_| "subagent_state_poisoned")?;
+        if action == "continue" { manager.adopt_settled_record(&mut tasks, id); }
+        let task = tasks.get(id).ok_or("unknown_subagent")?;
+        if caller.is_empty() || owner != task.owner_user || task.spec["remote"] == true || u64::from(task.depth) < floor {
+            return Err("forbidden_subagent".into());
+        }
+        if !matches!(action, "status" | "result" | "events" | "await") &&
+            (u64::from(task.depth) == floor || !manager.inner.rows.supervises(&task.session_id, owner, caller)?) {
+            return Err("forbidden_subagent".into());
+        }
+    }
     match action {
         "start" => manager.start(args),
-        "continue" => manager.continue_session(args),
+        "continue" => {
+            let mut request = args.clone();
+            request["session"] = json!(session);
+            manager.continue_session(&request)
+        },
         "capacity" => Ok(json!({"max_concurrent": manager.inner.max_concurrent,
             "max_live": manager.max_live, "usage": manager.summary(),
             // Who this runtime is, as its session-row writes name it (host_pid/host_boot): a reader of a row
@@ -1595,13 +1644,19 @@ pub fn control(action: &str, args: &Value) -> Result<Value, String> {
             page["ok"]=json!(true);
             Ok(page)
         }
-        "lookup_session" => manager.lookup_session(
-            args["owner_user"].as_str().unwrap_or_default(),
-            session,
-            args["conversation_id"].as_str().unwrap_or_default()),
+        "lookup_session" => {
+            let view = manager.lookup_session(owner, session, args["conversation_id"].as_str().unwrap_or_default())?;
+            if floor > 0 && (view["task"]["remote"] == true || view["task"]["depth"].as_u64().unwrap_or(0) < floor) { return Ok(json!({"found":false})); }
+            Ok(view)
+        },
         "list" => {
             let owner = args["owner_user"].as_str().unwrap_or_default();
-            Ok(manager.list(owner, session))
+            let mut list = manager.list(owner, session);
+            if let Some(items) = list["subagents"].as_array_mut() {
+                items.retain(|item| floor == 0 || (item["remote"] != true && item["depth"].as_u64().unwrap_or(0) >= floor));
+                list["count"] = json!(items.len());
+            }
+            Ok(list)
         }
         // GIVING A PAUSED CHILD BACK (24/11). The node's own tick calls this once nothing waits for a deploy
         // (lua/core/completions.lua); nothing else may, and the identity it carries is the PARENT session, checked
@@ -1625,7 +1680,11 @@ pub fn control(action: &str, args: &Value) -> Result<Value, String> {
         "resolve" => {
             let owner = args["owner_user"].as_str().unwrap_or_default();
             let key = args["idempotency_key"].as_str().unwrap_or_default();
-            Ok(manager.resolve(owner, key))
+            let result = manager.resolve(owner, key);
+            if !session.is_empty() && result["found"] == true && result["parent_session_id"] != session {
+                return Err("idempotency_conflict".into());
+            }
+            Ok(result)
         }
         // The child asks whether it has been cancelled or has run out of time.
         "self" => {
@@ -1813,6 +1872,55 @@ mod tests {
         assert!(manager.find(&id, "mallory", "session-a").is_err());
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
+    }
+
+    #[test]
+    fn respin_is_an_explicit_settled_continuation_not_a_replay() {
+        let manager = Manager::with_root(temp_root("respin"), 4, 8);
+        let _ = manager.runner.set(Arc::new(|_| Ok(json!({"state":"completed"}))));
+        let mut original = spec("source", "alice", "first");
+        original["allowed_tools"] = json!(["read"]);
+        manager.start(&original).unwrap();
+        manager.await_task("source", "alice", "", 5000).unwrap();
+        let mut request = json!({"id":"source", "new_id":"next", "owner_user":"alice", "layer":0,
+            "session":"other", "settled_only":true,"text":"inspect", "idempotency_key":"next", "may_land":true});
+        let receipt = control_for(&manager,"continue",&request).unwrap();
+        assert_eq!(receipt["after_id"], "source");
+        assert_eq!(control_for(&manager,"continue",&request).unwrap()["deduplicated"], true);
+        request["idempotency_key"] = json!("different");
+        assert!(control_for(&manager,"continue",&request).is_err());
+        let tasks = manager.inner.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks["next"].spec["allowed_tools"], json!(["read"]));
+        assert!(tasks["next"].spec["may_land"].is_null());
+    }
+
+    #[test]
+    fn operator_layers_read_down_but_never_control_sideways() {
+        let manager = Manager::with_root(temp_root("layer"), 4, 8);
+        let _ = manager.runner.set(Arc::new(|_| Ok(json!({"state":"completed"}))));
+        for (id, depth) in [("ancestor", 1), ("peer", 2), ("below", 3)] {
+            let mut task = spec(id, "alice", id);
+            task["depth"] = json!(depth);
+            manager.start(&task).unwrap();
+        }
+        let mut args = json!({"id":"peer", "session":"elsewhere", "owner_user":"alice", "layer":2});
+        assert_eq!(control_for(&manager, "list", &args).unwrap()["count"], 2);
+        assert!(control_for(&manager, "result", &args).is_ok());
+        assert!(control_for(&manager, "cancel", &args).is_err());
+        args["id"] = json!("below");
+        assert!(control_for(&manager, "status", &args).is_ok());
+        assert!(control_for(&manager, "cancel", &args).is_err());
+        args["id"] = json!("ancestor");
+        args["conversation_id"] = json!("sess-ancestor");
+        assert_eq!(control_for(&manager, "lookup_session", &args).unwrap()["found"], false);
+        assert!(control_for(&manager, "result", &args).is_err());
+        args["layer"] = json!(0);
+        assert!(control_for(&manager, "cancel", &args).is_ok());
+        assert_eq!(control_for(&manager, "list", &args).unwrap()["count"], 3);
+        args["owner_user"] = json!("eve");
+        assert!(control_for(&manager, "result", &args).is_err());
+        assert_eq!(control_for(&manager, "list", &args).unwrap()["count"], 0);
     }
 
     #[test]

@@ -121,7 +121,7 @@ local function invoke(destination, args, ctx, api)
   if destination == "local" then
     local local_ctx = {}
     for k,v in pairs(ctx) do local_ctx[k]=v end
-    local_ctx.remote = true
+    local_ctx.remote, local_ctx.local_dispatch = true, true
     local_ctx.placement = args.placement
     return api.control(args, local_ctx)
   end
@@ -352,10 +352,6 @@ function M.control(args, ctx, api)
       return true,view(row)
     end
     local receipt = json.decode(row.receipt)
-    if action=='message' and json.decode(row.args or '{}').profile=='orchestration-worker' then
-      local actual=invoke(row.destination,{action='status',id=receipt.subagent_id},json.decode(row.context),api)
-      if actual.settled~=true or actual.state=='unknown' then return true,{error='worker_followup_requires_report',effect='none'} end
-    end
     local forwarded = json.decode(json.encode(args))
     forwarded.id=receipt.subagent_id
     forwarded.subagent_id=nil
@@ -411,7 +407,7 @@ function M.control(args, ctx, api)
     if ctx.role ~= "master" or not nodes.is_master() then return false end
     local local_ctx = {}
     for k,v in pairs(ctx) do local_ctx[k]=v end
-    local_ctx.remote=true
+    local_ctx.remote, local_ctx.local_dispatch=true,true
     local list=api.control(action=='lookup_session' and
       {action='lookup_session',conversation_id=args.conversation_id} or {action="list"},local_ctx)
     if list.error then return true,list end

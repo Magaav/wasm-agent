@@ -347,13 +347,13 @@ M.shared = {
   -- spawn(prompt, locks): THE MODEL SURFACE of the subagent capability (subagent redesign step 4,
   -- GOAL.md "Model" 2). One call, two things: the task, and the locks the parent chooses for the child -
   -- `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land`, `may_spawn`, and the
-  -- law's two (`build`, `steer`, docs/EVOLUTION-PLAN.md section 1) - each of
+  -- build queue permission - each of
   -- which may only NARROW what the parent holds. A request that widens is refused by name, and the refusal
   -- says what the parent holds. `profile` is a SAVED LOCK PRESET and `locks` narrows it further: nothing
   -- about a profile grants more than the caller has, because a preset is data and M.preset clamps it.
   -- Collecting the child stays on `subagent` (status/await/result/...), and so does the control surface a
   -- model may not script (lua/core/tool_policy.lua: one start per script, and it ends the script's effects).
-  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, mcp, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn, build, steer; a request that widens is refused by name, with what you actually hold. build lets the child QUEUE for the node-wide build lock (never bypass it): without the grant its shell is refused by name, build_lock_not_granted. steer lets you steer it mid-run; without the grant the answer is steer_not_granted. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. `depth` sets how many nested layers the child's tree may use (default 2, max 5: 1 means the child may not spawn; 2 means its children may not spawn). Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
+  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, mcp, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn, build; a request that widens is refused by name, with what you actually hold. build lets the child QUEUE for the node-wide build lock (never bypass it): without the grant its shell is refused by name, build_lock_not_granted. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. `depth` sets how many nested layers the child's tree may use (default 2, max 5: 1 means the child may not spawn; 2 means its children may not spawn). Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
     prompt = { type = "string", description = "The bounded task for the child session. Required." },
     locks = { type = "object", description = "The child's locks. Each may only narrow what this session holds; an unknown key is refused, and nothing here grants deploy, Sentinel or /update.", properties = {
       tools = { type = "array", items = { type = "string" }, description = "Exact tool names the child may use: a subset of yours and of the preset's." },
@@ -367,7 +367,6 @@ M.shared = {
       may_land = { type = "boolean", description = "May the child land its own branch through integrate. Only if you hold may_land yourself." },
       may_spawn = { type = "boolean", description = "May the child spawn children of its own. Only if you hold may_spawn yourself; the depth cap still applies." },
       build = { type = "boolean", description = "May the child QUEUE for the node-wide build lock, which still serialises builds and is never bypassed. Default false: without the grant a build in the child's shell is refused by name (build_lock_not_granted). Only if you hold build yourself." },
-      steer = { type = "boolean", description = "May you steer the child mid-run. Default false: without the grant a steer answers steer_not_granted, and message after it reports still works. Only if you hold steer yourself." },
     } },
     profile = { type = "string", description = "Saved lock preset id, e.g. explore (read-only, the default) or orchestration-worker (the task owner that may land). A preset is data, not authority." },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
@@ -377,8 +376,10 @@ M.shared = {
     model = { type = "string", description = "Approved model override; inherits the caller's model when absent." },
     reasoning = { type = "string", description = "Approved reasoning level override; inherits the caller's when absent." },
   }, { "prompt" }),
-  schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
-    action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet" } },
+  schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn even while running; `steer` amends the active turn. Children can read peers and deeper layers, control direct children and `report` to their parent only. `note` and `report` leave a keyed inbox note for the next turn without starting one. `takeover` assumes supervision of a junior task; `reroute` moves it to another authorized senior session. `recover` checks native state without replay. `respin` sends new text after known settlement under the same grants. Report and respin require text and an idempotency_key. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
+    action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet", "search", "note", "report", "takeover", "reroute", "recover", "respin" } },
+    query = { type = "string", description = "search: local transcript terms at your layer and below; optionally narrow with conversation_id." },
+    to_session_id = { type = "string", description = "reroute: exact local supervisor session ID." },
     text = { type = "string", description = "message: queue a follow-up; steer: amend active child; steer_session: amend active main session. Steering fences calls not yet admitted, never undoes in-flight effects." },
     conversation_id = { type = "string", description = "lookup_session only: required, non-empty exact child session ID (including child: prefix). Read-only owner-scoped latest continuation summary; remote state is recorded, not refreshed. No global task array." },
     session_id = { type = "string", description = "steer_session / steering_status: owned main session." },
@@ -394,14 +395,14 @@ M.shared = {
     message_version = { type = "string" },
     profile = { type = "string", description = "Approved profile id, e.g. explore. Defaults to explore (read-only)." },
     depth = { type = "integer", minimum = 1, maximum = 5, description = "start: nesting layers the child's tree may use (default 2, max 5): 1 means the child may not spawn; 2 means its children may not spawn. A child can only narrow the depth its parent granted." },
-    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, mcp, paths, nodes, budget, may_land, may_spawn, build, steer; each narrows what this session holds.", properties = {
+    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, mcp, paths, nodes, budget, may_land, may_spawn, build; each narrows what this session holds.", properties = {
       tools = { type = "array", items = { type = "string" } },
       mcp = { type = "array", items = { type = "string" }, description = "Exact callable MCP tool names or connector IDs (snapshot of your held tools only). None by default; never registry management." },
       paths = { type = "array", items = { type = "string" } },
       nodes = { type = "array", items = { type = "string" } },
       budget = { type = "object", properties = { time_seconds = { type = "integer", minimum = 1 }, tokens = { type = "integer", minimum = 1 }, model = { type = "string" } } },
       may_land = { type = "boolean" }, may_spawn = { type = "boolean" },
-      build = { type = "boolean" }, steer = { type = "boolean" } } },
+      build = { type = "boolean" } } },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
@@ -1037,14 +1038,14 @@ end
 -- action enum, especially to a leaf. Never mutate the shared master schema.
 local function child_controls(item,ctx)
   local parent=ctx.subagent.may_spawn==true
-  local actions={'list','lookup_session','status','result','await','events','session','report'}
+  local actions={'list','search','lookup_session','status','result','await','events','session','report'}
   if parent then
-    for _,action in ipairs({'profiles','start','message','steer','steering_status','cancel','takeover','recover','respin'}) do
+    for _,action in ipairs({'profiles','start','message','note','steer','steering_status','cancel','takeover','recover','respin'}) do
       actions[#actions+1]=action
     end
   end
   local fields={action={type='string',enum=actions}}
-  local leaf={id=true,conversation_id=true,text=true,idempotency_key=true,limit=true,offset=true,
+  local leaf={id=true,query=true,conversation_id=true,text=true,idempotency_key=true,limit=true,offset=true,
     view=true,before_seq=true,after_seq=true,byte_limit=true,byte_offset=true,message_id=true,message_version=true,wait_ms=true}
   for key,field in pairs(item['function'].parameters.properties) do
     if key~='action' and key~='sibling' and key~='to_session_id' and key~='session_id' and (parent or leaf[key]) then fields[key]=field end
@@ -1913,6 +1914,18 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   ctx = ctx or {}
   local user_id = ctx.user_id or "master"
   ctx.role=role
+  local history_layer
+  if ctx.subagent then
+    if name=='session' or name=='search_messages' or name=='sessions' or name=='resume_session' or name=='session_fixture' then
+      history_layer=tonumber(ctx.subagent.depth)
+      if not history_layer or history_layer<1 or not ctx.user_id or ctx.user_id=='' or not is_master(role)
+        or ctx.subagent.remote or ctx.peer_call or ctx.remote or ctx.peer or args.all_owners or args.node then return {error='forbidden'} end
+      if name~='sessions' and name~='search_messages' and not memory.layer_visible(args.session_id or ctx.session_id,user_id,history_layer) then
+        return {error='forbidden'}
+      end
+    elseif name=='session_debug' or name=='session_park' or name=='session_release' or name=='session_handover'
+      or (name=='session_worktree' and args.session_id and args.session_id~=ctx.session_id) then return {error='forbidden'} end
+  end
   -- A retired batch name is answered before any other check, so every route - an ordinary call, a
   -- `tool_call`, a peer capability and a script's `tools.<name>` - gets the same one sentence, with no
   -- effect and no uncertainty record: nothing ran, so nothing is unknown.
@@ -2856,7 +2869,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       owner = nil
     end
     local path = type(args.path) == "string" and args.path ~= "" and args.path or nil
-    return { sessions = memory.history_details(memory.list_sessions(owner, args.limit or 30, { path = path })),
+    return { sessions = memory.history_details(memory.list_sessions(owner, args.limit or 30, { path = path, layer=history_layer })),
       filter = { all_owners = owner == nil, path = path } }
   elseif name == "session" then
     local session = memory.session(args.session_id)
@@ -2874,8 +2887,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     return dofile('lua/core/session_park.lua').tool(name, args, ctx)
   elseif name == "search_messages" then
     local owner
-    if not is_master(role) then owner=user_id end
-    return dofile('lua/core/history_search.lua').search(memory,args,owner)
+    if not is_master(role) or history_layer then owner=user_id end
+    return dofile('lua/core/history_search.lua').search(memory,args,owner,history_layer)
   elseif name == "resume_session" then
     local target = memory.session(args.session_id)
     if not target then return { error = "unknown_session" } end

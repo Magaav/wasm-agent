@@ -125,8 +125,8 @@ check(seen['l-1']=='lost' and seen['l-2']=='running' and seen['d-1']=='completed
 local cancel=subagents.control({action='cancel',id='l-2'},ctx)
 check(cancel.error=='subagent_runs_in_another_process','cancel of another process child says so by name')
 local foreign=memory.start_session('','other',{user_id='master'})
-check(subagents.control({action='status',id='l-1'},{user_id='master',role='master',session_id=foreign}).state~='lost',
-  'another session cannot read this session child from its row')
+check(subagents.control({action='status',id='l-1'},{user_id='master',role='master',session_id=foreign}).state=='lost',
+  'another local top-level session of this operator reads the child row')
 completions.watch('l-1',ctx)
 completions.tick(subagents);completions.tick(subagents)
 check(per_child['l-1']==1,'a lost child is delivered once')

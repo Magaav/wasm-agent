@@ -994,6 +994,16 @@ end
 -- Use the writer's phase, not text that a reader might also type.
 local recovery_turn = "NOT (role='user' AND phase='session_update')"
 
+-- Shared by session discovery, direct reads and FTS, before ranking or LIMIT.
+-- Missing or malformed grant data never makes a top-level transcript a peer.
+local layer_sql = [[s.kind='child' AND CASE WHEN json_valid(s.child_spec) THEN
+  json_type(s.child_spec,'$.depth')='integer' AND json_extract(s.child_spec,'$.depth')>=?
+  AND coalesce(json_extract(s.child_spec,'$.remote'),0)=0 END]]
+function M.layer_filter() return layer_sql end
+function M.layer_visible(id, user, depth)
+  return query('SELECT 1 FROM sessions s WHERE s.id=? AND s.user_id=? AND '..layer_sql,{id,user,depth})[1]~=nil
+end
+
 -- `opts.states` adds each session's derived state (see "interruptions" below) to
 -- the row: the engine view lists threads, and a thread that died mid-answer must
 -- be distinguishable from a settled one without opening it.
@@ -1004,7 +1014,7 @@ function M.list_sessions(user_id, limit, opts)
   -- readable sentence is built here, by the same `detail_of`, so both paths word it identically and
   -- redaction stays in one place. An `opts` this seam does not model (the `path` filter) keeps the
   -- native query rather than being silently ignored.
-  if not opts.path then
+  if not opts.path and not opts.layer then
     local rows = seam_or_native("sessions", { user_id = user_id, limit = limit, states = opts.states and true or false })
     if rows and opts.states then
       -- Components that return the literal tail need the native batch query
@@ -1049,6 +1059,7 @@ function M.list_sessions(user_id, limit, opts)
   end
   local params, where = {}, {}
   if user_id and user_id ~= "" then where[#where + 1] = "s.user_id=?"; params[#params + 1] = user_id end
+  if opts.layer then where[#where + 1] = layer_sql; params[#params + 1] = opts.layer end
   -- "The last agent session on that repo" (29/10): a session bound to a worktree/source under the
   -- path, or one whose recorded file changes (`messages.changes`, written by every edit/write) name a
   -- file under it. The ledger is the artifact; nothing is written into the repository.

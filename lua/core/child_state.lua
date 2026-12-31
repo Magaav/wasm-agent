@@ -285,6 +285,29 @@ function M.spec(row)
   return type(value) == 'table' and value or nil
 end
 
+-- Layer is the original admission depth, not the length of a mutable supervision chain.
+function M.visible(row, ctx)
+  if ctx.layer == nil then return M.in_tree(row, ctx.user_id, ctx.session_id) end
+  if not row or row.user_id ~= ctx.user_id then return false end
+  if ctx.layer == 0 then return true end
+  local spec = M.spec(row)
+  return spec and type(spec.depth)=='number' and spec.depth >= ctx.layer and not spec.remote
+end
+
+-- Only the routing edge moves. The original spec, locks, layer, lease, attempt and delivery
+-- claim remain untouched. The caller holds the ledger transaction across validation and CAS.
+function M.transfer(row, destination)
+  local old = tostring(row.parent_session_id or '')
+  if old == destination then return {ok=true, unchanged=true, parent_session_id=destination} end
+  local changed = exec([[UPDATE sessions SET parent_session_id=? WHERE id=? AND child_id=? AND user_id=?
+    AND coalesce(parent_session_id,'')=?]], {destination,row.id,row.child_id,row.user_id,old})
+  if changed.changes ~= 1 then return {error='session_tail_changed',effect='none'} end
+  exec([[UPDATE child_completions SET parent_session=? WHERE owner=? AND target_id=?
+    AND parent_session=? AND state='watching']], {destination,row.user_id,row.child_id,old})
+  return {ok=true, subagent_id=row.child_id, session_id=row.id, previous_parent_session_id=old,
+    parent_session_id=destination, state=row.state}
+end
+
 -- The turn's claim: this process image runs this row now, and the row says so. Answers (row, claimed): a row
 -- that is already settled is NOT claimed (`claimed` false, `why` says 'settled'), and its caller must not run
 -- the turn - a settled row is final.
@@ -322,9 +345,10 @@ end
 
 -- THE ONE DELIVERY. `via` is 'await', 'result' or 'notice'. Answers (claimed, row): claimed is true only for the
 -- caller whose compare-and-set moved `delivered_at` from NULL; a settled row only.
-function M.claim_delivery(child_id, via, at)
+function M.claim_delivery(child_id, via, at, parent)
   local changed = exec("UPDATE sessions SET delivered_at=?, delivered_via=? WHERE kind='child' AND child_id=? "
-    .. "AND delivered_at IS NULL AND state IN ('completed','failed','cancelled','lost')", { at or now(), via, child_id })
+    .. "AND delivered_at IS NULL AND state IN ('completed','failed','cancelled','lost') "
+    .. "AND (?='' OR parent_session_id=?)", { at or now(), via, child_id, parent or '', parent or '' })
   return changed.changes == 1, M.row(child_id)
 end
 
@@ -338,7 +362,7 @@ function M.view(row, include_result)
   local settled = M.SETTLED[state] == true
   local view = {
     subagent_id = row.child_id, task_id = row.child_id, attempt_id = row.child_id, transport = 'native',
-    state = state, settled = settled, session_id = row.id, profile = row.profile,
+    state = state, settled = settled, session_id = row.id, profile = row.profile, depth = spec.depth or (M.spec(row) or {}).depth,
     owner_user = row.user_id, parent_session_id = row.parent_session_id,
     title = spec.title or row.title, model = spec.model, reasoning = spec.reasoning, run_origin = spec.run_origin,
     prompt = spec.prompt, after_id = spec.after_id, node_id = record.node_id or row.node_id,
@@ -373,12 +397,12 @@ function M.result_of(row_or_id)
 end
 
 -- Children of this caller from the row, reaped, as discovery views.
-function M.list(owner, caller)
+function M.list(owner, caller, layer)
   local rows = query("SELECT * FROM sessions WHERE kind='child' AND user_id=? AND child_id<>'' ORDER BY started_at DESC LIMIT 256",
     { tostring(owner or '') })
   local out = {}
   for _, row in ipairs(rows) do
-    if M.in_tree(row, owner, caller) then out[#out + 1] = M.view((M.reap(row)), false) end
+    if M.visible(row, {user_id=owner, session_id=caller, layer=layer}) then out[#out + 1] = M.view((M.reap(row)), false) end
   end
   return out
 end

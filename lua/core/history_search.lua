@@ -47,7 +47,7 @@ local function preview(row,terms)
     omitted=position>1 or next_offset<=#text or row.content_bytes>#part,
     evidence=ref(row),reason=row.match and 'fts_'..row.match or 'timeline',matched_terms=terms}
 end
-function M.search(memory,args,user_id)
+function M.search(memory,args,user_id,layer)
   args=args or {}
   local started=host.now()
   local scope=args.scope or 'dialogue'
@@ -87,6 +87,7 @@ function M.search(memory,args,user_id)
   end
   local function condition(sql,value) where[#where+1]=sql;params[#params+1]=value end
   if user_id and user_id~='' then condition('s.user_id=?',user_id) end
+  if layer then condition(memory.layer_filter(),layer) end
   if scope=='dialogue' then
     where[#where+1]=memory.history_filter(browse and 'dialogue' or 'search')
   elseif scope=='operator' then

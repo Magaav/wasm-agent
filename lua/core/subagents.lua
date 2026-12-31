@@ -439,19 +439,16 @@ end
 -- `nodes` narrows the destinations a placement may choose from; it never chooses one.
 -- THE LAW (docs/EVOLUTION-PLAN.md section 1): DEFAULT-DENY, PARENT-GRANTABLE, RECORDED. Every restriction
 -- starts as a default the layer ABOVE may lift for the layer BELOW - operator over master, master over
--- session, session over subagent - one step, never sideways, never for itself. `build` and `steer` are that
--- law's two additions beside the six kinds that were already here, and both are false unless granted:
+-- session, session over subagent - one step, never sideways, never for itself. `build` is false unless granted:
 --   * `build` buys the right to QUEUE for the node-wide build lock, never a bypass of it. The lock still
 --     serialises heat; a child that was not granted it is refused BY NAME by the lock itself
 --     (`build_lock_not_granted`, scripts/lib/build-target.sh) instead of queueing on a permission nobody
 --     gave it. The grant reaches the child's shell as WASM_AGENT_BUILD_LOCK=queue (refuse without it),
 --     stamped by the node beside the provenance (rust/wa-capabilities/src/operations.rs).
---   * `steer` buys the right for the parent to steer the child mid-run; without it the refusal is
---     `steer_not_granted`, named here rather than left as a mystery.
 local LOCK_KINDS = { tools = true, mcp = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true,
-  build = true, steer = true }
+  build = true }
 M.LOCK_KINDS = LOCK_KINDS
-M.LOCK_ORDER = { 'tools', 'mcp', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build', 'steer' }
+M.LOCK_ORDER = { 'tools', 'mcp', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build' }
 local BUDGET_KINDS = { time_seconds = true, tokens = true, model = true }
 
 local function names_of(names, limit)
@@ -648,11 +645,7 @@ function M.holds(ctx, include_mcp)
   if child then
     held.may_land = child.may_land == true
     held.may_spawn = child.may_spawn == true
-    -- build / steer (docs/EVOLUTION-PLAN.md section 1): held only when THIS child's own locks say so, so a
-    -- child cannot widen itself and a sibling cannot widen a sibling. A granted build buys the QUEUE, not
-    -- the lock; a granted steer buys the parent's right to steer this child mid-run.
     held.build = child.build == true
-    held.steer = child.steer == true
   else
     -- The root of the chain is the operator's own session: it holds every lock, which is what lets it grant
     -- one to the child it starts. A peer's call holds none of them (remote is not the operator).
@@ -660,7 +653,6 @@ function M.holds(ctx, include_mcp)
     held.may_land = operator
     held.may_spawn = operator
     held.build = operator
-    held.steer = operator
   end
   return held
 end
@@ -685,10 +677,7 @@ function M.preset(profile, held)
       model = profile.model },
     may_land = profile.may_land == true and held.may_land == true,
     may_spawn = profile.may_spawn == true and held.may_spawn == true,
-    -- The two law locks are never saved by a preset: a profile is a saved shape of the six, and building on
-    -- the node or being steered mid-run is granted per child by the layer above, not carried in data.
     build = profile.build == true and held.build == true,
-    steer = profile.steer == true and held.steer == true,
   }
 end
 
@@ -832,7 +821,7 @@ function M.narrow(request, ctx, preset, held)
     budget.model = budget.model or held.budget.model
     if next(budget) then locks.budget = budget end
   end
-  for _, kind in ipairs({ 'may_land', 'may_spawn', 'build', 'steer' }) do
+  for _, kind in ipairs({ 'may_land', 'may_spawn', 'build' }) do
     if request[kind] ~= nil then
       if type(request[kind]) ~= 'boolean' then return nil, invalid_lock(kind, 'true or false') end
       if request[kind] == true and not held[kind] then return nil, permission_widening(kind) end
@@ -894,7 +883,7 @@ end
 
 local function derive_ctx(ctx)
   ctx = ctx or {}
-  local role = tostring(ctx.role or "master")
+  local role = tostring(ctx.role or "guest")
   -- A child caller is detected by the profile snapshot the agent carries, never
   -- by anything the request said; depth therefore cannot be spoofed upward.
   local depth = 1
@@ -914,7 +903,8 @@ local function derive_ctx(ctx)
     -- run is using and not merely whatever is configured globally.
     model = ctx.model,
     reasoning = ctx.reasoning,
-    remote = ctx.remote,
+    remote = ctx.remote or ctx.peer or ctx.peer_call,
+    local_dispatch = ctx.local_dispatch,
     run_origin = (json.decode(host.runtime_info()) or {}).run_origin,
     placement = ctx.placement,
   }
@@ -992,7 +982,9 @@ local function running_children(ctx, sid)
       -- A SETTLED ROW FREES THE SLOT even when this runtime's map still reads the task unsettled (14/12: the guard
       -- counted children whose cancel never took effect in the map). The session row is the one truth.
       local rok, row = pcall(child_state().row, id)
-      if not (rok and row and child_state().SETTLED[tostring(row.state or '')]) then ids[#ids + 1] = id end
+      if not (rok and row and (row.parent_session_id~=sid or child_state().SETTLED[tostring(row.state or '')])) then
+        ids[#ids + 1] = id
+      end
     end
   end
   local ok, rows = pcall(function() return child_state().live_children(sid) end)
@@ -1010,9 +1002,11 @@ end
 -- record another boot left (`unknown`, never a model-facing state). Status/result/await/cancel answer from the row;
 -- an await or a result that returns a SETTLED child claims its delivery (the one compare-and-set on
 -- `delivered_at`), so the completion outbox does not tell the parent a second time.
-local function claim(view, via)
+local function claim(view, via, ctx)
   if type(view) ~= 'table' or view.settled ~= true or not view.subagent_id then return view end
-  local ok, claimed, row = pcall(function() return child_state().claim_delivery(view.subagent_id, via) end)
+  -- Reading across branches must not consume the parent's one completion.
+  local parent = ctx and ctx.session_id or ''
+  local ok, claimed, row = pcall(function() return child_state().claim_delivery(view.subagent_id, via, nil, parent) end)
   if ok and row then
     view.delivered_at = tonumber(row.delivered_at)
     view.delivered_via = row.delivered_via ~= '' and row.delivered_via or nil
@@ -1031,12 +1025,16 @@ end
 local function from_row(action, id, result, ctx, wait_ms)
   local foreign = type(result) ~= 'table' or result.error == 'unknown_subagent' or result.state == 'unknown'
   if not foreign then
-    if action == 'await' or action == 'result' then return claim(result, action) end
+    if result.session_id and result.subagent_id then
+      local row = child_state().row_by_session(result.session_id)
+      if row and row.user_id == ctx.user_id then result.parent_session_id = row.parent_session_id end
+    end
+    if action == 'await' or action == 'result' then return claim(result, action, ctx) end
     return result
   end
   local cs = child_state()
   local ok, row = pcall(cs.row, tostring(id or ''))
-  if not ok or not row or not cs.in_tree(row, ctx.user_id, ctx.session_id) then return never_unknown(result) end
+  if not ok or not row or not cs.visible(row, ctx) then return never_unknown(result) end
   row = cs.reap(row)
   if action == 'events' then return result end
   if action == 'await' then
@@ -1072,7 +1070,7 @@ local function from_row(action, id, result, ctx, wait_ms)
       note = 'This child is executed by another process (pid ' .. tostring(row.host_pid) .. '); only that process can cancel it.' }
   end
   local view = cs.view(row, action ~= 'status' and action ~= 'cancel')
-  if action == 'await' or action == 'result' then claim(view, action) end
+  if action == 'await' or action == 'result' then claim(view, action, ctx) end
   return view
 end
 M.from_row = from_row
@@ -1086,15 +1084,16 @@ local function merge_list(listed, ctx)
     local id = tostring(task.subagent_id or '')
     if task.state == 'unknown' then
       local ok, row = pcall(cs.row, id)
-      if ok and row and cs.in_tree(row, ctx.user_id, ctx.session_id) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
+      if ok and row and cs.visible(row, ctx) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
     end
-    seen[id] = true
+    seen[id] = task
     out[#out + 1] = task
   end
-  local ok, rows = pcall(cs.list, ctx.user_id, ctx.session_id)
+  local ok, rows = pcall(cs.list, ctx.user_id, ctx.session_id, ctx.layer)
   if ok then
     for _, view in ipairs(rows) do
-      if not seen[tostring(view.subagent_id)] then out[#out + 1] = view end
+      local existing = seen[tostring(view.subagent_id)]
+      if existing then existing.parent_session_id = view.parent_session_id else out[#out + 1] = view end
     end
   end
   table.sort(out, function(a, b) return (tonumber(a.created_at) or 0) > (tonumber(b.created_at) or 0) end)
@@ -1333,7 +1332,6 @@ function M.start(args, ctx)
   local may_spawn = M.locked(locks, preset, 'may_spawn')
   -- The law's two locks (docs/EVOLUTION-PLAN.md section 1): false unless this parent granted them here.
   local build = M.locked(locks, preset, 'build')
-  local steer = M.locked(locks, preset, 'steer')
   -- `spawn` travels with may_spawn: a child that may not spawn keeps no door to it, even when the preset
   -- or the lock named the tool; and a child that HOLDS may_spawn keeps the door, even when its preset did
   -- not name it (the lock is the grant, and the depth cap still bounds how far the chain goes).
@@ -1405,7 +1403,11 @@ function M.start(args, ctx)
   end
   if idempotency ~= "" then
     local existing = json.decode(host.subagent("resolve", json.encode({
-      owner_user = ctx.user_id, idempotency_key = idempotency })))
+      owner_user = ctx.user_id, session = ctx.session_id, idempotency_key = idempotency })))
+    if existing and existing.error then return existing end
+    if existing and existing.subagent_id and existing.parent_session_id ~= ctx.session_id then
+      return {error='idempotency_conflict',effect='none'}
+    end
     if type(existing) == "table" and existing.subagent_id then
       existing.deduplicated = true
       dofile('lua/core/completions.lua').watch(existing.subagent_id,{user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=existing.parent_session_id})
@@ -1553,6 +1555,7 @@ function M.start(args, ctx)
     node_id = ctx.node_id,
     event_node_id = (nodes.identity() or {}).node_id,
     role = ctx.role,
+    remote = ctx.remote and not ctx.local_dispatch or nil,
     depth = ctx.depth,
     depth_cap = depth_cap,
     timeout_seconds = limits.timeout_seconds,
@@ -1570,7 +1573,6 @@ function M.start(args, ctx)
     -- The grant rides the durable spec, so the child's own shell reads what its parent wrote rather than
     -- anything it could derive for itself, and the runtime parses it into the shell's environment.
     build = build == true or nil,
-    steer = steer == true or nil,
     paths = locks.paths,
     nodes = locks.nodes,
     locks = locks,
@@ -1649,7 +1651,7 @@ function M.start(args, ctx)
     nodes = locks.nodes,
     budget = locks.budget,
     may_land = may_land == true, may_spawn = may_spawn == true,
-    build = build == true, steer = steer == true,
+    build = build == true,
   }
   -- `SubagentStart`: the child is admitted and about to run. A hook cannot change what the child is
   -- (its profile, tools and budget are already pinned by the admission) - it is told, and its
@@ -1671,6 +1673,93 @@ local function mark_unadmitted(result)
 end
 
 -- The single control facade. `ctx` is server-built for every caller.
+local reads = {list=true, search=true, lookup_session=true, status=true, result=true, await=true, events=true, session=true}
+local parent_actions = {note=true, message=true, steer=true, steering_status=true, cancel=true, recover=true, respin=true}
+local function refused(code) return {error=code or 'forbidden_subagent',effect='none'} end
+
+-- Authority is not inferred from the model's arguments or the shape of a session id.
+local function layer(ctx)
+  if (ctx.remote and not ctx.local_dispatch) or not users.is_master(ctx.role) or not nodes.is_master() then return nil end
+  if not ctx.subagent then
+    -- HTTP and internal callers can name an existing child as a parent. That
+    -- doesn't turn that session into a top-level operator.
+    local current = ctx.session_id~='' and memory.session(ctx.session_id)
+    if current and (current.user_id~=ctx.user_id or current.kind=='child' or current.objective=='subagent'
+      or current.objective=='remote' or current.parent_session_id) then return nil end
+    return 0
+  end
+  if ctx.subagent.remote or ctx.session_id=='' then return nil end
+  local depth=tonumber(ctx.subagent.depth)
+  if depth and depth>=1 and depth%1==0 then return depth end
+end
+
+-- A transfer never grants a new tool or reruns the task. For a nested supervisor,
+-- recheck the *effective* grant, including the absence of limits, not just locks requested.
+local function can_hold(spec, ctx)
+  if not ctx.subagent then return true end
+  local child, limits = ctx.subagent, spec.limits or {}
+  if not child.may_spawn or not spec.allowed_tools or not spec.limits then return false end
+  if child.depth_cap and (spec.depth_cap or math.huge)>child.depth_cap then return false end
+  if child.paths and #child.paths>0 and not spec.paths then return false end
+  if child.nodes and #child.nodes>0 and not spec.nodes then return false end
+  for name, cap in pairs(child.limits or {}) do
+    if type(cap)=='number' and cap>0 and (not tonumber(limits[name]) or limits[name]<=0 or limits[name]>cap) then return false end
+  end
+  return M.narrow({tools=spec.allowed_tools, paths=spec.paths, nodes=spec.nodes, build=spec.build,
+    may_land=spec.may_land, may_spawn=spec.may_spawn, budget={model=spec.model}},ctx) ~= nil
+end
+
+local function transfer(args,ctx,id)
+  local destination = args.action=='takeover' and ctx.session_id or tostring(args.to_session_id or '')
+  if ctx.layer==nil or destination=='' or ctx.session_id=='' then return refused() end
+  local cs=child_state()
+  return memory.transaction(function()
+    local row, parent = cs.row(id), memory.session(destination)
+    if not cs.visible(row,ctx) or not parent or parent.user_id~=ctx.user_id then return refused() end
+    local spec=cs.spec(row)
+    if not spec or spec.remote or not users.is_master(spec.role) or type(spec.depth)~='number'
+      or spec.depth<=ctx.layer or not can_hold(spec,ctx) then return refused() end
+    if destination==row.id or cs.in_tree(parent,ctx.user_id,row.id) then return refused('supervision_cycle') end
+    if destination~=ctx.session_id then
+      -- Only the operator can assign a different supervisor. Child destinations have
+      -- to be strictly senior too, and able to hold the original grant.
+      if ctx.layer~=0 then return refused() end
+      if parent.kind=='child' then
+        local target = cs.spec(parent)
+        if not target or target.remote or not users.is_master(target.role) or not target.depth or target.depth>=spec.depth
+          or not can_hold(spec,{subagent=target,role=target.role,user_id=ctx.user_id,session_id=destination}) then return refused() end
+      elseif parent.parent_session_id or parent.objective=='subagent' or parent.objective=='remote' then return refused() end
+    end
+    return cs.transfer(row,destination)
+  end)
+end
+
+-- Notes and upward reports are data for the next turn, not operator instructions.
+-- They start no turn. Recheck the routing edge in the same write as the inbox insert.
+local function leave_note(ctx, sid, args, label)
+  local key=tostring(args.idempotency_key or '')
+  if key=='' or #key>200 then return refused('idempotency_key_required') end
+  local inbox=dofile('lua/core/session_inbox.lua')
+  inbox.setup()
+  return memory.transaction(function()
+    local target=memory.session(sid)
+    if not target or target.user_id~=ctx.user_id then return refused() end
+    if label=='report' then
+      local row=child_state().row_by_session(ctx.session_id)
+      if not row or row.user_id~=ctx.user_id or row.parent_session_id~=sid then return refused() end
+    elseif ctx.subagent and target.parent_session_id~=ctx.session_id then return refused() end
+    local receipt=inbox.note(sid,args.text,{by=ctx.session_id,label=label,request_key=key})
+    if not receipt.ok then return refused(receipt.reason) end
+    return {state='queued',turn_started=false,deduplicated=receipt.deduplicated,cut=receipt.cut}
+  end)
+end
+
+local function report_parent(args,ctx)
+  local row=child_state().row_by_session(ctx.session_id)
+  if not row or not row.parent_session_id or (args.session_id and args.session_id~=row.parent_session_id) then return refused() end
+  return leave_note(ctx,row.parent_session_id,args,'report')
+end
+
 function M.control(args, ctx)
   args = args or {}
   if args.sibling ~= nil and args.sibling ~= false then return mark_unadmitted(M.start(args, ctx)) end
@@ -1688,6 +1777,29 @@ function M.control(args, ctx)
   end
   ctx = derive_ctx(ctx)
   local action = tostring(args.action or "list")
+  local id = tostring(args.id or args.subagent_id or '')
+  ctx.layer = layer(ctx)
+  if ctx.subagent then
+    if action=='start' or action=='spawn' or action=='profiles' then
+      if not ctx.subagent.may_spawn then return refused('subagent_recursion_forbidden') end
+    elseif not ctx.layer then return refused()
+    elseif action=='report' or action=='message_parent' or (action=='message' and (id=='' or id=='parent')) then
+      if id~='' and id~='parent' then return refused() end
+      return report_parent(args,ctx)
+    elseif parent_actions[action] then
+      local row=child_state().row(id)
+      if not child_state().visible(row,ctx) or row.parent_session_id~=ctx.session_id
+        or child_state().spec(row).depth<=ctx.layer then return refused() end
+    elseif not reads[action] and action~='takeover' and action~='reroute' then return refused() end
+  end
+  if action=='search' then
+    if ctx.layer==nil or ctx.user_id=='' then return refused() end
+    return dofile('lua/core/history_search.lua').search(memory,{query=args.query,session_id=args.conversation_id,
+      limit=args.limit,offset=args.offset,byte_limit=args.byte_limit},ctx.user_id,ctx.layer>0 and ctx.layer or nil)
+  end
+  if action=='takeover' or action=='reroute' then return transfer(args,ctx,id) end
+  if (action=='recover' or action=='respin') and (ctx.layer==nil or id:sub(1,9)=='dispatch:') then return refused() end
+  if action=='recover' then action='reconcile' end
   if action=='orchestration_mode' then return dofile('lua/core/orchestration_mode.lua').control(args,ctx) end
   -- GIVING A PAUSED CHILD BACK (24/11). Owned by the NODE, never by a model or a client: the completion outbox calls
   -- it from the node's own tick, once nothing waits for a deploy (`lua/core/completions.lua`). The child's session is
@@ -1696,19 +1808,9 @@ function M.control(args, ctx)
   if action=='resume' then
     if ctx.subagent then return { error = 'subagent_recursion_forbidden' } end
     return json.decode(host.subagent('resume', json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or '') })))
+      owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = tostring(args.id or args.subagent_id or '') })))
   end
-  if ctx.subagent then
-    -- A child holds the control surface only far enough to SPAWN (its own lock says may_spawn) and to read
-    -- the presets it may choose from. Everything else stays refused: every session on this node carries the
-    -- operator's credential, so `list`/`cancel`/`session` from a child would reach its siblings.
-    local asked = tostring(args.action or 'list')
-    if ctx.subagent.may_spawn ~= true or (asked ~= 'start' and asked ~= 'spawn' and asked ~= 'profiles') then
-      return { error = "subagent_recursion_forbidden" }
-    end
-  end
-
-  if not ctx.remote then
+  if not ctx.remote and not ctx.subagent then
     local fleet = dofile("lua/core/orchestrator.lua")
     local handled, result = fleet.control(args, ctx, M)
     if handled then return result end
@@ -1716,78 +1818,40 @@ function M.control(args, ctx)
 
   if action == 'lookup_session' then
     local found = json.decode(host.subagent('lookup_session', json.encode({
-      owner_user=ctx.user_id, session=ctx.session_id, conversation_id=tostring(args.conversation_id or '') })))
+      owner_user=ctx.user_id, session=ctx.session_id, layer=ctx.layer, conversation_id=tostring(args.conversation_id or '') })))
     -- Another process's child is found on its session row.
     if type(found) == 'table' and not found.error and (found.found ~= true or (type(found.task) == 'table' and found.task.state == 'unknown')) then
       local cs = child_state()
       local ok, row = pcall(cs.row_by_session, tostring(args.conversation_id or ''))
-      if ok and row and tostring(row.child_id or '') ~= '' and cs.in_tree(row, ctx.user_id, ctx.session_id) then
+      if ok and row and tostring(row.child_id or '') ~= '' and cs.visible(row, ctx) then
         return { found = true, task = cs.view((cs.reap(row)), false) }
       end
       if found.task then never_unknown(found.task) end
+    end
+    if found and found.task then
+      local row=child_state().row_by_session(found.task.session_id)
+      if row and row.user_id==ctx.user_id then found.task.parent_session_id=row.parent_session_id end
     end
     return found
   end
 
   if action=='steer_session' or (action=='steering_status' and not args.id and not args.subagent_id) then
     if ctx.remote then return {error='explicit_child_target_required'} end
-    if action=='steer_session' then
-      local target=json.decode(host.subagent('lookup_session',json.encode({owner_user=ctx.user_id,session=ctx.session_id,conversation_id=tostring(args.session_id or '')})))
-      if target.found and target.task and target.task.profile=='orchestration-worker' then
-        return {error='worker_followup_requires_report',effect='none',next='Steer the worker by its id (action=steer; it needs the steer lock), or message it after its terminal report.'}
-      end
-    end
     return dofile('lua/core/steering.lua').control(args,ctx)
   end
-  if action == "session" or action == "message" or action=='steer' or action=='steering_status' then
+  if action == "session" or action == "message" or action=="note" or action=="respin" or action=='steer' or action=='steering_status' then
     local receipt = from_row('status', tostring(args.id or args.subagent_id or ""), json.decode(host.subagent("status", json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or "") }))), ctx)
+      owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = tostring(args.id or args.subagent_id or "") }))), ctx)
     -- An owned task view carries its terminal failure in `error`. It is still
     -- inspectable/continuable; native lookup refusals have no task/session identity.
     if not receipt or (receipt.error and not (receipt.subagent_id and receipt.session_id)) then
       return receipt or { error = "subagent_runtime_error" }
     end
-    -- THE TASK OWNER'S REPORT CONTRACT: a running worker is not sent a NEXT TURN (message) before it reports. A requirement
-    -- for the turn it is running is a steer (14/12: refusing that too forced three cancel+restart cycles); the steer
-    -- grant below still decides whether this parent may steer it.
-    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and action=='message' then
-      return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id,
-        next='steer it now (action=steer, needs the steer lock), or message it after its report'}
+    if action=='note' then
+      if ctx.layer==nil then return refused() end
+      return leave_note(ctx,receipt.session_id,args,'supervisor')
     end
     if action=='steer' or action=='steering_status' then
-      -- THE STEER GRANT (docs/EVOLUTION-PLAN.md section 1): a child is steered mid-run only when the parent
-      -- that started it granted steer, and the refusal keeps its name. The grant is read from the child's
-      -- durable spec (what its parent wrote), never from the request a caller is making now.
-      if action=='steer' then
-        -- A REQUEST THAT CANNOT BE RECORDED IS REFUSED BEFORE ANY LOCK IS CONSULTED: the key check
-        -- comes first, so the grant never steals an answer the contract already owns
-        -- (scripts/test-subagent-message-contract.lua asserts idempotency_key_required).
-        if tostring(args.idempotency_key or '') == '' then
-          return { error = 'idempotency_key_required', effect = 'none', subagent_id = receipt.subagent_id,
-            message = 'steer requires a non-empty idempotency_key; nothing was queued.',
-            note = 'steer requires a non-empty idempotency_key; nothing was queued.' }
-        end
-        local granted = receipt.steer == true
-        local cs_ok, cs = pcall(dofile, 'lua/core/child_state.lua')
-        if cs_ok and type(cs) == 'table' then
-          local row = cs.row(tostring(receipt.subagent_id or '')) or cs.row_by_session(tostring(receipt.session_id or ''))
-          local spec = row and cs.spec(row) or nil
-          -- THE SPEC CAN ONLY ADD TO A GRANT, NEVER TAKE IT BACK: the receipt is what the runtime
-          -- returned for this child, and the spec is the durable record of what its parent wrote. A row
-          -- that grants steer in its receipt (a fixture, or a runtime that answers the grant directly)
-          -- must not be refused because the durable row has not caught up - the two are read as OR, so a
-          -- grant from either side stands and only a child granted by neither is refused.
-          if type(spec) == 'table' then
-            granted = granted or spec.steer == true or (type(spec.locks) == 'table' and spec.locks.steer == true)
-          end
-        end
-        if not granted then
-          local message = 'this child was not granted the `steer` lock, so its parent may not steer it mid-run; nothing was queued.'
-          return { error = 'steer_not_granted', effect = 'none', subagent_id = receipt.subagent_id,
-            message = message, note = message,
-            fix = 'start the child with locks={steer=true} (only a session that holds steer can grant it), or send it a turn with message after it reports.' }
-        end
-      end
       local request={}
       for k,v in pairs(args) do request[k]=v end
       request.session_id=receipt.session_id
@@ -1797,6 +1861,9 @@ function M.control(args, ctx)
       return dofile('lua/core/session_view.lua').get(memory,receipt.session_id,args,receipt)
     end
     if tostring(args.idempotency_key or "") == "" then return { error = "idempotency_key_required" } end
+    if action=='respin' and (receipt.settled~=true or receipt.state=='lost' or receipt.state=='unknown') then
+      return refused('respin_requires_settled_tail')
+    end
     for attempt = 1, 3 do
       -- Same split as the start above: the guard is its own write unit, and the child-process
       -- call after it is never made while this node holds the ledger write lock.
@@ -1804,10 +1871,11 @@ function M.control(args, ctx)
         return dofile('lua/core/wave_autoflush.lua').admission_guard({session_id=receipt.parent_session_id,user_id=ctx.user_id,role=ctx.role})
       end)
       local result = blocked or json.decode(host.subagent("continue", json.encode({
-          owner_user = ctx.user_id, session = ctx.session_id, id = receipt.subagent_id, run_origin=ctx.run_origin, text = tostring(args.text or ""),
+          owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = receipt.subagent_id, run_origin=ctx.run_origin, text = tostring(args.text or ""), settled_only=action=="respin",
           new_id = host.uuid(), idempotency_key = tostring(args.idempotency_key) })))
       if result.error ~= "session_tail_changed" then
         if result.subagent_id then
+          result.parent_session_id=receipt.parent_session_id
           local parent_ctx={user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=receipt.parent_session_id}
           dofile('lua/core/completions.lua').watch(result.subagent_id,parent_ctx)
         end
@@ -1882,16 +1950,14 @@ function M.control(args, ctx)
     local id = tostring(args.id or args.subagent_id or '')
     if id == '' then return { error = 'subagent_id_required', effect = 'none' } end
     local view = from_row('status', id, json.decode(host.subagent('status', json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = id }))), ctx)
+      owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer, id = id }))), ctx)
     if type(view) ~= 'table' then return { error = 'subagent_runtime_error' } end
     if view.subagent_id then view.reconciled = 'native: state re-read from the runtime and the session row; nothing retried' end
     return view
   end
 
-  -- WHICH SESSION is asking. Every session on this node carries the operator's credential, so the user
-  -- cannot tell one session's children from another's: the session tree decides who may read, message,
-  -- steer or cancel a child (session isolation, finding 4).
-  local call = { owner_user = ctx.user_id, session = ctx.session_id }
+  -- Only the authenticated context supplies layer. Guests and peers retain tree scope.
+  local call = { owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer }
   -- `subagent_id`/`timeout_ms` are the agreed acceptance aliases for the same
   -- fields; a caller may use either name.
   local target = args.id or args.subagent_id
@@ -1904,7 +1970,7 @@ function M.control(args, ctx)
   end
   if action == "await" then call.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000 end
   if action == "list" then
-    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id, layer=ctx.layer }))), ctx)
     -- THIS SESSION'S SLOTS IN THE SAME ANSWER (14/12: reading them took a status per child): what the slot guard
     -- counts - running children and starts being admitted - against the limit, so "may I start one" is this read.
     local sid = tostring(ctx.session_id or '')
@@ -2018,6 +2084,7 @@ function wa_subagent_run(receipt_json)
       merged.prompt, merged.context = receipt.prompt, ''
     end
     merged.session_id = tostring(row.id)
+    merged.parent_session_id = row.parent_session_id
     merged.profile = tostring(row.profile ~= '' and row.profile or from_row.profile or 'explore')
     -- What the row does not carry yet: the runtime's continuation prompt for a child it is giving back (step 5's
     -- second slice moves the pause onto the row too).
@@ -2133,7 +2200,7 @@ function wa_subagent_run(receipt_json)
       model = profile.model, reasoning = profile.reasoning,
       -- The child's session starts from its parent's selection, with the route and model it was
       -- admitted on laid over it, in ITS row only (provider.pin -> state.adopt).
-      parent_session_id = receipt.parent_session_id,
+      parent_session_id = receipt.parent_session_id, remote = receipt.remote,
       selection = (function()
         local route, values = tostring(receipt.provider or ""), {}
         if route == "" then return nil end
@@ -2148,10 +2215,7 @@ function wa_subagent_run(receipt_json)
       -- (everything a grandchild may be given).
       may_land = receipt.may_land == true,
       may_spawn = receipt.may_spawn == true,
-      -- The law's two locks (docs/EVOLUTION-PLAN.md section 1), read off the receipt its parent wrote: a
-      -- grandchild may be granted them only because this child holds them (M.holds reads these two fields).
       build = receipt.build == true,
-      steer = receipt.steer == true,
       paths = receipt.paths,
       nodes = receipt.nodes,
       locks = receipt.locks,
