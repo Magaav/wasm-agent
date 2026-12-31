@@ -2230,6 +2230,12 @@ pub extern "C-unwind" fn log(l: *mut LuaState) -> c_int {
 pub extern "C-unwind" fn stream(l: *mut LuaState) -> c_int {
     if let Some(payload) = arg_string(l, 1) {
         crate::serve::write_event(&payload);
+    } else if let (Some(thread), Some(owner), Some(payload)) =
+        (arg_string(l, 2), arg_string(l, 3), arg_string(l, 4))
+    {
+        // nil first argument: older hosts drop rather than journal this frame.
+        push_json(l, &json!({"surface": crate::serve::stream_surface(&thread, &owner, &payload)}));
+        return 1;
     }
     0
 }
