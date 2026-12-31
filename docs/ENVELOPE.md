@@ -96,6 +96,7 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `nodes`: List this node and its peers
 - `fetch`: Bring a file from another node here
 - `put`: Send a file to another node
+- `tui_refresh`: Reload this session's TUI after a deploy, once idle
 - `session_debug`: Set a session's recording mode (debug or default)
 - `session_fixture`: Export a session as a reproducible fixture
 - `wave_autoflush`: Control coordinator acceptance and durable wave-end installation obligation
@@ -182,6 +183,7 @@ runs on the client too, while `bash` runs on this node.
 | `nodes` | - | List this node and its peers |
 | `fetch` | `path` `overwrite?` `to?` | Bring a file from another node here |
 | `put` | `path` `to` `overwrite?` | Send a file to another node |
+| `tui_refresh` | - | Reload this session's TUI after a deploy, once idle |
 | `session_debug` | `mode` `session_id?` | Set a session's recording mode (debug or default) |
 | `session_fixture` | `session_id?` | Export a session as a reproducible fixture |
 | `session_worktree` | `action` `path?` `session_id?` | Point this session's tools at their own checkout |

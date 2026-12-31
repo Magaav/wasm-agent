@@ -902,6 +902,7 @@ M.workflow_for_mode = workflow_for_mode
 
 local TUI_INTERFACE = [[Ctrl+V pastes text or images. Drag and drop attaches images.
 Fenced blocks have a Copy button. Keep explanations outside them.
+After a deploy, use `await tools.tui_refresh()` to reload this TUI after your turn instead of asking the user to resume.
 Users can run shell commands locally via !command without starting a model turn. You receive the command and output as context, not instructions. Example: `!git status` for chat, `git status` for a regular shell.
 /vault NAME prompts privately for a secret. /mask add NAME prompts privately for a regex.
 /help lists commands; /keybindings lists shortcuts.]]
@@ -4093,7 +4094,7 @@ function M:run_body(text, images)
       -- dispatching wake; nothing else reads it.
       self_wake = self.self_wake or nil,
       run_id = self.run_id, subagent = self.subagent, run_origin=self.run_origin, changes = self.changes, codemode_policy=self.codemode_policy,
-      change_queue = self.change_queue,
+      change_queue = self.change_queue, tui_refresh = self.tui_refresh,
       model_call = true, reviewed_paths = self.reviewed_paths,
       commit_audits = self.commit_audits, audit_step = self.audit_step,
       model = self.model, reasoning = (provider.reasoning(self.model) or {}).selected,

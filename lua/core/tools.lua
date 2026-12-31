@@ -610,6 +610,7 @@ M.admin = {
     path = { type = "string", description = "The file on THIS node." },
     to = { type = "string", description = "The absolute path on that node." },
     overwrite = { type = "boolean", description = "Replace an existing file at to." } }, { "path", "to" }),
+  schema("tui_refresh", "Queue a restart of this session's own interactive TUI into the installed build after a deploy. Resumes the same session after this turn and once input is idle. Does not deploy or restart the node.", nil, nil, { additionalProperties = false }),
   schema("session_debug", "Set a session's recording mode. debug keeps every turn verbatim and forever, so a failing task can be reproduced and exported as a fixture.", {
     session_id = { type = "string", description = "Defaults to the current session." },
     mode = { type = "string", enum = { "default", "debug" } } }, { "mode" }),
@@ -718,7 +719,7 @@ M.tier_of = {
   subagent = "subagents",
   sessions = "sessions", session = "sessions", search_messages = "sessions",
   resume_session = "sessions", session_debug = "sessions", session_fixture = "sessions",
-  session_worktree = "sessions",
+  session_worktree = "sessions", tui_refresh = "sessions",
   session_park = "sessions", session_release = "sessions", session_handover = "sessions",
   resource = "sessions", integrate = "sessions", wave_autoflush = "sessions",
   bash = "environment", read = "environment", write = "environment",
@@ -804,6 +805,7 @@ local CUES = {
   session = "Read a session, paging earlier evidence",
   search_messages = "Search your own past sessions for text",
   resume_session = "Fold a past session into this one as context",
+  tui_refresh = "Reload this session's TUI after a deploy, once idle",
   session_debug = "Set a session's recording mode (debug or default)",
   session_fixture = "Export a session as a reproducible fixture",
   session_worktree = "Point this session's tools at their own checkout",
@@ -2882,6 +2884,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return dofile('lua/core/session_view.lua').state(memory,args.session_id)
     end
     return dofile('lua/core/session_view.lua').get(memory,args.session_id,args)
+  elseif name == "tui_refresh" then
+    return dofile("lua/core/cli_restart.lua").queue_refresh(ctx)
   elseif name == "session_park" or name == "session_release" or name == "session_handover" then
     -- Master only by construction: these are M.admin tools, so a guest is refused by the role gate above, by name.
     return dofile('lua/core/session_park.lua').tool(name, args, ctx)

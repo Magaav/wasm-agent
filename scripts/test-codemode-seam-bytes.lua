@@ -51,7 +51,7 @@
 -- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
 -- reworded one tool description at the same length.
 -- RE-RECORDED on the candidate component with mandatory run: only the capabilities digest
--- changes (same 8827 bytes; run moved before tool_result in the catalogue).
+-- changes versus main with tui_refresh (same 8949 bytes; run moved before tool_result in the catalogue).
 local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua'); memory.setup()
 -- NO LIVE PEERS (30/11, #183): with an empty catalogue in a fresh db, lua/core/federation.lua's catalog()

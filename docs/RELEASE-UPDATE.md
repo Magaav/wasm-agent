@@ -119,6 +119,16 @@ draws that one itself through the host's `{S}` status-row token. Wiring it exact
 reserved by this module rather than by the editor, and the transcript may repaint it until the next
 frame.
 
+## Refreshing an open TUI after a deploy
+
+From the session running in that terminal, call `await tools.tui_refresh()` instead of asking the
+reader to run `wa --resume`. The tool reports `queued: true`, not a completed restart. Once the
+turn finishes and the editor is idle (no draft, panel, queued input or selection), the CLI reopens
+the same session with the installed build, just like `/restart`. Repeated requests coalesce.
+
+The request lives only in that editor and cannot target a different session. A headless turn gets
+`tui_not_attached`. The tool neither deploys nor restarts the node.
+
 ## `updating…`: the row while the update is happening (07/11)
 
 The session-status-content row has a second sentence now, and it is the one the reader needs at the moment

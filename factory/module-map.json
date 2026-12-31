@@ -10764,6 +10764,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-tui-refresh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-tui-refresh.lua"
+      ],
+      "checks": [
+        "scripts/test-tui-refresh.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-tui-steers-a-node-run",
       "kind": "test",
       "paths": [
