@@ -75,35 +75,34 @@ started=$(date +%s)
 # proves. A proof (wa factory land) and a landing (wa-land-lane.service) run in two environments, so the switch
 # cannot be an environment flip; turning the engine on is a reviewed landing of this file, and off is its revert.
 # An explicit WA_ENGINE_SELECTS still wins, for a measurement.
-if [ -z "${WA_ENGINE_SELECTS:-}" ] && [ "$(tr -d '[:space:]' < factory/engine-selects 2>/dev/null)" = 1 ]; then
-  # NOT EXPORTED (09/12): the switch is for the selection only; a row fast.sh runs must see main's environment
-  # (an exported value made test-required-rows.sh's fixtures ask the engine, and red the proof).
-  WA_ENGINE_SELECTS=1; say "engine selects (factory/engine-selects = 1)"
+engine_selects=${WA_ENGINE_SELECTS:-}
+unset WA_ENGINE_SELECTS WA_FAST_ENGINE_SELECTS WA_FAST_BASE
+# An outer confirmation is not a request to drop core rows or narrow a full fallback.
+unset WA_FAST_ALONE WA_FAST_ROWS WA_FAST_CHECKS WA_FAST_CHECK_SELECTION
+if [ -z "$engine_selects" ] && [ "$(tr -d '[:space:]' < factory/engine-selects 2>/dev/null)" = 1 ]; then
+  engine_selects=1; say "engine selects (factory/engine-selects = 1)"
 fi
 full=0
-# NODE RUST BECOMES THE LUA IT REACHES (scripts/lib/rust-reach.mjs): the changed paths, with a crate compiled into
-# the node replaced by the Lua files that call what its hunks define. Its cargo rows are fast.sh's own choice.
-node scripts/lib/rust-reach.mjs --base "$diff_base" > "$work/paths" 2> "$work/reach.err"; rrc=$?
-[ -s "$work/reach.err" ] && sed 's/^/  /' "$work/reach.err" | head -20
+# Resolve a moving ref once. Only checks use Rust projected onto Lua; required rows
+# must see the same raw diff as fast.sh, even with the engine off (crate => full).
+if diff_base=$(git rev-parse --verify -q --end-of-options "$diff_base^{commit}"); then
+  say "dependency selection: base $diff_base, engine ${engine_selects:-0}"
+  node scripts/lib/rust-reach.mjs --base "$diff_base" > "$work/paths" 2> "$work/reach.err"; rrc=$?
+  [ -s "$work/reach.err" ] && sed 's/^/  /' "$work/reach.err" | head -20
+else
+  rrc=4; say "unreadable diff base"
+fi
 if [ "$rrc" = 0 ]; then
   mapfile -t paths < "$work/paths"
-  # The base travels with the paths, so a path the diff DELETED is read as a deletion (scripts/lib/fast-rows.sh).
-  # THE ENGINE SWITCH ASKS IN DIFF MODE (09/12): required-rows.sh consults the engine only for a branch diff, never
-  # for --paths, and ship-select.mjs then takes the checks it named - one selection, the one that was measured.
-  if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then WA_ENGINE_SELECTS=1 bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
-  elif [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
-  else printf '# no path left once the Rust is followed\n' > "$work/required"; rc=0; fi
-elif [ "$rrc" = 3 ]; then rc=3; printf '*\n' > "$work/required"
+  WA_ENGINE_SELECTS="$engine_selects" bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
 else
-  say "rust-reach exit $rrc ($(tail -1 "$work/reach.err")): following the paths as they are"
-  git diff --name-only "$diff_base" > "$work/paths"; mapfile -t paths < "$work/paths"
-  bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
+  rc=3; printf '*\n' > "$work/required"
 fi
 case $rc in
   0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true
      # UNDER THE ENGINE THE ANSWER ALSO NAMES CHECKS (09/12): fast.sh takes only Lua rows as rows (fast_narrow:unknown_row
      # refused the first switched proof), so the checks stay for ship-select.mjs, which reads $work/required itself.
-     if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then grep -E '^(scripts/test-[^/]+\.lua|none)$' "$work/rows" > "$work/rows.lua" || true; mv "$work/rows.lua" "$work/rows"; fi ;;
+     if [ "$engine_selects" = 1 ]; then grep -E '^(scripts/test-[^/]+\.lua|none)$' "$work/rows" > "$work/rows.lua" || true; mv "$work/rows.lua" "$work/rows"; fi ;;
   3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))"
      # Each path that made it the whole suite, recorded (the queue's status counts them: the goal is 0).
      grep -h '^# WHOLE SUITE: ' "$work/required" "$work/required.err" 2>/dev/null | sed 's/^# WHOLE SUITE: \([^:]*\):.*/\1/' | sort -u \
@@ -114,7 +113,7 @@ esac
 # output stops for that long is stopped by process group and names where (30/11: a full run sat 50 min unseen).
 # Resolved from THIS tree: the base tree is main's, which may not have the script yet.
 wd="$(pwd)/scripts/no-progress-watchdog.sh"
-if [ "$full" = 0 ] && ! WA_ENGINE_SELECTS="${WA_ENGINE_SELECTS:-}" node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
+if [ "$full" = 0 ] && ! WA_ENGINE_SELECTS="$engine_selects" node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
     > "$work/checks" 2> "$work/select.err"; then
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
@@ -122,6 +121,13 @@ if [ "$plan_only" = 1 ]; then
   if [ "$full" = 1 ]; then echo "plan full"; else echo "plan narrow $(grep -cvx none "$work/rows" 2>/dev/null | tr -d ' ') row(s)"; fi
   exit 0
 fi
+# The runner independently checks the request against the same diff. Its selector consumes
+# these inputs before rows start; never export the engine switch to fixtures.
+run_narrow() {
+  WA_FAST_BASE="$diff_base" WA_FAST_ENGINE_SELECTS="$engine_selects" \
+    WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" \
+    env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh
+}
 if [ "$handoff" = 1 ]; then
   handoff_started=$(date +%s)
   ref=${ref:-HEAD}
@@ -155,7 +161,7 @@ if [ "$handoff" = 1 ]; then
   fi
   [ -s "$work/rows" ] || echo none > "$work/rows"
   say "handoff: $(grep -cvx none "$work/rows") Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //'), on this tree's binary"
-  WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  run_narrow; code=$?
   handoff_secs=$(( $(date +%s) - handoff_started ))
   if [ "$code" = 0 ]; then
     say "handoff ok in ${handoff_secs}s: the change parses, merges onto $base, and its $(grep -cvx none "$work/rows") Lua row(s) passed; the lane proves the merged tree once - hand off now"
@@ -190,7 +196,7 @@ if [ "$full" = 0 ]; then
   say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
   # STOP AT THE FIRST RED (plan step 5): the proof is for a landing, so the first red ends the batch and the rows behind
   # it are recorded as not-run. Health and a full run keep WA_FAST_STOP unset and judge everything.
-  WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  run_narrow; code=$?
 elif [ "${WA_SHIP_CHECKS_AFTER_LANDING:-1}" = 1 ] && core_checks=$( . scripts/lib/fast-rows.sh 2>/dev/null && wa_fast_core_checks 2>/dev/null ) && [ -n "$core_checks" ]; then
   # CONTRACT CHECKS RUN AFTER LANDING (golden path 12/12): a whole-suite proof still runs EVERY Lua row and the core
   # checks, but the ~240 contract checks (1040 s wall on a 4-core box, 17 min on the node) run once per main commit in

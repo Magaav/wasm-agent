@@ -986,9 +986,13 @@ wa_fast_required_rows() {
 # rejudge): that run asks about exactly its names, so nothing is required beyond them and the diff never widens it
 # (Fable 01/12 20:49Z; measured: a 5-name confirmation ran the whole suite serially, one row_at ran 460 rows).
 wa_fast_required_or_alone() {
-  local root="$1" out="$2" why="$3"
+  local root="$1" out="$2" why="$3" engine="${WA_FAST_ENGINE_SELECTS:-${WA_ENGINE_SELECTS:-}}"
+  # Ship pins the base for both this recheck and wa_fast_changed_paths below.
+  # Keep it in this shell, not the environment of checks with their own git repos.
+  unset WA_FAST_ENGINE_SELECTS WA_ENGINE_SELECTS
+  export -n WA_FAST_BASE
   if [ "${WA_FAST_ALONE:-0}" = 1 ]; then : > "$out"; : > "$why"; return 0; fi
-  bash "$root/scripts/required-rows.sh" > "$out" 2> "$why"
+  WA_ENGINE_SELECTS="$engine" WA_FAST_BASE="${WA_FAST_BASE:-}" bash "$root/scripts/required-rows.sh" > "$out" 2> "$why"
 }
 
 # <request-file> <required-report> -> the rows a run should execute, one per line on stdout: the request's own
@@ -1003,7 +1007,7 @@ wa_fast_row_merge() {
   while IFS= read -r line; do
     IFS="$(printf '\t')" read -r kind one why <<< "$line"
     case "${kind:-}" in
-      full) printf 'fast_narrow:whole_suite: %s (%s)\n' "$one" "$why" >&2; full=1 ;;
+      full|\*) printf 'fast_narrow:whole_suite: %s (%s)\n' "$one" "$why" >&2; full=1 ;;
       skip) printf 'skipped\t%s\t%s\n' "$one" "$why" >&2 ;;
     esac
   done < "$report"
@@ -1016,7 +1020,13 @@ wa_fast_row_merge() {
   done < "$request"
   while IFS= read -r line; do
     IFS="$(printf '\t')" read -r kind one why <<< "$line"
-    [ "${kind:-}" = row ] || continue
+    # required-rows.sh prints plain names (including checks under the engine);
+    # wa_fast_required_rows returns TSV. Both can add Lua rows, never checks here.
+    case "${kind:-}" in
+      row) ;;
+      scripts/test-*.lua) one="$kind"; why='required-rows.sh' ;;
+      *) continue ;;
+    esac
     case "$seen" in *" $one "*) continue ;; esac
     seen="$seen$one "; printf '%s\n' "$one"; printf 'added\t%s\t%s\n' "$one" "$why" >&2
   done < "$report"
