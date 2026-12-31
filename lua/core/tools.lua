@@ -1032,12 +1032,34 @@ end
 -- schema list is one half of the boundary; `dispatch` re-checks the same set. It reads the
 -- catalog, not the prompt projection, so a tool hidden from a parent can still be
 -- delegated to the child whose profile names it.
+-- Project the control schema rather than advertising the operator's complete
+-- action enum, especially to a leaf. Never mutate the shared master schema.
+local function child_controls(item,ctx)
+  local parent=ctx.subagent.may_spawn==true
+  local actions={'list','lookup_session','status','result','await','events','session','report'}
+  if parent then
+    for _,action in ipairs({'profiles','start','message','steer','steering_status','cancel','takeover','recover','respin'}) do
+      actions[#actions+1]=action
+    end
+  end
+  local fields={action={type='string',enum=actions}}
+  local leaf={id=true,conversation_id=true,text=true,idempotency_key=true,limit=true,offset=true,
+    view=true,before_seq=true,after_seq=true,byte_limit=true,byte_offset=true,message_id=true,message_version=true,wait_ms=true}
+  for key,field in pairs(item['function'].parameters.properties) do
+    if key~='action' and key~='sibling' and key~='to_session_id' and key~='session_id' and (parent or leaf[key]) then fields[key]=field end
+  end
+  return schema('subagent','Inspect your own layer and deeper within this operator. Report to your parent with action=report, text and idempotency_key.'
+    ..(parent and ' Supervise your own children by exact subagent id. A new child can only receive grants you hold.' or ''),fields,{'action'})
+end
+
 function M.all_for(allowed, role,ctx,memory)
   local out = {}
   local code=show_codemode(role,ctx,memory)
   for _, item in ipairs(M.catalog(role or "master")) do
     local name = item["function"].name
-    if allowed and allowed[name] and (name~='codemode' or code) then out[#out + 1] = item end
+    if name=='subagent' and tool_policy.supervision(ctx) then
+      out[#out+1]=child_controls(item,ctx)
+    elseif allowed and allowed[name] and (name~='codemode' or code) then out[#out + 1] = item end
   end
   table.sort(out, function(a, b) return tostring(a["function"].name) < tostring(b["function"].name) end)
   return out
@@ -1895,8 +1917,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return { error = "capability_not_in_profile:at", tool = tostring(args.capability), node = tostring(args.node),
         effect = "none", note = "a call on another node (tools.at) is not in this session's profile; nothing was sent." }
     end
-    if not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
-    if name == "subagent" then return { error = "subagent_recursion_forbidden" } end
+    local controls = name=='subagent' and tool_policy.supervision(ctx)
+    if not controls and not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
+    if name == "subagent" and not controls then return { error = "subagent_recursion_forbidden" } end
     -- A child spawns only when its own locks hold may_spawn: the tool travels with the permission
     -- (lua/core/subagents.lua drops it otherwise at admission), and this names the reason if one asks for
     -- a door it was not given.

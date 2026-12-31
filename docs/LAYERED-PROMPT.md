@@ -22,7 +22,7 @@ not a new incremental provider protocol.
 <!-- generated:prompt-layers (scripts/sync-prompt-docs.lua) -->
 - `<generic>`: `identity`, `law`, `work`, `habits`, `style`, `language`, `time`, `memory`, `turn`
 - `<stack>`: `safety`, `tools`, `guidelines`, `skills`
-- `<workflow>`: `workflow`
+- `<workflow>`: `workflow`, `orchestration`
 - `<pipeline>`: `pipeline`
 - `<project>`: `project_instructions`
 - `<session>`: `environment`, `role`, `workdir`, `keys`, `interface`

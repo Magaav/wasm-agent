@@ -44,7 +44,12 @@ tools.bash({command}) normally throws on nonzero exits. Use nothrow:true to insp
 Use Promise.allSettled() for independent exploration, Promise.all() when every result is required. Serialize dependent operations.
 </codemode>]]
 
-function M.guidance_for() return M.GUIDANCE end
+function M.guidance_for(no_shell)
+  if no_shell then
+    return 'Work in code: call run with JavaScript in code. Use await tools.<name>(args). searchTools("*") lists your tools; searchTools("select:name") gives the schema. Return what you need. vars persists across steps.'
+  end
+  return M.GUIDANCE
+end
 
 local RAW_PREFIX = "__raw"
 

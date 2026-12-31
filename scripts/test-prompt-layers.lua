@@ -5,10 +5,13 @@ host.http=function()error('network forbidden')end
 local checks=0;local function check(v,why)assert(v,why);checks=checks+1 end
 local sid=memory.start_session('','layers',{user_id='master'});local ctx={session_id=sid,user_id='master',role='master'}
 local schemas=tools.envelope('master',ctx);local names={};for _,s in ipairs(schemas)do names[s['function'].name]=true end
-check(#schemas>=13 and names.time and names.read and names.web_search and names.web_read,'read is native main-loop bootstrap')
+local catalog=tools.all('master',ctx,memory)
+local granted={};for _,s in ipairs(catalog)do granted[s['function'].name]=true end
+check(names.run and not names.read and granted.read and granted.web_search and granted.web_read,'CodeAct carries the navigation tools')
+local opts={codemode=true,catalog=catalog}
 check(not names.capabilities and not names.tool_result,'only catalog/evidence helpers remain deferred')
-local one=agent.system_sections('master','PROJECT_KEEP','a"&<.md',schemas,'progressive')
-local two=agent.system_sections('master','OTHER_PROJECT','b.md',schemas,'progressive',{orchestration_enabled=true})
+local one=agent.system_sections('master','PROJECT_KEEP','a"&<.md',schemas,'progressive',opts)
+local two=agent.system_sections('master','OTHER_PROJECT','b.md',schemas,'progressive',{orchestration_enabled=true,codemode=true,catalog=catalog})
 check(one.generic==two.generic,'generic layer independent of workflow/project')
 check(one.stack==two.stack,'stack contract independent of project/workflow')
 check(one.project~=two.project and one.workflow~=two.workflow,'only intended layers change')
@@ -19,7 +22,7 @@ check(parts.section('optional','')==nil,'empty injection omitted')
 check(not pcall(parts.section,'bad><tag','x'),'invalid section refuses')
 check(not pcall(parts.section,'good','x',{['bad"']='v'}),'invalid attribute refuses')
 check(parts.section('good','x',{source='a"&<'})=='<good source="a&quot;&amp;&lt;">\nx\n</good>','attribute escaping')
-local prompt=agent.system_prompt('master','PROJECT_KEEP','a"&<.md',schemas,'progressive')
+local prompt=agent.system_prompt('master','PROJECT_KEEP','a"&<.md',schemas,'progressive',opts)
 local previous=0;for _,tag in ipairs({'generic','stack','workflow','pipeline','project','session'})do local at=assert(prompt:find('<'..tag,1,true));check(at>previous,'stable layer order '..tag);previous=at end
 for _,tag in ipairs({'identity','work','style','language','time','memory','tools','skills','guidelines','safety','environment','role','workdir','workflow'})do check(prompt:find('<'..tag,1,true),'visible section '..tag)end
 check(prompt:find('orchestration="off"',1,true) and two.workflow:find('orchestration="on"',1,true),'explicit active workflow mode, one tag and one attribute')
@@ -33,12 +36,20 @@ check(prompt:find('load the `spells` skill',1,true) and not prompt:find('crystal
 check(prompt:find('automated status report, not a human',1,true),'Sentinel notice never authority')
 check(not one.generic:find('Sentinel',1,true) and one.stack:find('Sentinel',1,true),'stack-only notice contract separated')
 local guest=agent.system_prompt('guest','GUEST_PROJECT','AGENTS.guest.md',tools.all('guest'),'full')
-check(not guest:find('<workflow',1,true) and not guest:find('AGENTS.orchestrator',1,true),'guest never inherits operator workflow')
+check(prompt:find('<orchestration>',1,true) and two.workflow:find('locks.mcp',1,true),'operator guide in both modes')
+check(not guest:find('<orchestration>',1,true) and not guest:find('<workflow',1,true) and not guest:find('AGENTS.orchestrator',1,true),'guest never inherits operator workflow')
 check(guest:find('GUEST_PROJECT',1,true),'guest-specific project retained')
 local full=agent.system_prompt('master','PROJECT','AGENTS.md',tools.all('master'),'full')
 check(full:find('Available tools:',1,true) and full:find('<available_skills>',1,true),'full mode keeps declarations/metadata contract within named layers')
 local child=agent.subagent_system_prompt({role='master',subagent={allowed={read=true}}},tools.all_for({read=true},'master'))
 check(child:find('bounded child task',1,true) and not child:find('PROJECT_KEEP',1,true),'mandatory child boundary remains separate')
+local policy=dofile('lua/core/codemode_policy.lua')
+local restricted=tools.all_for({read=true},'master')
+local hint=policy.prompt(restricted,{child=true})
+check(not hint:find('tools.bash',1,true) and not hint:find('tools.at(',1,true) and not hint:find('mcp_',1,true),'no shell, peers or connectors in restricted CodeAct')
+check(not child:find('tools.spawn',1,true) and not child:find('<orchestration>',1,true),'no delegation instructions for leaf')
+local delegator=agent.subagent_system_prompt({role='master',subagent={may_spawn=true}},tools.all_for({spawn=true,subagent=true,integrate=true},'master'))
+check(delegator:find('tools.spawn',1,true) and not delegator:find('Only this session deploys',1,true),'delegating child, not a top-level operator')
 memory.remember('SECRET_FACT_NOT_AUTOMATIC','fixture')
 local bot=agent.new(sid,function()end,'master','master','');local messages=bot:build_context()
 check(not json.encode(messages):find('SECRET_FACT_NOT_AUTOMATIC',1,true),'no memory facts auto-injected')

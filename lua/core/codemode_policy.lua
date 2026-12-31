@@ -294,8 +294,8 @@ function M.compose(catalog,execution)
  return have.bash==true,have.skill==true
 end
 function M.prompt(catalog,opts)
- local lines={dofile('lua/core/raw_code.lua').guidance_for()}
  local bash,skill=M.compose(opts and opts.grants or catalog,opts and opts.execution)
+ local lines={dofile('lua/core/raw_code.lua').guidance_for(opts and opts.child and not bash)}
  if bash then
   lines[#lines+1]='In run with local Bash: plain commands → tools.bash; small JSON → tools.program(stage, options); chains → tools.pipeline(stages, options).'
    ..' Stage: [runtime, source, ...stringArgs] (python3/node/bash), not argv. Pass data via options.input.'
@@ -305,7 +305,7 @@ function M.prompt(catalog,opts)
    ..(skill and ' Examples, errors & output pages: skill codemode-compose.' or '')
  end
  local index=M.connector_index(catalog);if index then lines[#lines+1]=index end
- local peers=M.peer_index();if peers then lines[#lines+1]=peers end
+ local peers=not (opts and opts.child) and M.peer_index();if peers then lines[#lines+1]=peers end
  return table.concat(lines,'\n')
 end
 return M

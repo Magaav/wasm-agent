@@ -37,14 +37,13 @@ context, acceptance criteria and requested model/reasoning. A short continuation
 resolved against the pending task, or clarified if genuinely ambiguous. Nothing here starts a child:
 the child is authored by the coordinator. The exact original user row and the coordinator's
 tool/receipt remain in the parent ledger; the child receives only the authored bounded handoff, not
-automatic parent-history or memory injection. In this mode `subagent` is declared in the
-coordinator's own tool list from the start (no `tool_search` discovery); with the mode off it is not
-declared, and a call anyway gets the named refusal. A child never has it.
+automatic parent-history or memory injection. The operator's `<orchestration>` guide describes the CodeAct calls.
+A child sees only the actions for its layer. Starting a child requires `may_spawn` and room under the inherited depth cap.
 
 ### spawn(prompt, locks)
 
 The model's surface is `spawn(prompt, locks)`: the bounded task, and the locks the parent chooses out
-of `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land` and `may_spawn`. A lock
+of `tools`, `mcp`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `build`, `may_land` and `may_spawn`. A lock
 may only NARROW what the parent holds - a request that widens is refused by name (`spawn_lock_widens`)
 with what the parent actually holds - and no lock grants deploy, Sentinel or `/update`: those stay
 operator guards. A profile id (`explore`, `orchestration-worker`, ...) is a SAVED LOCK PRESET: data,
@@ -62,22 +61,26 @@ determined command: a socket of a service the node runs still reaches past the m
 bubblewrap, a kernel that refuses unprivileged user namespaces, a locked root that is gone) the command is
 REFUSED by name (`bash_path_lock_unavailable`, with the node's reason), never run unconfined.
 
+Pass `locks.mcp` explicitly for each child. Use exact tool names for a subset or a connector ID for
+all its currently held tools. Omitted or empty means none, including when a parent received a grant.
+The receipt records names, not a wildcard. No child obtains management or credentials. Discovery,
+including search, aliases and the CodeAct inventory, uses the effective catalogue. A writing worker
+can have an isolated worktree with `may_land=false`; it hands off its commit to the landing owner.
+
 `route_task` is optional: it is no longer declared and gates nothing. It still dispatches and records
 a route (`orchestration_route` telemetry) for one release, for callers that already use it.
 
 Turning the mode on or off mid-conversation does not rewrite the system prompt or the declared tool
 list: a session's prompt prefix is frozen at its first turn so the provider cache keeps hitting
 ([PROMPT-CACHE.md](PROMPT-CACHE.md)). The toggle is delivered as one appended `[session update]`
-user-role note that states the new mode and what it means for the turn; in a session that started
-with the mode off, `subagent` becomes callable through `tool_call` with its exact definition pinned
-into the loadout, the same way a `tool_search` hit pins it. A session that starts in the mode
-declares it from the start. The CAS/revision rules and every refusal below are unchanged.
+user-role note that states the new mode and what it means for the turn. The orchestration toggle
+controls permission to delegate, not the CodeAct transport.
 
 The reserved `orchestration-worker` profile cannot be overridden or used from a
 mode-off/foreign/guest/remote context. After admission the parent returns without
 waiting for worker inference and remains available. Off: the direct loop runs.
 Turning off does not cancel admitted tasks. Child/completion/Sentinel notices grant
-no new work authority. Children have no subagent tool. Ambiguous admission is
+no new work authority. Child controls are scoped to their operator and layer. Ambiguous admission is
 retained, never automatically retried or silently replaced by direct execution.
 Attachments travel as retained image refs in the explicit handoff.
 
@@ -93,8 +96,10 @@ resolve and recheck; semantic conflicts requiring human judgement remain blocker
 Unknown integration effects are journalled and never replayed. No full release
 gate unless explicitly requested. Remote protection remains authoritative.
 
-Workers report back. A running worker can be steered (a requirement appended to the
-turn it runs, with the steer lock). Follow-up work (a `message`) is sent only after a report. The coordinator alone decides installation
+Local top-level masters may supervise the operator’s fleet across branches. Children can inspect
+peers and deeper layers, never ancestors. `report` sends a note only to the current parent. Parents
+can `steer` a running child or send a `message` without a separate lock. Use exact IDs and stable
+idempotency keys; reconcile uncertain effects before any takeover, reroute or respin. The coordinator alone decides installation
 readiness and owns `/update`, UI asset publication and Sentinel. Worker profile
 instructions and tool admission exclude these effects; child shells also retain
 the existing in-turn installer guard. Sentinel mutating CLI
