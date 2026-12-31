@@ -1705,8 +1705,17 @@ local function can_hold(spec, ctx)
   for name, cap in pairs(child.limits or {}) do
     if type(cap)=='number' and cap>0 and (not tonumber(limits[name]) or limits[name]<=0 or limits[name]>cap) then return false end
   end
-  return M.narrow({tools=spec.allowed_tools, paths=spec.paths, nodes=spec.nodes, build=spec.build,
-    may_land=spec.may_land, may_spawn=spec.may_spawn, budget={model=spec.model}},ctx) ~= nil
+  -- The receipt lists effective tools together; the spawn locks deliberately
+  -- separate connector grants from ordinary capabilities. Recheck each exact
+  -- name: a handoff must never expand a connector id against a newer registry.
+  local ordinary, held = {}, M.holds(ctx)
+  for _,name in ipairs(spec.allowed_tools) do
+    if name:sub(1,4)=='mcp_' then
+      if not held.mcp[name] then return false end
+    else ordinary[#ordinary+1]=name end
+  end
+  return M.narrow({tools=#ordinary>0 and ordinary or nil, paths=spec.paths, nodes=spec.nodes, build=spec.build,
+    may_land=spec.may_land, may_spawn=spec.may_spawn, budget={model=spec.model}},ctx,nil,held) ~= nil
 end
 
 local function transfer(args,ctx,id)
