@@ -15,8 +15,7 @@
 --     session's operations, and `status`/`read`/`wait`/`await`/`cancel` on another session's id are
 --     refused by name (`operation_not_yours`). The owner was stamped and never compared, and the ids
 --     are guessable.
---   * the one way past it: `scope:"node"` - an operator SURFACE's (Fleet View, the window's route) or a
---     session the OPERATOR marked mastermind, audited with the surface named. Not a role's: every session
+--   * node scope requires an audited operator surface, not just a role: every session
 --     carries the operator's credential, so a role check refused nothing (item 7, round 2).
 -- ---- item 6: this script refuses to run anywhere but a scratch node ----------------------
 --
@@ -79,8 +78,6 @@ end
 -- runs two conversations at once, and every session carries the operator's own role.
 local ctx_a = { session_id = "iso-session-a", user_id = "master" }
 local ctx_b = { session_id = "iso-session-b", user_id = "master" }
--- The two conversations exist in the ledger: a session id that names no row is not a conversation, and the
--- operator's own mark (item 7) is a column on that row.
 for _, known in ipairs({ "iso-session-a", "iso-session-b" }) do
   if not memory.session(known) then
     memory.start_session("", "isolation", { id = known, user_id = "master", node_id = "" })
@@ -460,19 +457,27 @@ end
 --
 -- Every session carries the operator's credential, so "operator role" was true of every model call: round
 -- 1's grant let any tool call reach every other session's operations. A surface names itself in its own
--- ctx, which a model call cannot set, and the operator can mark one conversation mastermind.
+-- ctx, which a model call cannot set.
 local model_ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a) or {}
 eq(model_ask.error, "scope_node_forbidden", "a model call asking for the node scope is refused by name (item 7)")
-ok(tostring(model_ask.note or ""):find("/mastermind", 1, true) ~= nil,
-  "and the refusal says how to get it: " .. tostring(model_ask.note))
-local marked, mark_why = memory.set_session_mastermind("iso-session-a", true, "master")
-eq(marked, true, "the operator can mark a conversation mastermind: " .. tostring(mark_why))
-local marked_ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a) or {}
-ok(marked_ask.error == nil and type(marked_ask.operations) == 'table',
-  "and that conversation may hold the node scope: " .. tostring(marked_ask.error))
-memory.set_session_mastermind("iso-session-a", false, "master")
-local unmarked_ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a) or {}
-eq(unmarked_ask.error, "scope_node_forbidden", "unmarking takes it away again")
+ok(not tostring(model_ask.note):find("mastermind", 1, true), "no retired command guidance")
+do
+  eq(memory.session_mastermind, nil, "no legacy reader")
+  eq(memory.set_session_mastermind, nil, "no legacy writer")
+  eq(memory.session(ctx_a.session_id).mastermind, nil, "fresh sessions have no mark column")
+  host.sql_exec("ALTER TABLE sessions ADD COLUMN mastermind INTEGER NOT NULL DEFAULT 0", "[]")
+  host.sql_exec("UPDATE sessions SET mastermind=1 WHERE id=?", json.encode({ctx_a.session_id}))
+  memory.setup()
+  eq(wa_served_control("/mastermind off", "test", ctx_a.session_id), nil, "retired command is ordinary text")
+  eq(tonumber(memory.session(ctx_a.session_id).mastermind), 1, "legacy data survives setup unchanged")
+  local ask = tools.supervise(memory, { action = "list", scope = "node" }, "master", ctx_a)
+  eq(ask.error, "scope_node_forbidden", "legacy mark confers no privilege")
+  local grant, refusal = scope_lib.grant(memory, { scope = "node" },
+    { surface = "mastermind", session_id = ctx_a.session_id }, "master", "", "operation")
+  ok(not grant and refusal.error == "scope_surface_unknown", "retired surface is refused")
+  local cli = scope_lib.grant(memory, { scope = "node" }, { surface = "cli" }, "master", "", "operation")
+  ok(cli and cli.node and cli.surface == "cli", "operator CLI retains node scope")
+end
 -- The surfaces the node itself owns keep the scope, and they say which one they are.
 local fleet_grant = scope_lib.grant(memory, { scope = "node" }, { surface = "fleetview", session_id = "" }, "master", "", "fleetview")
 ok(type(fleet_grant) == 'table' and fleet_grant.node == true and fleet_grant.surface == "fleetview",

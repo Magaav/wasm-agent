@@ -372,28 +372,6 @@ local function run_control(command, arg, session, thread, credential, pending)
   end
   return table.concat(lines, "\n")
 end
--- /mastermind: the OPERATOR's mark on ONE conversation (session isolation, item 7 round 2).
---
--- The node scope belongs to the operator's surfaces, and an agent conversation is not one - unless the
--- operator says so. This is that word: a human typing /mastermind in the node's own UI, which a model turn
--- cannot type (a served control is answered before the prompt reaches the agent, see wa_reply), and which
--- is journalled with who set it. It is the only way a conversation gets the scope by being a model's.
-function wa_mastermind_control(argument, session, thread)
-  local user, problem = users.resolve(session)
-  if not user then return "mastermind: " .. tostring(problem or "invalid_session") end
-  if not users.is_master(user.role) then return "mastermind: only the operator may mark a conversation" end
-  local target = tostring(thread or "")
-  if target == "" then
-    return "mastermind: name the conversation: send this from the conversation you mean (its thread), not from a nameless run"
-  end
-  if not memory.session(target) then return "mastermind: no such conversation " .. target end
-  local on = tostring(argument or ""):gsub("%s+$", "") ~= "off"
-  local value = memory.set_session_mastermind(target, on, user.id)
-  if value == nil then return "mastermind: the mark was not recorded" end
-  return "mastermind: conversation " .. target ..
-    (value and " may hold the node scope (audited)" or " may not hold the node scope (audited)")
-end
-
 -- Returns the control's own text for a message that is one, and nil for ordinary conversation.
 function wa_served_control(text, session, thread)
   local credential = session
@@ -416,7 +394,6 @@ function wa_served_control(text, session, thread)
      or first == "promote" or first == "demote" or first == "revoke" or (first == "nodes" and rest == "pending") then
     return run_control(first, rest, session, thread, credential, nil)
   end
-  if first == "mastermind" then return wa_mastermind_control(rest, credential, thread) end
   return nil
 end
 

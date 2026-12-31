@@ -4,7 +4,7 @@ Victor 18/11: orchestration must be reachable not only from wa's own sessions bu
 Code, others) - "so it could expose itself for other harness to control it". Today wa only CONSUMES MCP servers
 ("connectors": mail, WhatsApp, ...); it serves none. Naming: inbound = connectors (wa uses others), outbound =
 the bridge (others use wa).
-1. One fabric API, one implementation: the same operations wa's master uses internally (mastermind mission) -
+1. One fabric API, one implementation: the same operations wa's master uses internally -
    fleet.nodes, sessions.list/read(follow), session.send, fork, spawn worker (node, brief), cancel, resume,
    collect, mission.stage/start/status/report, land.status - are the ONLY backend; the in-CLI orchestration,
    Fleet View and the bridge all call it. No second copy for the bridge.

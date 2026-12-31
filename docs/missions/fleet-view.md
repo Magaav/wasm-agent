@@ -3,7 +3,7 @@
 Victor 18/11: one chat point to control the whole fabric; from the wa text area, `<` opens a panel of all nodes
 and the agents working on each; enter any session to watch it; `>` goes back to the selected session.
 UI/command layer only (Lua + UI, hot-reloadable); no prompt/envelope change in this mission.
-Built ON the fabric API defined by change/mastermind (nodes, sessions, follow, parent->child): the view calls
+Built ON the fabric API (nodes, sessions, follow, parent->child): the view calls
 the API and never reads nodes/sessions on its own - one implementation, three faces (CLI, Fleet View, bridge).
 1. Key binding, without breaking editing: Left arrow / `<` opens Fleet View only when the text area is empty or
    the cursor is at column 0 (otherwise it moves the cursor as today); Esc or `>` returns.

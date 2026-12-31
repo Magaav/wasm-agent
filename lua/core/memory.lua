@@ -308,11 +308,6 @@ local function migrate()
   add_column("sessions", "fork_parent_seq", "INTEGER")
   add_column("sessions", "title", "TEXT NOT NULL DEFAULT ''")
   add_column("sessions", "mode", "TEXT NOT NULL DEFAULT 'default'")
-  -- The operator's own mark on one conversation: a session they have made the MASTERMIND may hold the
-  -- node scope, because an agent that IS the mastermind is the operator's own surface. Set only by the
-  -- operator (the /mastermind control, or M.set_session_mastermind from an operator path), journalled,
-  -- and never by a model tool call (session isolation, item 7 round 2).
-  add_column("sessions", "mastermind", "INTEGER NOT NULL DEFAULT 0")
   add_column("sessions", "summary", "TEXT NOT NULL DEFAULT ''")
   add_column("sessions", "summarized_until", "INTEGER NOT NULL DEFAULT 0")
   add_column("sessions", "updated_at", "REAL NOT NULL DEFAULT 0")
@@ -888,27 +883,6 @@ function M.ensure_session_choose(user_id, node_id, title, opts)
       " is being served by pid " .. tostring(live.pid) .. ", so this run started " .. tostring(started)
   end
   return M.start_session(node_id, title or "chat", { user_id = user_id, node_id = node_id, title = title or "chat" })
-end
-
--- The operator's mark on one conversation (item 7 round 2). It is a session COLUMN, written by an
--- operator path and journalled, so a model tool call cannot set it and a marked session does not have to
--- assert anything in its own arguments.
-function M.session_mastermind(session_id)
-  if type(session_id) ~= "string" or session_id == "" then return false end
-  local rows = query("SELECT mastermind FROM sessions WHERE id=?", {session_id})
-  return rows[1] ~= nil and tonumber(rows[1].mastermind) == 1
-end
-
--- Mark (or unmark) a session as the mastermind. by is the operator who decided it, and the change is
--- journalled: a node-wide capability that leaves no line is a capability nobody can review.
-function M.set_session_mastermind(session_id, on, by)
-  if type(session_id) ~= "string" or session_id == "" then return nil, "session_required" end
-  if not M.session(session_id) then return nil, "unknown_session" end
-  exec("UPDATE sessions SET mastermind=? WHERE id=?", {on and 1 or 0, session_id})
-  M.journal("session_mastermind", session_id, {
-    id = session_id, mastermind = on and true or false, by = tostring(by or ""), at = host.now(),
-  })
-  return M.session_mastermind(session_id)
 end
 
 function M.session(session_id)

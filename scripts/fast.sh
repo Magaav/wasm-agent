@@ -2452,7 +2452,7 @@ WA_BIN="$bin" WA_TEST_SCRATCH_HOME=1 check ancestry-window bash scripts/test-anc
 # repository and a stub wa. Seconds, and no node, no cargo, no model - it proves the runner's environment,
 # the done marker with its rc and the failure count without launching a session.
 check mission bash scripts/test-mission.sh
-# The mission verb in the CLI (change/mastermind item 2): launch -> start -> status -> stop against a
+# The mission verb in the CLI: launch -> start -> status -> stop against a
 # scratch root and a stub CLI, and the refusals that keep a second writer out of one worktree.
 check mission-verb bash scripts/test-mission-verb.sh
 # A CHANGE THAT REACHES A RUNNING WORKER (Victor 22/11, steer-running-worker): `mission.sh amend` appends the
