@@ -34,7 +34,7 @@ function answer(body) {
   if (toolCommand && !fromTool) {
     toolCalls++;
     return { message: { role: 'assistant', content: null, tool_calls: [{ index: 0, id: 'local-token-call-' + toolCalls, type: 'function',
-      function: { name: 'bash', arguments: JSON.stringify({ command: toolCommand }) } }] }, finish: 'tool_calls' };
+      function: { name: 'run', arguments: JSON.stringify({ code: 'return await tools.bash(' + JSON.stringify({ command: toolCommand }) + ');' }) } }] }, finish: 'tool_calls' };
   }
   return { message: { role: 'assistant', content: 'finished' }, finish: 'stop' };
 }
