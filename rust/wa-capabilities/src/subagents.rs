@@ -1727,7 +1727,7 @@ fn capture_for(inner: &Inner, session: &str, cancel: &Arc<AtomicBool>, payload: 
     if let Some(task) = tasks.values_mut().find(|task| task.session_id == session
         && Arc::ptr_eq(&task.cancel, cancel) && task.state == "running" && !task.settled) {
         if let Some(h) = task.execution.as_mut() { h.event(&event,h.now()); }
-        if matches!(event["type"].as_str(), Some("execution_attempt" | "execution_delta" | "execution_end")) {
+        if matches!(event["type"].as_str(), Some("execution_attempt" | "execution_retry" | "execution_delta" | "execution_end")) {
             return true;
         }
         // Append original event before presentation. Retained per task; no automatic deletion.
@@ -1866,6 +1866,7 @@ mod tests {
             // A controlled runner: hold for inspection, then resume this same task once.
             let (release, wait) = std::sync::mpsc::channel();
             let cancel = CURRENT.with(|slot| slot.borrow().as_ref().unwrap().cancel.clone());
+            assert!(remaining_budget().is_none(), "observation must not limit worker lifetime");
             send.send((cancel, release)).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())
         }));
@@ -1886,6 +1887,9 @@ mod tests {
         };
         emit(&first, json!({"type":"round","n":99}));
         emit(&second, json!({"type":"execution_attempt","timeout_ms":5000}));
+        emit(&second, json!({"type":"execution_retry","state":"waiting","wait_ms":500}));
+        emit(&second, json!({"type":"execution_retry","state":"attempting","window_ms":5000,"elapsed_ms":500}));
+        assert!(status()["execution"]["last_progress_kind"].is_null());
         emit(&second, json!({"type":"execution_delta"}));
         emit(&second, json!({"type":"execution_end","meaningful":true}));
         let view = status();
@@ -1893,7 +1897,8 @@ mod tests {
         let h = &view["execution"];
         assert_ne!(h["generation"], generation);
         assert_eq!(h["step"], 0);
-        assert_eq!(h["attempts"], 1);
+        assert_eq!(h["attempts"], 2);
+        assert_eq!(h["retry_count"], 1);
         assert_eq!(h["last_progress_kind"], "reply");
         assert_eq!(manager.summary()["tasks"][0]["execution"]["generation"], h["generation"]);
         let path = manager.inner.root.join("fixture/events.sqlite");

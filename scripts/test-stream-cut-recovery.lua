@@ -153,6 +153,54 @@ do
   check(regular:run('control') == 'fallback' and #events == 0, 'no health markers in ordinary runs')
 end
 
+do
+  local wire = dofile('lua/core/subscription_wire.lua')
+  -- The UI preview stops growing; execution can still be making progress. Its
+  -- truncation notice, padding, and a repeated aggregate are not fresh fragments.
+  local markers = {}
+  local fragments = wire.session({child_health=function(e) markers[#markers+1]=e end})
+  local function feed(kind, fields)
+    fields.type, fields.output_index = 'response.'..kind, 0
+    fragments.event('', json.encode(fields))
+  end
+  feed('output_item.added', {item={id='private',type='function_call',name='private',call_id='private'}})
+  local prefix = string.rep(' ', wire.DECISION_PREVIEW_CHARS + 1)
+  feed('function_call_arguments.delta', {delta=prefix})
+  feed('function_call_arguments.delta', {delta='{"private":'})
+  feed('function_call_arguments.delta', {delta='true}'})
+  feed('function_call_arguments.done', {arguments=prefix..'{"private":true}'})
+  check(#markers==2 and markers[1].type=='execution_delta' and markers[2].type=='execution_delta'
+    and not json.encode(markers):find('private'), 'only new nonblank argument fragments advance health')
+
+  -- Compaction uses the subscription SSE reader without a presentation stream.
+  -- A reconnect and its delay are still observable, but never its discarded text.
+  local sse, clock = host.http_sse, host.monotonic_ms
+  local tries = 0
+  markers = {}
+  env.WASM_AGENT_SUBSCRIPTION_TRANSPORT_RETRIES = '1'
+  wire.credential_provider = function() return {access='fixture',account_id='fixture'} end
+  host.monotonic_ms = function() return 1000 + tries * 100 end
+  host.http_sse = function(_, _, _, _, line)
+    tries = tries + 1
+    if tries == 1 then return json.encode({status=503,body='private refusal'}) end
+    local function send(event) line('data: '..json.encode(event)); line('') end
+    send({type='response.output_item.added',output_index=0,item={type='message',phase='final_answer'}})
+    send({type='response.output_text.delta',output_index=0,delta='private summary'})
+    send({type='response.output_item.done',output_index=0,item={type='message',phase='final_answer',
+      content={{type='output_text',text='private summary'}}}})
+    send({type='response.completed',response={status='completed'}})
+    return json.encode({status=200,termination='eof'})
+  end
+  wire.complete('gpt-6.1-sol',{{role='user',content='private input'}},nil,false,
+    {timeout_seconds=10,child_health=function(e) markers[#markers+1]=e end})
+  host.http_sse, host.monotonic_ms = sse, clock
+  env.WASM_AGENT_SUBSCRIPTION_TRANSPORT_RETRIES = nil
+  check(tries==2 and #markers==3 and markers[1].type=='execution_retry' and markers[1].wait_ms==500
+    and markers[2].state=='attempting' and markers[2].window_ms==10000 and markers[2].elapsed_ms==100
+    and markers[3].type=='execution_delta' and not json.encode(markers):find('private'),
+    'silent retry reports only clocks, state and actual fragment markers: '..json.encode(markers))
+end
+
 -- ------------------------------------------------------------------ recovery policy
 local now = 1000000
 local function st(state, detail, at) return { state = state, detail = detail or "", at = at or now - 10 } end

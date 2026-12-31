@@ -2170,6 +2170,11 @@ function M.complete(messages, tools, stream, opts)
   return M.complete_with(M.settings().model, messages, tools, stream, opts)
 end
 
+local function complete_reply(result)
+  return result.finish_reason ~= 'length' and result.stream_complete ~= false
+    and (#(result.tool_calls or {}) > 0 or M.visible_text(result.content) ~= '')
+end
+
 -- Same, with an explicit model: used by compaction (a cheaper summariser when
 -- WASM_AGENT_LLM_SUMMARY_MODEL is set, otherwise the main model).
 function M.complete_with(model, messages, tools, stream, opts)
@@ -2181,14 +2186,16 @@ function M.complete_with(model, messages, tools, stream, opts)
   -- budgets, and returns the same result shape this function does. A missing capability or an unset flag
   -- leaves every line below untouched, with one log line saying so (never a silent fallback).
   if gateway.enabled() then
-    if opts.child_health then opts.child_health({type='execution_attempt', timeout_ms=opts.timeout_ms}) end
-    local ok, served = pcall(gateway.complete, M, model, messages, tools, stream, opts)
-    if opts.child_health then
-      opts.child_health({type='execution_end', meaningful=ok and type(served)=='table'
-        and served.stream_complete~=false and served.finish_reason~='length'
-        and (#(served.tool_calls or {})>0 or M.visible_text(served.content)~='')})
+    local served
+    if opts.child_health and type(host.model_gateway) == 'function' then
+      opts.child_health({type='execution_attempt', timeout_ms=opts.timeout_ms})
+      local ok
+      ok, served = pcall(gateway.complete, M, model, messages, tools, stream, opts)
+      opts.child_health({type='execution_end', meaningful=ok and type(served)=='table' and complete_reply(served)})
+      if not ok then error(served, 0) end
+    else
+      served = gateway.complete(M, model, messages, tools, stream, opts)
     end
-    if not ok then error(served, 0) end
     if served ~= nil then return served end
   end
   local settings = M.settings()
@@ -2287,8 +2294,13 @@ function M.complete_with(model, messages, tools, stream, opts)
   -- Phase clocks start at the provider boundary, after local checks. No content,
   -- request identity or tool arguments go to the health accumulator.
   if opts.child_health then
-    local seconds = stream and not codex and not messages_api and M.first_response_seconds(opts.context_tokens)
-      or tonumber(host.getenv('WASM_AGENT_HTTP_RESPONSE_TIMEOUT')) or 120
+    -- Mirror host.agent_for_stream: zero disables only the per-call override,
+    -- and a longer override cannot extend the process response timeout.
+    local seconds = tonumber(host.getenv('WASM_AGENT_HTTP_RESPONSE_TIMEOUT')) or 120
+    if stream and not codex and not messages_api then
+      local first = M.first_response_seconds(opts.context_tokens)
+      if first > 0 then seconds = math.min(seconds, first) end
+    end
     opts.child_health({type='execution_attempt', timeout_ms=seconds*1000})
   end
   local ok,result=pcall(function()
@@ -2393,10 +2405,7 @@ function M.complete_with(model, messages, tools, stream, opts)
     if opts.on_call_end then opts.on_call_end(observation,opts.kind or 'model_call') end
     error(result)
   end
-  local visible=M.visible_text(result.content)
-  local has_tools=#(result.tool_calls or {})>0
-  local meaningful=has_tools or visible~=""
-  local complete=result.finish_reason~="length" and result.stream_complete~=false and meaningful
+  local complete = complete_reply(result)
   if opts.child_health then opts.child_health({type="execution_end", meaningful=complete}) end
   if complete and provider.api_key~='' then
     record_serving_success(provider,body.model,serving_request_binding,result)

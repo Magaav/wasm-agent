@@ -207,7 +207,12 @@ check(tostring(problem):find('model_gateway_label_not_allowed', 1, true) ~= nil,
 -- A missing capability is a reason to run the native path with a log line, never a silent failure.
 host.model_gateway = nil
 local before = #sent
-local fell_back = routed.complete_with('deepseek-v4.1-flash', messages, tools, true, { session_id = sid, kind = 'step' })
+local health = {}
+env.WASM_AGENT_HTTP_RESPONSE_TIMEOUT='25'
+local fell_back = routed.complete_with('deepseek-v4.1-flash', messages, tools, true, {
+  session_id = sid, kind = 'step', child_health=function(e) health[#health+1]=e end })
+check(#health == 2 and health[1].type=='execution_attempt' and health[1].timeout_ms==25000
+  and health[2].meaningful==true, 'only the native request counts, with its effective header deadline')
 check(fell_back and fell_back.content == 'native answer', 'a missing capability falls back to the native path')
 check(#sent == before + 1, 'the fallback really served the turn natively')
 

@@ -94,7 +94,7 @@ impl Health {
                 self.enter("agent", t, 0)
             }
             "execution_attempt" => self.attempt(t, timeout),
-            "retry" if e["state"] == "attempting" => {
+            "retry" | "execution_retry" if e["state"] == "attempting" => {
                 // subscription_wire retries inside one provider call. They inherit
                 // its original window, not a new full request budget.
                 let budget = e["window_ms"].as_u64().map_or(timeout, |window| {
@@ -111,14 +111,11 @@ impl Health {
                 self.enter("agent", t, 0)
             }
             "status" if e["provider_retry"] == "attempt" => self.retry(t, wait),
-            "retry" if e["state"] == "waiting" => self.retry(t, wait),
+            "retry" | "execution_retry" if e["state"] == "waiting" => self.retry(t, wait),
             "execution_delta" => self.fragment(t),
             "delta" | "reasoning" | "reasoning_delta" | "commentary_delta" | "pending_delta"
                 if e["complete"] != true && nonblank(&e["text"]) =>
             {
-                self.fragment(t)
-            }
-            "decision" if e["complete"] != true && nonblank(&e["arguments_text"]) => {
                 self.fragment(t)
             }
             "tool_call_delta" if nonblank(&e["arguments"]) => self.fragment(t),
@@ -128,9 +125,15 @@ impl Health {
                 wait.unwrap_or(timeout),
             ),
             "tool_result" => {
-                if e["failed"] == true || !e["result"]["error"].is_null() {
+                if e["failed"] == true
+                    || e["result"]["ok"] == false
+                    || !e["result"]["error"].is_null()
+                {
                     self.failures += 1;
-                } else if e["cancelled"] != true
+                } else if self.phase != "wait"
+                    && e["cancelled"] != true
+                    && e["result"]["cancelled"] != true
+                    && e["result"]["settled"] != false
                     && e["waiting"] != true
                     && e["result"]["deferred"] != true
                     && !e["result"].is_null()
@@ -332,6 +335,8 @@ mod tests {
         }
         for event in [
             json!({"type":"ping"}),
+            // A cumulative UI preview can grow a truncation notice from padding alone.
+            json!({"type":"decision","arguments_text":"… [preview only]","arguments_truncated":true}),
             json!({"type":"delta","text":"  "}),
             json!({"type":"tool_call_delta","arguments":""}),
             json!({"type":"status","text":"keepalive"}),
@@ -349,6 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn await_completion_and_reconnects_do_not_rearm_a_stall() {
+        let mut h = Health::new("fixture".into());
+        h.event(&json!({"type":"execution_attempt","timeout_ms":1000}), 0);
+        h.observe(1000);
+        h.observe(11000);
+        for (i, event) in [
+            json!({"type":"retry","state":"waiting","wait_ms":500,"reason":"private"}),
+            json!({"type":"retry","state":"attempting","window_ms":60000,"elapsed_ms":12000}),
+            json!({"type":"retry","state":"recovered"}),
+            json!({"type":"execution_end","meaningful":false}),
+            json!({"type":"tool","name":"private","wait_ms":600000}),
+            // A plain answer to an explicit await need not carry a pending marker.
+            json!({"type":"tool_result","result":{"settled":true,"text":"private"}}),
+        ]
+        .iter()
+        .enumerate()
+        {
+            h.event(event, 12000 + i as u64 * 1000);
+        }
+        let view = h.view_at(18000);
+        assert_eq!(view["health"], "stalled");
+        assert_eq!(view["progress_age_ms"], 18000);
+        assert!(view["last_progress_kind"].is_null());
+        assert!(!view.to_string().contains("private"));
+        h.event(&json!({"type":"tool"}), 19000);
+        h.event(&json!({"type":"tool_result","result":{"code":0}}), 20000);
+        assert_eq!((h.progress, h.stalls, h.episode), (20000, 0, 1));
+    }
+
+    #[test]
     fn wait_and_non_success_are_not_progress() {
         let mut h = Health::new("fixture".into());
         h.event(&json!({"type":"tool","wait_ms":7200000}), 10);
@@ -357,6 +392,9 @@ mod tests {
         for event in [
             json!({"type":"tool_result","waiting":true,"result":{"state":"running"}}),
             json!({"type":"tool_result","result":{"deferred":true}}),
+            json!({"type":"tool_result","result":{"settled":false}}),
+            json!({"type":"tool_result","result":{"cancelled":true}}),
+            json!({"type":"tool_result","result":{"ok":false}}),
             json!({"type":"tool_result","failed":true,"result":{"code":1}}),
             json!({"type":"tool_result","cancelled":true,"result":{}}),
         ] {

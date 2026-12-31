@@ -644,6 +644,9 @@ function M.session(opts)
   end
 
   local function tool_delta(slot, delta)
+    -- The decision preview is cumulative, decorated and capped. Observe only
+    -- fresh argument bytes, even after the preview stops updating.
+    if opts.child_health and delta:find('%S') then opts.child_health({type='execution_delta'}) end
     state.blocks[slot.index].partial_json = (state.blocks[slot.index].partial_json or '') .. delta
     local decision = state.decisions[slot.index]
     if not decision then
@@ -1101,13 +1104,20 @@ local function complete_attempt(model, messages, tools, stream, opts, reasoning,
     end
     -- Unlike http_stream, http_sse installs no CLI forwarder. The server's
     -- run listener already calls host.stream; deliver to exactly one sink.
-    if not stream then return end
+    if not stream then
+      -- A child summary still streams on the wire. No summary text goes to
+      -- the event journal or the health accumulator.
+      if opts.child_health and event.text and event.text:find('%S') then
+        opts.child_health({type='execution_delta'})
+      end
+      return
+    end
     if opts.on_provider_event then opts.on_provider_event(event)
     else host.stream(json.encode(event)) end
   end
   local started = recovery.started
   local session = M.session({stream_id = stream_id, run_id = opts.run_id, emit = emit, started_ms = started,
-    new_id = host.uuid})
+    new_id = host.uuid, child_health = opts.child_health})
   recovery.session=session
   local line = session.line
   local counted = 0
@@ -1238,7 +1248,12 @@ function M.complete(model,messages,tools,stream,opts,reasoning)
         if stream then host.stream(json.encode({type='checkpoint',seq=seq})) end
       end
     end
-    if stream then host.stream(json.encode(event)) end
+    if stream then
+      host.stream(json.encode(event))
+    elseif opts.child_health and (state=='waiting' or state=='attempting') then
+      opts.child_health({type='execution_retry', state=state, wait_ms=wait,
+        elapsed_ms=event.elapsed_ms, window_ms=timeout})
+    end
   end
   for attempt=0,limit do
     stop()

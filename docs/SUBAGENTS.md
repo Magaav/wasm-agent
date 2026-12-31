@@ -524,7 +524,7 @@ is returned by lookup; chat watch loops should use it instead of global discover
   "recovery_error": null }
 ```
 
-`active` is `queued + running`. `queued` counts admitted children waiting for a
+`active` is `queued + running`. `queued` counts admitted children waiting for an
 execution slot; paused children hold no slot. A running child with a
 pending cancellation whose execution has not stopped is still
 active. `recovery_error` is non-null when a durable record could not be read; in
@@ -548,11 +548,17 @@ model output. Do not compare clocks or carry samples between generations.
   since any captured event. `progress_age_ms` measures time since meaningful work
   (from dispatch if none). `last_progress_elapsed_ms` and `last_progress_kind`
   are null until a nonblank model fragment, completed reply or successful tool
-  result (`fragment`, `reply`, `tool`). Keepalives, retries, deferred waits,
-  failures and cancellations do not advance that clock.
+  result (`fragment`, `reply`, `tool`). Fresh argument fragments count beyond
+  the UI preview cap. Preview updates, keepalives, reconnect notices, backoffs,
+  explicit awaits (even if they return a settled task), deferred results, failures
+  and cancellations do not advance that clock. Progress describes execution,
+  not a guarantee the work will be committed or the task will succeed.
 - `deadline_elapsed_ms` is the observed phase horizon on the same monotonic clock
   or null if unspecified. It is **not** a worker timeout. `attempts` counts provider
-  boundaries including summaries and observed reconnects; `retry_count` counts
+  boundaries including summaries and observed reconnects (not a missing gateway
+  or its opaque internal requests); `retry_count` counts
   announced retries. The existing sampler supplies `health`, `consecutive_stalls`,
   `cause` and `episode` ([calibration](CHILD-STALLS.md)). Reading status neither
-  samples again nor schedules work.
+  samples again nor schedules work. A wait or provider deadline does not change
+  the child's lifetime; no deadline is added to an unlimited worker. Observation
+  does not enable alerts or poll a model.
