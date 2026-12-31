@@ -2263,7 +2263,19 @@ async function commandProve(options) {
     // proof's base lock.
     const env = proveEnvironment(checksEnvironment(canonical), base, slot.slot,
       Math.max(1, proveSlotHolders(items, proveSlots()).length));
-    const planRun = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
+    // Opt in only after provisioning a private, node-local pool. The authoring tree still
+    // owns the merge and the after-check; neither the plan nor the build may write there.
+    const pool = env.WA_VERIFICATION_STATE ? ['python3', path.join(SELF_ROOT, 'factory', 'verification-pool.py'),
+      '--state', env.WA_VERIFICATION_STATE, 'run', '--repo', canonical, '--commit', head, '--owner', branch, '--'] : [];
+    const [planner, ...args] = [...pool, 'bash', 'scripts/ship-check.sh', '--plan'];
+    const planRun = spawnSync(planner, args, {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
+    if (pool.length && planRun.status !== 0) {
+      // A failed admission isn't a red plan or permission to retry in the authoring tree.
+      const why = 'verification planning failed: ' + String(planRun.error || planRun.stderr || planRun.status).trim().slice(-2000);
+      finishProof(items, {...proofFacts, sha: head, ended_at: now(), verdict: 'died', why, logFacts: parseProofLog('')});
+      quiet(why);
+      return {ok: false, exit: 75, branch, tree: head, base, why};
+    }
     const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
     const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
     const log = path.join(dir, 'prove-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.log');
@@ -2277,7 +2289,8 @@ async function commandProve(options) {
     // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
     quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority (prove slot ' + slot.slot + ' of ' + proveSlots() + ')');
     const started = Date.now();
-    const placed = outsideWa({command: LOW_CMD(SHIP_CHECK), cwd: worktree.path, say: quiet,
+    const command = pool.length ? [...pool, 'bash', '-c', LOW_CMD(SHIP_CHECK)].map(shellQuote).join(' ') : LOW_CMD(SHIP_CHECK);
+    const placed = outsideWa({command, cwd: worktree.path, say: quiet,
       env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
     const captured = await captureCommand({cwd: worktree.path, command: placed.command, log, env: placed.env});
     const took = Math.round((Date.now() - started) / 1000);
