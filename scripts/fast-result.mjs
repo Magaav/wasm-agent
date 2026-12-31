@@ -37,8 +37,67 @@ function rows(text) {
     .map(line => line.split('\t'));
 }
 
-/** Build the result object from the runner's three tab-separated tables. Pure: no clock, no files. */
-export function buildResult({results = '', env = '', summary = '', skips = ''} = {}) {
+// Only the final verdict table is authoritative. Never infer a pass from a store,
+// shared journal, zero duration, missing row or another worker's ledger hit.
+function shadowReport(checks, skips, dir) {
+  const holes = new Set(skips.map(s => s.check));
+  const report = {mode: 'shadow', binary_only_rows: 0, binary_only_worker_ms: 0,
+    predicted_reuse: 0, predicted_worker_ms: 0,
+    disagreements: 0, examples: [], excluded: 0, reasons: {},
+    lua_span_ms: null, critical_tail_ms: null, last_finisher: null};
+  let first = Infinity, last = -Infinity, second = -Infinity, lastStart, complete = true;
+  for (const row of checks) {
+    if (row.section !== 'lua') continue;
+    if (row.reused || row.status === 'skip') { report.excluded++; continue; }
+    const timed = [row.started_ms, row.ms].every(n => Number.isSafeInteger(n) && n >= 0);
+    if (timed) {
+      first = Math.min(first, row.started_ms);
+      const end = row.started_ms + row.ms;
+      if (end > last) {
+        second = last; last = end; lastStart = row.started_ms;
+        report.last_finisher = row.name.slice(0, 160);
+        report.last_prediction = null;
+      } else second = Math.max(second, end);
+    } else complete = false;
+    if (row.environment || holes.has(row.name) || !timed || !Number.isInteger(row.exit)
+        || (row.exit === 0) !== (row.status === 'pass')) { report.excluded++; continue; }
+    const file = /^scripts\/(test-[\w.-]{1,140}\.lua)$/.exec(row.name)?.[1];
+    let prediction;
+    if (file) {
+      try {
+        const target = path.join(dir, file);
+        const stat = fs.lstatSync(target);
+        if (stat.isFile() && stat.size <= 16) prediction = readIfPresent(target);
+      } catch { /* absent prediction is unknown */ }
+    }
+    const reason = ['reuse\n', 'linked\n', 'changed\n'].includes(prediction) ? prediction.trim() : 'unknown';
+    report.reasons[reason] = (report.reasons[reason] || 0) + 1;
+    if (row.started_ms + row.ms === last) report.last_prediction = reason;
+    // The broad binary-only observation is not the narrower reuse prediction.
+    if (reason === 'linked' || reason === 'reuse') {
+      report.binary_only_rows++;
+      report.binary_only_worker_ms += row.ms;
+    }
+    if (reason !== 'reuse') continue;
+    report.predicted_reuse++;
+    report.predicted_worker_ms += row.ms;
+    if (row.status === 'fail') {
+      report.disagreements++;
+      if (report.examples.length < 8) report.examples.push({name: row.name, exit: row.exit});
+    }
+  }
+  // xargs exposes no predecessor chain. Measure the final worker's exclusive
+  // tail at the Lua barrier, not wall savings or a simulated reschedule.
+  if (complete && last >= first) {
+    report.lua_span_ms = last - first;
+    report.critical_tail_ms = last - Math.max(second, lastStart);
+    if (last === second) report.last_finisher = report.last_prediction = null;
+  } else report.last_finisher = report.last_prediction = null;
+  return report;
+}
+
+/** Build the result object from the runner's three tab-separated tables. Optional shadow files are diagnostics only. */
+export function buildResult({results = '', env = '', summary = '', skips = '', shadowDir} = {}) {
   const environment = {};
   for (const [key, value] of rows(env)) if (key) environment[key.replace(/:$/, '')] = value ?? '';
   const totals = {};
@@ -86,6 +145,7 @@ export function buildResult({results = '', env = '', summary = '', skips = ''} =
     },
     // Holes inside passing rows: a suite that could not run half of itself says so on its own stdout
     // (`SKIP <test>: <reason>`), and a green row with thirty skips is not the same fact as a green row.
+    ...(shadowDir ? {ledger_shadow: shadowReport(checks, named, shadowDir)} : {}),
     named_skips: named,
     checks,
   };
@@ -108,6 +168,7 @@ function main(argv) {
     results: readIfPresent(options.results),
     env: readIfPresent(options.env),
     skips: readIfPresent(options.skips),
+    shadowDir: options['ledger-shadow'],
     summary: readIfPresent(options.summary),
   });
   fs.mkdirSync(path.dirname(path.resolve(options.out)), {recursive: true});

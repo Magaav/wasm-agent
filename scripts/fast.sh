@@ -2736,7 +2736,7 @@ printf 'ok\t%s\nexit_code\t%s\nelapsed_seconds\t%s\nverdict\t%s\n' \
 result_file="${WA_FAST_RESULT:-$(git rev-parse --git-path wa-fast-result.json 2>/dev/null || printf '%s' "$ROOT/wa-fast-result.json")}"
 if command -v node >/dev/null 2>&1; then
   node scripts/fast-result.mjs --results "$work/results.tsv" --env "$work/env.tsv" \
-    --skips "$NAMED_SKIPS" --summary "$work/summary.tsv" --out "$result_file" \
+    --skips "$NAMED_SKIPS" --summary "$work/summary.tsv" --out "$result_file" --ledger-shadow "${WA_LEDGER_SHADOW_DIR:-}" \
     || echo "fast: result NOT written (scripts/fast-result.mjs exited $?); the verdict below still stands"
 else
   echo "fast: result SKIPPED (node is not on PATH, so scripts/fast-result.mjs cannot write the JSON)"

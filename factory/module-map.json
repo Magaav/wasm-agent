@@ -34392,7 +34392,8 @@
       "id": "shell-ledger-src-main",
       "kind": "shell",
       "paths": [
-        "scripts/ledger/src/main.rs"
+        "scripts/ledger/src/main.rs",
+        "scripts/ledger/shadow.py"
       ],
       "checks": [
         "cli-help",

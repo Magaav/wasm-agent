@@ -504,6 +504,11 @@ fn keep(trace: &Path, args: &Args, seconds: f64) -> Result<usize, String> {
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
     let mut body = format!("name\t{}\nsecs\t{:.3}\nat\t{}\n", args.name, seconds, now());
     for (key, value) in &inputs { body.push_str(&format!("i\t{}\t{}\n", key, value)); }
+    // Metadata only. Not an `i` line: neither the presence nor the value can
+    // satisfy (or add) a lookup input. Old records simply have no prediction.
+    if args.name.starts_with("lua:scripts/") {
+        if let Some(key) = shadow_key() { body.push_str(&format!("shadow-v1\t{key}\n")); }
+    }
     // Named by time and content, so two worktrees storing at once never collide and newest sorts last.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let file = dir.join(format!("{:020}-{}.rec", nanos, &sha_bytes(body.as_bytes())[..16]));
@@ -675,12 +680,16 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
 // call lookup/current: the report neither searches for a hit nor replays Git questions.
 fn comparison_record(path: &str) -> Result<(String, BTreeMap<String, String>), String> {
     let body = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    comparison_body(&body)
+}
+
+fn comparison_body(body: &str) -> Result<(String, BTreeMap<String, String>), String> {
     let mut name = None;
     let mut inputs = BTreeMap::new();
     for line in body.lines() {
         match line.splitn(3, '\t').collect::<Vec<_>>().as_slice() {
             ["name", value] if name.is_none() => name = Some(*value),
-            ["secs" | "at", _] => (),
+            ["secs" | "at" | "shadow-v1", _] => (),
             ["i", key, value] if !key.is_empty() => {
                 if inputs.insert((*key).to_owned(), (*value).to_owned()).is_some() {
                     return Err("duplicate input key".into());
@@ -723,6 +732,72 @@ fn compare_lua(argv: &[String]) {
     }
 }
 
+fn digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn shadow_key() -> Option<String> {
+    let key = std::env::var("WA_LEDGER_SHADOW_KEY").ok()?;
+    let (host, environment) = key.split_once(':')?;
+    (digest(host) && digest(environment)).then_some(key)
+}
+
+// Called separately, AFTER a real miss, never by lookup. Ask only about
+// the latest stored green. Don't promote records, replay Git, journal, or
+// let the hypothetical answer affect the exit status of `check`.
+fn shadow(args: &Args) -> Option<&'static str> {
+    let key = shadow_key()?;
+    let (host, environment) = key.split_once(':')?;
+    let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
+    let mut newest = None;
+    for (i, entry) in fs::read_dir(dir).ok()?.enumerate() {
+        if i >= 64 { return None; }
+        let file = entry.ok()?.path();
+        if file.extension().is_some_and(|e| e == "rec") { newest = newest.max(Some(file)); }
+    }
+    let file = newest?;
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > 512 * 1024 { return None; }
+    let body = fs::read_to_string(&file).ok()?;
+    // In particular, never trust a truncated set of reads.
+    if !file.file_stem()?.to_str()?.ends_with(&format!("-{}", &sha_bytes(body.as_bytes())[..16])) { return None; }
+    let (row, inputs) = comparison_body(&body).ok()?;
+    let mut stamps = body.lines().filter_map(|line| line.strip_prefix("shadow-v1\t"));
+    let (prior_host, prior_env) = stamps.next()?.split_once(':')?;
+    if stamps.next().is_some() || !digest(prior_host) || prior_env != environment || row != args.name { return None; }
+    let script = row.strip_prefix("lua:")?;
+    if inputs.get("X:artifact-mode")? != "tree" || inputs.get("X:row")? != "none"
+        || !inputs.get(&format!("T0:{script}"))?.strip_prefix("f:").is_some_and(digest) { return None; }
+    let env = |name| std::env::var(name).ok().filter(|s| digest(s));
+    let compiled = env("WA_LEDGER_COMPILED")?;
+    let notes = env("WA_LEDGER_NOTES")?;
+    let previous = inputs.get("X:artifact-sources")?;
+    let bin = |src: &str| sha_bytes(format!("compiled={src}\nnotes={notes}\n").as_bytes());
+    if !digest(previous) || previous == &compiled || inputs.get("X:artifact-non-lua-embeds")? != &notes
+        || inputs.get("X:bin")? != &bin(previous) || env("WA_LEDGER_BIN_SHA")? != bin(&compiled)
+        || inputs.get("X:runner")? != &env("WA_LEDGER_RUNNER_SHA")? { return None; }
+    // The trace is already transitive: opens by children and staged Lua reads
+    // are recorded too. Embedded, build, Git, absent/ambiguous and novel inputs
+    // have no narrower rule. Keep those rows out of the reusable population.
+    for (k, was) in &inputs {
+        match k.as_str() {
+            "X:artifact-mode" | "X:row" | "X:artifact-sources" | "X:artifact-non-lua-embeds" | "X:bin" | "X:runner" => continue,
+            _ if k.starts_with("T0:") || k.starts_with("T1:") || k.starts_with("A:") => (),
+            _ => return None,
+        }
+        // In particular, a socket, dangling link or unsupported filesystem
+        // object cannot be evidence, even if its marker remained identical.
+        if !(was == "D" || was.starts_with("m:") || was.starts_with("f:") || was.starts_with("d:")) {
+            return None;
+        }
+        let now = current(k, &args.tree, &args.extra);
+        match comparison_status(k, Some(was), Some(&now)) {
+            "same" => (), "changed" => return Some("changed"), _ => return None,
+        }
+    }
+    Some(if prior_host == host { "reuse" } else { "linked" })
+}
+
 fn why(args: Args) -> ! {
     match lookup(&args, false) {
         Ok(record) => { println!("ledger: {} would be a HIT ({} input(s) unchanged, {:.1} s)", args.name, record.inputs.len(), record.seconds); exit(0) }
@@ -751,6 +826,7 @@ fn main() {
         "run" => run(parse(argv)),
         "why" => why(parse(argv)),
         "compare-lua" => compare_lua(&argv),
+        "shadow" => println!("{}", shadow(&parse(argv)).unwrap_or("unknown")),
         "check" => check(parse(argv)),
         "store" => store_verb(parse(argv)),
         "stats" => stats(),
