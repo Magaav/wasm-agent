@@ -1,3 +1,5 @@
+> Archived original brief. Historical evidence only; not current instructions.
+
 # Mission change/mastermind — orchestration built into the CLI: a session forks itself and runs workers, visible in Fleet View
 
 Victor 18/11: the master mind is "just like Claude here", but built in: from the CLI and from inside any

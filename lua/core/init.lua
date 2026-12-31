@@ -1006,7 +1006,7 @@ elseif command == "turns" then
   if code and code ~= 0 then os.exit(code) end
 
 elseif command == "mission" then
-  -- The mission loop as one verb (item 2 of change/mastermind): launch, start, resume, status, stop, on
+  -- The mission loop as one verb: launch, start, resume, status, stop, on
   -- the agent-control API. The behaviour is scripts/mission.sh's - liveness is the NODE's run, one answer
   -- permits a start, one fresh session per launch, a done file with the rc - and the missions root is
   -- configurable (MISSION_ROOT, then MISSIONS_DIR, then ~/Work/missions), so a test never touches the
