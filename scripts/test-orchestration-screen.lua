@@ -46,7 +46,7 @@ check(mode.set_node_default({enabled=false},{role='guest',user_id='x'}).error=='
 check(mode.set_node_default({enabled=false},{role='master',user_id='master',remote=true}).error=='orchestration_operator_only','a peer is refused')
 check(mode.set_node_default({enabled=false},{role='master',user_id='master',subagent={}}).error=='orchestration_operator_only','a child is refused')
 check(tostring(mode.set_node_default({limit=0},operator).error):find('orchestration_limit_out_of_range',1,true)==1,'limit 0 is refused')
-check(tostring(mode.set_node_default({limit=9},operator).error):find('orchestration_limit_out_of_range',1,true)==1,'limit 9 is refused')
+check(tostring(mode.set_node_default({limit=1.5},operator).error):find('orchestration_limit_out_of_range',1,true)==1,'a fractional limit is refused')
 check(mode.node_default().source=='bootstrap','and nothing was written by a refusal')
 
 -- The lines the screen's rows queue, typed: node off, limit 2, node on, session on/off.
@@ -64,7 +64,6 @@ check(cli.run('node on',{print=say,ctx=ctx}).ok and mode.node_default().enabled=
 local on=cli.run('session on',{print=say,ctx=ctx})
 check(on.ok and mode.read(plain).enabled==true,'session on: '..tostring(said[#said]))
 check(cli.run('session off',{print=say,ctx=ctx}).ok and mode.read(plain).enabled==false,'session off')
-check(cli.run('sideways',{print=say,ctx=ctx}).error=='orchestration_usage' and said[#said]:find('usage: /orchestration',1,true),'an unknown verb prints the usage')
 
 -- The screen: what the node and this session are, and rows that queue exactly those lines.
 local views=cli.views(ctx)
@@ -83,6 +82,26 @@ check(limit_runs[1]=='/orchestration limit 1' and #limit_runs==4,'the limit page
 local printed={}
 cli.run('',{print=function(t) printed[#printed+1]=t end,ctx=ctx})
 check(table.concat(printed,'\n'):find('Orchestration',1,true),'a pipe gets the screen as text')
+
+-- Typed limits go beyond the quick picks. Existing settings and the new maximum reach the same gate.
+for _,n in ipairs({6,8,12})do
+  local result=cli.run('limit '..n,{print=say,ctx=ctx})
+  check(result.ok and mode.node_default().limit==n and tool_policy.limit('subagent')==n,
+    'limit '..n..' reaches the spawn gate: '..said[#said])
+end
+local saved=mode.node_default()
+local refused=cli.run('limit 13',{print=say,ctx=ctx})
+check(tostring(refused.error):find('orchestration_limit_out_of_range',1,true)==1 and refused.effect=='none'
+  and said[#said]:find('from 1 to 12',1,true),'13 is refused with the supported range: '..said[#said])
+check(mode.node_default().revision==saved.revision and tool_policy.limit('subagent')==12,'a refusal preserves the saved limit and revision')
+check(mode.node_default().enabled and not mode.read(plain).enabled,'setting the limit changes neither node nor session permission')
+local updated=cli.views(ctx)
+check(table.concat(updated[1].lines,'\n'):find('12 children running at once per session',1,true),'the screen reads back 12')
+check(table.concat(updated[2].lines,'\n'):find('sets up to 12',1,true),'the limit page advertises 12')
+
+check(cli.run('sideways',{print=say,ctx=ctx}).error=='orchestration_usage' and said[#said]:find('usage: /orchestration',1,true)
+  and said[#said]:find('limit <1-12>',1,true),'an unknown verb prints the usage')
+
 -- The mid-run snapshot draws the same pages.
 local local_views=dofile('lua/core/local_views.lua')
 local named=false

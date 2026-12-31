@@ -22,10 +22,17 @@ W --name busy-silent --seconds 2 -- bash -c 'end=$(( $(date +%s) + 5 )); while [
 ok '[ "$rc" = 5 ] && ! grep -q STALLED "$T/out"' 'a silent command burning CPU for 5 s under a 2 s limit runs to its own exit'
 W --name grandchild --seconds 2 -- bash -c '(setsid bash -c "end=\$(( \$(date +%s) + 5 )); while [ \$(date +%s) -lt \$end ]; do :; done") ; exit 4' > "$T/out" 2>&1; rc=$?
 ok '[ "$rc" = 4 ] && ! grep -q STALLED "$T/out"' 'CPU in a descendant that made its own session counts as progress'
-: > "$T/lock"; ( flock 9; sleep 6 ) 9> "$T/lock" & holder=$!; sleep 0.3
-W --name lock-wait --seconds 2 -- bash -c 'flock "'"$T"'/lock" true; exit 3' > "$T/out" 2>&1; rc=$?
-wait $holder
-ok '[ "$rc" = 3 ] && ! grep -q STALLED "$T/out" && grep -q "watchdog: lock-wait waiting on a lock: flock" "$T/out"' 'a silent wait on a named lock is said once and is not a stall'
+# build-components.sh keeps a flock -o wrapper around the build. Only the inner flock is queued here.
+exec 9> "$T/lock"; flock 9 || exit 1
+sleep 6 & holder=$!; exec 9>&-  # only sleep keeps the lock; the watched tree must not inherit it
+W --name lock-wait --seconds 2 -- flock -o "$T/.src.lock" flock -w 12 -o "$T/lock" bash -c 'exit 3' > "$T/out" 2>&1; rc=$?
+wait "$holder"
+ok '[ "$rc" = 3 ] && ! grep -q STALLED "$T/out" && [ "$(grep -c "waiting on a lock" "$T/out")" = 1 ] &&
+    grep -Fq "watchdog: lock-wait waiting on a lock: flock -w 12 -o " "$T/out"' 'only the blocked waiter is named, once, and its wait is not a stall'
+W --name lock-busy --seconds 2 -- flock -o "$T/.src.lock" bash -c 'while (( SECONDS < 5 )); do :; done; exit 6' > "$T/out" 2>&1; rc=$?
+ok '[ "$rc" = 6 ] && ! grep -Eq "waiting on a lock|STALLED" "$T/out"' 'a lock owner with a busy silent child runs to its own exit without a wait notice'
+W --name lock-idle --seconds 2 -- flock -o "$T/.src.lock" sleep 8 > "$T/out" 2>&1; rc=$?
+ok '[ "$rc" = 124 ] && grep -q "STALLED lock-idle" "$T/out" && ! grep -q "waiting on a lock" "$T/out"' 'a lock owner with an idle child stalls rather than being excused as a waiter'
 # Stopping the watchdog stops the group it started (01/12: an orphaned fast.sh outlived its watchdog).
 WA_STALL_POLL_S=1 bash "$ROOT/scripts/no-progress-watchdog.sh" --items "$T/items" --name stopped --seconds 60 -- bash -c 'sleep 60 & echo $! > "'"$T"'/inner"; wait' > "$T/out" 2>&1 & wpid=$!
 sleep 2; kill -TERM $wpid; wait $wpid; sleep 3
