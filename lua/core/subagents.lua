@@ -62,6 +62,19 @@ local GRAPH_TOOL = "graph"
 local GRAPH_INSTRUCTIONS = " For a navigation question - where is X defined, who calls it, how does A reach B -"
   .. " call `graph` first; use `grep`/`read` for the lines behind the answer."
 
+-- DEPTH LAYERS (Victor 31/12): a spawn call sets how deep the child's tree may go. `depth`
+-- is the number of nested layers allowed under the top-level session: 1 means the child itself
+-- may not spawn; 2 (the default) means its children may not spawn (mastermind -> orchestrator ->
+-- worker); 5 is the most a call may ask for. WASM_AGENT_SUBAGENT_MAX_DEPTH moves the ceiling
+-- later without a code change.
+local DEPTH_DEFAULT = 2
+local DEPTH_MAX = 5
+local function depth_max()
+  local value = tonumber(host.getenv("WASM_AGENT_SUBAGENT_MAX_DEPTH"))
+  if value and value >= 1 then return math.floor(value) end
+  return DEPTH_MAX
+end
+
 -- Built-in profiles. `explore` is the default and is read-only; `guest` is the
 -- only profile a guest may start. The explicit mode reserves its task owner below.
 -- Other broad profiles are a file under
@@ -84,7 +97,7 @@ local BUILTIN = {
     -- blind to the navigation capability the parent already has.
     allowed_tools = { "read", "grep", "ls", "diagnose" },
     resources = {},
-    limits = { max_depth = 0, timeout_seconds = 600, max_output_bytes = 65536 },
+    limits = { max_depth = DEPTH_MAX, timeout_seconds = 600, max_output_bytes = 65536 },
   },
   ['orchestration-worker'] = {
     schema_version=1,id='orchestration-worker',builtin=true,operator_authorized=true,
@@ -93,7 +106,7 @@ local BUILTIN = {
     -- remote" while lane policy and the build lock let a child do neither). agent.lua no longer adds a second paragraph.
     instructions='Own the assigned task in your allocated worktree (session_worktree status names it). Read the project docs and relevant skills, implement with write/edit, self-review honestly and run focused checks. Commit locally with Agent provenance and hand off: do not push, and do not land unless the task explicitly says to land (then integrate is the only way) - the landing lane owns pushes. No build lock: never take it, never run a full build, suite or release gate. Run one check at a time: a Lua row is WASM_AGENT_LUA_ROOT=<worktree> WA_SCRIPT=scripts/test-<name>.lua wa --db <scratch db>; named rows through the fast path are WA_FAST_ALONE=1 WA_FAST_ROWS=<file> bash scripts/fast.sh (checks: WA_FAST_CHECKS=<file>); Rust is cargo test --manifest-path rust/Cargo.toml -p <crate> with a target dir inside your worktree, deleted after. Do not edit canonical files, bypass hooks or force push; never invent verification. If a conflict cannot be resolved safely, report the exact blocker and preserve the work. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Do not spawn children; no polling loop. Report what you committed, what you checked and what you could not; the coordinator lands, installs and follows up.',
     allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','session_worktree','tool_result','integrate','run'},
-    resources={},limits={max_depth=0,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
+    resources={},limits={max_depth=DEPTH_MAX,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
     -- THE LANDING PRESET (subagent redesign step 4, GOAL "Decisions" 5). This used to be a rule in
     -- integrate.lua: "only the orchestration-worker profile may land". It is a LOCK now - may_land, granted
     -- by a parent that holds it - and this preset is what the operator's own session hands to the task
@@ -109,7 +122,7 @@ local BUILTIN = {
     instructions = "Answer from the memory tools only. If the answer is not stored, say so plainly; do not guess.",
     allowed_tools = { "remember", "recall", "memories", "skill", "capabilities" },
     resources = {},
-    limits = { max_depth = 0, timeout_seconds = 300, max_output_bytes = 32768, max_tokens = 100000 },
+    limits = { max_depth = DEPTH_MAX, timeout_seconds = 300, max_output_bytes = 32768, max_tokens = 100000 },
   },
 }
 
@@ -259,7 +272,7 @@ end
 
 -- Resolve a profile for a specific caller: validate it, reject anything that
 -- reaches beyond the caller's own authority, and never let a profile grant the
--- `subagent` tool (a child does not spawn children).
+-- `subagent` tool (a child does not hold that facade; nesting uses `spawn`).
 function M.resolve(id, ctx)
   ctx = ctx or {}
   local profiles, errors = M.profiles()
@@ -318,8 +331,13 @@ function M.resolve(id, ctx)
     end
   end
   local depth = tonumber(ctx.depth) or 1
-  local max_depth = tonumber(host.getenv("WASM_AGENT_SUBAGENT_MAX_DEPTH")) or 1
-  if depth > max_depth then return nil, "depth_exceeded" end
+  local max_depth = depth_max()
+  -- The caller's own cap: the node ceiling, narrowed by the depth its spawner granted it.
+  local cap = max_depth
+  if ctx.subagent and tonumber(ctx.subagent.depth_cap) then
+    cap = math.min(cap, math.floor(tonumber(ctx.subagent.depth_cap)))
+  end
+  if depth > cap then return nil, "depth_exceeded" end
   if depth > 1 and (tonumber(limits.max_depth) or 0) < depth then
     return nil, "profile_depth_exceeded"
   end
@@ -686,6 +704,8 @@ function M.narrow(request, ctx, preset)
       if not held.tools[name] then widened[#widened + 1] = name
       elseif name == 'subagent' then outside[#outside + 1] = name
       elseif name == 'spawn' and request.may_spawn ~= true then outside[#outside + 1] = name
+      elseif name == 'spawn' and request.may_spawn == true then
+        -- spawn travels with may_spawn: a preset need not name the door the lock opens.
       elseif preset and not preset.tools[name] then outside[#outside + 1] = name end
     end
     if #widened > 0 then return nil, widening('tools', table.concat(widened, ', '), names_of(held.tools)) end
@@ -1188,6 +1208,20 @@ function M.start(args, ctx)
   local denied = sibling_guard(args, ctx)
   if denied then return denied end
   ctx = derive_ctx(ctx)
+  -- THE CHILD'S DEEPNESS (Victor 31/12): how many nested layers the child's tree may use.
+  -- `depth` on the call sets it; unset is DEPTH_DEFAULT (2); nothing may ask for more than the
+  -- node ceiling or more than the caller itself was granted - a child can only narrow its depth.
+  local global_depth = depth_max()
+  local requested_depth = args.depth
+  if requested_depth == nil then requested_depth = DEPTH_DEFAULT end
+  if type(requested_depth) ~= "number" or requested_depth ~= requested_depth or requested_depth < 1 then
+    return { error = "depth_invalid", effect = "none", not_started = true,
+      message = "depth must be an integer of at least 1.",
+      fix = "send depth as an integer from 1 to " .. tostring(global_depth) .. ", or omit it for the default " .. tostring(DEPTH_DEFAULT) .. "." }
+  end
+  requested_depth = math.floor(requested_depth)
+  local parent_cap = (ctx.subagent and tonumber(ctx.subagent.depth_cap)) or global_depth
+  local depth_cap = math.min(requested_depth, global_depth, math.floor(parent_cap))
   -- NESTING IS A LOCK (GOAL "Decisions" 1). A child may start a session only when its own locks hold
   -- may_spawn, granted by a parent that held it; the depth cap M.resolve applies still bounds how far the
   -- chain goes, so a granted may_spawn buys one more level and never an unbounded tree.
@@ -1246,8 +1280,14 @@ function M.start(args, ctx)
   local build = M.locked(locks, preset, 'build')
   local steer = M.locked(locks, preset, 'steer')
   -- `spawn` travels with may_spawn: a child that may not spawn keeps no door to it, even when the preset
-  -- or the lock named the tool.
-  if not may_spawn then
+  -- or the lock named the tool; and a child that HOLDS may_spawn keeps the door, even when its preset did
+  -- not name it (the lock is the grant, and the depth cap still bounds how far the chain goes).
+  if may_spawn then
+    if not profile.allowed['spawn'] then
+      profile.allowed_tools[#profile.allowed_tools + 1] = 'spawn'
+      profile.allowed['spawn'] = true
+    end
+  else
     local kept_tools, kept_set = {}, {}
     for _, name in ipairs(profile.allowed_tools) do
       if name ~= 'spawn' then kept_tools[#kept_tools + 1] = name; kept_set[name] = true end
@@ -1452,6 +1492,7 @@ function M.start(args, ctx)
     event_node_id = (nodes.identity() or {}).node_id,
     role = ctx.role,
     depth = ctx.depth,
+    depth_cap = depth_cap,
     timeout_seconds = limits.timeout_seconds,
     idempotency_key = idempotency,
     resources = profile.resources,
@@ -2051,6 +2092,7 @@ function wa_subagent_run(receipt_json)
       nodes = receipt.nodes,
       locks = receipt.locks,
       depth = tonumber(receipt.depth) or 1,
+      depth_cap = tonumber(receipt.depth_cap),
     },
   })
   if not child_ok then

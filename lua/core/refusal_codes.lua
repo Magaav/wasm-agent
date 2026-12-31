@@ -119,6 +119,7 @@ return {
   ['cwd_not_a_directory']='tools.lua',
   ['deploy_refused_by_hook']='update.lua',
   ['deploy_waiting']='nodes.lua',
+  ['depth_invalid']='subagents.lua',
   ['detached_runtime_tree']='update.lua',
   ['dispatch_uncertain']='orchestrator.lua',
   ['duplicate_message_id']='session_view.lua',

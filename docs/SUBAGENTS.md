@@ -258,9 +258,12 @@ Rules, each enforced in `lua/core/subagents.lua`:
   `remote`, `write`, `edit`, `spell_save`, `spell_run` or `spell_export` must set
   `operator_authorized: true`; otherwise the start is refused
   (`profile_not_authorized:<tool>`). `worker` is never a default.
-- **No recursion.** `subagent` is refused inside a child profile, and a child
-  context cannot call the facade at all. Nesting depth defaults to 1: children do
-  not spawn children.
+- **Nesting is bounded by depth layers.** `subagent` is refused inside a child profile, and a
+  child context cannot call the facade at all. A child delegates with `spawn` when its locks hold
+  `may_spawn` (the lock carries the `spawn` tool). A spawn call's `depth` sets how many nested
+  layers the child's tree may use: default 2 (a child may spawn children, and those may not spawn),
+  maximum 5 (`WASM_AGENT_SUBAGENT_MAX_DEPTH` moves the ceiling); a child can only narrow the
+  depth its parent granted.
 - **Cost fails closed.** `max_cost_usd` requires known model rates; an unpriceable
   model refuses the start (`cost_budget_requires_rates`) rather than pretending a
   dollar bound.
@@ -383,7 +386,8 @@ No transcript is summarized, deleted or rewritten by inspection.
 - `await` is **one bounded native wait** on a condition variable; it never makes
   the model poll. A caller waits on its own worker while the child runs on the
   subagent pool, so a parent waiting for a child does not hold the capacity that
-  runs the child. Because children do not spawn children by default, there is no
+  runs the child. Because a child does not hold `subagent` (it delegates with `spawn`, which
+  returns a receipt and wakes its session on completion), there is no nested `await` and so no
   nested-wait deadlock. The wait reports progress to the node-thread heartbeat and
   returns a deferred receipt at its bound; a parent run cancellation interrupts it
   as `await_interrupted` without cancelling the independently supervised child.

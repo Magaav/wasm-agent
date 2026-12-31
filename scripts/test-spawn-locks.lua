@@ -164,30 +164,72 @@ check(held.error ~= 'landing_requires_may_land',
   'a child holding may_land passes the landing guard whatever its profile: ' .. show(held))
 
 -- ============================================================ (d) may_spawn: THE ONE NESTING PERMISSION
-local function child(may_spawn)
-  return { session_id = sid, user_id = 'master', role = 'master',
-    subagent = { id = 'explore', allowed = { read = true, spawn = may_spawn == true }, allowed_tools = { 'read' },
-      depth = 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = may_spawn } }
+local function child(may_spawn, depth_cap)
+  local sub = { id = 'explore', allowed = { read = true, spawn = may_spawn == true }, allowed_tools = { 'read' },
+    depth = 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = may_spawn }
+  if depth_cap ~= nil then sub.depth_cap = depth_cap end
+  return { session_id = sid, user_id = 'master', role = 'master', subagent = sub }
 end
 local nested = subagents.start({ prompt = 'x' }, child(false))
 check(nested.error == 'may_spawn_not_held', 'a child without may_spawn cannot start a session: ' .. show(nested))
+-- DEPTH LAYERS (Victor 31/12): a child that holds may_spawn starts a grandchild by default; the call sets
+-- how many nested layers its tree may use (default 2, max 5), and a child can only narrow what it was given.
 local spawning = subagents.start({ prompt = 'x', profile = 'explore' }, child(true))
-check(spawning.error ~= 'may_spawn_not_held' and spawning.error ~= 'subagent_recursion_forbidden',
-  'a child that holds may_spawn passes the recursion fence: ' .. show(spawning))
-local capped = tonumber(env('WASM_AGENT_SUBAGENT_MAX_DEPTH') or '1') or 1
-if capped <= 1 then
-  check(spawning.error == 'depth_exceeded', 'and the depth cap still bounds the chain: ' .. show(spawning))
-else
-  check(spawning.error ~= 'may_spawn_not_held', 'and the configured depth cap lets it through: ' .. show(spawning))
+check(spawning.subagent_id ~= nil, 'a child that holds may_spawn starts a grandchild by default: ' .. show(spawning))
+check(specs[#specs].depth == 2 and specs[#specs].depth_cap == 2,
+  'the grandchild spec carries the caller level (2) and the default cap of 2 layers: ' .. show(specs[#specs].depth_cap))
+local one_layer = subagents.start({ prompt = 'x', profile = 'explore', depth = 1 }, child(true))
+check(one_layer.subagent_id ~= nil and specs[#specs].depth_cap == 1,
+  'depth=1 grants no layer below the child: ' .. show(specs[#specs].depth_cap))
+local capped_five = subagents.start({ prompt = 'x', profile = 'explore', depth = 9 }, child(true))
+check(capped_five.subagent_id ~= nil and specs[#specs].depth_cap == 5,
+  'depth is capped at the node maximum of 5 layers: ' .. show(specs[#specs].depth_cap))
+local narrowed = subagents.start({ prompt = 'x', profile = 'explore', depth = 5 }, child(true, 2))
+check(narrowed.subagent_id ~= nil and specs[#specs].depth_cap == 2,
+  'a child can only narrow the depth cap it was granted: ' .. show(specs[#specs].depth_cap))
+local bad_depth = subagents.start({ prompt = 'x', profile = 'explore', depth = 0 }, child(true))
+check(bad_depth.error == 'depth_invalid', 'depth 0 is refused by name: ' .. show(bad_depth))
+local function level_session(level, cap)
+  local sub = { id = 'explore', allowed = { read = true, spawn = true }, allowed_tools = { 'read' },
+    depth = level - 1, limits = { timeout_seconds = 60, max_tokens = 1000 }, may_spawn = true }
+  if cap ~= nil then sub.depth_cap = cap end
+  return { session_id = sid, user_id = 'master', role = 'master', subagent = sub }
 end
+local third = subagents.start({ prompt = 'x', profile = 'explore' }, level_session(3, 2))
+check(third.error == 'depth_exceeded', 'level 3 is refused by the default 2-layer cap: ' .. show(third))
+local fifth = subagents.start({ prompt = 'x', profile = 'explore' }, level_session(5, 5))
+check(fifth.subagent_id ~= nil, 'level 5 may spawn under a 5-layer cap: ' .. show(fifth))
+local sixth = subagents.start({ prompt = 'x', profile = 'explore' }, level_session(6, 5))
+check(sixth.error == 'depth_exceeded', 'level 6 is refused by the 5-layer cap: ' .. show(sixth))
+-- The node ceiling is one env value: WASM_AGENT_SUBAGENT_MAX_DEPTH=1 restores the old one-layer default.
+local wrapped_env = host.getenv
+host.getenv = function(key)
+  if key == 'WASM_AGENT_SUBAGENT_MAX_DEPTH' then return '1' end
+  return wrapped_env(key)
+end
+local old_default = subagents.start({ prompt = 'x', profile = 'explore' }, ctx)
+check(old_default.subagent_id ~= nil and specs[#specs].depth_cap == 1,
+  'the env ceiling 1 caps the default depth at 1 layer: ' .. show(specs[#specs].depth_cap))
+local old_refused = subagents.start({ prompt = 'x', profile = 'explore' }, child(true))
+check(old_refused.error == 'depth_exceeded', 'and with the env ceiling at 1 a child cannot spawn: ' .. show(old_refused))
+host.getenv = wrapped_env
 
 -- A SPAWNING CHILD CANNOT HAND OUT A PRESET IT DOES NOT HOLD (the clamp, through the surface): the worker
--- preset saves bash, write, edit and may_land, and a read-only child must pass none of them on.
--- Every built-in preset refuses a nested level by its own max_depth, which is the honest reason the clamp
--- below needs a fixture: a REAL grandchild is refused before its locks are read.
-local nested_worker = subagents.start({ prompt = 'x', profile = 'orchestration-worker' }, child(true))
-check(nested_worker.error == 'depth_exceeded' or nested_worker.error == 'profile_depth_exceeded',
-  'a nested level is refused by the depth cap or by the max_depth the preset itself carries: ' .. show(nested_worker))
+-- preset saves bash, write, edit and may_land, and a read-only child must pass none of them on. The child
+-- holds read and may_spawn, so the grandchild gets read plus the spawn door the lock opens, and nothing else.
+local nested_worker = subagents.start({ prompt = 'x', profile = 'orchestration-worker', locks = { may_spawn = true } }, child(true))
+check(nested_worker.subagent_id ~= nil, 'a nested level starts under the 2-layer default: ' .. show(nested_worker))
+local nw = specs[#specs]
+local nw_allowed = {}
+for _, name in ipairs(nw.allowed_tools or {}) do nw_allowed[name] = true end
+check(nw_allowed.read and nw_allowed.spawn and not nw_allowed.bash and not nw_allowed.write and not nw_allowed.integrate,
+  'and the worker preset grants it nothing it does not hold, plus spawn from the may_spawn lock: ' .. show(nw.allowed_tools))
+check(nw.may_spawn == true, 'and the may_spawn lock travels in the spec: ' .. show(nw.may_spawn))
+-- Without the may_spawn lock the child keeps no spawn door, even when the caller holds may_spawn.
+local no_door = subagents.start({ prompt = 'x', profile = 'explore' }, child(true))
+local nd_allowed = {}
+for _, name in ipairs(specs[#specs].allowed_tools or {}) do nd_allowed[name] = true end
+check(no_door.subagent_id ~= nil and not nd_allowed.spawn, 'a child not granted may_spawn gets no spawn tool: ' .. show(specs[#specs].allowed_tools))
 -- The fixture carries depth 0 so the one more level this check needs is allowed by the cap: the clamp is
 -- the policy an OPERATOR profile that does allow nesting meets on its first level down.
 local before_grand = #specs
