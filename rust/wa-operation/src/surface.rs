@@ -70,15 +70,30 @@ impl Channel {
         Ok(())
     }
 }
-impl Manager {
-    pub fn start_surface(&self, spec: Spec) -> io::Result<String> {
-        let source = include_str!("../../../lua/core/surface_wayland.lua")
-            .split_once("return [==[\n")
+// Lua joins only these shipped literals. Never accept source from scene data.
+fn presenter(scene: &Value) -> String {
+    fn literal(lua: &str) -> &str {
+        lua.split_once("return [==[\n")
             .unwrap()
             .1
             .split_once("]==]")
             .unwrap()
-            .0;
+            .0
+    }
+    let base = literal(include_str!("../../../lua/core/surface_wayland.lua"));
+    if scene["layers"]
+        .as_array()
+        .is_some_and(|layers| layers.iter().any(|layer| layer["kind"] == "mesh"))
+    {
+        let mesh = literal(include_str!("../../../lua/core/surface_mesh.lua"));
+        format!("{mesh}{base}")
+    } else {
+        base.to_owned()
+    }
+}
+
+impl Manager {
+    pub fn start_surface(&self, spec: Spec) -> io::Result<String> {
         let scene: Value = serde_json::from_str(spec.stdin.as_deref().unwrap_or_default())?;
         if spec.session.is_empty()
             || spec.program != "/usr/bin/env"
@@ -92,7 +107,7 @@ impl Manager {
                     "-I",
                     "-B",
                     "-c",
-                    source,
+                    presenter(&scene).as_str(),
                 ]
             || scene["action"] != "draw"
         {
@@ -122,6 +137,18 @@ impl Manager {
         c.send(layers)
     }
 }
+#[test]
+fn surface_mesh_source_is_fixed_and_opt_in() {
+    let base = presenter(&json!({"layers":[{"kind":"label","text":"mesh"}]}));
+    let mesh = presenter(&json!({"layers":[{"kind":"circle"},{"kind":"mesh"}]}));
+    assert!(!base.contains("class GLTile:"));
+    assert!(mesh.strip_suffix(&base).unwrap().contains("class GLTile:"));
+    assert_eq!(
+        mesh,
+        presenter(&json!({"layers":[{"kind":"mesh", "shader":"ignored"}]}))
+    );
+}
+
 #[test]
 fn surface_transport() {
     let root = std::env::current_dir()

@@ -64880,6 +64880,16 @@
       ]
     },
     {
+      "id": "lua-core-surface-mesh",
+      "kind": "lua",
+      "paths": [
+        "lua/core/surface_mesh.lua"
+      ],
+      "checks": [
+        "scripts/test-surface.lua"
+      ]
+    },
+    {
       "id": "lua-core-surface-wayland",
       "kind": "lua",
       "paths": [

@@ -23,7 +23,9 @@ local draw={action='draw',ms=2000,view={800,600},layers={
   {kind='box',at={640,75},to={735,220}},
   {kind='ink',points={{125,312},{350,230},{700,450}},width=5,color='#ff66bb',start=50,draw=250},
   {kind='label',at={270,400},text=text,['end']=1700}}}
-for _,a in ipairs({inspect,draw,{action='targets'},{action='halo',ms=500},{action='cancel',op='op-1'}}) do
+local mesh={kind='mesh',at={400,300},radius=120,color='#70f6d7',camera=3,light=-45,spin=800,start=100,['end']=900}
+local crystal={action='draw',ms=1000,layers={{kind='label',text=text,at={50,50}},mesh}}
+for _,a in ipairs({inspect,draw,crystal,{action='targets'},{action='halo',ms=500},{action='cancel',op='op-1'}}) do
   local node,why=contract.validate(params,json.encode(a))
   check(node,why)
   check(not surface.validate(a),a.action)
@@ -84,8 +86,10 @@ check(send(inspect,{subagent={allowed={surface=true}},session_id='A'}).error=='s
 check(send(inspect,{}).error=='surface_session_required','no anonymous owner')
 local bound={session_workspace=function()return {required=true,state='allocated',worktree='/bound'} end}
 check(send(inspect,nil,nil,bound).error=='workspace_execution_context_unsupported','bound workspace')
-os_name='windows'
-check(send(inspect).error=='surface_unsupported_platform','unsupported host')
+for _,platform in ipairs({'windows','macos','android','unknown'}) do
+  os_name=platform
+  check(send(inspect).error=='surface_unsupported_platform' and send(crystal).error=='surface_unsupported_platform',platform)
+end
 os_name='linux'
 for _,a in ipairs({{action='halo',ms=60001},{action='targets',ms=1},{action='draw',layers={}},
   {action='cancel',op='../op-1'},{action='status',op='op-1',ms=750},
@@ -101,6 +105,18 @@ for _,l in ipairs({{kind='path'},{kind='ink',points={{1,2},{1,2}}},
   {kind='arrow',at={1,2},to={2,3},['end']=false}}) do
   check(send({action='draw',layers={l}}).error=='surface_invalid','bad layer')
 end
+for field,value in pairs({camera=2.49,light=181,spin=801,draw=100,shader='x',vertices={},code='x',device='x'}) do
+  local invalid={}
+  for k,v in pairs(mesh) do invalid[k]=v end
+  invalid[field]=value
+  check(send({action='draw',layers={invalid}}).error=='surface_invalid','mesh '..field)
+end
+for _,bad in ipairs({{camera=8},{light=-181},{spin=599},{spin=600.5},{camera=0/0},{spin=false}}) do
+  bad.kind,bad.radius,bad.at='mesh',20,{50,50}
+  check(surface.validate({action='draw',layers={bad}}),'mesh bounds')
+end
+check(send({action='draw',layers={mesh,mesh}}).error=='surface_invalid','one mesh')
+check(send({action='circles',op='op-1',layers={mesh}}).error=='surface_invalid','no mesh appends')
 check(launches==0,'refusal before launch')
 local result=send(draw)
 check(result.state=='starting' and result.op=='op-1' and launches==1 and waits==12,'bounded, no false paint/retry')
@@ -169,6 +185,12 @@ state='running';out='{"state":"painted"}\n';old=true
 local static=send(draw)
 old=false
 check(static.state=='painted' and send({action='circles',op=static.op,layers=circles.layers}).error=='surface_not_owned' and updates==3,'legacy static draw only')
+out='{"state":"painted","mesh_adapter":"cpu"}\n'
+local rendered=send(crystal)
+check(rendered.mesh_adapter=='cpu' and json.decode(request.stdin).layers[2].spin==800,'mesh data and report')
+check(request.args[#request.args]==dofile('lua/core/surface_mesh.lua')..dofile('lua/core/surface_wayland.lua'),'pinned mesh presenter')
+check(send({action='cancel',op=rendered.op},{session_id='B'}).error=='operation_not_yours','mesh ownership')
+check(send({action='cancel',op=rendered.op}).state=='cancelled','mesh cancel')
 -- Exercise the nested dispatcher with the claim on the same context as CodeMode.
 -- A rejected draw must not make the outer call treat the client as uncertain.
 local claimed,uncertain=false,false

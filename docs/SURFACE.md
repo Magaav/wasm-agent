@@ -29,7 +29,7 @@ return scene
   Success is only `{op,queued:true}`; never infer paint or replay an uncertain update.
   Older supervisors explicitly rejecting the launch verb get static draw only.
   Static draws have no presenter polling timer: GLib waits for a datagram, output
-  notification, next layer boundary or expiry. Only active reveals request intermediate
+  notification, next layer boundary or expiry. Only active reveals and mesh spins request intermediate
   frames. An append invalidates the canvas without restarting the clock. GTK may
   also request a repaint. This is not a promise of zero process wakeups.
 - `halo`: follow the pointer across outputs. `targets`: also show estimated control hints
@@ -52,11 +52,46 @@ return scene
   authorize access to a different tool's operation. `finished` reports local elapsed time,
   paints and aggregate counters, not a trace of pointer positions.
 
+## Opt-in 3D layer
+
+```js
+const scene = await tools.surface({action:'draw', view:[800,600], ms:3200, layers:[
+  {kind:'mesh', at:[400,270], radius:160, camera:3, light:-40, color:'#70f6d7', spin:2400},
+  {kind:'label', at:[400,460], text:'Faceted crystal'}
+]})
+```
+
+One `mesh` per draw: a fixed, original 24-triangle crystal. `at` centers the square tile;
+`radius` is its half-width in view units. Optional `camera` is perspective distance
+(2.5–7, default 3), `light` is directional azimuth in degrees (−180 to 180, default −40),
+and `color` tints the facets (default mint). Motion is off unless `spin` specifies one
+turn in ms (600 through `end - start`). The presenter samples GTK's animation preference
+at launch; disabled animations give a static mesh. The spin uses the existing scene clock
+and requests frames about every 33 ms only during the turn. The final tile is cached.
+Use a textual explanation too; a click-through overlay is not a screen-reader channel.
+No model, texture, path, shader, device selector or executable payload is accepted.
+
+Rotation and diffuse lighting are shared. The optional Linux EGL/OpenGL compatibility
+adapter projects and depth-tests triangles on a private 192×192 pbuffer. It reads back
+**only that tile**, never the desktop. On missing libraries, unsupported context or
+reported draw failure, a CPU scanline adapter uses per-pixel reciprocal depth for the
+remaining frames. Both composite in the normal Cairo layer order. `mesh_adapter` in
+paint/finish reports after rendering is `gl`, `gl-software` (known software renderer)
+or `cpu`. `gl` alone does not prove hardware acceleration. A hung or crashed native
+driver remains subject to the usual supervised deadline/failure, not a relaunch.
+
+The offscreen test below prints the actual GL renderer or a GL skip. It checks changed
+pixels for light, turn and camera; two intersecting triangles in both orders; CPU parity;
+simulated missing EGL; and reduced-motion idle/expiry. On GLVND Linux with Mesa installed,
+force software for comparison with `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json LIBGL_ALWAYS_SOFTWARE=1`
+if that manifest exists. Non-Linux checks simulate platform refusals, not native presentation.
+
 ## Adapter and failure boundary
 
 `lua/core/surface.lua` validates the data contract before launch. `surface_wayland.lua` carries
-fixed Python source in the shipped Lua tree. The existing operation supervisor runs it as a
-bounded child with isolated Python imports and JSON stdin, not a shell command. No service,
+fixed Python source in the shipped Lua tree. Mesh draws alone prepend the fixed
+`surface_mesh.lua` renderer; the supervisor checks the exact combined source.
+The existing operation supervisor runs it as a bounded child with isolated Python imports and JSON stdin, not a shell command. No service,
 installation, downloads, screenshots, keyboard grabs, clicks or microphone. Windows have empty
 input regions; the compositor removes the layers when the client exits. The supervisor deadline
 also covers a stuck presenter. Output changes terminate the overlay rather than retarget it.
