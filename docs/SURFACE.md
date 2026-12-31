@@ -52,42 +52,6 @@ return scene
   authorize access to a different tool's operation. `finished` reports local elapsed time,
   paints and aggregate counters, not a trace of pointer positions.
 
-## Opt in to guidance inside one WA window
-
-The default remains the local desktop. For a temporary overlay **inside the page** instead,
-open the local WA web UI with `?surface=guidance`, select your own existing unbound conversation
-(no enforced workspace), and approve the drawing prompt when sending a turn. Ask for `target:'active'`
-explicitly. Declining, omitting the query option or using another window does not subscribe that window.
-This choice does **not** redirect ordinary desktop calls. Remove the query option to stop the prompts.
-
-```js
-return await tools.surface({action:'draw', target:'active', view:[800,600], ms:2500,
-  layers:[{kind:'circle',at:[400,300],radius:50,color:'#70f6d7'}]})
-```
-
-- Static circle, box, arrow and ink layers only. A complete scene replaces the previous one;
-  no timing fields on layers, text, markup, mesh, desktop connector, executable content or input.
-  `view` is required and scaled to the page. Canvas support is required, not Wayland.
-- Interactive loopback `/chat` SSE only. The credential resolves under normal WA local account
-  rules (including trusted local default). Master role, node, current session ownership, tool
-  gates and client claim still apply. No relay, peer, guest, child, background or resume delivery.
-  `X-WA-Surface` is a fresh per-request nonce, not authority or a routable address.
-- Frames are private SSE comments written to the admitted run's socket, never chat events,
-  journal entries, history updates or broadcasts. Only that fetch reads them. Normal model
-  requests, **tool call arguments and code remain auditable as usual**; don't put secrets in them.
-  Never interpret model output, a partial call, or a saved transcript as a drawing command.
-- At most 8192 UTF-8 bytes per envelope, 64 scenes per turn, 100 ms between write attempts.
-  One socket write with a 50 ms timeout, no queue. `surface_backpressure` means nothing sent.
-  A partial write closes the stream; never retry uncertain delivery. `{sent:true,seq}` is not
-  paint confirmation. There is no fallback or reconnect replay. The page rejects duplicate,
-  wrong-session, malformed, expired or delayed (2 s or more) frames, and clears on blur, hidden
-  page, thread switch, abort, stream end or expiry. A very short turn can end before paint.
-
-Checks: `scripts/test-surface.lua` (served Lua path, simulated socket and OS identities),
-`cargo test --offline --manifest-path rust/Cargo.toml -p wa-capabilities --lib surface_stream_private_and_bounded`
-(single-write and sink guards) and `node scripts/test-omni-terminal.mjs` (real SSE reader and canvas
-adapter with synthetic chunks, focus and drawing context). Not native browser or device proof.
-
 ## Opt-in 3D layer
 
 ```js

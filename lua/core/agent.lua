@@ -4089,7 +4089,6 @@ function M:run_body(text, images)
     end
 
     local dispatch_ctx = { session_id = self.session_id, user_id = self.user, node_id = self.node,
-      surface_send = self.surface_send,
       -- THE WAKE WHOSE OWN TURN THIS IS (mission 02/12): the request's trace, the same list the transcript
       -- marks. `selfloop.cancel` accepts a cancel for THIS row while its turn runs and refuses every other
       -- dispatching wake; nothing else reads it.

@@ -152,14 +152,12 @@ try { blankSession = localStorage.getItem(NEW_SESSION_KEY) || ""; } catch (error
 // Async reads and streams belong to the conversation that started them. A session switch increments
 // this value so a late response from the old thread cannot repaint the new one.
 let conversationEpoch = 0;
-let openGuidance = null, liveGuidance = null;
 // The model's own pending wakes for this conversation (docs/SELF-LOOP.md), from the session read's
 // `wakes` block. The composer footer shows the count and the next due; there is no second control.
 let wakesFacts = null;
 
 function rememberSession(id) {
   if (!id || id === chatSession) return false;
-  liveGuidance?.close();
   chatSession = id;
   orchestrationMode=null;
   wakesFacts=null;
@@ -4811,7 +4809,6 @@ async function send(text, options = {}) {
     if (controller === runController) { controller = null; checkWatchedRun = null; setBusy(false); }
     return;
   }
-  let guidance = null;
   let sawDone = false;
   let unadmittedHandoff = false;
   let lostRun = false;  try {
@@ -4899,19 +4896,6 @@ async function send(text, options = {}) {
       if (asking || Date.now() - lastEvent < 30000) return;
       void watchdogCheck();
     }, 5000);
-    liveGuidance?.close();
-    if (openGuidance && runThread && options.resumeSeq === undefined && me.role === 'master' &&
-        (!runNode || runNode === 'local')) {
-      const owner = me.user?.id;
-      try {
-        guidance = openGuidance(runThread, () => stillViewingRun() && controller === runController &&
-          me.role === 'master' && me.user?.id === owner, runController.signal);
-        if (guidance) {
-          liveGuidance = guidance;
-          headers["X-WA-Surface"] = guidance.client;
-        }
-      } catch { console.warn('Surface guidance unavailable; using chat'); }
-    }
     const response = await fetch("chat", {
       method: "POST",
       headers: apiHeaders(headers),
@@ -4960,10 +4944,6 @@ async function send(text, options = {}) {
         const parts = buffer.split("\n\n");
         buffer = parts.pop();
         for (const part of parts) {
-          if (part.startsWith(":wa-surface ")) {
-            guidance?.receive(part);
-            continue;
-          }
           const line = part.split("\n").find((l) => l.startsWith("data: "));
           if (!line) continue;
           // Parsed once. A malformed event is skipped, but a *rendering* failure is reported: swallowing it
@@ -4982,7 +4962,7 @@ async function send(text, options = {}) {
           // A run that says it is done, or has answered, or has failed, is finished: whatever the
           // watchdog asks next, this run is not unfinished, and any notice it put up is stale.
           const kind = event && typeof event.type === "string" ? event.type : "";
-          if (kind === "done") { sawDone = true; guidance?.close(); }
+          if (kind === "done") sawDone = true;
           if (kind === "done" || kind === "reply" || kind === "error") {
             turnFinished = true;
             if (stillViewingRun()) clearStreamNotice();
@@ -4998,8 +4978,6 @@ async function send(text, options = {}) {
       else add("assistant", "error: " + error);
     }
   } finally {
-    guidance?.close();
-    if (liveGuidance === guidance) liveGuidance = null;
     clearInterval(watchdog);
     // This closure's run is over: the check goes with it, so nothing can run a check for a run that has
     // already settled. A later run arms its own.
@@ -7531,7 +7509,6 @@ function resetConversationFollowState() {
 // The local reader continues to drain it; its epoch prevents late events and cleanup from touching
 // the newly selected conversation.
 function detachConversationView() {
-  liveGuidance?.close();
   observedRun = null;
   applyRunControls();
   if (busy) setBusy(false);
@@ -9973,10 +9950,6 @@ if (!openingView) {
   sync("boot");
   setTimeout(openFromQuery, 400);
   // A presentation choice for this window only. Never gate chat on a font or a guest.
-  if (!inspectWindow && new URLSearchParams(location.search).get("surface") === "guidance") {
-    import("./omni.js").then(module => { openGuidance = module.guidance; })
-      .catch(() => console.warn("Surface guidance unavailable; using chat"));
-  }
   if (!inspectWindow && new URLSearchParams(location.search).get("surface") === "terminal") {
     const interaction = new AbortController();
     for (const type of ["keydown", "input", "pointerdown", "wheel", "pagehide"]) {
