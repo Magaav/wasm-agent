@@ -84,6 +84,7 @@ return {
   ['codemode_close_failed']='codemode.lua',
   ['codemode_global_not_available']='codemode.lua',
   ['codemode_identifier_collision']='codemode.lua',
+  ['codemode_only']='tools.lua',
   ['codemode_pending_limit']='codemode_pending.lua',
   ['codemode_protocol_unknown_step']='codemode.lua',
   ['codemode_sandbox']='rust/wa-capabilities/src/quickjs.rs',
