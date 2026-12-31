@@ -217,4 +217,24 @@ do
  end
 end
 
+-- A raised node limit applies to the next start in an existing session, not to the node as a whole.
+do
+ local _,ctx=session('maximum slots')
+ local changed=dofile('lua/core/orchestration_mode.lua').set_node_default({limit=12},ctx)
+ check(changed.ok,'set limit 12: '..json.encode(changed))
+ local function start(parent)
+  return tools.dispatch(memory,'subagent',{action='start',prompt='bounded task',profile='explore'},'master',parent)
+ end
+ local before=#order
+ for n=1,12 do
+  local receipt=start(ctx)
+  check(receipt.subagent_id and #order==before+n,'admit child '..n..': '..json.encode(receipt):sub(1,300))
+ end
+ local denied=start(ctx)
+ check(tostring(denied.error):find('subagent_session_limit',1,true)==1 and denied.limit==12 and #denied.running==12
+  and denied.not_started and denied.effect=='none' and #order==before+12,'refuse child 13 before native start: '..json.encode(denied))
+ local _,other=session('separate slots')
+ check(start(other).subagent_id,'another session still has a slot')
+end
+
 print('subagent in script ok ('..checks..' checks; native child runtime faked, no model call)')

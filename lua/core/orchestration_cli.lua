@@ -4,7 +4,7 @@
 --
 --   /orchestration                      the screen
 --   /orchestration node on|off          the NODE's default for new top-level sessions
---   /orchestration limit <n>            children one session may have running at once (1..8)
+--   /orchestration limit <n>            children one session may have running at once (1..12)
 --   /orchestration session on|off       this session only (the deadlock guard applies to `on`)
 --   /orchestration toggle               this session, flipped (the command's old behaviour)
 --
@@ -45,7 +45,7 @@ function M.views(ctx)
       'This node: ' .. onoff(node.enabled) .. ' for new top-level sessions, '
         .. children(node.limit) .. ' running at once per session',
       'This session: ' .. session_words(session),
-      'A node change applies to sessions started after it.',
+      'The limit applies to the next start in every session.',
       'Enter applies \194\183 Esc closes',
     },
     options = {

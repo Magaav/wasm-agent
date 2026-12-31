@@ -31,7 +31,7 @@ end
 -- (lua/core/orchestration_cli.lua). Nothing here is pushed to another node. Until the screen saves a value
 -- the node reads the bootstrap below, whose limit is lua/core/tool_policy.lua's `subagent.top.limit`.
 local NODE_KEY='orchestration-node-default'
-local NODE_LIMIT_MAX=8
+local NODE_LIMIT_MAX=12
 M.NODE_LIMIT_MAX=NODE_LIMIT_MAX
 function M.node_default()
   local raw=memory.meta_get(NODE_KEY)
