@@ -1238,6 +1238,10 @@ function M.new(session_id, on_event, role, user, node, opts)
   -- This process is now serving the session, and says so where a reader can see it: a row that a
   -- restart, a wake or another `wa chat` closed is not evidence that nobody is here. A child is not
   -- the session's owner, so it does not claim presence.
+  if session and session.objective=='coordinator' then
+    local denied=dofile('lua/core/coordinator.lua').admit(session,{session_id=session_id,user_id=user,role=role,subagent=opts.subagent,remote=opts.remote})
+    if denied then error(denied.error,0) end
+  end
   if not opts.subagent then pcall(memory.presence_begin, session_id, { role = role, lease = lease }) end
   -- The ONE place a session is opened (R3): a process serving it again makes it live again, so the wake bound in
   -- lua/core/selfloop.lua counts from its last close. A wake's own turn (opts.self_wake, selfloop.run_wake) does not:
@@ -2071,6 +2075,11 @@ function M:note_interruption()
 end
 
 function M:run(text, images)
+  local row=memory.session(self.session_id)
+  if row and row.objective=='coordinator' then
+    local denied=dofile('lua/core/coordinator.lua').admit(row,{session_id=self.session_id,user_id=self.user,role=self.role,subagent=self.subagent})
+    if denied then error(denied.error,0) end
+  end
   text = redact.user(text)
   -- ONE PAUSE PER RUN, NOT ONE PER AGENT OBJECT (r8c, measured 24/11). deploy_pause.at_boundary marks the run it
   -- paused (self.deploy_pause) so the same run cannot pause twice. A SERVED conversation keeps ONE agent object per

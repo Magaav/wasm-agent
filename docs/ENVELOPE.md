@@ -118,6 +118,8 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `mcp`: List and manage MCP connectors; new or edited ones stay disabled until enabled
 - `services`: List and manage long-lived WASI service components: start, stop, logs
 - `capture_inspect`: Inspect retained model-request captures as bounded metadata before reading raw dumps
+- `session_send`: Send a quiet message, wake an idle session or steer an active one
+- `inbox`: Inspect your durable inbox without consuming messages
 - `session_park`: Park a session: stop its run and hold its wakes
 - `session_release`: Lift a session's park
 - `session_handover`: Take over another session's notes, wakes and ops
@@ -138,7 +140,7 @@ runs on the client too, while `bash` runs on this node.
 | `remember` | `content` `id?` `scope?` `tags?` | Store a fact the user asked you to keep |
 | `recall` | `limit?` `query?` `scope?` | Look up stored facts before answering about the user |
 | `memories` | `limit?` `scope?` | List stored facts, with their ids |
-| `subscribe` | `event` `timeout_seconds` `failure_event?` `id?` `max_seconds?` `progress_event?` `prompt?` `reason?` | Wake once on an event, failure or deadline |
+| `subscribe` | `event` `timeout_seconds` `delivery?` `failure_event?` `id?` `max_seconds?` `progress_event?` `prompt?` `reason?` | Wake once on an event, failure or deadline |
 | `wake` | `reason` `at?` `done?` `every_seconds?` `in_seconds?` `key?` `probe?` `prompt?` | Schedule your own next turn by time |
 | `wake_list` | `all?` | List your pending self-wakes |
 | `wake_cancel` | `id` | Cancel a pending self-wake by id |
@@ -152,7 +154,7 @@ runs on the client too, while `bash` runs on this node.
 | `fleetview` | `lessons?` | One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents |
 | `tool_search` | `limit?` `names?` `query?` | Discover and load a permitted tool definition |
 | `tool_call` | `arguments?` `calls?` `checked?` `cursor?` `name?` | Call a permitted tool by name without expanding permanent declarations |
-| `spawn` | `prompt` `context?` `depth?` `idempotency_key?` `locks?` `model?` `profile?` `reasoning?` `title?` | Start a child session on a bounded task, with the locks you choose |
+| `spawn` | `prompt` `context?` `depth?` `idempotency_key?` `lifecycle?` `locks?` `model?` `profile?` `reasoning?` `report_on?` `scope?` `title?` | Start a child session on a bounded task, with the locks you choose |
 | `subagent` | `action` `after_seq?` `base_commit?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `continue_from?` `conversation_id?` `delivery_id?` `depth?` `id?` `idempotency_key?` `limit?` `locks?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `query?` `reasoning?` `run_id?` `session_id?` `sibling?` `text?` `title?` `to_session_id?` `view?` `wait_ms?` `worktree?` | Start and collect a child agent on a bounded task |
 | `sessions` | `all_owners?` `limit?` `node?` `path?` | List your past sessions |
 | `session` | `session_id` `after?` `after_seq?` `around_seq?` `before?` `before_seq?` `byte_limit?` `byte_offset?` `limit?` `message_id?` `message_ids?` `message_version?` `node?` `view?` | Read a session, paging earlier evidence |
@@ -208,6 +210,8 @@ runs on the client too, while `bash` runs on this node.
 | `capture_inspect` | `path` `item_index?` `limit?` `offset?` `request_index?` `snapshot?` `view?` | Inspect retained model-request captures as bounded metadata before reading raw dumps |
 | `web_search` | `query` `limit?` `refresh?` | Search public web sources with retained evidence |
 | `web_read` | `limit?` `offset?` `pending_ref?` `ref?` `refresh?` `url?` | Read a public source or page an immutable cache ref |
+| `session_send` | `idempotency_key` `session_id` `text` `delivery?` `kind?` | Send a quiet message, wake an idle session or steer an active one |
+| `inbox` | `action?` `limit?` `unread?` | Inspect your durable inbox without consuming messages |
 | `session_park` | `id` `node?` `reason?` | Park a session: stop its run and hold its wakes |
 | `session_release` | `id` `node?` | Lift a session's park |
 | `session_handover` | `from` `force?` `node?` `reason?` `to?` | Take over another session's notes, wakes and ops |

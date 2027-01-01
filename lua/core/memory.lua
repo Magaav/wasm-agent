@@ -835,7 +835,7 @@ function M.ensure_session_choose(user_id, node_id, title, opts)
   node_id = node_id or ""
   local rows = query(
     "SELECT id FROM sessions WHERE user_id=? AND node_id=? AND ended_at IS NULL " ..
-    "AND parent_session_id IS NULL AND (objective IS NULL OR (objective<>'subagent' AND objective<>'remote')) " ..
+    "AND parent_session_id IS NULL AND (objective IS NULL OR (objective<>'subagent' AND objective<>'remote' AND objective<>'coordinator')) " ..
     "ORDER BY started_at DESC LIMIT 1", {user_id, node_id})
   if #rows > 0 then
     local newest = rows[1].id
@@ -965,7 +965,7 @@ end
 -- conversation the reader was having.
 function M.latest_thread(user_id, node_id)
   local rows = query(
-    "SELECT * FROM sessions WHERE user_id=? AND node_id=? AND COALESCE(objective,'')<>'subagent' " ..
+    "SELECT * FROM sessions WHERE user_id=? AND node_id=? AND COALESCE(objective,'') NOT IN ('subagent','coordinator') " ..
     "AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id=sessions.id) " ..
     "ORDER BY updated_at DESC, started_at DESC LIMIT 1",
     { user_id or "master", node_id or "" })

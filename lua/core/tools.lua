@@ -275,6 +275,7 @@ M.shared = {
     limit = { type = "integer", minimum = 1, maximum = 200 } }),
   -- ---- the self-loop (docs/SELF-LOOP.md): controls the model owns, never a required schema ----
   schema("subscribe", "Wake this session once on a published event, a failure or a deadline. Observes, never starts or stops work. No model turn while waiting. Use wake_list and wake_cancel with the returned wake.id.", {
+    delivery = { type = 'string', enum = {'wake','inbox'}, description = 'Opt into inbox to batch settled events with other unread notifications.' },
     event = { type = "string", minLength = 1, maxLength = 256, description = "Completion topic (trailing .* matches children), job id, or message for new user input in this session." },
     id = { type = "string", minLength = 1, maxLength = 256, description = "Match this producer's event id only, including progress and failure." },
     progress_event = { type = "string", maxLength = 256, description = "Only this topic renews the silence timeout; never beyond max_seconds." },
@@ -354,7 +355,10 @@ M.shared = {
   -- Collecting the child stays on `subagent` (status/await/result/...), and so does the control surface a
   -- model may not script (lua/core/tool_policy.lua: one start per script, and it ends the script's effects).
   schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, mcp, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn, build; a request that widens is refused by name, with what you actually hold. build lets the child QUEUE for the node-wide build lock (never bypass it): without the grant its shell is refused by name, build_lock_not_granted. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. `depth` sets how many nested layers the child's tree may use (default 2, max 5: 1 means the child may not spawn; 2 means its children may not spawn). Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
-    prompt = { type = "string", description = "The bounded task for the child session. Required." },
+    prompt = { type = "string", description = "The bounded assignment, without the caller transcript." },
+    lifecycle = {type='string',enum={'child','independent'},description='Default child. Independent requires a local master with orchestration on, coordinator profile, unique scope and idempotency_key. Returns session_id, not a worker. Only locks.may_spawn (isolated leaves) and exact locks.mcp, both off by default.'},
+    scope = {type='string',maxLength=160,description='Independent: stable exclusive work scope for this owner.'},
+    report_on = {type='array',items={type='string',enum={'decision','blocked','failed','completed'}},description='Independent: outcomes that wake the caller. Other reports are quiet.'},
     locks = { type = "object", description = "The child's locks. Each may only narrow what this session holds; an unknown key is refused, and nothing here grants deploy, Sentinel or /update.", properties = {
       tools = { type = "array", items = { type = "string" }, description = "Exact tool names the child may use: a subset of yours and of the preset's." },
       mcp = { type = "array", items = { type = "string" }, description = "Exact callable MCP tool names or connector IDs (snapshot of your held tools only). None by default; never registry management." },
@@ -687,6 +691,14 @@ M.admin[#M.admin+1]=schema('capture_inspect','Inspect retained JSON model-reques
 
 M.admin[#M.admin+1]=schema('web_search','Search the public web; results keep their evidence behind a cache ref. Use it and web_read instead of curl for public pages; use curl in bash for authenticated APIs, POST or private hosts.',{query={type='string',maxLength=512},limit={type='integer',minimum=1,maximum=10},refresh={type='boolean'}},{'query'})
 M.admin[#M.admin+1]=schema('web_read','Read a public HTTPS page (static text/HTML/JSON/XML) or a cache ref, paged by bytes. A challenge returns a human handoff: do not retry it with curl. pending_ref reads one async result.',{url={type='string'},ref={type='string'},pending_ref={type='string'},offset={type='integer',minimum=0},limit={type='integer',minimum=4,maximum=16384},refresh={type='boolean'}})
+M.admin[#M.admin+1]=schema('session_send','Send to an owned local session. Quiet waits for the next turn; wake batches for idle delivery; steer needs an active run. Not an authority grant or proof of work.',{
+  session_id={type='string'},text={type='string',minLength=1,maxLength=2000},
+  delivery={type='string',enum={'quiet','wake','steer'}},idempotency_key={type='string',minLength=1,maxLength=200},
+  kind={type='string',enum={'progress','decision','blocked','failed','completed'},description='Report to the coordinator issuer. The saved report_on policy decides delivery.'},
+},{'session_id','text','idempotency_key'})
+M.admin[#M.admin+1]=schema('inbox','Inspect your own inbox without consuming messages or scheduling a turn.',{
+  action={type='string',enum={'list'}},unread={type='boolean'},limit={type='integer',minimum=1,maximum=100},
+})
 -- Session control (session-control A2, 16/12): one owner, lua/core/session_park.lua, the same verbs as `wa session`.
 M.admin[#M.admin+1]=schema('session_park','Park a session now: its run in flight stops like Esc, its wakes are held, and the reason waits as a note for its next turn. A user message, wa chat --resume or session_handover lifts it. Answers run cancelled|idle|unknown.',{
   id={type='string'},reason={type='string',maxLength=400},
@@ -720,6 +732,7 @@ M.tier_of = {
   sessions = "sessions", session = "sessions", search_messages = "sessions",
   resume_session = "sessions", session_debug = "sessions", session_fixture = "sessions",
   session_worktree = "sessions", tui_refresh = "sessions",
+  session_send = "sessions", inbox = "sessions",
   session_park = "sessions", session_release = "sessions", session_handover = "sessions",
   resource = "sessions", integrate = "sessions", wave_autoflush = "sessions",
   bash = "environment", read = "environment", write = "environment",
@@ -809,6 +822,8 @@ local CUES = {
   session_debug = "Set a session's recording mode (debug or default)",
   session_fixture = "Export a session as a reproducible fixture",
   session_worktree = "Point this session's tools at their own checkout",
+  session_send = "Send a quiet message, wake an idle session or steer an active one",
+  inbox = "Inspect your durable inbox without consuming messages",
   session_park = "Park a session: stop its run and hold its wakes",
   session_release = "Lift a session's park",
   session_handover = "Take over another session's notes, wakes and ops",
@@ -998,13 +1013,22 @@ local function offers_worktree(ctx, memory)
   return bound_ok and type(bound) == 'string' and bound ~= ''
 end
 
+-- A coordinator is not a child. Restore its narrow grant on every entry, including a resumed turn.
+local function coordinator_record(ctx,memory)
+  if not ctx or not ctx.session_id or ctx.subagent then return end
+  if not memory or not memory.session then memory=dofile('lua/core/memory.lua') end
+  local row=memory.session(ctx.session_id)
+  if row and row.objective=='coordinator' then return dofile('lua/core/coordinator.lua').record(row) end
+end
+
 function M.all(role,ctx,memory)
+  local coordinator=coordinator_record(ctx,memory)
   local shown = {}
   if ctx then codemode_policy.pin(memory,role,ctx) end
   local email=nil
   for _, item in ipairs(M.catalog(role)) do
     local name=item['function'].name
-    local visible=not PROMPT_HIDDEN[name]
+    local visible=not PROMPT_HIDDEN[name] and (not coordinator or coordinator.allowed[name])
     if visible and EMAIL_TOOLS[name] then
       if email==nil then email=email_served() end
       visible=email
@@ -2424,12 +2448,20 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       filter={names=wanted~=nil and asked_names or nil,status=asked_status,matched=#list,total=#whole,
         note='Only the entries the filter names are listed; capabilities() with no arguments is the whole catalogue.'},
       note='Permitted catalogue, not an execution guarantee. Inspect workspace status before invocation; native permissions, arguments, profile and effect checks remain authoritative.'}
+  elseif name == 'session_send' then
+    return dofile('lua/core/coordinator.lua').send(args,ctx)
+  elseif name == 'inbox' then
+    return dofile('lua/core/session_mail.lua').list(args,ctx)
   elseif name == "spawn" then
     -- spawn(prompt, locks): one facade, one policy (lua/core/subagent.lua, the one entry point). The mode is permission to
     -- spawn - asked with the same action `start` asks with, so a node that refuses a start refuses a spawn
     -- for the same named reason - and it is not a routing gate (Phase 6).
     local denied = spawn_permission(ctx, { action = 'start' })
     if denied then return denied end
+    if args.lifecycle=='independent' then return dofile('lua/core/coordinator.lua').start(args,ctx) end
+    if args.lifecycle and args.lifecycle~='child' or args.report_on or args.scope or args.profile=='coordinator' then
+      return {error='invalid_spawn_lifecycle',effect='none',not_started=true}
+    end
     local request = { action = 'start' }
     for key, value in pairs(args) do request[key] = value end
     return dofile("lua/core/subagent.lua").control(request, ctx)
@@ -3367,7 +3399,7 @@ local READ_ONLY = {
   fleetview = true, journal = true,
   recall = true, memories = true, sessions = true, session = true,
   search_messages = true,
-  notes_read = true, wake_list = true,
+  notes_read = true, wake_list = true, inbox = true,
   spell_list = true, spell_get = true,
   -- The WhatsApp reads (and a send's status) cannot undo an executed effect, so they need no fence.
   mcp_whatsapp_contacts = true, mcp_whatsapp_search = true, mcp_whatsapp_read = true,
@@ -3390,6 +3422,7 @@ function M.has_effect(name, args)
   if name:sub(1,4)=='mcp_' then return not mcp.is_read(name) end;return READ_ONLY[name] ~= true end
 
 function M.start_parallel_bash(calls, memory, role, ctx)
+  if coordinator_record(ctx,memory) then return nil end
   if ctx and ctx.model_call then return nil end -- never launch before the run-only fence
   -- A hook layer that must see every call cannot be skipped by the parallel path: while hooks are
   -- configured, bash calls run one at a time through `dispatch`, where PreToolUse and PostToolUse fire
@@ -3613,6 +3646,11 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
     if type(value)~="table" or value.error==nil then return value end
     return refusal.finalize(value,{tool=name,role=role,args=args,input=ctx.tool_arguments_json,
       parameters=parameters_of(name,role),site="the tool dispatcher"})
+  end
+  local coordinator=coordinator_record(ctx,memory)
+  if coordinator then
+    local denied=dofile('lua/core/coordinator.lua').guard(coordinator,ctx,name,args or {},where)
+    if denied then return refuse(denied) end
   end
   -- Provider calls cannot select a primitive, the legacy internal alias or a
   -- routing facade. Control-plane receipts stay direct; support calls and
