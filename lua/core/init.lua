@@ -482,7 +482,9 @@ elseif command == "skills" then
     print("    " .. skill.description)
   end
 elseif command == "stats" then
-  print(json.encode(memory.stats()))
+  local stats = memory.stats()
+  stats.tool_misses_command = "wa counters --tool-misses"
+  print(json.encode(stats))
 elseif command == "status" then
   -- One health line per fact, from this checkout (the Lua core, not the host).
   dofile("lua/core/status.lua").report()
@@ -1083,6 +1085,7 @@ elseif command == "help" or command == "--help" or command == "-h" then
   print("    turns [--since 24h] [--top N] [--json] [--cursor TOKEN]  optional feedback, grouped and ranked")
   print("    stalls [--since <hours>] [--json]  Enter -> first model call: median, p90, the slow ones and what they waited for")
   print("    counters [--days N] [--json]  the three counters (wake_only_round, script_cut_at_cap, handle_mishandled), cumulative and per calendar day")
+  print("    counters --tool-misses [--days N] [--top N] [--json]  missing tool names ranked by local searches")
   print("    conform <model>  run the conformance suite against a model and store its profile")
   print("    turns fixed <issue> --sha <commit> [--mission NAME]  track recurrence after a fix")
   print("    resume [--list] [--session <id>] [prompt]   see and continue an unfinished thread")

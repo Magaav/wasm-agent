@@ -520,6 +520,22 @@ is named rather than folded in silently. `scripts/test-codemode-counters.lua` ho
 script-side counters (one increment per script, never per call), the read/write half of the third, the
 day book and its bound, and the command itself read from another process on the same ledger.
 
+## Missing-tool searches
+
+`wa counters --tool-misses` ranks the ten most searched missing names on this node over the last
+30 local calendar days. `wa counters --tool-misses --days 7 --top 20 --json` returns the same report
+for a week (`--days` 1–30, `--top` 1–100). `wa stats` and `/stats` point to the report.
+Each row shows total searches, distinct sessions across the window, exact vs. zero-hit keyword
+counts, and last seen (epoch seconds in JSON). Ties use session count, recency, then name.
+
+Counts start when installed; there is no transcript backfill. One miss per distinct requested name
+per lookup, even in a mixed batch, including `searchTools`, its `describeTool` alias, and `tool_search`.
+These are misses at search time, not proof the feature is absent today. Only local top-level master/admin
+sessions count. Guest, peer and child catalogues, known hidden/blocked tools, retired names, sandbox globals,
+listings and invalid searches are excluded. Only identifier-shaped labels up to 64 bytes are considered;
+free text and detected secrets are not saved. The node's `tool_search_misses` table stores daily counts,
+last seen and a session hash, not the script or session ID. Old buckets are pruned on the next recorded miss.
+
 ## Peers and discovery (29/10)
 
 New progressive code-mode sessions show runnable shell and exact-text edit examples when the

@@ -99,18 +99,23 @@ function M.book()
   return out
 end
 
+-- Calendar arithmetic shared with the discovery report. Use noon across DST changes.
+function M.day_back(back, now)
+  local anchor = type(now) == "table" and os.time(now) or math.floor(tonumber(now) or host.now())
+  local probe = os.date("*t", anchor)
+  probe.hour, probe.min, probe.sec = 12, 0, 0
+  return M.day_of(os.time(probe) - back * 86400)
+end
+
 -- The last `count` calendar days, today first: { { day=, recorded=, <name>=<number>, ... }, ... }.
 -- `recorded` is what makes "not recorded" sayable: a day with no bucket is unknown, and reporting it
 -- as three zeros would claim three quiet days that nobody measured.
 function M.window(count, now)
   local days = math.max(1, math.floor(tonumber(count) or M.DAYS_SHOWN))
   local book = M.book()
-  local anchor = type(now) == "table" and now or os.date("*t", math.floor(tonumber(now) or host.now()))
   local out = {}
   for back = 0, days - 1 do
-    local probe = os.date("*t", os.time(anchor))
-    probe.hour, probe.min, probe.sec = 12, 0, 0
-    local day = os.date("%Y-%m-%d", os.time(probe) - back * 86400)
+    local day = M.day_back(back, now)
     local row = { day = day, recorded = book[day] ~= nil }
     for _, name in ipairs(M.NAMES) do row[name] = book[day] and book[day][name] or 0 end
     out[#out + 1] = row
@@ -199,22 +204,25 @@ end
 -- `wa counters [--days N] [--json]`. READ-ONLY: it opens no wake, spends no model call, changes no
 -- decision - it prints the document the counters already wrote.
 function M.cli(args)
-  local opts, as_json = {}, false
+  local opts, as_json, misses = {}, false, false
   for index = 2, #args do
     local word = tostring(args[index] or "")
     local days = word:match("^%-%-days=(.+)$")
-    if days then opts.days = tonumber(days)
-    elseif word == "--days" and args[index + 1] then opts.days = tonumber(args[index + 1])
+    if days or word == "--days" then opts.days = tonumber(days or args[index + 1]) or 0
+    elseif word == "--tool-misses" then misses = true
+    elseif word == "--top" then opts.top = tonumber(args[index + 1]) or 0
     elseif word == "--json" then as_json = true
     elseif word == "--help" or word == "-h" then
       print("wa counters [--days N] [--json]   the three counters, cumulative and per calendar day")
+      print("wa counters --tool-misses [--days N] [--top N] [--json]   local missing names by search count")
       return 0
     end
   end
-  if opts.days and (opts.days < 1 or opts.days > M.DAYS_KEPT) then
+  if opts.days and (opts.days < 1 or opts.days > M.DAYS_KEPT or opts.days % 1 ~= 0) then
     print(string.format("counters: --days must be 1..%d (the store keeps %d days)", M.DAYS_KEPT, M.DAYS_KEPT))
     return 2
   end
+  if misses then return dofile("lua/core/tool_misses.lua").cli(opts, as_json) end
   if as_json then print(json.encode(M.snapshot(opts))); return 0 end
   return M.report(opts)
 end

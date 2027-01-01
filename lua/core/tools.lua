@@ -1907,6 +1907,37 @@ local function supervise(memory, args, role, ctx, cwd_provenance)
 end
 M.supervise = supervise
 
+-- Only the full local operator surface: a guest/profile miss may just be a permission
+-- boundary. Do not write anything inside the sandbox loop or build another catalogue.
+local function discovery_observer(role,ctx,catalog)
+  if not is_master(role) or ctx.subagent or ctx.remote or ctx.peer or not ctx.session_id then
+    return nil,function(answer) return answer end
+  end
+  local misses
+  local function on_miss(label,kind)
+    if type(label)~='string' or #label>64 or not label:match('^[%a_][%w_%-]*$') then return end
+    misses=misses or {}
+    local row=misses[label] or {exact=0,keyword=0}
+    row[kind]=row[kind]+1
+    misses[label]=row
+  end
+  local function flush()
+    -- Include dormant and hidden built-ins, not only the prompt projection.
+    local known=admin_names()
+    for _,item in ipairs(catalog)do known[item['function'].name]=true end
+    for label in pairs(misses)do
+      if known[label] or PROMPT_HIDDEN[label] or codemode_lib.sandbox_global(label) or M.retired(label) then
+        misses[label]=nil
+      end
+    end
+    if next(misses) then dofile('lua/core/tool_misses.lua').record(ctx.session_id,misses) end
+  end
+  return on_miss,function(answer)
+    if misses and not pcall(flush) and host.log then pcall(host.log,'tool misses: dropped discovery counters') end
+    return answer
+  end
+end
+
 function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   args = args or {}
   local requested_cwd = args.cwd
@@ -2061,7 +2092,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   end
   if name=='tool_search' then
     local describe=M.discovery_execution(memory,ctx)
-    return envelope.search(routed_catalog() or M.all(role),args,ctx,describe)
+    local catalog=routed_catalog() or M.all(role)
+    local on_miss,measured=discovery_observer(role,ctx,catalog)
+    return measured(envelope.search(catalog,args,ctx,describe,on_miss))
   end
   if name=='tool_call' then
     local scope=''
@@ -2355,14 +2388,16 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     end
     local catalog=routed_catalog() or M.all(role)
     local execution=M.discovery_execution(memory,ctx)
-    return dofile('lua/core/codemode.lua').run(memory,args,role,ctx,catalog,function()
+    local on_miss,measured=discovery_observer(role,ctx,catalog)
+    local answer=dofile('lua/core/codemode.lua').run(memory,args,role,ctx,catalog,function()
       return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.all(role,ctx,memory)
     end,function(target,parameters,fragment,node)
       local old,nested=ctx.tool_arguments_json,ctx.codemode_nested;ctx.tool_arguments_json=fragment;ctx.codemode_nested=true
       local where=(type(node)=='string' and node~='') and {node=node} or nil
       local ok,value=pcall(M.dispatch,memory,target,parameters,role,ctx,nil,nil,where);ctx.tool_arguments_json=old;ctx.codemode_nested=nested
       if not ok then error(value) end;return value
-    end,execution)
+    end,execution,on_miss)
+    return measured(answer)
   elseif name == "capabilities" then
     -- THE WHOLE CATALOGUE, DESCRIBED ONCE. A filter selects from THESE entries; it never describes a
     -- subset of its own, so a filtered answer and the unfiltered one cannot disagree about an entry.

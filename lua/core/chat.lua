@@ -1929,6 +1929,7 @@ function M.run(argv)
       for _, name in ipairs({ "wake_only_round", "script_cut_at_cap", "handle_mishandled" }) do
         rows[#rows + 1] = string.format("%-16s %d", name, tonumber(counted[name]) or 0)
       end
+      rows[#rows + 1] = "Missing tools: wa counters --tool-misses"
       -- WHAT THE DAY COST on a paid route (mission anthropic-api-is-a-provider): today's dollars and tokens
       -- per model, this session's share, and the ceiling in force - read from lua/core/spend.lua's day book,
       -- which is priced from config/model-prices.json. A route with no prices there prints nothing.
