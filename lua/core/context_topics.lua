@@ -23,6 +23,7 @@ local function source(phase, text)
   if text:find('^%[self%-wake[ %]]') then return 'self_wake' end
   if text:find('^%[Sentinel notice%]') then return 'sentinel' end
   if text:find('^%[Child completion notice%]') then return 'child_completion' end
+  if text:find('^%[child_stalled%]') then return 'child_stalled' end
   if text:find('^%[Automatic recovery%]') then return 'automatic_recovery' end
   if text:find('^%[run failure%]') then return 'run_failure' end
   if text:find('^%[done gate · harness%]') then return 'done_gate' end

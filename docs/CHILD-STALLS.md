@@ -60,7 +60,10 @@ children of eligible master sessions participate. The normal completion is still
 
 Inspect /health wakes.child_stalled (latest 32 unresolved batches, parent session,
 state, run id, parent_blocked) and wakes.published_age_ms. A parent held by a run,
-pause or park stays ready; a queued or stuck turn stays accepted/running. Inspect
+pause, park or unreadable session claim stays ready. Native admission checks
+`kind=child_stalled` under the scheduler lock: even a newly reserved writer
+returns `session_busy` without queueing a second run. A stuck admitted turn stays
+accepted/running. The notice is automation, not a new reader task. Inspect
 the parent before intervening; never replay an unknown wake. The child_completions
 ledger retains incident: keys per child/generation/episode and stall: batch rows.
 Each batch holds at most 32 incidents. Each episode can notify once; recovery

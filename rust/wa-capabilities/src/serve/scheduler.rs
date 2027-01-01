@@ -692,6 +692,9 @@ mod tests {
         assert!(matches!(scheduler.admit_if_idle("c", "master", RunClass::Interactive, |_, _| Some(0)), Decision::Run { .. }));
         assert!(matches!(scheduler.admit_if_idle("c", "master", RunClass::Interactive, |_, _| None), Decision::Refused(Refusal::SessionBusy)));
         assert_eq!(scheduler.runs_for("master", "c").len(), 1);
+        // Nonterminal child_stalled refuses even a reserved writer; a settlement still queues.
+        assert!(matches!(scheduler.admit_if_idle("c", "master", RunClass::Background, |_, _| None), Decision::Refused(Refusal::SessionBusy)));
+        assert_eq!(scheduler.runs_for("master", "c").len(), 1);
         assert!(matches!(scheduler.admit("c", "master", RunClass::Background, |_, _| None), Decision::Behind { .. }));
         assert_eq!(scheduler.runs_for("master", "c").len(), 2);
     }

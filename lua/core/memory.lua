@@ -1683,6 +1683,7 @@ local request = [[(t.role='user' AND t.phase NOT IN
   ('session_update','done_gate','finish_contract','leak_net','fake_tool_result','bash')
   AND NOT (substr(t.content,1,1)='[' AND (
     substr(t.content,1,17)='[Sentinel notice]' OR substr(t.content,1,25)='[Child completion notice]'
+    OR substr(t.content,1,15)='[child_stalled]'
     OR substr(t.content,1,13)='[self-wake · ' OR substr(t.content,1,11)='[self-wake]'
     OR substr(t.content,1,13)='[run failure]' OR substr(t.content,1,21)='[done gate · harness]')))]]
 local reply = [[(t.role='assistant' AND t.phase NOT IN ('commentary','fake_tool_result')

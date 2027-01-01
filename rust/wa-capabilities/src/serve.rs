@@ -4293,7 +4293,13 @@ pub(crate) fn enqueue_completion(body: &str) -> serde_json::Value {
     if session.is_empty() || owner.is_empty() || POOL.get().is_none() {
         return serde_json::json!({"error":"completion_runtime_unavailable","not_started":true});
     }
-    let admitted = scheduler::admit(session,owner,scheduler::RunClass::Background,pick_run_node_thread);
+    // A stall is provisional. Close the race with a new writer after Lua's
+    // claim check; keep the incident in the outbox, not behind that writer.
+    let admitted = if args["kind"] == "child_stalled" {
+        scheduler::admit_if_idle(session,owner,scheduler::RunClass::Background,pick_run_node_thread)
+    } else {
+        scheduler::admit(session,owner,scheduler::RunClass::Background,pick_run_node_thread)
+    };
     // NAMED, EVERY TIME (r8, 24/11). MEASURED on the live node: after the boot at 04:37:03Z not one self_wake was ever
     // delivered - the claims were accepted (`dispatching`, attempts 1) and the journal said nothing at all about them,
     // so the link that dropped the item could not be identified. This is that link's own line: what was admitted, to
