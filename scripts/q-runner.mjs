@@ -23,7 +23,7 @@ import path from 'node:path';
 import {openJournal, nextRunnable, openRequests, transition, verdict, lastState, isOpen, backingOff, attemptsOf, nextWakeIn} from './lib/queue/journal.mjs';
 import {TRAIN_MAX, TRAIN_ALONE_WHY, touchesTrainAlone, classOf, resolveCommit} from './lib/landing-queue.mjs';
 import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
-import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane, rejectionClass, ENVIRONMENT_ATTEMPTS, ENVIRONMENT_BACKOFF_S} from './lib/lane-lease.mjs';
+import {admit, authority, ownerOf, stop as stopLane, audit as laneAudit, rejectionStopsTheLane, rejectionClass, ENVIRONMENT_ATTEMPTS, ENVIRONMENT_BACKOFF_S} from './lib/lane-lease.mjs';
 import {spawn, spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
 import {wakeSession, notifyOwner} from './lib/queue/wake.mjs';
@@ -33,9 +33,36 @@ function defaultDb() {
   return path.join(home, 'lane', 'landing-queue.db');
 }
 
+// Tell only the journal's exact request owner, independently authorized by the lane.
+// The terminal transition distinguishes a reopened request's next verdict. Replays
+// of this one use the same key; message text is neither identity nor authority.
+export function tellOwner(db, row, {home, stoppedNow = false, spawnSync} = {}) {
+  const owner = ownerOf(row.note);
+  const event = {event: 'owner_notified', id: row.id, owner, sha: row.sha, sent: false};
+  try {
+    const receipt = db.prepare(`SELECT v.verdict, v.cause, v.main_sha, t.id AS transition FROM requests r
+      JOIN verdicts v ON v.req=r.id JOIN transitions t ON t.req=r.id AND t.state=v.verdict
+      WHERE r.id=? AND r.branch=? AND r.sha=? AND r.note=? ORDER BY t.id DESC LIMIT 1`)
+      .get(row.id, row.branch, row.sha, `owner:${owner}`);
+    if (!owner || !receipt || !['landed', 'rejected'].includes(receipt.verdict)) throw new Error('no matching owned verdict');
+    const who = authority({home, owner});
+    if (!who.ok) throw new Error(who.cause);
+    const key = `landing:${row.id}:${row.sha}:${receipt.transition}`;
+    const line = `lane: #${row.id} ${row.branch}@${row.sha}`;
+    const text = receipt.verdict === 'landed'
+      ? `${line} landed on main${receipt.main_sha ? ` (${receipt.main_sha})` : ''}`
+      : `${line} rejected (${receipt.cause}); wa factory land ${row.branch} says why`
+        + (stoppedNow ? '; the lane is STOPPED and takes nothing until the operator runs node scripts/lane-owner.mjs clear' : '; the lane goes on');
+    const ledger = process.env.WASM_AGENT_DB || path.join(home, '.wasm-agent', 'memory.db');
+    Object.assign(event, {key, verdict: receipt.verdict, authority: who.basis}, notifyOwner({owner, text, key, ledger, spawnSync}));
+  } catch (error) { event.why = error.message; }
+  laneAudit(home, event);
+  return event;
+}
+
 // THE RESUME RULE, in one function so the row can call it without a runner: a request is only in flight if
 // its last transition says so, and the only authority on "did it land" is main.
-export async function resumeInFlight(db, {repo, log = () => {}} = {}) {
+export async function resumeInFlight(db, {repo, log = () => {}, onLanded} = {}) {
   const inFlight = db.prepare(`SELECT r.* FROM requests r
       WHERE NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.req = r.id)
         AND (SELECT t.state FROM transitions t WHERE t.req = r.id ORDER BY t.id DESC LIMIT 1)
@@ -46,6 +73,7 @@ export async function resumeInFlight(db, {repo, log = () => {}} = {}) {
     if (landed) {
       verdict(db, row.id, {verdict: 'landed', cause: 'already_on_main', mainSha: row.sha.slice(0, 12)});
       resolved.push({id: row.id, outcome: 'landed'});
+      onLanded?.(row, {outcome: 'landed', mainSha: row.sha.slice(0, 12)});
       log(`resume: #${row.id} ${row.branch} is on main - closed as landed`);
     } else {
       transition(db, row.id, 'queued', 'resumed', `restarted with no half state: ${row.sha.slice(0, 12)} is not on main`);
@@ -324,28 +352,18 @@ if (invokedDirectly) {
     stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
     return true;
   } : null;
-  // THE OWNER IS TOLD (land-free): its liveness is never a condition, so the verdict goes to it, best-effort.
-  const tell = (row, text) => {
-    const owner = (/(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(row.note || '')) || [])[1] || '';
-    const sent = notifyOwner({owner, text});
-    laneAudit(home, {event: 'owner_notified', id: row.id, owner, sent: sent.sent, why: sent.why || undefined});
-  };
-    // A STOP IS SAID TO THE OWNER WITH ITS WAY OUT (factory-root 15/12): #213's stop parked the queue 24 min and the
-  // owner learned it from the journal. The text names the stop and the operator's clear.
   const onRejectedTold = onRejected ? (row, payload) => {
-    const stoppedNow = onRejected(row, payload);
-    tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} rejected (${payload.cause}); wa factory land ${row.branch} says why`
-      + (stoppedNow ? '; the lane is STOPPED and takes nothing until the operator runs node scripts/lane-owner.mjs clear' : '; the lane goes on'));
+    tellOwner(db, row, {home, stoppedNow: onRejected(row, payload)});
   } : null;
   const onLanded = owned ? (row, done) => {
     laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null});
-    tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} landed on main${done.mainSha ? ` (${String(done.mainSha).slice(0, 12)})` : ''}`);
+    tellOwner(db, row, {home});
   } : null;
   // The lander is one program: it merges, regenerates, runs the branch's own rows and pushes last. The queue's
   // three transitions still bracket it, because the phases it reports are what a reader wants to see, and the
   // caps belong to the rows above.
   const steps = {merge: step, rows: noopStep('rows'), push: noopStep('push')};
-  const resume = async () => resumeInFlight(db, {repo, log});
+  const resume = async () => resumeInFlight(db, {repo, log, onLanded});
   let activePreview;
   const preview = ({base, predecessors, next}) => {
     if (activePreview) return false;
