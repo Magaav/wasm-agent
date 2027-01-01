@@ -18,7 +18,8 @@ pub(super) struct Health {
     attempts: u64,
     retries: u64,
     stalls: u64,
-    failures: u64,
+    first_failure: Option<u64>,
+    failure_pending: bool,
     episode: u64,
     cause: Option<&'static str>,
     idle: u64,
@@ -39,7 +40,8 @@ impl Health {
             attempts: 0,
             retries: 0,
             stalls: 0,
-            failures: 0,
+            first_failure: None,
+            failure_pending: false,
             episode: 0,
             cause: None,
             idle: std::env::var("WASM_AGENT_HTTP_READ_TIMEOUT")
@@ -62,15 +64,29 @@ impl Health {
             self.since = t;
             self.phase = phase;
         }
+        // Do not stitch missed deadlines across attempts. Intentional waits
+        // also break a failure sequence, but never rearm a confirmed stall.
+        if phase == "wait" {
+            self.first_failure = None;
+            self.failure_pending = false;
+        }
+        if self.stalls == 1 && (phase == "wait" || self.cause != Some("repeated_failure")) {
+            self.stalls = 0;
+            self.cause = None;
+        }
         self.deadline = (budget > 0).then(|| t.saturating_add(budget));
     }
     fn attempt(&mut self, t: u64, budget: u64) {
         self.attempts += 1;
         self.enter("provider", t, budget)
     }
+    fn failure(&mut self, t: u64) {
+        let first = *self.first_failure.get_or_insert(t);
+        self.failure_pending = t - first >= 300_000;
+    }
     fn retry(&mut self, t: u64, wait: Option<u64>) {
         self.retries += 1;
-        self.failures += 1;
+        self.failure(t);
         self.enter("backoff", t, wait.unwrap_or(30000))
     }
     fn fragment(&mut self, t: u64) {
@@ -80,7 +96,8 @@ impl Health {
     fn advance(&mut self, t: u64, kind: &'static str) {
         self.progress_kind = Some(kind);
         self.progress = t;
-        self.failures = 0;
+        self.first_failure = None;
+        self.failure_pending = false;
         self.cause = None;
         self.stalls = 0;
     }
@@ -129,7 +146,7 @@ impl Health {
                     || e["result"]["ok"] == false
                     || !e["result"]["error"].is_null()
                 {
-                    self.failures += 1;
+                    self.failure(t);
                 } else if self.phase != "wait"
                     && e["cancelled"] != true
                     && e["result"]["cancelled"] != true
@@ -151,7 +168,8 @@ impl Health {
         if self.stalls >= 2 {
             return;
         }
-        let failed = self.failures >= 2 && t - self.progress >= 300_000;
+        // Measure the span of actual failures, not the age of progress.
+        let failed = std::mem::take(&mut self.failure_pending);
         let due = self.deadline.unwrap_or_else(|| {
             if self.phase == "agent" {
                 self.beat + 60_000
@@ -159,7 +177,7 @@ impl Health {
                 self.since + 300_000
             }
         });
-        let cause = if failed && matches!(self.phase, "provider" | "agent" | "backoff") {
+        let cause = if failed {
             "repeated_failure"
         } else if t >= due {
             match self.phase {
@@ -170,11 +188,18 @@ impl Health {
                 "backoff" | "wait" => "wait_expired",
                 _ => "unknown_phase",
             }
+        } else if self.cause == Some("repeated_failure") {
+            // A quiet in-budget retry cannot confirm the loop. Wait for
+            // another failure, even if that takes several sampler intervals.
+            return;
         } else {
             self.stalls = 0;
             self.cause = None;
             return;
         };
+        if self.cause != Some(cause) {
+            self.stalls = 0;
+        }
         self.cause = Some(cause);
         self.stalls += 1;
         if self.stalls == 2 {
@@ -276,6 +301,73 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn patient_retry_and_measured_wait_are_not_loops() {
+        let mut h = Health::new("fixture".into());
+        // provider.lua 23e10898: replay the endpoints of the 7-16ms
+        // broken-pipe range, then inject a healthy 350s subscription retry.
+        h.retry(7, Some(1));
+        h.retry(23, Some(1));
+        h.attempt(24, 360_000);
+        for t in (10000..=350000).step_by(10000) {
+            h.observe(t);
+            assert_eq!(h.stalls, 0);
+        }
+        h.event(&json!({"type":"execution_end","meaningful":true}), 350024);
+        // LANDING-QUEUE.md #7: measured queue wait, synthetic budget.
+        h.event(&json!({"type":"tool","wait_ms":220000}), 350025);
+        h.observe(560000);
+        h.event(&json!({"type":"tool_result","result":{}}), 568025);
+        assert_eq!(h.timings.back(), Some(&("wait", 218000)));
+        assert_eq!(h.stalls, 0);
+    }
+
+    #[test]
+    fn slow_failures_need_fresh_confirmation() {
+        let mut h = Health::new("fixture".into());
+        for t in (0..=500000).step_by(10000) {
+            if t % 100000 == 0 {
+                h.event(&json!({"type":"tool_result","failed":true}), t);
+                h.event(&json!({"type":"tool","timeout_ms":120000}), t);
+            }
+            h.observe(t);
+            assert_eq!(
+                h.stalls,
+                match t {
+                    0..=299999 => 0,
+                    300000..=399999 => 1,
+                    _ => 2,
+                }
+            );
+        }
+        assert_eq!(h.cause, Some("repeated_failure"));
+        h.event(&json!({"type":"tool_result","result":{"ok":true}}), 500001);
+        assert_eq!((h.stalls, h.episode), (0, 1));
+    }
+
+    #[test]
+    fn separate_attempts_do_not_share_missed_deadlines() {
+        let mut h = Health::new("fixture".into());
+        h.attempt(0, 9000);
+        h.observe(10000);
+        h.attempt(11000, 9000);
+        h.observe(20000);
+        assert_eq!(h.stalls, 1);
+        h.observe(30000);
+        assert_eq!(h.stalls, 2);
+    }
+
+    #[test]
+    fn expired_backoffs_do_not_hide_a_retry_storm() {
+        let mut h = Health::new("fixture".into());
+        for sec in (0..=310).step_by(10) {
+            h.retry(sec * 1000, Some(500));
+            h.observe(sec * 1000 + 1000);
+            assert_eq!(h.stalls == 2, sec == 310);
+        }
+        assert_eq!(h.cause, Some("repeated_failure"));
+    }
+
     #[test]
     fn retry_storm() {
         let mut h = Health::new("g".into());
