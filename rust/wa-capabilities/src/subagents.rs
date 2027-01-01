@@ -66,6 +66,12 @@ fn boot_id() -> &'static str {
     BOOT.get_or_init(|| format!("{}-{}", std::process::id(), now_ms()))
 }
 
+// A dispatch, not a session or a wall-clock millisecond. Resume dispatches anew.
+fn next_generation() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("{}:{}", boot_id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn subagent_root() -> PathBuf {
     if let Ok(explicit) = std::env::var("WASM_AGENT_SUBAGENT_ROOT") {
         if !explicit.is_empty() {
@@ -1362,7 +1368,7 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
             }
             task.state = "running".into();
             task.started_at = Some(now_secs());
-            task.execution = Some(execution::Health::new(format!("{}:{}",boot_id(),now_ms())));
+            task.execution = Some(execution::Health::new(next_generation()));
             row_session = Some(task.session_id.clone());
         }
         drop(tasks);
@@ -1706,22 +1712,33 @@ pub fn health() -> Value {
 
 /// Commit exact native events before presentation; preview is a separate bounded view.
 pub fn capture_event(payload: &str) -> bool {
-    let Some(owner) = current_owner() else { return false };
+    let Some((owner, cancel)) = CURRENT.with(|slot| {
+        slot.borrow().as_ref().map(|ctx| (ctx.owner.clone(), ctx.cancel.clone()))
+    }) else { return false };
     let Some(session) = owner.strip_prefix("subagent:") else { return false };
+    capture_for(&manager().inner, session, &cancel, payload)
+}
+
+fn capture_for(inner: &Inner, session: &str, cancel: &Arc<AtomicBool>, payload: &str) -> bool {
     let event = serde_json::from_str::<Value>(payload).unwrap_or(Value::Null);
-    let mut tasks = manager().inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(task) = tasks.values_mut().find(|task| task.session_id == session && task.state == "running" && !task.settled) {
+    let mut tasks = inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A follow-up can share the session; even a resume of the same task gets a
+    // fresh cancel flag. Use dispatch identity, never an id from the payload.
+    if let Some(task) = tasks.values_mut().find(|task| task.session_id == session
+        && Arc::ptr_eq(&task.cancel, cancel) && task.state == "running" && !task.settled) {
         if let Some(h) = task.execution.as_mut() { h.event(&event,h.now()); }
-        if event["type"]=="execution_attempt" { return true; }
+        if matches!(event["type"].as_str(), Some("execution_attempt" | "execution_retry" | "execution_delta" | "execution_end")) {
+            return true;
+        }
         // Append original event before presentation. Retained per task; no automatic deletion.
-        let path=manager().inner.root.join(&task.id).join("events.sqlite");
+        let path=inner.root.join(&task.id).join("events.sqlite");
         if let Err(error)=journal::append(&path,payload) {
             let failure=format!("native_event_journal_write_failed:{error}");
             eprintln!("[subagents] {}: {failure}",task.id);
             task.event_error=Some(failure);
             task.cancel.store(true,Ordering::SeqCst);
             shutdown_sockets(&task.sockets);
-            if let Err(error)=persist_task(&manager().inner.root,task) {
+            if let Err(error)=persist_task(&inner.root,task) {
                 eprintln!("[subagents] journal failure record write failed: {error}");
             }
             return true;
@@ -1839,6 +1856,57 @@ mod tests {
             "timeout_seconds": 30,
             "idempotency_key": key,
         })
+    }
+
+    #[test]
+    fn execution_dispatch_fences_stale_events_and_keeps_health_out_of_journal() {
+        let manager = Manager::with_root(temp_root("execution"), 1, 1);
+        let (send, receive) = std::sync::mpsc::channel();
+        let _ = manager.runner.set(Arc::new(move |_| {
+            // A controlled runner: hold for inspection, then resume this same task once.
+            let (release, wait) = std::sync::mpsc::channel();
+            let cancel = CURRENT.with(|slot| slot.borrow().as_ref().unwrap().cancel.clone());
+            assert!(remaining_budget().is_none(), "observation must not limit worker lifetime");
+            send.send((cancel, release)).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())
+        }));
+        let mut child = spec("fixture", "alice", "");
+        child["timeout_seconds"] = json!(0);
+        manager.start(&child).unwrap();
+        let status = || manager.find("fixture", "alice", "").unwrap();
+        let (first, pause) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let generation = status()["execution"]["generation"].clone();
+        assert!(generation.is_string());
+        pause.send(json!({"state":"paused","resume":{"prompt":"fixture"}})).unwrap();
+        let paused = manager.await_task("fixture", "alice", "", 5000).unwrap();
+        assert!(paused["execution"].is_null());
+        manager.resume_child("fixture", "alice", "").unwrap();
+        let (second, finish) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let emit = |cancel, event: Value| {
+            assert!(capture_for(&manager.inner, "sess-fixture", cancel, &event.to_string()));
+        };
+        emit(&first, json!({"type":"round","n":99}));
+        emit(&second, json!({"type":"execution_attempt","timeout_ms":5000}));
+        emit(&second, json!({"type":"execution_retry","state":"waiting","wait_ms":500}));
+        emit(&second, json!({"type":"execution_retry","state":"attempting","window_ms":5000,"elapsed_ms":500}));
+        assert!(status()["execution"]["last_progress_kind"].is_null());
+        emit(&second, json!({"type":"execution_delta"}));
+        emit(&second, json!({"type":"execution_end","meaningful":true}));
+        let view = status();
+        assert_eq!(view["timeout_seconds"], 0);
+        let h = &view["execution"];
+        assert_ne!(h["generation"], generation);
+        assert_eq!(h["step"], 0);
+        assert_eq!(h["attempts"], 2);
+        assert_eq!(h["retry_count"], 1);
+        assert_eq!(h["last_progress_kind"], "reply");
+        assert_eq!(manager.summary()["tasks"][0]["execution"]["generation"], h["generation"]);
+        let path = manager.inner.root.join("fixture/events.sqlite");
+        assert_eq!(journal::page(&path, 0, true).unwrap()["latest_seq"], 0);
+        finish.send(json!({"state":"completed"})).unwrap();
+        let done = manager.await_task("fixture", "alice", "", 5000).unwrap();
+        assert_eq!(done["state"], "completed");
+        assert!(done["execution"].is_null());
     }
 
     #[test]

@@ -1,6 +1,10 @@
 use serde_json::{json, Value};
 use std::time::Instant;
 
+fn nonblank(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
 pub(super) struct Health {
     start: Instant,
     generation: String,
@@ -9,6 +13,7 @@ pub(super) struct Health {
     since: u64,
     beat: u64,
     progress: u64,
+    progress_kind: Option<&'static str>,
     deadline: Option<u64>,
     attempts: u64,
     retries: u64,
@@ -29,6 +34,7 @@ impl Health {
             since: 0,
             beat: 0,
             progress: 0,
+            progress_kind: None,
             deadline: None,
             attempts: 0,
             retries: 0,
@@ -58,7 +64,21 @@ impl Health {
         }
         self.deadline = (budget > 0).then(|| t.saturating_add(budget));
     }
-    fn advance(&mut self, t: u64) {
+    fn attempt(&mut self, t: u64, budget: u64) {
+        self.attempts += 1;
+        self.enter("provider", t, budget)
+    }
+    fn retry(&mut self, t: u64, wait: Option<u64>) {
+        self.retries += 1;
+        self.failures += 1;
+        self.enter("backoff", t, wait.unwrap_or(30000))
+    }
+    fn fragment(&mut self, t: u64) {
+        self.advance(t, "fragment");
+        self.enter("stream", t, self.idle)
+    }
+    fn advance(&mut self, t: u64, kind: &'static str) {
+        self.progress_kind = Some(kind);
         self.progress = t;
         self.failures = 0;
         self.cause = None;
@@ -73,33 +93,52 @@ impl Health {
                 self.step = e["n"].as_u64().unwrap_or(self.step);
                 self.enter("agent", t, 0)
             }
-            "execution_attempt" => {
-                self.attempts += 1;
-                self.enter("provider", t, timeout)
+            "execution_attempt" => self.attempt(t, timeout),
+            "retry" | "execution_retry" if e["state"] == "attempting" => {
+                // subscription_wire retries inside one provider call. They inherit
+                // its original window, not a new full request budget.
+                let budget = e["window_ms"].as_u64().map_or(timeout, |window| {
+                    window
+                        .saturating_sub(e["elapsed_ms"].as_u64().unwrap_or(0))
+                        .max(1)
+                });
+                self.attempt(t, budget)
             }
-            "status" if e["provider_retry"] == "attempt" => {
-                self.retries += 1;
-                self.failures += 1;
-                self.enter("backoff", t, wait.unwrap_or(30000))
+            "execution_end" => {
+                if e["meaningful"] == true {
+                    self.advance(t, "reply");
+                }
+                self.enter("agent", t, 0)
             }
-            "delta" | "reasoning" | "tool_call_delta"
-                if ["text", "arguments"]
-                    .iter()
-                    .any(|k| e[*k].as_str().is_some_and(|s| !s.is_empty())) =>
+            "status" if e["provider_retry"] == "attempt" => self.retry(t, wait),
+            "retry" | "execution_retry" if e["state"] == "waiting" => self.retry(t, wait),
+            "execution_delta" => self.fragment(t),
+            "delta" | "reasoning" | "reasoning_delta" | "commentary_delta" | "pending_delta"
+                if e["complete"] != true && nonblank(&e["text"]) =>
             {
-                self.advance(t);
-                self.enter("stream", t, self.idle)
+                self.fragment(t)
             }
+            "tool_call_delta" if nonblank(&e["arguments"]) => self.fragment(t),
             "tool" => self.enter(
                 if wait.is_some() { "wait" } else { "tool" },
                 t,
                 wait.unwrap_or(timeout),
             ),
             "tool_result" => {
-                if e["result"]["error"].is_null() {
-                    self.advance(t)
-                } else {
+                if e["failed"] == true
+                    || e["result"]["ok"] == false
+                    || !e["result"]["error"].is_null()
+                {
                     self.failures += 1;
+                } else if self.phase != "wait"
+                    && e["cancelled"] != true
+                    && e["result"]["cancelled"] != true
+                    && e["result"]["settled"] != false
+                    && e["waiting"] != true
+                    && e["result"]["deferred"] != true
+                    && !e["result"].is_null()
+                {
+                    self.advance(t, "tool");
                 }
                 self.enter("agent", t, 0)
             }
@@ -143,10 +182,21 @@ impl Health {
         }
     }
     pub fn view(&self) -> Value {
-        let t = self.now();
+        self.view_at(self.now())
+    }
+    fn view_at(&self, t: u64) -> Value {
         json!({
-        "health":match self.stalls {0=>"healthy",1=>"suspect",_=>"stalled"},
-        "episode":self.episode,"cause":self.cause,"generation":self.generation,"phase":self.phase,"step":self.step,"elapsed_ms":t,"phase_ms":t-self.since,"heartbeat_age_ms":t-self.beat,"heartbeat_expected":matches!(self.phase,"agent"),"progress_age_ms":t-self.progress,"deadline_elapsed_ms":self.deadline,"attempts":self.attempts,"retry_count":self.retries,"consecutive_stalls":self.stalls,"phase_samples_ms":self.timings})
+            "generation":self.generation, "step":self.step, "phase":self.phase,
+            "elapsed_ms":t, "phase_ms":t-self.since,
+            "heartbeat_expected":self.phase=="agent", "heartbeat_age_ms":t-self.beat,
+            "last_progress_elapsed_ms":self.progress_kind.map(|_| self.progress),
+            "last_progress_kind":self.progress_kind, "progress_age_ms":t-self.progress,
+            "deadline_elapsed_ms":self.deadline,
+            "attempts":self.attempts, "retry_count":self.retries,
+            "health":match self.stalls {0=>"healthy",1=>"suspect",_=>"stalled"},
+            "episode":self.episode, "cause":self.cause, "consecutive_stalls":self.stalls,
+            "phase_samples_ms":self.timings
+        })
     }
 }
 #[cfg(test)]
@@ -169,6 +219,17 @@ mod tests {
             (10, 99, 89, 32)
         );
         assert_eq!(h.deadline, Some(5099));
+        let view = h.view_at(100);
+        assert_eq!(view["last_progress_elapsed_ms"], 10);
+        assert_eq!(view["progress_age_ms"], 90);
+        assert_eq!(view["heartbeat_age_ms"], 1);
+        assert_eq!(view["heartbeat_expected"], false);
+        assert_eq!(view["phase_ms"], 1);
+        assert!(!view.to_string().contains("private"));
+        let samples = view["phase_samples_ms"].as_array().unwrap();
+        assert_eq!(samples.len(), 32);
+        assert_eq!(samples[0], json!(["backoff", 1]));
+        assert_eq!(samples[31], json!(["provider", 0]));
         h.event(&json!({"type":"tool","wait_ms":9000}), 100);
         assert_eq!(h.deadline, Some(9100));
         assert_eq!(h.progress, 10);
@@ -226,5 +287,121 @@ mod tests {
             h.observe(sec * 1000);
             assert_eq!(h.stalls == 2, sec == 310);
         }
+    }
+    #[test]
+    fn subscription_reconnect_does_not_buy_progress() {
+        let mut h = Health::new("generation".into());
+        h.event(&json!({"type":"round","n":5}), 0);
+        let view = h.view_at(0);
+        assert_eq!(view["step"], 5);
+        assert_eq!(view["heartbeat_expected"], true);
+        assert!(view["last_progress_elapsed_ms"].is_null());
+        h.event(&json!({"type":"execution_attempt","timeout_ms":5000}), 1);
+        h.event(&json!({"type":"pending_delta","text":"token"}), 10);
+        h.event(&json!({"type":"retry","state":"interrupted"}), 12);
+        h.event(&json!({"type":"retry","state":"waiting","wait_ms":100}), 20);
+        assert_eq!((h.phase, h.deadline), ("backoff", Some(120)));
+        h.event(
+            &json!({"type":"retry","state":"attempting","window_ms":5000,"elapsed_ms":119}),
+            120,
+        );
+        h.event(&json!({"type":"retry","state":"recovered"}), 200);
+        assert_eq!(
+            (h.deadline, h.attempts, h.retries, h.progress),
+            (Some(5001), 2, 1, 10)
+        );
+        h.event(&json!({"type":"execution_end","meaningful":false}), 300);
+        h.event(
+            &json!({"type":"reasoning","complete":true,"text":"aggregate duplicate"}),
+            301,
+        );
+        assert_eq!((h.phase, h.progress), ("agent", 10));
+    }
+
+    #[test]
+    fn streamed_work_and_idle_clock() {
+        let mut h = Health::new("fixture".into());
+        h.idle = 1000;
+        h.event(&json!({"type":"round","n":3}), 5);
+        h.event(&json!({"type":"execution_attempt","timeout_ms":9000}), 10);
+        for (t, event) in [
+            (20, json!({"type":"reasoning_delta","text":"private"})),
+            (30, json!({"type":"commentary_delta","text":"private"})),
+            (40, json!({"type":"tool_call_delta","arguments":"private"})),
+            (50, json!({"type":"delta","text":"private"})),
+        ] {
+            h.event(&event, t);
+            assert_eq!((h.progress, h.deadline), (t, Some(t + 1000)));
+        }
+        for event in [
+            json!({"type":"ping"}),
+            // A cumulative UI preview can grow a truncation notice from padding alone.
+            json!({"type":"decision","arguments_text":"… [preview only]","arguments_truncated":true}),
+            json!({"type":"delta","text":"  "}),
+            json!({"type":"tool_call_delta","arguments":""}),
+            json!({"type":"status","text":"keepalive"}),
+        ] {
+            h.event(&event, 1049);
+        }
+        assert_eq!((h.beat, h.progress, h.deadline), (1049, 50, Some(1050)));
+        h.observe(1050);
+        h.observe(11050);
+        assert_eq!((h.cause, h.stalls), (Some("stream_idle"), 2));
+        h.event(&json!({"type":"execution_attempt"}), 11060);
+        assert_eq!((h.progress, h.stalls), (50, 2));
+        h.event(&json!({"type":"execution_end","meaningful":true}), 11100);
+        assert_eq!((h.progress, h.stalls, h.phase), (11100, 0, "agent"));
+    }
+
+    #[test]
+    fn await_completion_and_reconnects_do_not_rearm_a_stall() {
+        let mut h = Health::new("fixture".into());
+        h.event(&json!({"type":"execution_attempt","timeout_ms":1000}), 0);
+        h.observe(1000);
+        h.observe(11000);
+        for (i, event) in [
+            json!({"type":"retry","state":"waiting","wait_ms":500,"reason":"private"}),
+            json!({"type":"retry","state":"attempting","window_ms":60000,"elapsed_ms":12000}),
+            json!({"type":"retry","state":"recovered"}),
+            json!({"type":"execution_end","meaningful":false}),
+            json!({"type":"tool","name":"private","wait_ms":600000}),
+            // A plain answer to an explicit await need not carry a pending marker.
+            json!({"type":"tool_result","result":{"settled":true,"text":"private"}}),
+        ]
+        .iter()
+        .enumerate()
+        {
+            h.event(event, 12000 + i as u64 * 1000);
+        }
+        let view = h.view_at(18000);
+        assert_eq!(view["health"], "stalled");
+        assert_eq!(view["progress_age_ms"], 18000);
+        assert!(view["last_progress_kind"].is_null());
+        assert!(!view.to_string().contains("private"));
+        h.event(&json!({"type":"tool"}), 19000);
+        h.event(&json!({"type":"tool_result","result":{"code":0}}), 20000);
+        assert_eq!((h.progress, h.stalls, h.episode), (20000, 0, 1));
+    }
+
+    #[test]
+    fn wait_and_non_success_are_not_progress() {
+        let mut h = Health::new("fixture".into());
+        h.event(&json!({"type":"tool","wait_ms":7200000}), 10);
+        h.observe(7199999);
+        assert_eq!((h.phase, h.deadline, h.stalls), ("wait", Some(7200010), 0));
+        for event in [
+            json!({"type":"tool_result","waiting":true,"result":{"state":"running"}}),
+            json!({"type":"tool_result","result":{"deferred":true}}),
+            json!({"type":"tool_result","result":{"settled":false}}),
+            json!({"type":"tool_result","result":{"cancelled":true}}),
+            json!({"type":"tool_result","result":{"ok":false}}),
+            json!({"type":"tool_result","failed":true,"result":{"code":1}}),
+            json!({"type":"tool_result","cancelled":true,"result":{}}),
+        ] {
+            h.event(&event, 7200000);
+            assert_eq!(h.progress, 0);
+        }
+        h.event(&json!({"type":"tool_result","result":{"code":0}}), 7200001);
+        assert_eq!(h.progress, 7200001);
     }
 }
