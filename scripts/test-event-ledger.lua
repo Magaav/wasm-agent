@@ -148,6 +148,45 @@ ledger.record({ kind = "land", step = "merged", result = "green", sha = "cccc333
 local one_step = sql("SELECT due_at FROM self_wakes WHERE session_id=?", { "ledger-row-one-step" })
 eq(tonumber(one_step[1].due_at) or 0, 0, "a land.installed subscriber is not woken by land.merged")
 
+-- The Factory door arms one durable listener BEFORE spawn. A different session
+-- cannot consume it even by subscribing to the same topic and attempt.
+do
+  local door = dofile('lua/core/factory_door.lua')
+  door.exported_session = function() return watcher end
+  local function watch()
+    return assert(door.watch_proof({may_ask_lane=true,session=watcher}, 'change/probe', 'deadbeef'))
+  end
+  ok(not door.watch_proof({may_ask_lane=true,session=one_step_session},'change/probe','bad'), 'cannot arm another owner')
+  local first, retry = watch(), watch()
+  local other = assert(selfloop.subscribe({event='factory.proof.*',id=first.attempt,timeout_seconds=60},
+    {user_id='master',session_id=one_step_session}).wake)
+  local function event(w)
+    return sql('SELECT event_json FROM self_wakes WHERE id=?',{w})[1].event_json
+  end
+  local function publish(w, verdict)
+    return ledger.cli({'events','record','--kind','factory','--step','proof.'..verdict,'--result',verdict,
+      '--branch','change/probe','--sha','deadbeef','--proof',json.encode({attempt=w.attempt,owner=watcher})})
+  end
+  eq(publish(first,'red'),0,'red proof recorded')
+  local latest = ledger.read({kinds={'factory'},limit=1})[1]
+  local wire = json.decode(ledger.json_line(latest))
+  eq(wire.session,watcher,'factory feed exposes the owner')
+  eq(wire.data and wire.data.attempt,first.attempt,'factory feed exposes the attempt')
+  local fact = json.decode(event(first.wake))
+  eq(fact.id,first.attempt,'subscription matches proof attempt, not ledger cursor')
+  eq(fact.topic,'factory.proof.red','owner gets the verdict')
+  eq(event(other.id),'','no foreign wake')
+  eq(event(retry.wake),'','no stale wake for retry of the same tree')
+  eq(publish(first,'red'),0,'duplicate delivery is harmless')
+  eq(sql("SELECT COUNT(*) AS n FROM self_wakes WHERE event_json<>'' AND id=?",{first.wake})[1].n,1,'one durable wake')
+  eq(publish(retry,'green'),0,'retry recorded separately')
+  eq(json.decode(event(retry.wake)).topic,'factory.proof.green','green wakes owner')
+  local gone = watch()
+  eq(publish(gone,'died'),0,'dead prover recorded')
+  eq(json.decode(event(gone.wake)).topic,'factory.proof.died','dead prover wakes owner')
+  eq(publish(gone,'other'),1,'invented verdict refused')
+end
+
 -- ---------------------------------------------------------------- case 5: follow, bounded
 local printed = {}
 ledger.follow({ kinds = { "land" }, since = 0, polls = 1, limit = 100, sleep = function() end,
@@ -182,6 +221,28 @@ else
   local db = host.getenv("WASM_AGENT_DB") or ""
   local home = host.getenv("WASM_AGENT_HOME") or ""
   ok(db ~= "" and home ~= "", "the row knows its own ledger and home (the follower reads the same ledger)")
+  -- Exercise the actual CLI used by the detached prover, not only ledger.record.
+  local door = dofile('lua/core/factory_door.lua')
+  local owner = memory.start_session('local','chat',{user_id='master',node_id='test-node'})
+  door.exported_session = function() return owner end
+  local watch = assert(door.watch_proof({session=owner,may_ask_lane=true},'change/finished','abcd'))
+  local receipt = json.encode({attempt=watch.attempt,owner=owner,seconds=4,recorded=true})
+  local command = 'env -u WA_SCRIPT -u WA_FAST_ROW_ENV -u WASM_AGENT_DB WASM_AGENT_HOME=' .. shq(home)
+    .. ' WASM_AGENT_LUA_ROOT=' .. shq(host.getenv('WASM_AGENT_LUA_ROOT') or '') .. ' ' .. shq(binary)
+    .. ' --db ' .. shq(db) .. ' events record --kind factory --step proof.green --result green'
+    .. ' --branch change/finished --sha abcd --proof ' .. shq(receipt)
+  local sent = json.decode(host.exec(command,''))
+  eq(sent.code,0,'separate prover CLI records a receipt: '..tostring(sent.stderr))
+  local fresh = dofile('lua/core/selfloop.lua')
+  local function claim() return fresh.claim_due(owner,'master',{now=host.now()+1,boot='factory-test'}) end
+  local due = claim()
+  eq(due and due.id,watch.wake,'fresh scheduler claims the exact owner subscription')
+  if due then
+    contains(fresh.turn_content(due),'factory.proof.green','real continuation carries the result')
+    fresh.finish(due,true,nil,{now=host.now()+1})
+    host.exec(command,'')
+    ok(not claim(),'replaying a receipt cannot rearm a delivered subscription')
+  end
   local follower = host.paths().home .. "/follower.sh"
   local out = host.paths().home .. "/follower.out"
   local script = table.concat({ "#!/usr/bin/env bash",

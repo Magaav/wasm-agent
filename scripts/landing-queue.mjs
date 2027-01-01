@@ -1951,10 +1951,41 @@ function flakyAloneJudged(items, head, since) {
   return judged;
 }
 
+// The detached Factory door subscribes before launch. Publish only after the
+// standalone prover has released its leases, never from inside the merge lane.
+// This is evidence, not an approval. CLI failure cannot change a proof's exit.
+function publishProof({owner, attempt, record, branch, tip, recorded, refusal}) {
+  if (!owner || !attempt || (!record && !refusal)) return;
+  if (process.env.WA_LANDING_FIXTURE === '1' && !process.env.WA_FACTORY_EVENT_BIN) return;
+  const verdict = record?.verdict || 'refused';
+  const receipt = {owner, attempt, base: record?.base || '', seconds: record?.seconds || 0,
+    log: record?.log || '', recorded: Boolean(recorded), why: record?.why || refusal || '', red: record?.red || []};
+  try {
+    const env = {...process.env};
+    delete env.WA_SCRIPT;
+    delete env.WA_FACTORY_PROOF_ATTEMPT;
+    const args = ['events', 'record', '--kind', 'factory', '--step', 'proof.' + verdict, '--result', verdict,
+      '--source', 'factory-prover', '--branch', record?.branch || branch, '--proof', JSON.stringify(receipt)];
+    const sha = record?.sha || tip;
+    if (sha) args.push('--sha', sha);
+    const ran = spawnSync(env.WA_FACTORY_EVENT_BIN || 'wa', args,
+      {encoding: 'utf8', timeout: 5000, env, stdio: ['ignore', 'pipe', 'pipe']});
+    if (ran.error || ran.status !== 0) throw ran.error || new Error('exit ' + ran.status + ': ' + String(ran.stderr || ran.stdout).slice(0, 180));
+  } catch (error) {
+    console.error('landing-queue: proof notification failed for ' + attempt + ': ' + error.message + '; check proof history');
+  }
+}
+
 // THE ONE LINE, WRITTEN WHEN A PROOF ENDS - ANY END. Returns the record so a caller can print it or a row can read it.
 function finishProof(items, fields) {
   const record = buildProofRecord(fields);
-  writeProofRecord(items, record);
+  if (fields.delivery) {
+    record.attempt = fields.delivery.attempt;
+    record.owner = fields.delivery.owner;
+    fields.delivery.record = record;
+  }
+  const recorded = writeProofRecord(items, record);
+  if (fields.delivery) fields.delivery.recorded = recorded;
   return record;
 }
 
@@ -1977,11 +2008,13 @@ function reclaimProveStarts(items) {
     // THE SLOT MAY HAVE BEEN TAKEN AGAIN between the read and the unlink: only the same holder's file is cleared.
     const again = readFileJson(file);
     if (!again || Number(again.pid) !== pid || Number(again.since) !== Number(fact.since)) continue;
-    const record = finishProof(items, {mission: fact.mission || '', branch: fact.branch || '', sha: fact.tree || '',
+    const delivery = fact.attempt && fact.owner ? {attempt: fact.attempt, owner: fact.owner} : null;
+    const record = finishProof(items, {delivery, mission: fact.mission || '', branch: fact.branch || '', sha: fact.tree || '',
       base: fact.base || '', started_at: Number(fact.started || fact.since) || 0, ended_at: now(), verdict: 'died',
       why: 'no end record: pid ' + pid + ' is gone', slot: Number(fact.slot) || null,
       load: fact.load === undefined ? null : fact.load, retest: Boolean(fact.retest), retest_from: fact.retest_from || ''});
     try { fs.rmSync(file, {force: true}); } catch {}
+    if (delivery) publishProof(delivery);
     died.push(record);
   }
   return died;
@@ -2018,7 +2051,7 @@ function proveSlotHolders(items, count) {
   return holders;
 }
 
-async function takeProveSlot(items, branch) {
+async function takeProveSlot(items, branch, delivery) {
   const count = proveSlots();
   // A LEASE NEEDS ITS DIRECTORY: openDb does not create one, and a missing dir would make every tryLease answer
   // 'held' - a prove that waits four hours for a slot nobody holds (measured while writing this).
@@ -2030,7 +2063,8 @@ async function takeProveSlot(items, branch) {
     for (let i = 1; i <= count; i++) {
       const lease = 'prove-slot-' + i;
       if (!tryLease(items, 'prove-slot-' + i)) continue;
-      fs.writeFileSync(proveSlotFile(items, i), JSON.stringify({branch, pid: process.pid, since: now()}));
+      fs.writeFileSync(proveSlotFile(items, i), JSON.stringify({branch, pid: process.pid, since: now(),
+        owner: delivery.owner, attempt: delivery.attempt, tree: delivery.tip}));
       return {slot: i, lease, items};
     }
     if (!said) {
@@ -2104,11 +2138,27 @@ function adviseStructure(tree, tip, branch, quiet) {
 }
 
 async function commandProve(options) {
+  const watched = process.env.WA_FACTORY_PROOF_ATTEMPT;
+  delete process.env.WA_FACTORY_PROOF_ATTEMPT;
+  const delivery = {attempt: watched || crypto.randomUUID(), owner: options.owner, branch: options.branch};
+  try {
+    return await runProve(options, delivery);
+  } catch (error) {
+    // A preflight refusal is not a failed check. No synthetic proof row.
+    if (watched && !delivery.record) delivery.refusal = error.code || 'preflight';
+    throw error;
+  } finally {
+    publishProof(delivery);
+  }
+}
+
+async function runProve(options, delivery) {
   if (!options.branch) throw new QueueError('prove needs --branch <name> (the branch your worktree holds)', 75, 'usage');
   const {repo, canonical, dir, db} = open(options);
   const owner = resolveOwner(options);
   const branch = String(options.branch).replace(/^refs\/heads\//, '').replace(/^origin\//, '');
   const tip = resolveCommit(canonical, branch);
+  Object.assign(delivery, {owner: owner.id, branch, tip});
   if (!tip) throw new QueueError('prove: cannot resolve ' + branch + ' in ' + canonical, 75, 'prove_branch_unknown');
   const explicit = options.worktree ? path.resolve(options.worktree) : null;
   const worktree = explicit
@@ -2192,7 +2242,7 @@ async function commandProve(options) {
   fs.mkdirSync(path.join(items, 'prove-branches'), {recursive: true});
   try { fs.writeFileSync(path.join(items, 'prove-branches', proveSlug(branch) + '.json'), JSON.stringify({branch, pid: process.pid, owner: owner.id, since: now()})); } catch {}
   adviseStructure(worktree.path, tip, branch, quiet);
-  const slot = await takeProveSlot(items, branch).catch((error) => { releaseLease(branchLease); throw error; });
+  const slot = await takeProveSlot(items, branch, delivery).catch((error) => { releaseLease(branchLease); throw error; });
   if (!slot) releaseLease(branchLease);
   if (!slot) throw new QueueError('prove_no_slot: ' + branch + ' waited 4 h for one of ' + proveSlots() + ' prove slots on ' + canonical + '; nothing was merged, proven, enqueued or pushed (the holders are in ' + proveSlotDir(items) + ')', 75, 'prove_no_slot');
   try {
@@ -2209,7 +2259,7 @@ async function commandProve(options) {
     const loadStart = load1();
     const earlier = lastProvenFact(db, branch);
     const retest = Boolean(earlier && earlier.base && earlier.base !== base);
-    const proofFacts = {mission: (String(worktree.path).match(/\/missions\/([^/]+)\//) || [])[1] || '',
+    const proofFacts = {delivery, mission: (String(worktree.path).match(/\/missions\/([^/]+)\//) || [])[1] || '',
       branch, base, started_at: startedAt, slot: slot.slot, load: loadStart,
       retest, retest_from: retest ? earlier.base : null};
     noteProveSlot(slot, {mission: proofFacts.mission, tree: tip, base, started: startedAt, load: loadStart,

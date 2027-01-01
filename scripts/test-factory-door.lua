@@ -1417,6 +1417,27 @@ do
   check(a.next == "wa land status --run release-2", "a Lua-only stop missing its step needs inspection: " .. a.next)
 end
 
+-- The proof lock can be lost after subscribing. The losing call must cancel
+-- only its own provisional listener, and never reuse the winner's attempt.
+do
+  local saved, watches, cancels = door.watch_proof, 0, 0
+  door.watch_proof = function()
+    watches = watches + 1
+    return {attempt='attempt-'..watches, wake='sub-'..watches, cancel=function() cancels=cancels+1; return {ok=true} end}
+  end
+  for _, code in ipairs({0,73,1}) do
+    local F, ran = world({{'setsid -f',code}})
+    local result = door.land(F, {branch='change/x'})
+    check(has(did(ran,'setsid -f'),'WA_FACTORY_PROOF_ATTEMPT') and has(did(ran,'setsid -f'),'attempt-'..watches), 'new proof receives attempt id')
+    check(cancels == watches-1, 'only a failed launch cancels the subscription')
+    if code == 0 then check(has(table.concat(result.facts,' '),'owner wake sub-1'), 'door confirms owner wake') end
+  end
+  local F = world({{'kill -0 4242',0}}, {['/data/factory/prove-aaaaaaaaaaaa.pid']='4242 900'})
+  door.land(F,{branch='change/x'})
+  check(watches==3,'joining an existing proof does not register another wake')
+  door.watch_proof = saved
+end
+
 -- ------------------------------------------------------------------------------ the session an operation exported
 do
   -- factory-boring item 10 (14/12): from a managed operation, land answered "session unknown". The id the operations

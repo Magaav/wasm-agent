@@ -208,6 +208,7 @@ return {
   ['invalid_exclusive_resources']='resources.lua',
   ['invalid_expectation']='diagnose.lua',
   ['invalid_extensions']='tools.lua',
+  ['invalid_factory_proof']='event_ledger.lua',
   ['invalid_ignore_case']='tools.lua',
   ['invalid_image_read_response']='file_tools.lua',
   ['invalid_json']='subagents.lua',

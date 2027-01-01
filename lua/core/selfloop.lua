@@ -905,7 +905,8 @@ local function publish_subscriptions(topic, payload, now)
     local sub = json.decode(row.subscription)
     local id = type(payload)=='table' and payload.id or nil
     local function matches(event) return event and entry_matches(event,topic,payload,row) end
-    local scoped = topic ~= 'session.message' or (type(payload)=='table' and payload.session_id == row.session_id)
+    local private = topic == 'session.message' or topic:match('^factory%.proof%.')
+    local scoped = not private or (type(payload)=='table' and payload.session_id == row.session_id)
     if scoped and (not sub.id or (id ~= nil and tostring(id) == sub.id)) then
       local failed = matches(sub.failure_event)
       if failed or matches(sub.event) then
@@ -1777,6 +1778,10 @@ function M.publish(topic, payload, opts)
   end)
   local now = clock(opts)
   local matched = publish_subscriptions(topic, payload, now)
+  -- Proof receipts are owner-scoped. The legacy topic-only matcher has no owner filter.
+  if topic:match('^factory%.proof%.') then
+    return {ok=true, topic=topic, matched=#matched, wake_ids=matched, hooked=hooked}
+  end
   local seam_answer = routed("publish", {
     topic = topic,
     -- Ledger ids are numbers; WIT event identities are optional strings.
