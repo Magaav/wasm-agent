@@ -176,5 +176,96 @@ check(not fast_ok,'with both switches off the stall fails fast')
 check(fast_calls==2,'and the retry loop itself asks once (plus the re-drive): '..tostring(fast_calls))
 provider.STALLED_ATTEMPTS=2
 
+-- Replay through the real provider and child loop. Only transport, dispatch and time are fake.
+do
+  local json=dofile('lua/vendor/json.lua')
+  local tools=dofile('lua/core/tools.lua')
+  local transport=dofile('lua/core/provider.lua')
+  transport.response_timeout_backoff_ms=function() return 1750 end
+  dofile=function(path)
+    if path=='lua/core/tools.lua' then return tools end
+    if path=='lua/core/provider.lua' then return transport end
+    return original_dofile(path)
+  end
+  local childlib=original_dofile('lua/core/agent.lua')
+  dofile=original_dofile
+  local markers,clock,requests={},0,0
+  -- name, arguments, simulated duration, expected tool deadline, expected wait deadline (ms)
+  local rows={
+    {'client',{action='browser',timeout_ms=250000},240000,250000},
+    {'subagent',{action='await',id='task',wait_ms=900000},590000,nil,600000},
+    {'subagent',{action='await',id='other',timeout_ms=350000},0,nil,350000},
+    {'subagent',{action='status',id='task',wait_ms=900000},0},
+    {'client',{action='status'},0,75000},
+    {'client',{action='status',timeout_ms=900000},0,300000},
+    {'client',{action='status',timeout_ms=1},0,1000},
+    {'client',{action='result',id='receipt',timeout_ms=300000},0},
+    {'shell',{command='fixture'},0,75000},
+    {'bash',{command='fixture',timeout_seconds=800},0,42000},
+    {'run',{code='return 1',action='await',timeout_ms=300000},0},
+  }
+  local batch,allowed,names={},{},{}
+  for i,row in ipairs(rows) do
+    if not allowed[row[1]] then names[#names+1]=row[1]; allowed[row[1]]=true end
+    batch[i]={id='call'..i,type='function',['function']={name=row[1],arguments=json.encode(row[2])}}
+  end
+  local function capture(e)
+    if e.type:match('^execution_') or e.provider_retry=='attempt' or e.type=='tool' or e.type=='tool_result' then
+      markers[#markers+1]={event=e,at=clock}
+    end
+  end
+  local child=childlib.new(session('child tool bounds'),capture,'master','master','',
+    {subagent={id='fixture',allowed=allowed,allowed_tools=names,limits={}}})
+  child.stream=true
+  local now,exec_timeout,http_stream=host.now,host.exec_timeout,host.http_stream
+  local base=now()
+  host.now=function() return base+clock/1000 end
+  host.sleep=function(ms) clock=clock+ms end
+  host.exec_timeout=function() return 42 end
+  overrides.WASM_AGENT_PROVIDER_RESPONSE_RETRIES='1'
+  host.http_stream=function()
+    requests=requests+1
+    if requests==1 then
+      clock=clock+30000; host.beat(); clock=clock+30000; host.beat()
+      return json.encode({error='timeout: receive response'})
+    end
+    if requests==2 then return json.encode({status=200,content='',tool_calls=batch,finish_reason='tool_calls'}) end
+    return json.encode({status=200,content='done',tool_calls={},finish_reason='stop'})
+  end
+  local dispatched=0
+  tools.dispatch=function(_,name)
+    dispatched=dispatched+1
+    clock=clock+rows[dispatched][3]
+    if name=='run' then return {value={state='pending',op='handle'}} end
+    return {ok=true}
+  end
+  check(child:run('exercise child deadlines')=='done' and requests==3,'child completes after one replay')
+  host.now,host.exec_timeout,host.http_stream=now,exec_timeout,http_stream
+  local index=0
+  local function next_marker(kind)
+    index=index+1
+    local m=markers[index]
+    check(m and m.event.type==kind,'expected '..kind..' at '..index..': '..json.encode(m))
+    return m.event,m.at
+  end
+  next_marker('execution_attempt')
+  local silent,ended=next_marker('execution_end')
+  check(silent.meaningful==false and ended==60000,'transport beats do not advance the step')
+  local retry=next_marker('status')
+  local _,resumed=next_marker('execution_attempt')
+  check(retry.wait_ms==1750 and resumed==ended+retry.wait_ms,'retry waits without progress')
+  check(next_marker('execution_end').meaningful,'completed tool request is meaningful')
+  for _,row in ipairs(rows) do
+    local start,at=next_marker('tool')
+    local result,finished=next_marker('tool_result')
+    check(start.name==row[1] and start.timeout_ms==row[4] and start.wait_ms==row[5],
+      'wrong deadline: '..json.encode(start))
+    check(finished-at==row[3] and result.name==row[1] and not result.failed and not result.cancelled,'dispatch duration: '..row[1])
+    if row[1]=='run' then check(result.waiting,'nested pending work is not progress') end
+  end
+  next_marker('execution_attempt')
+  check(next_marker('execution_end').meaningful and index==#markers,'only the final reply remains')
+end
+
 host.sleep=real_sleep
 print(string.format('ok provider-stall-replay: %d checks',checks))

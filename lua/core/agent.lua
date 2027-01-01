@@ -4148,16 +4148,20 @@ function M:run_body(text, images)
           end
         end
       end
-      -- The deadline travels with the call, not with the UI. `bash`/`shell` use the configured
-      -- default unless `timeout_seconds` overrides it; the host resolves the effective bound,
-      -- including a child run's remaining budget, so the trace reports the same limit it enforces.
+      -- Only an actual await suppresses progress on a successful result. A tool's own
+      -- timeout protects the in-flight call without changing its completion semantics.
       local emitted = { type = "tool", call_id = call.id, name = function_.name, arguments = args }
-      if self.subagent and type(args) == 'table' and args.action == 'await' then
-        emitted.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000
-        -- The runtime caps this one wait, not the lifetime of the waiting worker.
-        if function_.name == 'subagent' then emitted.wait_ms = math.min(600000, emitted.wait_ms) end
-      end
-      if function_.name == "bash" or function_.name == "shell" then
+      if self.subagent and function_.name == 'subagent' and args.action == 'await' then
+        emitted.wait_ms = math.min(600000, tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000)
+      elseif self.subagent and (function_.name == 'shell' or (function_.name == 'client' and args.action ~= 'result')) then
+        -- Both go through host.client, not host.exec. Mirror client_bridge::call_while;
+        -- result is a local lookup. Do not generalize to run's compute-only timeout.
+        local ms = args.timeout_ms
+        if type(ms) ~= 'number' or ms < 0 or ms % 1 ~= 0 then ms = 75000 end
+        emitted.timeout_ms = math.max(1000, math.min(300000, ms))
+      elseif function_.name == 'bash' or function_.name == 'shell' then
+        -- Keep the foreground trace unchanged. The host resolves the effective local
+        -- command limit, including a child run's remaining budget.
         if host.exec_timeout then
           local seconds = host.exec_timeout(args.timeout_seconds)
           if seconds then emitted.timeout_ms = math.floor(seconds * 1000) end
