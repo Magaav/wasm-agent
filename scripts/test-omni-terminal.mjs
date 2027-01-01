@@ -2,7 +2,8 @@
 // viewport and clock. Real pixels, focus and typing belong to test-omni-surface.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {mount} from '../ui/omni.js';
+import {mount, guidance} from '../ui/omni.js';
+import {runInNewContext} from 'node:vm';
 // Synthetic controls for scripts/tui-evidence.mjs and docs/TUI-ACCEPTANCE.md.
 // Never read or generate a reviewer's device observations here.
 import '../tests/tui-evidence.mjs';
@@ -112,3 +113,65 @@ await exercise(240, 40, 'wide');
 await exercise(34, 14, 'cancel');
 await exercise(100, 32, 'reduced');
 console.log('omni-terminal ok: real reactor, phone, resize, 240 columns, input cancellation, reduced motion, profiles and inventories');
+
+// The shipping chat reader over synthetic byte chunks, including partial EOF.
+const app = read('ui/app.js');
+const loop = app.slice(app.indexOf('const reader = response.body.getReader();'), app.indexOf('    }\n  } catch (error)', app.indexOf('const reader = response.body.getReader();')));
+const chat = [];
+async function stream(channel, ...chunks) {
+  const response = new Response(new ReadableStream({start(c) {
+    for (const chunk of chunks) c.enqueue(new TextEncoder().encode(chunk));
+    c.close();
+  }}));
+  await runInNewContext(`(async () => { ${loop} })()`, {response, guidance: channel, TextDecoder,
+    stillViewingRun: () => true, handleEvent: event => chat.push(event.type), clearStreamNotice() {}});
+}
+let active = true, allow = false, strokes = 0, visible = 0, expire;
+globalThis.window = Object.assign(new EventTarget(), {innerWidth:390, innerHeight:840, confirm:() => allow});
+globalThis.document = Object.assign(new EventTarget(), {
+  hasFocus:() => true, body:{append(c) { visible++; assert.equal(c.width, window.innerWidth); }},
+  createElement:tag => {
+    assert.equal(tag, 'canvas');
+    const ctx = {scale(){}, beginPath(){}, arc(){}, rect(){}, lineTo(){}, moveTo(){}, stroke(){strokes++;}};
+    return {style:{}, setAttribute(){}, getContext:() => ctx, remove(){visible--;}};
+  },
+});
+globalThis.setTimeout = fn => { expire = fn; };
+const open = control => guidance('A', () => active, control.signal);
+const control = new AbortController();
+assert.equal(open(control), null);
+allow = true;
+const first = open(control), other = open(new AbortController());
+assert.notEqual(first.client, other.client);
+const layers = [{kind:'circle', at:[1,2], radius:3}, {kind:'box',at:[0,1],to:[5,9]},
+  {kind:'ink',points:[[1,1],[3,4]]}, {kind:'arrow',at:[1,2],to:[9,2]}];
+const scene = {view:[400,800], layers, ms:1500};
+const frame = overrides => ':wa-surface ' + JSON.stringify({client:first.client,thread:'A',seq:1,sent:Date.now(),scene,...overrides});
+const part = frame();
+await stream(first, part); // even syntactically complete JSON needs the SSE delimiter
+await stream(other, part+'\n\n');
+for (const bad of [{thread:'B'}, {sent:1}, {seq:0}, {scene:{...scene,layers:[]}},
+  {scene:{...scene,layers:[...layers,{kind:'circle',at:[1,2]}]}}, {scene:{...scene,layers:Array(65).fill(layers[0])}},
+  {scene:{...scene,layers:[{...layers[0],script:'bad'}]}}, {scene:{...scene,view:[-1,80]}}]) first.receive(frame(bad));
+first.receive(part+' '.repeat(8192));
+first.receive(part.slice(0,-1));
+assert.equal(strokes, 0);
+await stream(first, part.slice(0,19), part.slice(19)+'\n', '\ndata: {"type":"delta"}\n\n');
+assert.deepEqual(chat, ['delta']);
+assert.equal(visible, 1); assert.equal(strokes, 4);
+first.receive(part); assert.equal(strokes, 4);
+first.receive(frame({seq:2})); assert.equal(visible, 1); assert.equal(strokes, 8);
+control.abort(); first.receive(frame({seq:3})); assert.equal(visible, 0);
+window.innerWidth = 1280;
+const fresh = frame({client:other.client});
+other.receive(part); assert.equal(visible, 0);
+other.receive(fresh); assert.equal(visible, 1);
+expire(); assert.equal(visible, 0);
+active = false; other.receive(frame({client:other.client,seq:2}));
+active = true; other.receive(frame({client:other.client,seq:3}));
+assert.equal(visible, 0); assert.equal(strokes, 12);
+const blurred = open(new AbortController());
+blurred.receive(frame({client:blurred.client})); assert.equal(visible, 1);
+window.dispatchEvent(new Event('blur')); assert.equal(visible, 0);
+blurred.receive(frame({client:blurred.client,seq:2})); assert.equal(visible, 0);
+console.log('surface stream ok: consent, split SSE, no chat event, target, validation, replacement, abort, expiry, navigation');

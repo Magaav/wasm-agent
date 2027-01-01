@@ -2226,10 +2226,20 @@ pub extern "C-unwind" fn log(l: *mut LuaState) -> c_int {
     0
 }
 
-/// host.stream(json) -> push one server-sent event to the connected UI.
+/// host.stream(json) pushes one server-sent event and returns no values.
+/// host.stream(nil, thread, owner, payload) instead writes a private Surface
+/// comment and returns one JSON string. Decode it for the surface status
+/// (sent, closed, busy, partial or invalid); it is not a Lua table.
 pub extern "C-unwind" fn stream(l: *mut LuaState) -> c_int {
     if let Some(payload) = arg_string(l, 1) {
         crate::serve::write_event(&payload);
+    } else if let (true, Some(thread), Some(owner), Some(payload)) =
+        (unsafe { wa_host_support::lua::lua_type(l, 1) } == wa_host_support::lua::LUA_TNIL,
+         arg_string(l, 2), arg_string(l, 3), arg_string(l, 4))
+    {
+        // nil first argument: older hosts drop rather than journal this frame.
+        push_json(l, &json!({"surface": crate::serve::stream_surface(&thread, &owner, &payload)}));
+        return 1;
     }
     0
 }

@@ -9,6 +9,7 @@ local function pair(lo, hi)
 end
 local fields = {
   action={type='string',enum=actions},
+  target={type='string',enum={'active'},description='Only at user request: instead of desktop, draw in this turn’s opted-in WA window. Requires view; static circle/box/arrow/ink only.'},
   ms={type='integer',minimum=500,maximum=60000,description='Auto-clear after this many ms (default 8000).'},
   op={type='string',description='Only for circles/status/cancel: the returned Surface op in this session.'},
   monitor={type='string',description='Draw only: connector from inspect. Default: focused output (or sole output).'},
@@ -117,6 +118,7 @@ function M.validate(a)
     return
   end
   if not only(a,fields) or a.op~=nil then return 'unexpected draw option' end
+  if a.target~=nil and (a.target~='active' or a.monitor~=nil or a.view==nil) then return 'target' end
   if a.monitor~=nil and not literal(a.monitor,96) then return 'monitor' end
   if a.view~=nil and not (list(a.view,2,2) and range(a.view[1],64,16384) and range(a.view[2],64,16384)) then return 'view' end
   if not list(a.layers,1,64) then return 'layers' end
@@ -124,6 +126,8 @@ function M.validate(a)
   for i,l in ipairs(a.layers) do
     local why=check_layer(l,a.view or {16384,16384},a.ms or 8000)
     if why then return 'layers['..i..'].'..why end
+    if a.target and ((l.kind~='circle' and l.kind~='box' and l.kind~='arrow' and l.kind~='ink')
+      or l.start or l['end'] or l.draw) then return 'active requires static geometry' end
     points=points+(l.points and #l.points or 0)
     meshes=meshes+(l.kind=='mesh' and 1 or 0)
     spots=spots+(l.kind=='spot' and 1 or 0)
@@ -232,6 +236,12 @@ function M.call(a,ctx)
   if invalid then return {error='surface_invalid',field=invalid,effect='none'} end
   local session=ctx.session_id
   if type(session)~='string' or session=='' then return {error='surface_session_required',effect='none'} end
+  if a.target then
+    if ctx.role~='master' or ctx.peer_call or ctx.subagent or not ctx.surface_send then
+      return {error='surface_client_unavailable',effect='none'}
+    end
+    return ctx.surface_send(ctx,{view=a.view,ms=a.ms or 8000,layers=a.layers})
+  end
   if dofile('lua/core/platform.lua').os()~='linux' then return {error='surface_unsupported_platform',effect='none'} end
   if not host.operation then return {error='surface_operation_unavailable',effect='none'} end
   if a.action=='circles' then return queue(a,session) end
