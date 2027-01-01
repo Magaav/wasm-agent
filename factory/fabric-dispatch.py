@@ -36,6 +36,7 @@ def call(node, request=None, *, worker=WORKER):
     require(re.fullmatch('[a-f0-9]{32}', node), 'use a WA node ID or local')
     args = dict(command='cd /tmp && ' + shlex.join(argv), timeout_ms=15000)
     answer = json.loads(sp.check_output(['wa', 'call', node, 'bash', canonical(args)], timeout=20))
+    require(isinstance(answer, dict), 'invalid WA capability result')
     require(answer.get('ok') and answer.get('settled') and answer.get('code') == 0
             and answer.get('output_complete'), 'incomplete WA capability result')
     return json.loads(answer['stdout'])
