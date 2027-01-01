@@ -278,7 +278,7 @@ end
 -- Export only routing and lifecycle, never errors, packet contents or child text.
 function M.stall_facts()
   if not enabled() then return end
-  return query([[SELECT parent_session,state,run_id,detail='parent_blocked' AS parent_blocked
+  return query([[SELECT parent_session,state,run_id,(state='ready' AND detail='parent_blocked') AS parent_blocked
     FROM child_completions WHERE target_id='child_stalled'
     AND state IN ('ready','dispatching','accepted','running','unknown') ORDER BY rowid DESC LIMIT 32]])
 end
@@ -300,7 +300,7 @@ local function live_batch(row,user,api)
   return live
 end
 local function blocked(session)
-  return dofile('lua/core/selfloop.lua').paused(session) or dofile('lua/core/deploy_pause.lua').claim_state(session)=='held'
+  return dofile('lua/core/selfloop.lua').paused(session) or dofile('lua/core/deploy_pause.lua').claim_state(session)~='free'
 end
 
 local function deliver(row,boot,api)
@@ -339,11 +339,13 @@ local function deliver(row,boot,api)
       return
     end
   end
-  local receipt=json.decode(host.enqueue_completion(json.encode({id=row.child_id,owner=row.owner,session_id=row.parent_session,packet=row.packet or ''})))
+  local receipt=json.decode(host.enqueue_completion(json.encode({kind=stall and 'child_stalled' or nil,
+    id=row.child_id,owner=row.owner,session_id=row.parent_session,packet=row.packet or ''})))
   if receipt.accepted then
     exec("UPDATE child_completions SET state='accepted',run_id=? WHERE child_id=? AND state='dispatching'",{tostring(receipt.run_id),row.child_id})
   elseif receipt.not_started then
-    exec("UPDATE child_completions SET state='ready',detail=? WHERE child_id=? AND state='dispatching'",{deferred_detail(row,receipt.error),row.child_id})
+    exec("UPDATE child_completions SET state='ready',detail=? WHERE child_id=? AND state='dispatching'",
+      {stall and receipt.error=='session_busy' and 'parent_blocked' or deferred_detail(row,receipt.error),row.child_id})
   else
     exec("UPDATE child_completions SET state='unknown',detail=? WHERE child_id=? AND state='dispatching'",{receipt.error or 'wake uncertain',row.child_id})
   end
@@ -599,8 +601,8 @@ function wa_completion_run(raw)
   if row.target_id=='child_stalled' then
     local live=live_batch(row,user,subagent())
     if #live==0 or blocked(row.parent_session) then
-      exec("UPDATE child_completions SET state=? WHERE child_id=? AND state IN ('accepted','dispatching')",
-        {#live==0 and 'skipped' or 'ready',row.child_id})
+      exec("UPDATE child_completions SET state=?,detail=? WHERE child_id=? AND state IN ('accepted','dispatching')",
+        {#live==0 and 'skipped' or 'ready',#live==0 and 'inactive episode' or 'parent_blocked',row.child_id})
       return json.encode({not_started=true})
     end
     stall_prompt='[child_stalled] Nonterminal observation. Children may still be working. No authorization to cancel, redispatch or expand scope. Inspect status before acting. '..json.encode(live)
