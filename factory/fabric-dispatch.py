@@ -29,8 +29,8 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def call(node, request=None):
-    argv = ['python3', '-ISB', '-c', WORKER, canonical(request)]
+def call(node, request=None, *, worker=WORKER):
+    argv = ['python3', '-ISB', '-c', worker, canonical(request)]
     if node == 'local':
         return json.loads(sp.check_output(argv, cwd='/tmp', timeout=15))
     require(re.fullmatch('[a-f0-9]{32}', node), 'use a WA node ID or local')

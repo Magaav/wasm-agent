@@ -176,3 +176,43 @@ rejects the delayed answer and replays on the first, in both directions. This
 simulates reply loss, not a node outage. Verified on Avell (Linux x86_64, Python
 3.14.10) and apps-vnic (Linux aarch64, Python 3.10.12); the separate CLI example
 at commit `64c868d4b42ff194b77a630bd708b3fd7dcc3bad` matched with no failed files.
+
+## Signed shard comparison (F8, opt-in shadow only)
+
+This runs the **F6 syntax workload only**, not arbitrary candidate commands or the
+landing suite. Same source disclosure, platform, size, slot and lease limits as F6.
+Also requires `wa vault fleet sign-proof` on each peer and `verify-proof` locally,
+with a signed mesh roster and master signers. Map WA target IDs to their reviewed
+roster names; IDs and names are not interchangeable. From the repository root:
+
+```bash
+D=$(mktemp -d)
+C=$(git rev-parse HEAD)
+shadow(){ python3 -B factory/shadow-shards.py "$D/db" "$C" "$@"; }
+shadow measure factory/fabric-worker.py factory/fabric-dispatch.py > "$D/times"
+# Set a and b to approved WA target IDs, first and second to their roster names.
+python3 factory/fabric-dispatch.py probe local "$a" "$b" > "$D/pins"
+printf '{"%s":"%s","%s":"%s"}\n' "$a" "$first" "$b" "$second" > "$D/signers"
+cat "$D/pins" "$D/signers" "$D/times"   # review before sending
+shadow compare "$D/pins" "$D/signers" "$D/times" > "$D/report"
+```
+
+The reviewed TSV is the **entire requested scope**: path, tab, positive integer
+nanoseconds (local wall including probe and process startup). Reuse it for stable
+partitions. Longest first, path breaks ties; least loaded shard, lower index on
+ties. Sorted target IDs take one nonempty shard each until files run out.
+
+Local checks run first on exact Git blobs. Peer replays run concurrently. Only a
+verified `factory.shadow.v1` record covering the exact file list, commit and F6
+reply (including manifest digest and fresh lease token) counts. On missing or
+invalid evidence, wait out outstanding leases and rotate once. Signed reds are
+results, not retry opportunities. Inspect `shards[].attempts` for losses and
+`local_failed` vs `failed` for drift. Missing evidence gives `complete:false`,
+`matches:null`; only complete matching greens exit zero. Preserve the JSON report
+for envelopes; the F6 history alone is **not** signed evidence. Restart a lost
+comparison as a fresh run. Nothing consumes this report for landing; no second
+main writer, queue, service or workspace is enabled.
+
+`bash factory/test-all.sh shadow-shards` uses scratch Git and real F6 workers with
+fixture WA transport, signing and verification. It does not demonstrate live peer
+availability or roster trust.
