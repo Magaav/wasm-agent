@@ -127,3 +127,52 @@ Not wired yet: the lane runner still admits on local proofs only; `remote-proof.
 - Interaction reds (two branches green alone, red together) are found by the prefix proof, but the simulator does not
   model them.
 - Flaky rows count as red; one retry on another node before ejecting is the obvious next step.
+
+## Shadow dispatch over WA capabilities (F6)
+
+`factory/fabric-dispatch.py` is an opt-in producer for one side-effect-free job kind:
+compile UTF-8 Factory Python sources for syntax, **without executing them**. Linux,
+Python 3.10+, Git; no clone, shared board, installation or service on the peer.
+Use a private local SQLite file per producer, shared by its dispatcher processes.
+Only send source approved for that peer: the manifest (including source) travels in
+WA bash command arguments and may be logged. Peer answers are **untrusted** shadow
+evidence, not signed proofs. Nothing reads them to admit, merge, push or release.
+
+```bash
+wa nodes --json                       # select the exact bash-capable peer ID
+peer=...                              # 32 lowercase hex digits
+D=$(mktemp -d)
+f(){ python3 factory/fabric-dispatch.py "$@"; }
+f probe local "$peer" > "$D/pins"
+cat "$D/pins"                         # review; keep approved pins, don't refresh on retry
+id=$(f submit "$D/db" "$D/pins" "$(git rev-parse HEAD)" factory/verification-pool.py)
+f run "$D/db" "$id" local
+f replay "$D/db" "$id" "$peer"
+```
+
+- Submission hashes canonical JSON including full commit, ordered-by-path Git blob contents,
+  worker SHA-256, resources and the approved per-target platform, Python build and
+  executable/libpython digests. Max 60,000 bytes before transport encoding. Changing
+  inputs makes another ID. A different worker revision refuses old jobs; retain the
+  producer checkout. `local` uses a subprocess, remote uses `wa call ID bash`.
+  Both probe before dispatch and recheck pins in the worker. No implicit fallback.
+- One 30-second lease reserves the job and one exclusive target slot (one CPU,
+  128 MiB address space, five CPU seconds). Worker checks available memory and
+  applies affinity and rlimits. Accounting is within this DB, **not** host-wide
+  isolation or F5 workspace admission. No checkout or build cache is involved.
+- On lost response or producer crash, retry `run` with the same DB and ID after
+  expiry, on any approved target. The next take sweeps expired reservations.
+  Producer wall clock only; no heartbeat for this bounded job. Token, node, ID and
+  unexpired lease fence settlement even before reclaim. `replay` actually reruns,
+  appends evidence to `history`, and compares failed filenames against the immutable
+  first result. Red, drift and refusal exit nonzero. Execution may repeat; never
+  use this for effectful commands. This is not a new kernel queue or a live lane:
+  migrating to `wa-queue` should replace the local shadow ledger, not stack leases.
+
+`bash factory/test-all.sh fabric-dispatch` is offline. Explicit live check:
+`python3 -B factory/test-fabric-dispatch.py --peer "$peer"` also withholds a real
+reply, closes the database, waits out a shortened lease, recovers on the other node,
+rejects the delayed answer and replays on the first, in both directions. This
+simulates reply loss, not a node outage. Verified on Avell (Linux x86_64, Python
+3.14.10) and apps-vnic (Linux aarch64, Python 3.10.12); the separate CLI example
+at commit `64c868d4b42ff194b77a630bd708b3fd7dcc3bad` matched with no failed files.
