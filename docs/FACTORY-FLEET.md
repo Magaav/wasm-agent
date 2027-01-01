@@ -262,3 +262,74 @@ a pin "$key"                          # optional retention; a unpin "$key" relea
 
 `bash factory/test-all.sh fabric-artifacts` exercises local processes sharing
 scratch storage with a **fixture vault**, not live peers or a real master key.
+
+## Paired benchmark and promotion gate (F10)
+
+**Keep local authority.** Avell, Linux x86_64, Python 3.14.10, Git 2.56.1:
+three historical merges × four repetitions per cell. Real Git, F5 input cache,
+F6 workers and ledger, F8 scheduling and comparison. Two concurrent **fixture**
+peers on this one host (test WA CLI and digest tags, no network, master keys
+or roster). These are syntax checks, **not** the landing suite or a live
+multi-node speedup. The extra shadow work more than doubled median elapsed time.
+
+| path / cache | proof ms median / p90 | integration ms median / p90 | end to end ms median / p90 | completed/s | peak KiB | paired parity |
+|---|---:|---:|---:|---:|---:|---:|
+| local cold | 335.4 / 1019.2 | 3.81 / 5.42 | 338.7 / 1023.0 | 1.99 | 296 | 12/12 |
+| shadow cold | 763.1 / 1563.0 | 3.59 / 4.33 | 767.9 / 1566.4 | 1.04 | 296 | same pairs |
+| local warm | 340.6 / 485.7 | 3.88 / 5.20 | 345.9 / 489.3 | 2.70 | 256 | 12/12 |
+| shadow warm | 763.9 / 1153.0 | 3.65 / 5.48 | 769.1 / 1156.5 | 1.28 | 256 | same pairs |
+
+Reproduce from the repo root (fixed measured F8 timings in ns):
+
+```bash
+D=$(mktemp -d)
+C=b98c1942e6dd86b0153301d78f91085f4db5c081
+printf 'factory/fabric-worker.py\t61403398\nfactory/fabric-dispatch.py\t71893110\nfactory/verification-pool.py\t75947054\n' > "$D/times"
+python3 -B factory/bench-shadow.py --fixture --times "$D/times" --rounds 4 \
+  $(git rev-list --first-parent -3 "$C") > "$D/report"
+```
+
+For explicitly approved live probes only, replace `--fixture` with
+`--wa "$D/pins" "$D/signers"` after F8 review above. Approve **every revision**
+of every source sent, reserve peers exclusively (private DB per arm, no global
+slot coordination), retain JSON including envelopes privately. No fallback.
+
+- Alternate arm order. From prepared inputs, time `git merge-tree --write-tree`
+  on the two parents, requiring the historical tree (scratch object writes,
+  no ref update). This measures integration wall time,
+  not queue, checkout, lease or push. Then time proof: identical F6 manifests,
+  partition and serial local phase; shadow additionally pays for all parallel
+  signed replays, retries and verification. End to end is both phases per
+  candidate, excluding initial Git blob export, setup, report and teardown.
+- Each arm starts cold with a fresh F5 pool and SQLite DB. Warm repeats in place.
+  The benchmark feeds immutable manifests through F5's input routine under lock
+  and asserts miss then rehashed hit for every shard. Always re-prove; no verdict
+  reuse. This adapter is benchmark-only: no full pool admission, F9 build,
+  OS page-cache flush or peer cache control. Peak = largest sampled allocation
+  in the producer scratch tree (inputs, pool, ledger and Git overlay, `st_blocks`
+  every ~5 ms plus boundaries); short spikes, external Git objects, CLI temporary
+  files and remote disk aren't covered. Not an admission budget.
+- Median and nearest-rank p90 across attempts. Serial throughput = complete
+  verdicts / summed end-to-end seconds including misses. All 24 pairs green;
+  compare exact manifest IDs and failed paths against both local runs. Exit
+  nonzero on missing evidence, drift or errors; matching red is parity, **not**
+  approval. `bash factory/test-all.sh shadow-shards` also exercises red parity.
+
+### Before any promotion
+
+1. Keep dispatch opt-in, one local writer, no remote admission. After approval,
+   shadow one pinned peer, then two on a mirror. Require a separate full-scope
+   implementation and at least seven days and 100 distinct paired candidates
+   per cache state including compiled changes, known reds and retry/loss drills.
+   Record live queue-to-result, integration, all-node disk including staging and
+   sustained throughput under matched load. This fixture cannot qualify.
+2. Require 100% complete exact parity, no trust or lease violations, floors
+   and caps respected on every node, ≥20% lower median and p90 end-to-end,
+   no proof/integration p90 regression and ≥20% higher throughput in both
+   states. Require operator review and separate authorization before a canary.
+3. Stop new remote work immediately on any drift, incomplete result, pin,
+   signature, lease or budget failure, or if a rolling 100-pair window misses
+   the performance gates. Keep local-only proofs, drain or fence outstanding
+   leases, preserve reports, quarantine suspect inputs and re-prove affected
+   candidates locally. Requalify from shadow before retrying; never push a
+   remote verdict or change main to roll back this experiment.

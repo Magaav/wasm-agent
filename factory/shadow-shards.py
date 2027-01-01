@@ -66,16 +66,20 @@ def local(db, key):
     return f.settle(db, request, f.call('local', request))['failed']
 
 
-def compare(database, commit, pins, signers, lines):
+def baseline(database, commit, pins, bins, manifest=f.manifest):
+    with closing(f.open_db(database)) as db:
+        keys = [f.submit(db, manifest(commit, files, pins)) for files in bins]
+        return [dict(id=k, files=files, local_failed=local(db, k), attempts=[])
+                for k, files in zip(keys, bins)]
+
+
+def compare(database, commit, pins, signers, lines, manifest=f.manifest):
     peers = sorted(signers)
     f.require(set(pins) == {'local', *peers} and all(re.fullmatch('[0-9a-f]{32}', p) for p in peers)
               and all(isinstance(n, str) and n for n in signers.values())
               and len(set(signers.values())) == len(peers), 'need one distinct roster name per peer')
     bins = partition(lines, len(peers))
-    with closing(f.open_db(database)) as db:
-        keys = [f.submit(db, f.manifest(commit, files, pins)) for files in bins]
-        shards = [dict(id=k, files=files, local_failed=local(db, k), attempts=[])
-                  for k, files in zip(keys, bins)]
+    shards = baseline(database, commit, pins, bins, manifest)
 
     def attempt(i):
         shard = shards[i]
@@ -103,7 +107,7 @@ def compare(database, commit, pins, signers, lines):
             # Do not free a lost worker's slot early. Rotate once after expiry.
             with closing(sqlite3.connect(database)) as db:
                 leases = dict(db.execute('SELECT id, until FROM leases'))
-                until = max(leases.get(keys[i], 0) for i in missing)
+                until = max(leases.get(shards[i]['id'], 0) for i in missing)
             sleep(max(0, until - time.time()))
             list(pool.map(attempt, missing))
     complete = all('matches' in s for s in shards)

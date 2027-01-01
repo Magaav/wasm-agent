@@ -60,6 +60,34 @@ class Shadow(unittest.TestCase):
     def compare(self):
         return s.compare('db', self.commit, self.pins, {B: 'two', A: 'one'}, ROWS)
 
+    def test_benchmark(self):
+        bench = importlib.import_module('bench-shadow')
+        # Add a second parent, retaining the syntax error in the merge tree.
+        git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+               '-c', 'commit.gpgsign=false']
+        sp.check_call(git + ['commit', '--allow-empty', '-qm', 'tip'])
+        tip = sp.check_output(git + ['rev-parse', 'HEAD'], text=True).strip()
+        merge = sp.check_output(git + ['commit-tree', 'HEAD^{tree}', '-p', self.commit,
+                                      '-p', tip, '-m', 'merge'], text=True).strip()
+        args = (merge, self.pins, {A: 'one', B: 'two'}, ROWS)
+        local = bench.pair(*args, 'local')
+        shadow = bench.pair(*args, 'shadow')
+        self.assertEqual([r['cache'] for r in shadow], ['cold', 'warm'])
+        for left, right in zip(local, shadow):
+            self.assertGreater(right['peak_bytes'], 0)
+            self.assertAlmostEqual(right['total_ms'], right['integration_ms'] + right['proof_ms'])
+            a, b = left['report'], right['report']
+            self.assertEqual(bench.parity(a, b), 'match')
+            self.assertEqual(b['shards'][1]['failed'], [FILES[1]])
+            a['shards'][1]['local_failed'] = []
+            self.assertEqual(bench.parity(a, b), 'drift')
+            b['complete'] = False
+            self.assertEqual(bench.parity(a, b), 'missing')
+        stats = bench.summary([dict(shadow[0], parity='missing', total_ms=i) for i in range(1, 11)])
+        self.assertEqual(stats['total_ms'], dict(median=5.5, p90=9))
+        self.assertEqual(stats['completed_per_s'], 0)
+        self.assertEqual(stats['missing'], 10)
+
     def test_lpt(self):
         for rows in (ROWS, ROWS[::-1]):
             self.assertEqual(s.partition(rows, 2), [[FILES[0], FILES[2]], [FILES[1]]])
