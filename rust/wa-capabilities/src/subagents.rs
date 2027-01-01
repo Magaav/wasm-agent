@@ -557,13 +557,20 @@ fn manager() -> &'static Manager {
         if let Err(error)=std::thread::Builder::new().name("child-health".into()).spawn(move || loop {
             std::thread::sleep(Duration::from_secs(10));
             let Some(inner)=inner.upgrade() else {break};
-            let mut tasks=inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for task in tasks.values_mut().filter(|t| t.state=="running" && !t.settled) {
-                if let Some(h)=task.execution.as_mut() { h.observe(h.now()); }
-            }
+            sample_running(&inner, execution::Health::now);
         }) { eprintln!("[subagents] observation unavailable: {error}"); }
         manager
     })
+}
+
+// Runs on child-health, never on the interpreter or a status read.
+fn sample_running(inner: &Inner, clock: impl Fn(&execution::Health) -> u64) {
+    let mut tasks = inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for task in tasks.values_mut().filter(|t| t.state == "running" && !t.settled) {
+        if let Some(h) = task.execution.as_mut() {
+            h.observe(clock(h));
+        }
+    }
 }
 
 impl Manager {
@@ -1877,9 +1884,17 @@ mod tests {
         let (first, pause) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
         let generation = status()["execution"]["generation"].clone();
         assert!(generation.is_string());
+        // Runner is blocked on its own thread. Only the sampler runs.
+        sample_running(&manager.inner, |_| 300_000);
+        assert_eq!(status()["execution"]["health"], "suspect");
+        assert_eq!(status()["execution"]["health"], "suspect");
+        sample_running(&manager.inner, |_| 310_000);
+        assert_eq!(status()["execution"]["health"], "stalled");
+        assert!(!first.load(Ordering::Relaxed));
         pause.send(json!({"state":"paused","resume":{"prompt":"fixture"}})).unwrap();
         let paused = manager.await_task("fixture", "alice", "", 5000).unwrap();
         assert!(paused["execution"].is_null());
+        sample_running(&manager.inner, |_| panic!("sampled a pause"));
         manager.resume_child("fixture", "alice", "").unwrap();
         let (second, finish) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
         let emit = |cancel, event: Value| {
@@ -1896,6 +1911,7 @@ mod tests {
         assert_eq!(view["timeout_seconds"], 0);
         let h = &view["execution"];
         assert_ne!(h["generation"], generation);
+        assert_eq!(h["episode"], 0);
         assert_eq!(h["step"], 0);
         assert_eq!(h["attempts"], 2);
         assert_eq!(h["retry_count"], 1);
@@ -2660,13 +2676,22 @@ mod tests {
     #[test]
     fn a_record_left_running_by_another_boot_reads_unknown() {
         let root = temp_root("unknown");
+        #[cfg(target_os = "linux")]
+        let pid = {
+            let mut host = std::process::Command::new("true").spawn().unwrap();
+            host.wait().unwrap();
+            assert_eq!(session_row::pid_alive(host.id()), Some(false));
+            host.id()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pid = 0;
         let directory = root.join("stale-child");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join("record.json"),
             json!({
                 "id": "stale-child", "owner_user": "grace", "session_id": "s", "profile": "explore",
-                "state": "running", "settled": false, "boot": "another-boot", "created_at": 1.0
+                "state": "running", "settled": false, "boot": "another-boot", "pid":pid, "created_at": 1.0
             })
             .to_string(),
         )
@@ -2674,6 +2699,7 @@ mod tests {
         // Recovery must mark a record from a foreign boot unknown, not replay it.
         let manager = Manager::with_root(root, 2, 6);
         manager.recover();
+        sample_running(&manager.inner, |_| panic!("sampled a lost process"));
         let view = manager.find("stale-child", "grace", "").expect("status");
         assert_eq!(view["state"], "unknown");
         assert_eq!(view["settled"], true);

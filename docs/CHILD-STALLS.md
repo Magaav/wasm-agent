@@ -23,6 +23,33 @@ Aligned-clock results (seconds from last progress, add <10s sampling jitter abse
   false-positive estimate. Collect representative local timings including quiet builds,
   non-streaming providers and long waits before enabling; tune against tail latencies.
 
+## O2 shadow replay (no delivery enabled)
+
+Run the focused replay above with filter `subagents::` to include the manager
+fixtures. These are monotonic virtual times, not wall-clock service guarantees.
+
+* Replayed the 7 and 16 ms broken-pipe durations from `provider.lua` (23e10898)
+  back to back, then injected a successful 350 s request with 360 s budget.
+  The old rule (two failures plus age of **progress**) would have stalled at
+  310 s. The revised rule stayed healthy. Also replayed the 218 s queue wait
+  in [ledger #7](LANDING-QUEUE.md) against an injected 220 s wait budget.
+  These are measured durations, not a contiguous production trace. Including
+  the four controls above, **0/6** simulated healthy phases stalled.
+* Count actual failures spanning 300 s, then require a fresh failure on a
+  later sample to confirm. Failures every 100 s: suspect at 300 s, stalled
+  at 400 s; every 10 s: 300/310 s. Quiet samples cannot confirm a retry
+  loop. A wait breaks the sequence. Only genuine progress clears a confirmed
+  episode. Two different attempts missing one deadline apiece no longer
+  combine. Recommend retaining two misses of the **same** deadline, and
+  keeping 60/300 s provisional until field data is available.
+* Blocked unlimited runner: unknown phase suspect/stalled at 300/310 s,
+  no cancellation; paused runner excluded, resume has a fresh generation.
+  On Linux the recovery fixture probes an exited process. A dead host cannot
+  run its sampler: foreign unfinished records read `unknown` on recovery,
+  never as a live stall. Durable `lost` remains a separate lease decision
+  (`child_state.lua`, normally 120 s lease plus reader delay, no bounded
+  delay without a reader). Neither PID absence nor silence authorizes replay.
+
 ## Delivery (experimental, off by default)
 
 Only after calibration, opt the master into WASM_AGENT_CHILD_STALLED=1 with
