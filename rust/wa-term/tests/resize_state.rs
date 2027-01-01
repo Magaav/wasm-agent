@@ -53,6 +53,56 @@ fn card(t: &mut Transcript, at: usize, lines: usize) {
 }
 
 #[test]
+fn paged_back_selection_stays_on_the_same_line_across_rotation() {
+    let mut t = Transcript::default();
+    t.write(&format!("{}\n", "x".repeat(75)).repeat(3));
+    for i in 0..110 { t.write(&format!("anchor {i:03} alpha\n")); }
+    t.view(48, 38);
+    t.page(45);
+    for (width, height) in [(48, 38), (48, 19), (95, 19), (95, 12), (48, 19), (48, 38)] {
+        let rows = t.view(width, height);
+        assert!(!t.following());
+        let selected = wa_term::selection::text(&rows, (1, 1), (2, width), t.text_width(width));
+        assert_eq!(selected, "anchor 027 alpha\nanchor 028 alpha", "at {width}x{height}");
+    }
+    t.to_bottom();
+    assert!(t.following());
+    assert!(t.view(48, 38).last().unwrap().contains("anchor 109"));
+}
+
+#[test]
+fn paged_back_line_survives_code_and_table_reflow_and_new_output() {
+    let mut t = transcript();
+    t.write(&format!("{MARK}b{ADD_BAND}\x1b[K{MARK}{}\n", "workspace.join(path);".repeat(6)));
+    t.block(false);
+    t.write(&format!("{MARK}tb{MARK}ll{MARK}7,70{MARK}setting{MARK}{}\n", "value ".repeat(11)));
+    for i in 0..80 { t.write(&format!("line {i}\n")); }
+    t.page(30);
+    assert_eq!(t.view(120, 20)[0], "line 30");
+    t.write("new output\n");
+    assert_eq!(t.view(32, 12)[0], "line 30");
+    t.page(3);
+    assert_eq!(t.view(120, 20)[0], "line 27");
+    assert_eq!(t.view(32, 12)[0], "line 27");
+    t.page(-1000);
+    assert_eq!(t.view(120, 20).last().unwrap(), "new output");
+    assert!(t.following());
+}
+
+#[test]
+fn paged_back_continuation_does_not_spill_into_the_next_line() {
+    let mut t = transcript();
+    t.write(&format!("{}{}\n", "a".repeat(40), "b".repeat(35)));
+    for i in 0..50 { t.write(&format!("after {i}\n")); }
+    t.page(41);
+    // At 40 columns the continuation is first. At 100 the same line fits on one row.
+    assert_eq!(t.view(40, 10)[0], "b".repeat(35));
+    assert!(t.view(100, 10)[0].starts_with('a'));
+    assert!(t.view(100, 15)[0].starts_with('a'));
+    assert_eq!(t.view(40, 10)[0], "b".repeat(35));
+}
+
+#[test]
 fn the_fold_state_and_the_scroll_place_survive_a_resize() {
     let mut t = transcript();
     for index in 0..40 {
