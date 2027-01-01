@@ -75,7 +75,7 @@ a production peak estimate or a bound on Git history, receipts, or external buil
 For a **new** pool add `init ... --input-bytes BYTES` (default zero, disabled).
 This is one node-wide retained payload budget, separate from `--cache-bytes` per
 slot. For example, given a trusted fleet archive and its independently supplied
-**archive SHA-256** (not the compiled-inputs key from `scripts/fleet-cas.sh`):
+**archive SHA-256** (not the fleet build store’s compiled-inputs key):
 
 ```sh
 python3 factory/verification-pool.py --state "$state" run --repo "$repo" \
