@@ -41,9 +41,11 @@ function rows(text) {
 // Only the final verdict table is authoritative. Never infer a pass from a store,
 // shared journal, zero duration, missing row or another worker's ledger hit.
 // The tenth TSV field is scratch-only. Bind a prediction to exactly one final
-// attempt; a missing or malformed file (including an old format) is unknown.
+// attempt; missing or malformed evidence is not an explicit unknown decision.
+const luaScript = /^scripts\/test-[\w.-]{1,140}\.lua$/;
+const predictions = ['reuse', 'linked', 'changed', 'unknown'];
 function predictionFor(dir, name, attempt, comparisons) {
-  if (!/^scripts\/test-[\w.-]{1,140}\.lua$/.test(name) || !attempt) return;
+  if (!attempt) return;
   const prefix = `lua_${name.replace('/', '_')}.`;
   if (!attempt.startsWith(prefix) || !/^\d+\.\d+$/.test(attempt.slice(prefix.length))) return;
   try {
@@ -54,7 +56,7 @@ function predictionFor(dir, name, attempt, comparisons) {
     if (!text.endsWith('\n')) return;
     const [header, ...pairs] = rows(text);
     const [reason, baseline] = header;
-    if (!['reuse', 'linked', 'changed', 'unknown'].includes(reason)) return;
+    if (!predictions.includes(reason)) return;
     if (header.length === 1 && !pairs.length) return reason;
     if (header.length !== 2 || !/^\d{20}-[0-9a-f]{16}$/.test(baseline)) return;
     const prior = {}, current = {};
@@ -68,6 +70,8 @@ function predictionFor(dir, name, attempt, comparisons) {
     }
     if (!prior['X:env'] || !prior['X:bin']) return;
     comparisons?.push({row: `lua:${name}`, baseline, prior, current});
+    // A detailed record must not turn an unresolved input into a reuse vote.
+    if (pairs.some(([, before, after]) => before === '?' || after === '?')) return 'unknown';
     return reason;
   } catch { return; }
 }
@@ -126,29 +130,45 @@ function lookupFacts(dir, proof, table, result, comparisons) {
   return facts;
 }
 
-function shadowReport(checks, skips, dir, table, comparisons) {
+// Keep only final-attempt reason codes in the published result. No scratch
+// identifiers, input maps or environment are needed to replay the measurement.
+// eligible = matched + absent; matched = predicted_reuse + rerun (incl unknown).
+function shadowReport(checks, skips, predict) {
+  const seen = new Set(), duplicates = new Set();
+  for (const row of checks) if (row.section === 'lua') {
+    if (seen.has(row.name)) duplicates.add(row.name);
+    seen.add(row.name);
+  }
   const holes = new Set(skips.map(s => s.check));
   const report = {mode: 'shadow', binary_only_rows: 0, binary_only_worker_ms: 0,
-    predicted_reuse: 0, predicted_worker_ms: 0,
+    eligible: 0, matched: 0, absent: 0, rerun: 0, predictions: {},
+    predicted_reuse: 0, predicted_worker_ms: 0, agreements: 0, agreement_worker_ms: 0,
     disagreements: 0, examples: [], excluded: 0, reasons: {},
-    lua_span_ms: null, critical_tail_ms: null, last_finisher: null};
-  let first = Infinity, last = -Infinity, second = -Infinity, lastStart, complete = true;
+    lua_span_ms: null, critical_tail_ms: null, last_finisher: null, last_prediction: null, agreement_tail_ms: null};
+  let first = Infinity, last = -Infinity, second = -Infinity, lastStart, lastPassed, complete = true;
   for (const [index, row] of checks.entries()) {
     if (row.section !== 'lua') continue;
     if (row.reused || row.status === 'skip') { report.excluded++; continue; }
-    const timed = [row.started_ms, row.ms].every(n => Number.isSafeInteger(n) && n >= 0);
+    const timed = [row.started_ms, row.ms].every(n => Number.isSafeInteger(n) && n >= 0)
+      && Number.isSafeInteger(row.started_ms + row.ms);
     if (timed) {
       first = Math.min(first, row.started_ms);
       const end = row.started_ms + row.ms;
       if (end > last) {
         second = last; last = end; lastStart = row.started_ms;
-        report.last_finisher = row.name.slice(0, 160);
+        lastPassed = row.status === 'pass';
+        report.last_finisher = typeof row.name === 'string' && luaScript.test(row.name) ? row.name : null;
         report.last_prediction = null;
       } else second = Math.max(second, end);
     } else complete = false;
-    if (row.environment || holes.has(row.name) || !timed || !Number.isInteger(row.exit)
+    if (typeof row.name !== 'string' || duplicates.has(row.name) || row.environment || holes.has(row.name) || !timed
+        || !['pass', 'fail'].includes(row.status) || !Number.isInteger(row.exit)
         || (row.exit === 0) !== (row.status === 'pass')) { report.excluded++; continue; }
-    const reason = predictionFor(dir, row.name, table[index][9], comparisons) ?? 'unknown';
+    report.eligible++;
+    const reason = luaScript.test(row.name) && predict(row.name, index);
+    if (!predictions.includes(reason)) { report.absent++; continue; }
+    report.predictions[row.name] = reason;
+    report.matched++;
     report.reasons[reason] = (report.reasons[reason] || 0) + 1;
     if (row.started_ms + row.ms === last) report.last_prediction = reason;
     // The broad binary-only observation is not the narrower reuse prediction.
@@ -156,10 +176,13 @@ function shadowReport(checks, skips, dir, table, comparisons) {
       report.binary_only_rows++;
       report.binary_only_worker_ms += row.ms;
     }
-    if (reason !== 'reuse') continue;
+    if (reason !== 'reuse') { report.rerun++; continue; }
     report.predicted_reuse++;
     report.predicted_worker_ms += row.ms;
-    if (row.status === 'fail') {
+    if (row.status === 'pass') {
+      report.agreements++;
+      report.agreement_worker_ms += row.ms;
+    } else {
       report.disagreements++;
       if (report.examples.length < 8) report.examples.push({name: row.name, exit: row.exit});
     }
@@ -170,6 +193,7 @@ function shadowReport(checks, skips, dir, table, comparisons) {
     report.lua_span_ms = last - first;
     report.critical_tail_ms = last - Math.max(second, lastStart);
     if (last === second) report.last_finisher = report.last_prediction = null;
+    report.agreement_tail_ms = lastPassed && report.last_prediction === 'reuse' ? report.critical_tail_ms : 0;
   } else report.last_finisher = report.last_prediction = null;
   return report;
 }
@@ -224,7 +248,8 @@ export function buildResult({results = '', env = '', summary = '', skips = '', s
     },
     // Holes inside passing rows: a suite that could not run half of itself says so on its own stdout
     // (`SKIP <test>: <reason>`), and a green row with thirty skips is not the same fact as a green row.
-    ...(shadowDir ? {ledger_shadow: shadowReport(checks, named, shadowDir, table, comparisons)} : {}),
+    ...(shadowDir ? {ledger_shadow: shadowReport(checks, named,
+      (name, i) => predictionFor(shadowDir, name, table[i][9], comparisons))} : {}),
     named_skips: named,
     checks,
   };
@@ -236,6 +261,20 @@ function readIfPresent(file) {
 }
 
 function main(argv) {
+  // node scripts/fast-result.mjs --shadow-report RESULT.json (read only)
+  if (argv.includes('--shadow-report')) {
+    if (argv[0] !== '--shadow-report' || argv.length !== 2) throw new Error('expected one saved fast result');
+    const result = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
+    const evidence = result.ledger_shadow?.predictions;
+    if (result.schema !== SCHEMA || result.runner !== 'scripts/fast.sh' || !Array.isArray(result.checks)
+        || result.summary?.checks !== result.checks.length || !Array.isArray(result.named_skips)
+        || !evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+      throw new Error('expected a complete fast result with per-row shadow evidence');
+    }
+    const report = shadowReport(result.checks, result.named_skips, name => evidence[name]);
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
   const options = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

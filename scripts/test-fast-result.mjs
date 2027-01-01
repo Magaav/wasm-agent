@@ -139,10 +139,10 @@ check('and it prints one line naming the artifact and the verdict',
 // shadow green; hits, named holes and machine failures aren't fresh evidence.
 const shadowDir = path.join(WORK, 'shadow');
 fs.mkdirSync(shadowDir);
-const cases = ['pass', 'fail', 'hole', 'machine', 'hit', 'unknown', 'linked'];
+const cases = ['pass', 'fail', 'hole', 'machine', 'hit', 'unknown', 'linked', 'changed', 'broken'];
 for (const name of cases) {
   fs.writeFileSync(path.join(shadowDir, `lua_scripts_test-${name}.lua.33.2`),
-    name === 'unknown' ? 'junk\n' : name === 'linked' ? 'linked\n' : 'reuse\n');
+    ['unknown', 'linked', 'changed'].includes(name) ? `${name}\n` : name === 'broken' ? 'junk\n' : 'reuse\n');
 }
 const inputs = {
   results: cases.map((name, i) => [name === 'fail' || name === 'machine' ? 'fail' : 'pass', 'lua',
@@ -157,6 +157,17 @@ const report = measured.ledger_shadow;
 check('shadow compares only fresh verdicts, naming disagreements', report?.predicted_reuse === 2
   && report.disagreements === 1 && report.examples[0].name === 'scripts/test-fail.lua'
   && report.reasons.unknown === 1 && report.reasons.linked === 1 && report.excluded === 3);
+check('matched decisions include explicit unknown reruns, not absent evidence',
+  report.eligible === 6 && report.matched === 5 && report.rerun === 3 && report.absent === 1
+  && report.agreements === 1 && report.agreement_worker_ms === 100 && report.agreement_tail_ms === 0);
+const sample = inputs.results.split('\n');
+const subset = (...rows) => buildResult({results: rows.join('\n'), shadowDir}).ledger_shadow;
+const late = subset(sample[0].replace('1000', '1200'), sample[5]);
+check('exclusive green tail excludes idle gaps', late.agreement_tail_ms === 100 && late.lua_span_ms === 300);
+const partial = subset(sample[0], sample[5].replace('1000', ''));
+check('missing start hides wall timing', partial.lua_span_ms === null && partial.agreement_tail_ms === null
+  && partial.critical_tail_ms === null && partial.last_finisher === null);
+check('duplicate final names are not independent evidence', subset(sample[0], sample[0]).matched === 0);
 check('worker milliseconds are not the Lua wall span or the critical tail',
   report.binary_only_rows === 3 && report.binary_only_worker_ms === 300
   && report.predicted_worker_ms === 200 && report.lua_span_ms === 150
@@ -164,6 +175,11 @@ check('worker milliseconds are not the Lua wall span or the critical tail',
 check('no predictions from another proof', buildResult({...inputs, shadowDir: WORK}).ledger_shadow.predicted_reuse === 0);
 check('a different attempt cannot inherit a prediction',
   buildResult({...inputs, results: inputs.results.replaceAll('.33.2', '.33.3'), shadowDir}).ledger_shadow.predicted_reuse === 0);
+fs.writeFileSync(path.join(shadowDir, 'lua_scripts_test-broken.lua.33.2'),
+  `reuse\t${'0'.repeat(20)}-${'a'.repeat(16)}\nX:env\t?\t?\nX:bin\t${'b'.repeat(64)}\t${'c'.repeat(64)}\n`);
+const unresolved = subset(sample[8]);
+check('unknown inputs override a contradictory reuse vote', unresolved.predicted_reuse === 0
+  && unresolved.rerun === 1 && unresolved.reasons.unknown === 1);
 const reds = Array.from({length: 12}, (_, i) => {
   fs.writeFileSync(path.join(shadowDir, `lua_scripts_test-red-${i}.lua.33.2`), 'reuse\n');
   return `fail\tlua\tscripts/test-red-${i}.lua\t1\t1\t0\tprivate error\t1000\t\tlua_scripts_test-red-${i}.lua.33.2`;
@@ -172,6 +188,19 @@ const many = buildResult({results: reds.join('\n'), shadowDir}).ledger_shadow;
 check('disagreement counts exact, diagnostics bounded and no false critical winner on ties',
   many.disagreements === 12 && many.examples.length === 8 && many.last_finisher === null
   && many.critical_tail_ms === 0 && !JSON.stringify(many).includes('private error'));
+// No scratch predictions, ledger, proof IDs, errors or environment needed for replay.
+fs.rmSync(shadowDir, {recursive: true});
+const saved = path.join(WORK, 'saved.json');
+const replay = () => spawnSync(process.execPath, [path.join(import.meta.dirname, 'fast-result.mjs'),
+  '--shadow-report', saved], {encoding: 'utf8'});
+const bytes = JSON.stringify({...measured, env: {private: 'secret'}, ledger_shadow: {predictions: report.predictions}});
+fs.writeFileSync(saved, bytes);
+const replayed = replay();
+check('saved evidence reproduces the report read-only without trusting totals', replayed.status === 0
+  && JSON.stringify(JSON.parse(replayed.stdout)) === JSON.stringify(report)
+  && fs.readFileSync(saved, 'utf8') === bytes && !replayed.stdout.includes('secret'));
+fs.writeFileSync(saved, JSON.stringify(control));
+check('cannot reconstruct missing historical predictions', replay().status !== 0);
 delete measured.ledger_shadow;
 measured.generated_at = control.generated_at;
 check('shadow leaves all verdicts and summary unchanged', JSON.stringify(measured) === JSON.stringify(control));

@@ -210,6 +210,9 @@ if command -v timeout >/dev/null && command -v node >/dev/null && python3 -IBc '
       --ledger-shadow "$work/ledger-shadow" --out "$work/worker.json" >/dev/null
     node -e 'const r=require(process.argv[1]); if (r.checks[0].exit !== 17 || r.checks[0].reused ||
       r.ledger_shadow.disagreements !== 1 || r.ledger_shadow.last_prediction !== "reuse") process.exit(1)' "$work/worker.json"
+    node "$here/../fast-result.mjs" --shadow-report "$work/worker.json" > "$work/replayed.json"
+    node -e 'const s=require(process.argv[1]); if (s.matched !== 1 || s.disagreements !== 1 ||
+      s.agreements || s.agreement_tail_ms !== 0) process.exit(1)' "$work/replayed.json"
     node "$here/../../factory/ledger-misses.mjs" worker "$work/worker.json" "$work/worker.json.ledger.jsonl" > "$work/report.json"
     node -e 'const r=require(process.argv[1]); if (r.counts.fresh !== 1 || r.fresh_reasons.changed !== 1 ||
       r.rows[0].changed.join() !== "artifact-sources,bin" || r.rows[0].unknown.length) process.exit(1)' "$work/report.json"
