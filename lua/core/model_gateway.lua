@@ -51,6 +51,9 @@ end)()
 
 function M.enabled() return enabled end
 
+-- Enabling the route does not mean the host has the optional component.
+function M.available() return type(host.model_gateway) == "function" end
+
 -- --------------------------------------------------------------------------------------- the label
 
 -- A source's label (`docs/MODEL-GATEWAY.md`, "Data labels"). A channel message is `client` unless the
@@ -220,7 +223,7 @@ end
 -- One component call. Returns the seam's answer (which may be a refusal), or nil and the reason there is
 -- none — the shape `lua/core/selfloop.lua` uses, so a missing capability falls back the same way.
 local function seam(request)
-  if type(host.model_gateway) ~= "function" then return nil, "component_capability_missing" end
+  if not M.available() then return nil, "component_capability_missing" end
   local ok, answer = pcall(host.model_gateway, json.encode(request))
   if not ok then return nil, "component_call_failed" end
   if type(answer) == "string" then

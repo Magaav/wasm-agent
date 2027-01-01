@@ -2187,7 +2187,7 @@ function M.complete_with(model, messages, tools, stream, opts)
   -- leaves every line below untouched, with one log line saying so (never a silent fallback).
   if gateway.enabled() then
     local served
-    if opts.child_health and type(host.model_gateway) == 'function' then
+    if opts.child_health and gateway.available() then
       opts.child_health({type='execution_attempt', timeout_ms=opts.timeout_ms})
       local ok
       ok, served = pcall(gateway.complete, M, model, messages, tools, stream, opts)

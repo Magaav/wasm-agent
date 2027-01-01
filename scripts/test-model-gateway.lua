@@ -192,6 +192,18 @@ check(served.gateway.attempts == 2 and served.gateway.fallback_from == 'deepseek
 check(served.gateway.cache_read_tokens == 900, 'the cache accounting survives the seam')
 check(served.usage.input_tokens == 40, 'the usage is the provider\'s, not an estimate')
 
+-- Only a real component attempt is observable. Keep the capability probe in
+-- model_gateway.lua even when the gateway is enabled but not installed.
+local observed = {}
+local function observe(e) observed[#observed + 1] = e end
+local child_reply = routed.complete_with('deepseek-v4.1-flash', messages, tools, true, {
+  session_id = session, child_health = observe, timeout_ms = 17000 })
+check(child_reply.content == 'gateway answer' and #calls == 2 and #sent == 2,
+  'an observed child call still takes only the component route')
+check(#observed == 2 and observed[1].type == 'execution_attempt' and observed[1].timeout_ms == 17000
+  and observed[2].type == 'execution_end' and observed[2].meaningful == true,
+  'a served child gateway call records one attempt and a meaningful reply')
+
 -- A refusal is an answer: the loop is told why, and does not retry into the same wall.
 host.model_gateway = function()
   return json.encode({
@@ -203,6 +215,15 @@ local ok, problem = pcall(routed.complete_with, 'deepseek-v4.1-flash', messages,
 check(ok == false, 'a refusal stops the call')
 check(tostring(problem):find('model_gateway_label_not_allowed', 1, true) ~= nil,
   'the refusal name reaches the loop: ' .. tostring(problem))
+
+observed = {}
+local accepted, refusal = pcall(routed.complete_with, 'deepseek-v4.1-flash', messages, tools, true,
+  { session_id = session, child_health = observe })
+check(not accepted and tostring(refusal):find('model_gateway_label_not_allowed', 1, true) and #sent == 2,
+  'a refused child call preserves the refusal without native fallback')
+check(#observed == 2 and observed[1].type == 'execution_attempt'
+  and observed[2].type == 'execution_end' and observed[2].meaningful == false,
+  'a refused gateway attempt is not progress')
 
 -- A missing capability is a reason to run the native path with a log line, never a silent failure.
 host.model_gateway = nil
