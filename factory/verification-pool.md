@@ -69,3 +69,44 @@ two exact commits, writes a fresh MiB each of cache and scratch per build, and h
 leases while checking that a third job is refused. It measures after each pair, across two
 cache-cap cycles. This is a retained working-set bound under the fixture workload, **not**
 a production peak estimate or a bound on Git history, receipts, or external build roots.
+
+## Shared immutable inputs (optional, direct `run` only)
+
+For a **new** pool add `init ... --input-bytes BYTES` (default zero, disabled).
+This is one node-wide retained payload budget, separate from `--cache-bytes` per
+slot. For example, given a trusted fleet archive and its independently supplied
+**archive SHA-256** (not the compiled-inputs key from `scripts/fleet-cas.sh`):
+
+```sh
+python3 factory/verification-pool.py --state "$state" run --repo "$repo" \
+  --commit "$sha" --owner probe --input "$store/$key.tgz" --input-sha256 "$digest" \
+  -- sh -c 'tar -tzf "$WA_VERIFICATION_INPUT"'
+```
+
+A command can read `WA_VERIFICATION_INPUT` for the duration of the lease only.
+Do not edit, link, move or retain this path. On a miss the supervisor copies a
+nonempty regular file within the peak and budget, hashes it, then publishes a
+read-only copy. Hits rehash locally without opening the source. Use a reliable
+source: hashing and staging serialize admission and reconciliation under the node
+lock. No trust, platform compatibility or verdict is inferred from a digest.
+Nothing writes to or cleans the upstream store. Queue and fleet callers do not
+request inputs automatically.
+
+FIFO eviction by publication skips active leases and pins (`clean/pins` may name
+`factory/verification-v1/inputs/DIGEST`). If protected bytes prevent fitting the
+new input, admission refuses. Pressure also targets idle inputs after slot GC;
+slot idle TTL does not apply. Unknown or altered files, including interrupted
+publication or cleanup, can block the pool for manual review. Budget counts
+allocated file blocks, not manifests, directories or the temporary staging copy.
+Size peak for staging; free space is checked again before launching the command.
+
+`TMPDIR=$PWD bash factory/test-verification-pool.sh` on Linux x86_64, scratch
+worktrees, 3 MiB input budget, random 1 MiB files: a cold admission read 1,048,576
+source bytes and wrote 1,048,576 payload bytes; simultaneous reuse with upstream
+removed read zero upstream and wrote zero, verifying 1,048,576 locally. With the
+fixture floor raised above free space, applied GC retained 2,097,152 bytes (one
+leased and one pinned), then 1,048,576 after release. Post-GC pinned reuse again
+read/wrote zero upstream/staging and verified 1,048,576 locally. See `inputs` in
+`report` and `admission.inputs` in `run`: I/O counts are logical bytes through
+the cache, excluding command reads, metadata and filesystem write amplification,
+not physical device traffic. These are fixture measurements, not live node costs.

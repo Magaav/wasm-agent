@@ -139,18 +139,26 @@ def unpinned(root, slot):
                 # Both spellings matter when a pin names a symlink to an external resource.
                 for target in (Path(os.path.abspath(root / line)), (root / line).resolve()):
                     require(target != slot and target not in slot.parents and slot not in target.parents, 'pinned')
-    for directory in (root, slot.parent.parent, slot.parent, slot):
+    require(root in slot.parents, 'outside state')
+    directory = slot if slot.is_dir() else slot.parent
+    while True:
         for marker in ('.wa-pin', '.pin'):
             require(not os.path.lexists(directory / marker), 'pinned')
+        if directory == root:
+            break
+        directory = directory.parent
 
 
 def initialize(pool, a):
-    require(0 < a.slots <= 256 and min(a.peak, a.floor) > 0 and a.cache_bytes >= 0, 'invalid bounds')
+    require(0 < a.slots <= 256 and min(a.peak, a.floor) > 0 and min(a.cache_bytes, a.input_bytes) >= 0, 'invalid bounds')
     require(a.idle_seconds is None or a.idle_seconds > 0, 'invalid idle ttl')
     pool.parent.mkdir(exist_ok=True)
     identity(pool.parent)
     pool.mkdir(mode=0o700)  # exclusive; never adopt even an empty-looking old pool
     config = dict(peak=a.peak, floor=a.floor, cap=a.cache_bytes, idle_seconds=a.idle_seconds, slots={}, root=identity(pool))
+    if a.input_bytes:
+        (pool / 'inputs').mkdir()
+        config.update(input_cap=a.input_bytes, inputs=identity(pool / 'inputs'), blobs={})
     for n in range(1, a.slots + 1):
         slot = pool / f'slot-{n}'
         slot.mkdir()
@@ -227,6 +235,98 @@ def pressure(pool, cfg, out, count, request):
 ERRORS = (OSError, ValueError, KeyError, TypeError, sp.SubprocessError)
 
 
+def blob_stamp(path):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1 and
+            stat.S_IMODE(s.st_mode) == 0o400, 'foreign input')
+    return [s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns]
+
+
+def inputs(pool, cfg, a, out, apply, wanted, active):
+    """Under the pool lock. FIFO by publication, never by timestamp or shared-store key."""
+    directory = pool / 'inputs'
+    blobs = cfg['blobs']
+    cap = cfg['input_cap']
+    require(identity(directory) == cfg['inputs'] and cap > 0, 'invalid input cache')
+    require({p.name for p in directory.iterdir()} - {'.pin', '.wa-pin'} == set(blobs), 'unknown input')
+    sizes = {}
+    for key, stamp in blobs.items():
+        require(re.fullmatch('[a-f0-9]{64}', key) and blob_stamp(directory / key) == stamp, 'changed input')
+        sizes[key] = measure(directory / key)
+    used = sum(sizes.values())
+    stats = out['inputs'] = dict(cap_bytes=cap, retained_bytes=used, source_bytes=0, written_bytes=0,
+                                 verified_bytes=0, candidates=[], protected={})
+    if a.action == 'report':
+        account(out, 'shared', 'inputs', used)
+
+    def trim(need):
+        nonlocal used
+        remaining = max(used + need - cap, out['shortfall_bytes'])
+        for key, size in sizes.items():
+            if key not in blobs:
+                continue
+            if remaining <= 0:
+                break
+            path = directory / key
+            if key in active or key == wanted:
+                stats['protected'][key] = 'leased'
+                continue
+            try:
+                unpinned(a.state, path)
+            except ValueError as e:
+                stats['protected'][key] = str(e)
+                continue
+            stats['candidates'].append(key)
+            remaining -= size
+            if apply:
+                path.unlink()
+                del blobs[key]
+                out['reclaimed_bytes'] += size
+                used -= size
+                stats['retained_bytes'] = used
+        if apply and stats['candidates']:
+            save(pool / 'config.json', cfg)
+
+    if not wanted or out['shortfall_bytes']:
+        trim(0)
+        if not wanted:
+            return
+        require(shutil.disk_usage(pool).free >= cfg['floor'] + out['reserved_bytes'] + out['request_bytes'],
+                'disk_pressure')
+        out['shortfall_bytes'] = 0
+    target = directory / wanted
+    stats['hit'] = wanted in blobs
+    digest = hashlib.sha256()
+    if wanted in blobs:
+        with target.open('rb') as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(chunk)
+                stats['verified_bytes'] += len(chunk)
+        require(digest.hexdigest() == wanted, 'input digest mismatch')
+        return
+    s = a.input.lstat()
+    require(stat.S_ISREG(s.st_mode) and 0 < s.st_size <= min(cfg['peak'], cap), 'input outside budget')
+    # Stage within this job's peak, then recheck admission with retained blocks charged.
+    with tempfile.NamedTemporaryFile(dir=directory) as tmp, a.input.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            stats['source_bytes'] += len(chunk)
+            require(stats['source_bytes'] <= s.st_size, 'input grew')
+            digest.update(chunk)
+            stats['written_bytes'] += tmp.write(chunk)
+        require(digest.hexdigest() == wanted and stats['source_bytes'] == s.st_size, 'input digest mismatch')
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        size = measure(Path(tmp.name))
+        require(0 < size <= cap, 'input outside budget')
+        trim(size)
+        require(used + size <= cap, 'input budget held')
+        os.fchmod(tmp.fileno(), 0o400)
+        os.link(tmp.name, target)
+    blobs[wanted] = blob_stamp(target)
+    save(pool / 'config.json', cfg)
+    stats['retained_bytes'] += size
+
+
 def scan(pool, a, out, stack, finished=None):
     """Under node lock: price every held lease, inspect idle slots only. No queue lease involved."""
     # st_dev alone misses same-device bind mounts. Never traverse a mount in a slot.
@@ -237,13 +337,15 @@ def scan(pool, a, out, stack, finished=None):
     cfg = load(pool / 'config.json')
     require(identity(pool) == cfg['root'] and min(cfg['peak'], cfg['floor']) > 0 and cfg['cap'] >= 0,
             'invalid pool')
-    require(set(p.name for p in pool.iterdir()) - {'.pin', '.wa-pin'} == {'config.json', *cfg['slots']}, 'ambiguous pool contents')
+    extra = ['inputs'] if 'inputs' in cfg else []
+    require(set(p.name for p in pool.iterdir()) - {'.pin', '.wa-pin'} == {'config.json', *cfg['slots'], *extra}, 'ambiguous pool contents')
     require(cfg.get('idle_seconds') is None or cfg['idle_seconds'] > 0, 'invalid idle ttl')
     admit = a.action == 'run' and not finished
     apply = a.action == 'run' or a.apply
     rows = out['slots'] = []
     out.update(peak_bytes=cfg['peak'], cache_cap_bytes=cfg['cap'], idle_seconds=cfg.get('idle_seconds'))
     idle = []
+    active_inputs = set()
     active = 0
     for name, ids in cfg['slots'].items():
         require(re.fullmatch(r'slot-[0-9]+', name), 'invalid slot')
@@ -261,6 +363,7 @@ def scan(pool, a, out, stack, finished=None):
             if finished == slot:
                 raise ValueError('proof descendants still active')
             state = load(slot / 'state.json')
+            active_inputs.add(state.get('input'))
             row.update(owner=state['owner'], phase=state['phase'])
             continue
         if finished and slot != finished:
@@ -295,9 +398,20 @@ def scan(pool, a, out, stack, finished=None):
             if finished:
                 raise
     short = pressure(pool, cfg, out, active, request)
+    if 'inputs' in cfg:
+        inputs(pool, cfg, a, out, apply, a.input_sha256 if chosen else None, active_inputs)
+        short = pressure(pool, cfg, out, active, request)
     if admit:
         require(not short, 'disk_pressure')
         require(chosen, 'no_slot')
+        slot, _, state = chosen
+        if a.input_sha256:
+            require('inputs' in cfg, 'input cache unavailable')
+            # Publish under the node lock before checkout: concurrent scans see the lease.
+            state['input'] = a.input_sha256
+            save(slot / 'state.json', state)
+        elif state.pop('input', None):
+            save(slot / 'state.json', state)
         return chosen
 
 
@@ -305,6 +419,8 @@ def run(pool, a, out):
     require(re.fullmatch('[a-f0-9]{40}', a.commit) and a.command[:1] == ['--'] and len(a.command) > 1,
             'need exact commit and command')
     require(a.owner.strip(), 'need owner')
+    require((a.input is None and a.input_sha256 is None) or
+            (a.input and re.fullmatch('[a-f0-9]{64}', a.input_sha256 or '')), 'need input and SHA-256')
     a.common = common(a.repo)
     if a.fleet_ref:
         require(a.fleet_ref.startswith('refs/spec/') and
@@ -337,6 +453,9 @@ def run(pool, a, out):
         env = dict(os.environ, CARGO_TARGET_DIR=str(slot / 'cache'), TMPDIR=str(slot / 'scratch'),
                    TEMP=str(slot / 'scratch'), TMP=str(slot / 'scratch'), WASM_AGENT_LUA_ROOT=str(tree))
         env.pop('WA_VERIFICATION_STATE', None)
+        env.pop('WA_VERIFICATION_INPUT', None)
+        if a.input_sha256:
+            env['WA_VERIFICATION_INPUT'] = str(pool / 'inputs' / a.input_sha256)
         if a.fleet_ref:
             # Items and failed names live only under the lease. The board owns the durable result.
             items, failed = slot / 'scratch/items', slot / 'scratch/failed'
@@ -474,6 +593,7 @@ if __name__ == '__main__':
     init = actions.add_parser('init')
     for option in ('slots', 'peak', 'floor', 'cache-bytes'):
         init.add_argument('--' + option, type=int, required=True)
+    init.add_argument('--input-bytes', type=int, default=0, help='node-wide immutable input budget')
     init.add_argument('--idle-seconds', type=int, help='optional idle cache retention')
     reconcile = actions.add_parser('reconcile')
     reconcile.add_argument('--apply', action='store_true')
@@ -482,6 +602,8 @@ if __name__ == '__main__':
     for option in ('repo', 'commit', 'owner'):
         job.add_argument('--' + option, required=True)
     job.add_argument('--fleet-ref')
+    job.add_argument('--input', type=Path, help='immutable source file (read on miss)')
+    job.add_argument('--input-sha256')
     job.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     interval = getattr(args, 'interval_seconds', None)
