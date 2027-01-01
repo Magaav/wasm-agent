@@ -185,6 +185,13 @@ do
   eq(publish(gone,'died'),0,'dead prover recorded')
   eq(json.decode(event(gone.wake)).topic,'factory.proof.died','dead prover wakes owner')
   eq(publish(gone,'other'),1,'invented verdict refused')
+  local inbox = dofile('lua/core/session_inbox.lua')
+  local items = inbox.unread(watcher,{loud=true})
+  eq(#items,3,'one inbox item per attempt, not per receipt')
+  for i,watcher_sub in ipairs({first,retry,gone}) do
+    contains(items[i] and items[i].body,event(watcher_sub.wake),'proof identity carried intact')
+  end
+  eq(#inbox.unread(one_step_session),0,'no foreign proof item')
 end
 
 -- ---------------------------------------------------------------- case 5: follow, bounded
@@ -235,14 +242,17 @@ else
   eq(sent.code,0,'separate prover CLI records a receipt: '..tostring(sent.stderr))
   local fresh = dofile('lua/core/selfloop.lua')
   local function claim() return fresh.claim_due(owner,'master',{now=host.now()+1,boot='factory-test'}) end
-  local due = claim()
-  eq(due and due.id,watch.wake,'fresh scheduler claims the exact owner subscription')
-  if due then
-    contains(fresh.turn_content(due),'factory.proof.green','real continuation carries the result')
-    fresh.finish(due,true,nil,{now=host.now()+1})
-    host.exec(command,'')
-    ok(not claim(),'replaying a receipt cannot rearm a delivered subscription')
-  end
+  local inbox = dofile('lua/core/session_inbox.lua')
+  local items = inbox.unread(owner, {loud=true})
+  eq(#items,1,'one durable owner inbox delivery from the separate prover')
+  eq(items[1] and items[1].source,'subscription:'..watch.wake,'the exact owner subscription')
+  local text = inbox.text(items)
+  contains(text,'factory.proof.green','real continuation carries the result')
+  contains(text,watch.attempt,'real continuation carries the exact attempt')
+  ok(not claim(),'the individual proof is not a scheduler turn')
+  eq(json.decode(host.exec(command,'')).code,0,'replayed proof accepted')
+  eq(#inbox.unread(owner),1,'replaying a receipt cannot duplicate an item')
+  ok(not claim(),'replaying a receipt cannot rearm a delivered subscription')
   local follower = host.paths().home .. "/follower.sh"
   local out = host.paths().home .. "/follower.out"
   local script = table.concat({ "#!/usr/bin/env bash",
