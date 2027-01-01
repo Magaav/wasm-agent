@@ -4,10 +4,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess as sp
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 POOL = HERE / 'verification-pool.py'
@@ -306,6 +309,93 @@ class Fixture(unittest.TestCase):
         self.assertTrue(all(not p['reclaimed_bytes'] and not p['reserved_bytes'] for p in passes[1:]))
         self.assertFalse((self.slot / 'scratch/waste').exists())
         self.call(*self.job('true'))
+
+    def test_partial_checkout(self):
+        self.init()
+        run = runpy.run_path(str(POOL))['run']
+        args = SimpleNamespace(action='run', state=self.state, repo=self.repo, commit=self.draft,
+                               owner='candidate', command=['--', 'false'], fleet_ref=None,
+                               input=None, input_sha256=None)
+        admin = self.repo / '.git/worktrees/partial'
+
+        def interrupt(repo, *cmd, fd=None):
+            if cmd[0] == 'rev-parse':
+                return str(self.repo / '.git')
+            self.assertEqual(cmd[:2], ('worktree', 'add'))
+            admin.mkdir(parents=True)
+            (admin / 'locked').write_text(str(self.slot))
+            held = self.call('reconcile', '--apply')
+            self.assertEqual(held['slots'][0]['refused'], 'leased')
+            self.assertEqual(held['reserved_bytes'], held['peak_bytes'])
+            raise SystemExit
+
+        with patch.dict(run.__globals__, git=interrupt), self.assertRaises(SystemExit):
+            run(self.pool, args, dict(reclaimed_bytes=0))
+        for _ in range(2):
+            result = self.call('reconcile', '--apply')
+            self.assertEqual(result['slots'][0].get('refused'), 'interrupted checkout')
+            self.assertEqual(result['reclaimed_bytes'], 0)
+        self.assertEqual(self.call(*self.job('false'), code=75)['refused'], 'no_slot')
+        self.assertEqual((admin / 'locked').read_text(), str(self.slot))
+        self.assertEqual(self.git('rev-parse', 'draft'), self.draft)
+        self.assertEqual((self.repo / 'value').read_text(), 'uncommitted')
+
+    def test_idle_eviction_crash(self):
+        self.init()
+        self.call(*self.job('echo x > "$CARGO_TARGET_DIR/a"; echo y > "$CARGO_TARGET_DIR/b"'))
+        cfg = self.pool / 'config.json'
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), floor=10**18)))
+        args = SimpleNamespace(action='reconcile', state=self.state, apply=True)
+        main = runpy.run_path(str(POOL))['main']
+        cache = self.slot / 'cache'
+        unlink = Path.unlink
+
+        def crash(path):
+            unlink(path)
+            raise SystemExit
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(Path, 'unlink', crash), self.assertRaises(SystemExit):
+            main(args, dict(reclaimed_bytes=0))
+        remaining, = cache.iterdir()
+        for _ in range(2):
+            retry = self.call(*self.job('false'), code=75)
+            self.assertEqual(retry['refused'], 'disk_pressure')
+            self.assertGreater(retry['shortfall_bytes'], 0)
+            self.assertEqual(retry['slots'][0]['refused'], 'cache changed while idle')
+            self.assertEqual(retry['reclaimed_bytes'], 0)
+            self.assertTrue(remaining.exists())
+
+    def test_partial_eviction(self):
+        self.init(cap=0)
+        self.call(*self.job('echo x > "$CARGO_TARGET_DIR/a"; echo y > "$CARGO_TARGET_DIR/b"; touch dirty'), code=75)
+        (self.slot / 'tree/dirty').unlink()
+        main = runpy.run_path(str(POOL))['main']
+        args = SimpleNamespace(action='reconcile', state=self.state, apply=True)
+        cache = self.slot / 'cache'
+        unlink = Path.unlink
+
+        def interrupt(path):
+            if path.parent == cache and len(list(cache.iterdir())) == 1:
+                raise OSError('interrupted unlink')
+            unlink(path)
+
+        result = dict(reclaimed_bytes=0)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(Path, 'unlink', interrupt):
+            main(args, result)
+        row = result['slots'][0]
+        self.assertEqual(row['refused'], 'interrupted unlink')
+        remaining, = cache.iterdir()
+        report = self.call('report')
+        delta = row['cache_bytes'] - report['by_lifecycle']['cache']
+        self.assertGreater(delta, 0)
+        self.assertEqual(result['reclaimed_bytes'], delta)
+        self.assertEqual(row['reclaimed']['cache'], delta)
+        remaining.write_text('unknown after interruption')
+        for _ in range(2):
+            retry = self.call('reconcile', '--apply')
+            self.assertEqual(retry['slots'][0]['refused'], 'interrupted cache eviction')
+            self.assertEqual(retry['reclaimed_bytes'], 0)
+            self.assertEqual(remaining.read_text(), 'unknown after interruption')
 
     def test_crash(self):
         self.init()
