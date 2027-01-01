@@ -2,11 +2,24 @@ local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua');memory.setup()
 local original,getenv=dofile,host.getenv
 local enabled,held,park=true,true,false
-host.getenv=function(k) if k=='WASM_AGENT_CHILD_STALLED' then return enabled and '1' or '0' end return getenv(k) end
-local sid=memory.start_session('','parent',{user_id='owner'})
+host.getenv=function(k)
+ if k=='WASM_AGENT_COMPLETION_WAKE' then return '1' end
+ if k=='WASM_AGENT_CHILD_STALLED' then return enabled and '1' or '0' end
+ return getenv(k)
+end
+local phase=getenv('WA_STALL_PHASE')
+local sql=dofile('lua/core/sql_answer.lua')
+local function rows(q) return assert(sql.run('sql_query',q)) end
+local sid=phase=='reopen' and rows("SELECT parent_session FROM child_completions WHERE child_id='restart-ready'")[1].parent_session
+  or memory.start_session('','parent',{user_id='owner'})
 local ctx={user_id='owner',role='master',session_id=sid}
 local wakes,prompts,health={},{},{}
-local api={control=function(a) return {subagent_id=a.id,state=health[a.id].state or 'running',execution=health[a.id]} end,
+local wedge,interrupt,claims=false,false,0
+local api={control=function(a)
+ local h=assert(health[a.id],a.id)
+ return {subagent_id=a.id,state=h.state or 'running',settled=h.settled,execution=h}
+ end,
+ row=function() end,claim_delivery=function() claims=claims+1;return true end,
  backfill=function() end,reap_expired=function() end}
 dofile=function(p)
  if p=='lua/core/users.lua' then return {find=function() return {role='master'} end,is_master=function() return true end} end
@@ -14,12 +27,17 @@ dofile=function(p)
  if p=='lua/core/selfloop.lua' then return {paused=function() return park end} end
  if p=='lua/core/deploy_pause.lua' then return {claim_state=function() return held and 'held' or 'free' end} end
  if p=='lua/core/subagent.lua' then return api end
- if p=='lua/core/agent.lua' then return {new=function() return {run=function(_,prompt) prompts[#prompts+1]=prompt end} end} end
+ if p=='lua/core/agent.lua' then return {new=function() return {run=function(_,prompt)
+   prompts[#prompts+1]=prompt
+   if wedge then coroutine.yield('running') end
+ end} end} end
  return original(p)
 end
 local busy,refused=false,0
 host.enqueue_completion=function(raw)
- assert(json.decode(raw).kind=='child_stalled')
+ local args=json.decode(raw)
+ assert(args.session_id==sid and (args.kind=='child_stalled' or (not args.kind and args.id=='child-2')))
+ if interrupt then coroutine.yield('dispatching') end
  if busy then
    refused=refused+1
    return json.encode({not_started=true,error='session_busy'})
@@ -28,6 +46,67 @@ host.enqueue_completion=function(raw)
  return json.encode({accepted=true,run_id=#wakes})
 end
 local c=dofile('lua/core/completions.lua')
+local function ticks(n) for _=1,n do c.tick(api) end end
+local function stalled() return {health='stalled',generation='g',episode=1} end
+
+-- Default: reload Lua and simulate a boot change. For a real ledger reopen run
+-- WA_STALL_PHASE=seed then WA_STALL_PHASE=reopen with the same scratch --db.
+local stages={'accepted','running','dispatching','ready'}
+local function recovery()
+ local pending=rows([[SELECT child_id,state FROM child_completions
+   WHERE state IN ('accepted','running','dispatching','ready') ORDER BY rowid]])
+ assert(#pending==4)
+ for i,state in ipairs(stages) do assert(pending[i].state==state,state) end
+ held=false
+ local before,turns=#wakes,#prompts
+ ticks(4)
+ assert(#wakes==before+1 and json.decode(wakes[#wakes]).id==pending[4].child_id)
+ assert(json.decode(wa_completion_run(wakes[#wakes])).ok)
+ ticks(4)
+ assert(#wakes==before+1 and #prompts==turns+1 and prompts[#prompts]:find('restart-ready',1,true))
+ for i=1,3 do
+   local id=pending[i].child_id
+   local raw=json.encode({id=id,owner='owner',session_id=sid,kind='child_stalled'})
+   assert(json.decode(wa_completion_run(raw)).error=='completion_not_admitted')
+   local row=assert(sql.run('sql_query','SELECT state FROM child_completions WHERE child_id=?',{id}))[1]
+   assert(row.state=='unknown',stages[i])
+   assert(c.stall_facts()[4-i].state=='unknown')
+ end
+end
+if phase=='reopen' then
+ for _,state in ipairs(stages) do health['restart-'..state]=stalled() end
+ recovery()
+ print('child stalls: reopened scratch ledger, only ready resumed')
+ return
+end
+local function seed()
+  -- Suspend at real transitions, never returning a receipt or finishing a wedged
+  -- agent turn. Repeated same-boot ticks must leave both handoffs alone.
+  local function suspend(fn,state)
+   local thread=coroutine.create(fn)
+   local ok,where=coroutine.resume(thread)
+   assert(ok and where==state,tostring(where))
+  end
+  local base,turns=#wakes,#prompts
+  for _,state in ipairs(stages) do
+   local id='restart-'..state
+   health[id]=stalled();c.watch(id,ctx)
+   held=state=='ready'
+   interrupt=state=='dispatching'
+   if interrupt then suspend(function() ticks(6) end,state) else ticks(6) end
+   interrupt=false
+   if state=='running' then
+     wedge=true;suspend(function() wa_completion_run(wakes[#wakes]) end,state);wedge=false
+   end
+   ticks(6)
+   local fact=c.stall_facts()[1]
+   assert(fact.state==state and fact.parent_session==sid,state)
+   if state=='accepted' or state=='running' then assert(fact.run_id==tostring(#wakes)) end
+  end
+  assert(#wakes==base+2 and #prompts==turns+1)
+end
+if phase=='seed' then seed();print('child stalls: scratch ledger seeded');return end
+
 for i=1,20 do
  local id='child-'..i
  health[id]={health='stalled',generation='g',episode=1,cause='stream_idle',step=3,phase='stream',
@@ -75,3 +154,52 @@ for episode=4,5 do
 end
 assert(c.status('child-1','owner').state=='watching')
 print('child stalls: 20 batched, holds, stale suppression, rearm, ambiguous restart, completion isolation ok')
+
+-- A terminal result invalidates its accepted incident but still owes one notice.
+health['child-2'].episode=2;ticks(2)
+assert(#wakes==6 and claims==0)
+health['child-2'].state='completed';health['child-2'].settled=true
+assert(json.decode(wa_completion_run(wakes[6])).not_started)
+enabled=false;ticks(3)
+assert(#wakes==7 and claims==1 and json.decode(wakes[7]).id=='child-2')
+assert(json.decode(wa_completion_run(wakes[7])).ok)
+assert(json.decode(wa_completion_run(wakes[7])).error=='completion_not_admitted')
+assert(#prompts==4 and prompts[4]:find('Child completion notice'))
+assert(c.status('child-2','owner').state=='delivered')
+
+-- Roll back after admission, before the simulated turn starts.
+enabled=true;health['child-1'].episode=6;ticks(2)
+assert(#wakes==8)
+enabled=false
+assert(json.decode(wa_completion_run(wakes[8])).not_started)
+enabled=true;ticks(3)
+assert(#wakes==8 and #prompts==4 and claims==1)
+
+-- Cross scan pages: each new child appears exactly once, no oversized notice.
+for i=1,65 do
+ local id='page-'..i
+ health[id]=stalled();c.watch(id,ctx)
+end
+for _=1,10 do
+ local start=#wakes
+ c.tick(api)
+ for i=start+1,#wakes do assert(json.decode(wa_completion_run(wakes[i])).ok) end
+end
+assert(#prompts==7,'expected three correlated batches across scan pages')
+local seen={}
+for i=5,#prompts do
+ local batch=json.decode(prompts[i]:match('before acting%. (.+)$'))
+ assert(#batch>0 and #batch<=32)
+ for _,item in ipairs(batch) do
+   assert(item.child:match('^page%-') and not seen[item.child])
+   seen[item.child]=true
+ end
+end
+for i=1,65 do assert(seen['page-'..i],i) end
+assert(claims==1)
+
+seed()
+host.runtime_info=function() return json.encode({boot_id='simulated-replacement'}) end
+c=dofile('lua/core/completions.lua')
+recovery()
+print('child stalls: completion, rollback, pages, stuck parent, simulated boot ok')
