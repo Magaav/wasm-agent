@@ -2,6 +2,7 @@
 import importlib
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess as sp
 import tempfile
@@ -33,6 +34,70 @@ else:
     if proof.get('sig') != tag(proof['record']): sys.exit(1)
     print(proof['record'])
 '''
+
+
+class Transport(unittest.TestCase):
+    def compare(self, second):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        database = Path(tmp.name) / 'db'
+        pins = dict.fromkeys(['local', A, B], 'pin')
+        clock = [100]
+
+        def lease():
+            with s.closing(s.sqlite3.connect(database)) as db:
+                return db.execute('SELECT node, until FROM leases').fetchall()
+
+        def expire(delay):
+            self.assertGreater(delay, 0)
+            self.assertEqual(lease(), [(A, clock[0] + delay)])
+            clock[0] += delay
+
+        def output(argv, **kwargs):
+            if argv[:3] == ['wa', 'vault', 'fleet']:
+                return Path(argv[-1]).read_bytes()
+            if argv[0] == 'python3':
+                request = json.loads(argv[-1])
+            else:
+                self.assertEqual(argv[:2], ['wa', 'call'])
+                command = json.loads(argv[-1])['command']
+                request = json.loads(shlex.split(command)[-1])
+            result = 'pin'
+            if request:
+                result = dict(request, pin='pin', failed=[])
+                if request['node'] == A:
+                    return b'null'
+                if request['node'] == B:
+                    if second is not None:
+                        return second
+                    result = dict(kind='factory.shadow.v1', node='two', commit='0' * 40,
+                                  checked=FILES[:1], reply=result)
+            if argv[0] == 'wa':
+                result = dict(ok=True, settled=True, code=0, output_complete=True,
+                              stdout=json.dumps(result))
+            return json.dumps(result).encode()
+
+        def manifest(commit, files, targets):
+            return f.canonical(dict(worker=f.PLAN, targets=targets, items={files[0]: ''})).encode()
+
+        with (patch.object(sp, 'check_output', output), patch.object(s, 'sleep', expire),
+                patch.object(s.time, 'time', lambda: clock[0])):
+            report = s.compare(database, '0' * 40, pins, {A: 'one', B: 'two'}, ROWS[:1], manifest)
+        self.assertEqual(report['shards'][0]['attempts'][0], dict(peer=A, refused='ValueError'))
+        return report, lease()
+
+    def test_rotates_after_null(self):
+        report, leases = self.compare(None)
+        self.assertEqual(report['shards'][0]['attempts'][1], dict(peer=B))
+        self.assertTrue(report['complete'] and report['matches'])
+        self.assertEqual(leases, [])
+
+    def test_null_then_array(self):
+        report, leases = self.compare(b'[]')
+        self.assertEqual(report['shards'][0]['attempts'][1], dict(peer=B, refused='ValueError'))
+        self.assertIs(report['complete'], False)
+        self.assertIsNone(report['matches'])
+        self.assertEqual([node for node, _ in leases], [B])
 
 
 class Shadow(unittest.TestCase):
