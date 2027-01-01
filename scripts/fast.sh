@@ -954,7 +954,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
     return
   fi
   # THE LEDGER FIRST: a row whose recorded inputs are all unchanged passed already, and is not started.
-  local ledger_trace='' ledger_line='' flight_fd=''
+  local ledger_attempt=$BASHPID.$RANDOM$RANDOM ledger_trace='' ledger_line='' flight_fd=''
   if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
     if ledger_line=$(wa_ledger_check "lua:$f") || wa_ledger_flight "lua:$f"; then
       printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
@@ -1504,7 +1504,7 @@ check_now() { name=$1; shift
   fi
   # THE LEDGER FIRST (06/12): a check whose recorded inputs are all unchanged passed already, and is not started.
   # Never for a row that measures the machine (check_alone sets WA_LEDGER_NEVER): its input is not the tree.
-  local ledger_trace='' ledger_line='' flight_fd=''
+  local ledger_attempt=$BASHPID.$RANDOM$RANDOM ledger_trace='' ledger_line='' flight_fd=''
   if wa_ledger_on && [ -z "${WA_LEDGER_NEVER:-}" ]; then
     if ledger_line=$(wa_ledger_check "check:$name") || wa_ledger_flight "check:$name"; then
       ran=$((ran + 1))
@@ -1589,7 +1589,7 @@ check_now() { name=$1; shift
       if [ -n "$flight_fd" ]; then wa_ledger_release; fi
       echo "FAIL $name (exit 0, a stray command): $stray: command not found"
       echo "fast:   $name ran a line it cannot execute, so it is red; its whole log: $work/check-$name.log"
-      record_row fail checks "$name" 0 "$ms" 0 "$stray: command not found (exit 0: a line of this row's own script ran a command it does not have)"
+      record_row fail checks "$name" 0 "$ms" 0 "$stray: command not found (exit 0: a line of this row's own script ran a command it does not have)" '' '' "${ledger_trace##*/}"
       return 0
     fi
     # THE CHECK'S OWN ROOT IS REMOVED WHEN THE ROW ENDS (planner amendment 2026-12-02T14:55:12Z): it was this row's
@@ -1628,7 +1628,7 @@ check_now() { name=$1; shift
     fi
     wa_ledger_store "check:$name" "$ledger_trace" "$ms"
     if [ -n "$flight_fd" ]; then wa_ledger_release; fi
-    echo "fast: $name ok (${ms}ms)"; record_row pass checks "$name" "$c" "$ms" 0 ''; return 0
+    echo "fast: $name ok (${ms}ms)"; record_row pass checks "$name" "$c" "$ms" 0 '' '' '' "${ledger_trace##*/}"; return 0
   fi
   if [ -n "$flight_fd" ]; then wa_ledger_release; fi
   fails=$((fails + 1))
@@ -1651,7 +1651,7 @@ check_now() { name=$1; shift
       local evidence; evidence=$(wa_fast_keep_row "$name" "$log" "${WASM_AGENT_HOME:-$row_home}") || evidence=''
       echo "FAIL $name (exit $c): ${why:-$(tail -3 "$log" | tr '\n' ' ')}${evidence:+ (evidence: $evidence)}"
       echo "fast:   $name failed on that line; its whole log: $log"
-      record_row fail checks "$name" "$c" "$ms" 0 "$(first_error_of "$log")" ;; esac
+      record_row fail checks "$name" "$c" "$ms" 0 "$(first_error_of "$log")" '' '' "${ledger_trace##*/}" ;; esac
 }
 WA_BIN="$bin" check prompt-docs bash scripts/sync-prompt-docs.sh --check
 # THE ONE LIST OF USER-FACING FEATURES (config/features/features.json, docs/FEATURES-HEALTH.md): every row
@@ -2736,7 +2736,7 @@ printf 'ok\t%s\nexit_code\t%s\nelapsed_seconds\t%s\nverdict\t%s\n' \
 result_file="${WA_FAST_RESULT:-$(git rev-parse --git-path wa-fast-result.json 2>/dev/null || printf '%s' "$ROOT/wa-fast-result.json")}"
 if command -v node >/dev/null 2>&1; then
   node scripts/fast-result.mjs --results "$work/results.tsv" --env "$work/env.tsv" \
-    --skips "$NAMED_SKIPS" --summary "$work/summary.tsv" --out "$result_file" --ledger-shadow "${WA_LEDGER_SHADOW_DIR:-}" \
+    --skips "$NAMED_SKIPS" --summary "$work/summary.tsv" --out "$result_file" --ledger-lookups "${WA_LEDGER_TRACES:-}" --ledger-shadow "${WA_LEDGER_SHADOW_DIR:-}" \
     || echo "fast: result NOT written (scripts/fast-result.mjs exited $?); the verdict below still stands"
 else
   echo "fast: result SKIPPED (node is not on PATH, so scripts/fast-result.mjs cannot write the JSON)"

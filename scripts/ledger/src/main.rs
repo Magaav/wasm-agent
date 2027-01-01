@@ -291,7 +291,7 @@ fn normal(path: &str) -> String {
 #[derive(Default)]
 struct Record { seconds: f64, at: u64, inputs: BTreeMap<String, String> }
 
-fn read_record(path: &Path) -> Option<Record> {
+fn read_record(path: &Path) -> Option<(Record, String)> {
     let text = fs::read_to_string(path).ok()?;
     let mut record = Record::default();
     for line in text.lines() {
@@ -303,7 +303,7 @@ fn read_record(path: &Path) -> Option<Record> {
             _ => {}
         }
     }
-    Some(record)
+    Some((record, text))
 }
 
 /// The current digest of one recorded input key: `T<listed>:<relative>`, `A:<absolute>` or `X:<name>`.
@@ -323,10 +323,11 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
 
 /// None when every input still has its recorded digest; otherwise the first one that moved, said plainly.
 fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>,
-               rejected: &mut Vec<(String, String)>) -> Option<String> {
+               rejected: &mut Vec<(String, String)>, observed: Option<&mut Option<(String, String)>>) -> Option<String> {
     for (key, was) in &record.inputs {
         let now = current(key, tree, extra);
         if &now != was {
+            if let Some(slot) = observed { *slot = Some((key.clone(), now.clone())); }
             rejected.push((key.clone(), was.clone()));
             let what = if was == "-" { "appeared" } else if now == "-" { "is gone" } else { "changed" };
             if let Some(question) = key.strip_prefix("Q:") {
@@ -404,14 +405,103 @@ fn journal(event: &str, name: &str, seconds: f64, why: &str) {
     }
 }
 
+// Diagnostics for check only. A private file per lookup (not per row) survives
+// only until fast-result joins the final attempt. No journal or verdict input.
+struct LookupBinding { dir: PathBuf, proof: String, attempt: String }
+impl LookupBinding {
+    fn new() -> Option<Self> {
+        let proof = std::env::var("WA_LEDGER_SHADOW_PROOF_ID").ok()?;
+        let attempt = std::env::var("WA_LEDGER_LOOKUP").ok()?;
+        let dir = std::env::var("WA_LEDGER_TRACES").ok()?;
+        if proof.is_empty() || dir.is_empty() || attempt.is_empty() || attempt.len() > 64
+            || !attempt.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return None; }
+        Some(Self { dir: dir.into(), proof, attempt })
+    }
+    fn save(&self, row: &str, facts: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if facts.is_empty() || facts.len() > 256 * 1024 { return; }
+        let key = sha_bytes(format!("{}\0{}\0{}", self.proof, row, self.attempt).as_bytes());
+        let sum = sha_bytes(format!("{key}\0{facts}").as_bytes());
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(self.dir.join(format!("{key}.lookup"))) {
+            let _ = f.write_all(format!("{sum}\n{facts}").as_bytes());
+        }
+    }
+}
+
+// A concurrent publish/prune or unreadable listing cannot establish absence.
+fn directory_stamp(dir: &Path) -> Option<(u64, u64, i64, i64)> {
+    let m = fs::symlink_metadata(dir).ok()?;
+    m.is_dir().then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+fn missing_row(dir: &Path) -> bool {
+    let absent = |p: &Path| fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let Some(rows) = dir.parent() else { return false; };
+    absent(dir) && (directory_stamp(rows).is_some() || absent(rows))
+}
+
+// Compare only what the lookup knew. A skipped path or Git question stays
+// unknown; never run `current` again. Same pseudonyms as the F1 shadow.
+fn miss_inputs(file: &Path, body: &str, args: &Args, merged: &BTreeMap<String, String>,
+               moved: Option<(String, String)>) -> Option<String> {
+    let baseline = file.file_stem()?.to_str()?;
+    let (stamp, digest) = baseline.split_once('-')?;
+    if stamp.len() != 20 || !stamp.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    if !fs::symlink_metadata(file).ok()?.is_file() || body.len() > 512 * 1024 || !body.ends_with('\n')
+        || digest != &sha_bytes(body.as_bytes())[..16] { return None; }
+    let (row, inputs) = input_table(body).ok()?;
+    if row != args.name || inputs.is_empty() || inputs.len() > 1024 { return None; }
+    let mut out = format!("{baseline}\n");
+    for (k, was) in &inputs {
+        // first_moved visits the sorted table until its first mismatch.
+        let now = match (k.strip_prefix("X:"), &moved) {
+            (Some(name), _) => merged.get(name),
+            (_, Some((key, value))) if k == key => Some(value),
+            (_, Some((key, _))) if k < key => Some(was),
+            _ => None,
+        };
+        let key = match k.as_str() {
+            "X:artifact-mode" | "X:artifact-sources" | "X:artifact-non-lua-embeds" | "X:bin" | "X:runner"
+            | "X:row" | "X:embedded" | "X:env" | "G:rust" => k.clone(),
+            _ => match k.split_once(':') {
+                Some((prefix @ ("T0" | "T1" | "A" | "W" | "Q" | "X"), _)) => format!("{prefix}:{}", sha_bytes(k.as_bytes())),
+                _ => return None,
+            },
+        };
+        let encode = |s: Option<&String>| match s {
+            Some(v) if comparison_status(k, s, s) == "same" => sha_bytes(v.as_bytes()),
+            _ => "?".into(),
+        };
+        out.push_str(&format!("{key}\t{}\t{}\n", encode(Some(was)), encode(now)));
+    }
+    Some(out)
+}
+
 /// Newest first. Returns the record that is valid now, or why none is.
-fn lookup(args: &Args, promote: bool) -> Result<Record, String> {
+fn lookup(args: &Args, promote: bool, mut facts: Option<&mut String>) -> Result<Record, String> {
     let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
+    let before = facts.as_ref().and_then(|_| directory_stamp(&dir));
     let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
-        Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map(|x| x == "rec").unwrap_or(false)).collect(),
-        Err(_) => return Err("no record of this row yet".into()),
+        Ok(entries) => entries.filter_map(|entry| {
+            match entry {
+                Ok(e) if e.path().extension().is_some_and(|x| x == "rec") => Some(e.path()),
+                // Also reject diagnostic evidence during a concurrent store (.tmp).
+                _ => { facts = None; None }
+            }
+        }).collect(),
+        Err(e) => {
+            if facts.is_some() && e.kind() == std::io::ErrorKind::NotFound && before.is_none() && missing_row(&dir) {
+                if let Some(out) = facts { *out = "no_prior\n".into(); }
+            }
+            return Err("no record of this row yet".into());
+        }
     };
-    if files.is_empty() { return Err("no record of this row yet".into()); }
+    if files.is_empty() {
+        if before.is_some() && before == directory_stamp(&dir) {
+            if let Some(out) = facts { *out = "no_prior\n".into(); }
+        }
+        return Err("no record of this row yet".into());
+    }
     files.sort();
     files.reverse();
     let mut why = None;
@@ -422,22 +512,29 @@ fn lookup(args: &Args, promote: bool) -> Result<Record, String> {
     // can only reject another candidate during this lookup. Never cache a pass:
     // every hit must still read and validate all inputs, including Git answers.
     let mut rejected = Vec::new();
+    let mut baseline = None;
+    let mut observed = None;
     for file in &files {
-        if let Some(record) = read_record(file) {
+        if let Some((record, body)) = read_record(file) {
             // Reject incompatible branches before hashing files or replaying Git. Required
             // inputs must be present; embedded inputs still bind only records naming them.
             if let Some(name) = args.extra.keys().find(|k| !record.inputs.contains_key(&format!("X:{}", k))) {
+                if facts.is_some() && baseline.is_none() { baseline = Some((file, body)); }
                 identity.get_or_insert_with(|| format!("input {} was not part of that record", name));
                 continue;
             }
             if let Some((key, _)) = record.inputs.range("X:".to_owned()..)
                 .take_while(|(k, _)| k.starts_with("X:"))
                 .find(|(k, v)| merged.get(&k[2..]) != Some(*v)) {
+                if facts.is_some() && baseline.is_none() { baseline = Some((file, body)); }
                 identity.get_or_insert_with(|| format!("{} changed", &key[2..]));
                 continue;
             }
             if rejected.iter().any(|(key, value)| record.inputs.get(key) == Some(value)) { continue; }
-            match first_moved(&record, &args.tree, &merged, &mut rejected) {
+            // Prefer the first identity-compatible candidate, as the MISS line does.
+            let capture = facts.is_some() && why.is_none();
+            if capture { baseline = Some((file, body)); }
+            match first_moved(&record, &args.tree, &merged, &mut rejected, capture.then_some(&mut observed)) {
                 None => {
                     // Keep a proven hot variant through churn on other branches. Never
                     // refresh on `why`, a failed validation or a mere identity match.
@@ -448,6 +545,11 @@ fn lookup(args: &Args, promote: bool) -> Result<Record, String> {
                 }
                 Some(moved) => { why.get_or_insert(moved); }
             }
+        } else { facts = None; }
+    }
+    if let (Some(out), Some((file, body))) = (facts, baseline) {
+        if before.is_some() && before == directory_stamp(&dir) {
+            *out = miss_inputs(file, &body, args, &merged, observed).unwrap_or_default();
         }
     }
     let reason = match why {
@@ -465,7 +567,7 @@ fn ignored(path: &str, ignore: &[String]) -> bool {
 
 fn run(args: Args) -> ! {
     if args.command.is_empty() { usage("run needs -- <command...>"); }
-    let why = match lookup(&args, true) {
+    let why = match lookup(&args, true, None) {
         Ok(record) => {
             println!("ledger: HIT {} - passed with these {} input(s) unchanged, {:.1} s not spent", args.name, record.inputs.len(), record.seconds);
             journal("hit", &args.name, record.seconds, "");
@@ -520,13 +622,17 @@ fn keep(trace: &Path, args: &Args, seconds: f64) -> Result<usize, String> {
 
 /// `check`: the runner asks before it runs a row. Exit 0 and one line when the row need not run.
 fn check(args: Args) -> ! {
-    match lookup(&args, true) {
+    let binding = LookupBinding::new();
+    let mut facts = String::new();
+    match lookup(&args, true, binding.as_ref().map(|_| &mut facts)) {
         Ok(record) => {
             println!("ledger: HIT {} - passed with these {} input(s) unchanged, {:.1} s not spent", args.name, record.inputs.len(), record.seconds);
             journal("hit", &args.name, record.seconds, "");
             exit(0)
         }
-        Err(why) => { println!("ledger: MISS {} - {}", args.name, why); journal("why", &args.name, 0.0, &why); exit(1) }
+        Err(why) => {
+            if let Some(binding) = binding { binding.save(&args.name, &facts); }
+            println!("ledger: MISS {} - {}", args.name, why); journal("why", &args.name, 0.0, &why); exit(1) }
     }
 }
 
@@ -694,6 +800,14 @@ fn comparison_record(path: &str) -> Result<(String, BTreeMap<String, String>), S
 }
 
 fn comparison_body(body: &str) -> Result<(String, BTreeMap<String, String>), String> {
+    let pair = input_table(body)?;
+    if !pair.0.starts_with("lua:scripts/") || !pair.0.ends_with(".lua") {
+        return Err("expected a Lua row name (lua:scripts/….lua)".into());
+    }
+    Ok(pair)
+}
+
+fn input_table(body: &str) -> Result<(String, BTreeMap<String, String>), String> {
     let mut name = None;
     let mut inputs = BTreeMap::new();
     for line in body.lines() {
@@ -708,8 +822,7 @@ fn comparison_body(body: &str) -> Result<(String, BTreeMap<String, String>), Str
             _ => return Err("malformed record line".into()),
         }
     }
-    let name = name.filter(|n| n.starts_with("lua:scripts/") && n.ends_with(".lua"))
-        .ok_or("expected a Lua row name (lua:scripts/….lua)")?;
+    let name = name.ok_or("missing row name")?;
     Ok((name.to_owned(), inputs))
 }
 
@@ -832,7 +945,7 @@ fn shadow(args: &Args) -> Option<String> {
 }
 
 fn why(args: Args) -> ! {
-    match lookup(&args, false) {
+    match lookup(&args, false, None) {
         Ok(record) => { println!("ledger: {} would be a HIT ({} input(s) unchanged, {:.1} s)", args.name, record.inputs.len(), record.seconds); exit(0) }
         Err(why) => { println!("ledger: {} would RUN - {}", args.name, why); exit(1) }
     }

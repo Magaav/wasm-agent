@@ -235,6 +235,8 @@ wa_ledger_flight() {
     flight_fd=''
     return 1
   fi
+  # A recheck supersedes the first lookup, even on an unreadable second result.
+  if [ -n "${ledger_attempt:-}" ]; then ledger_attempt=$BASHPID.$RANDOM$RANDOM; fi
   if ledger_line=$(wa_ledger_check "$1"); then
     wa_ledger_release
     return 0
@@ -255,7 +257,7 @@ wa_ledger_check() { # <row name>
     echo "ledger: MISS $1 - failed in a previous attempt"
     return 1
   fi
-  "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
+  WA_LEDGER_LOOKUP="${ledger_attempt:-}" "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
     --input "artifact-mode=${WA_LEDGER_BIN_MODE:-unknown}" --input "artifact-sources=${WA_LEDGER_COMPILED:-unknown}" \
     --input "artifact-non-lua-embeds=${WA_LEDGER_NOTES:-unknown}" \
     --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
@@ -265,7 +267,7 @@ wa_ledger_check() { # <row name>
 # The file the recorder writes for this row; empty when the ledger is off.
 wa_ledger_trace_file() { # <row name>
   wa_ledger_on || return 0
-  local file="$WA_LEDGER_TRACES/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').$$.$RANDOM"
+  local file="$WA_LEDGER_TRACES/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').${ledger_attempt:-$$.$RANDOM}"
   # Both ordinary lookup and single-flight recheck have already missed here.
   # stdout of this function is the recorder path, NEVER a shadow verdict.
   if [ -n "${WA_LEDGER_SHADOW_DIR:-}" ] && [[ $1 =~ ^lua:scripts/test-[a-zA-Z0-9_.-]{1,140}\.lua$ ]] &&

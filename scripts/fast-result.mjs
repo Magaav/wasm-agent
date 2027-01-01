@@ -72,6 +72,60 @@ function predictionFor(dir, name, attempt, comparisons) {
   } catch { return; }
 }
 
+// Only a final executed attempt can supply evidence. Lookup files are private,
+// immutable and bound to proof, row and attempt, including across flight retries.
+const sha = text => createHash('sha256').update(text).digest('hex');
+function lookupFor(dir, proof, row, attempt, shadow) {
+  const prefix = row.replace(/[^A-Za-z0-9._-]/g, '_') + '.';
+  if (!attempt?.startsWith(prefix)) return;
+  const token = attempt.slice(prefix.length);
+  if (!/^\d+\.\d+$/.test(token)) return;
+  const key = sha(`${proof}\0${row}\0${token}`);
+  try {
+    const file = path.join(dir, `${key}.lookup`);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024 + 65) return;
+    const text = fs.readFileSync(file, 'utf8');
+    const body = text.slice(65);
+    if (text.slice(0, 65) !== sha(`${key}\0${body}`) + '\n' || !body.endsWith('\n')) return;
+    if (body === 'no_prior\n') return shadow ? undefined : {row, no_prior: true};
+    const [baseline, ...pairs] = body.slice(0, -1).split('\n');
+    if (!/^\d{20}-[0-9a-f]{16}$/.test(baseline) || !pairs.length) return;
+    const prior = {}, current = {};
+    for (const pair of pairs) {
+      const [k, before, after, ...extra] = pair.split('\t');
+      if (extra.length || Object.hasOwn(prior, k)
+          || !/^(X:(artifact-mode|artifact-sources|artifact-non-lua-embeds|bin|runner|row|embedded|env)|G:rust|(A|T0|T1|W|Q|X):[a-f0-9]{64})$/.test(k)
+          || ![before, after].every(v => v && /^(\?|[a-f0-9]{64})$/.test(v))) return;
+      prior[k] = before;
+      current[k] = after;
+    }
+    // F1 may have observed more paths after identity rejection. Never borrow
+    // another baseline or overwrite a value the actual lookup observed.
+    if (shadow?.baseline === baseline) {
+      for (const k of Object.keys(shadow.prior)) {
+        if (k === 'X:env' && !Object.hasOwn(prior, k)) prior[k] = shadow.prior[k];
+        if (prior[k] !== shadow.prior[k]) return;
+        if (current[k] && current[k] !== '?' && current[k] !== shadow.current[k]) return;
+        current[k] = shadow.current[k];
+      }
+    }
+    return {row, baseline, prior, current};
+  } catch { return; }
+}
+
+function lookupFacts(dir, proof, table, result, comparisons) {
+  const shadow = new Map(comparisons.map(c => [c.row, c]));
+  const facts = [];
+  for (const [i, check] of result.checks.entries()) {
+    if (check.reused || check.status === 'skip' || check.environment || !['lua', 'checks'].includes(check.section)) continue;
+    const row = `${check.section === 'lua' ? 'lua' : 'check'}:${check.name}`;
+    const fact = lookupFor(dir, proof, row, table[i][9], shadow.get(row));
+    if (fact) facts.push(fact);
+  }
+  return facts;
+}
+
 function shadowReport(checks, skips, dir, table, comparisons) {
   const holes = new Set(skips.map(s => s.check));
   const report = {mode: 'shadow', binary_only_rows: 0, binary_only_worker_ms: 0,
@@ -189,11 +243,12 @@ function main(argv) {
     options[arg.slice(2)] = argv[++i];
   }
   if (!options.out) throw new Error('usage: fast-result.mjs --results <tsv> --env <tsv> [--skips <tsv>] [--summary <tsv>] --out <file>');
-  const proof = options['ledger-shadow'] && process.env.WA_LEDGER_SHADOW_PROOF_ID;
+  const lookupDir = options['ledger-lookups'];
+  const proof = (lookupDir || options['ledger-shadow']) && process.env.WA_LEDGER_SHADOW_PROOF_ID;
   const comparisons = proof && /^[\w.-]{1,128}$/.test(proof) ? [] : null;
+  const results = readIfPresent(options.results);
   const result = buildResult({
-    comparisons,
-    results: readIfPresent(options.results),
+    comparisons, results,
     env: readIfPresent(options.env),
     skips: readIfPresent(options.skips),
     shadowDir: options['ledger-shadow'],
@@ -208,7 +263,8 @@ function main(argv) {
   if (comparisons) {
     const result_sha256 = createHash('sha256').update(bytes).digest('hex');
     try {
-      const lines = comparisons.map(c => JSON.stringify({proof_id: proof, result_sha256, ...c}));
+      const facts = lookupDir ? lookupFacts(lookupDir, proof, rows(results), result, comparisons) : comparisons;
+      const lines = facts.map(c => JSON.stringify({proof_id: proof, result_sha256, ...c}));
       fs.writeFileSync(`${options.out}.ledger.jsonl`, lines.join('\n') + '\n', {flag: 'wx', mode: 0o600});
     } catch { console.error('fast-result: comparison file NOT written (use a unique result path)'); }
   }
