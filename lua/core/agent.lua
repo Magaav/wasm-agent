@@ -16,6 +16,7 @@ local image_meta = dofile("lua/core/image_meta.lua")
 local memory = dofile("lua/core/memory.lua")
 local steering = dofile("lua/core/steering.lua")
 local telemetry = dofile("lua/core/telemetry.lua")
+local bash_program = dofile("lua/core/analytics_tools.lua").program
 local context_topics = dofile("lua/core/context_topics.lua")
 local context_usage = dofile("lua/core/context_usage.lua")
 local tool_output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
@@ -4413,6 +4414,7 @@ function M:run_body(text, images)
       round_said[#round_said + 1] = tostring(function_.name) .. ":"
         .. host.sha256(json.encode(progress_guard.said(output, host.read_file)))
       telemetry.finish(tool_span,{name=function_.name,ok=ok_tool,cancelled=cancelled or nil,
+        bash_program=function_.name=='bash' and bash_program(args.command) or nil,
         outcome=cancelled and 'cancelled_before_execution' or nil,code=type(output)=="table" and output.code or nil,
         tool_group_id=assistant_id,tool_group_size=#calls,tool_group_index=tool_index,
         batching_guidance=batching_mode,
