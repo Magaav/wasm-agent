@@ -169,7 +169,7 @@ runs on the client too, while `bash` runs on this node.
 | `ls` | `node?` `path?` | List a directory |
 | `grep` | `pattern` `context?` `extensions?` `ignore_case?` `limit?` `max_depth?` `node?` `path?` | Find lines matching literal text |
 | `diagnose` | `steps` | Run a fixed read/grep check sequence once |
-| `surface` | `action` `layers?` `monitor?` `ms?` `op?` `view?` | Draw click-through desktop overlays: strokes, arrows, spotlight masks, cursor halo or live control hints |
+| `surface` | `action` `layers?` `monitor?` `ms?` `op?` `target?` `view?` | Draw click-through desktop overlays: strokes, arrows, spotlight masks, cursor halo or live control hints |
 | `client` | `action` `button?` `id?` `key?` `max_chars?` `port?` `profile?` `reuse?` `script?` `target?` `text?` `timeout_ms?` `url?` `x?` `y?` | Act on the user's machine: screen, mouse, keyboard, browser |
 | `shell` | `command` `cwd?` `shell?` | Run a shell command on the client machine |
 | `spell_save` | `name` `post` `steps` `description?` `params?` `pre?` `target?` | Save a verified command sequence as a reusable spell |

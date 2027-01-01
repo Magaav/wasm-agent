@@ -2084,7 +2084,7 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
 /// conversation, or to nobody. A sink that lives with the run cannot be shared by mistake.
 enum Sink {
     /// A live SSE socket for the run that owns it.
-    Socket { stream: TcpStream, run_id: u64 },
+    Socket { stream: TcpStream, run_id: u64, surface: Option<(String, String)> },
     /// A buffer, for a run relayed to a peer that cannot hold a live connection.
     Buffer(Rc<RefCell<String>>),
 }
@@ -2168,6 +2168,90 @@ impl Drop for SinkGuard {
     }
 }
 
+// Unlike ordinary chat, never opt in a trusted tunnel/proxy host. Only
+// accept a same-origin browser POST to the loopback listener itself.
+fn surface_client(request: &Request, port: u16) -> Option<&str> {
+    let unique = |name: &str| {
+        let mut values = request.node_headers.iter().filter(|(key, _)| key == name);
+        let value = values.next()?.1.as_str();
+        values.next().is_none().then_some(value)
+    };
+    let host = unique("host")?;
+    let client = unique("x-wa-surface")?;
+    let local = ["localhost", "127.0.0.1", "[::1]"].iter().any(|addr| host == format!("{addr}:{port}"));
+    (local && unique("origin")? == format!("http://{host}")
+        && request.run_class == scheduler::RunClass::Interactive
+        && client.len() == 32 && client.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(client)
+}
+
+// A private SSE comment, NOT an event. Never use write_event here: the event
+// journal, forwarder, relay and child capture must not receive a copy. Lua owns
+// the command grammar and rechecks the credential before each write.
+pub(crate) fn stream_surface(thread: &str, owner: &str, payload: &str) -> &'static str {
+    let current = CURRENT_RUN_ID.with(|id| id.get());
+    if current == 0 || run_cancel_requested() || thread.is_empty() || owner.is_empty() {
+        return "closed";
+    }
+    ACTIVE_SINK.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(Sink::Socket { stream, run_id, surface: Some((session, user)) }) = slot.as_mut() else {
+            return "closed";
+        };
+        if current != *run_id || thread != session.as_str() || owner != user.as_str() {
+            return "closed";
+        }
+        let Ok(old) = stream.write_timeout() else { return "closed" };
+        if stream.set_write_timeout(Some(std::time::Duration::from_millis(50))).is_err() {
+            return "closed";
+        }
+        let result = surface_frame(payload, |bytes| stream.write(bytes));
+        // A short write left an unfinished comment. Never let a subsequent
+        // event complete it, or silently change the normal chat timeout.
+        if stream.set_write_timeout(old).is_err() || result == "partial" {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        result
+    })
+}
+
+fn surface_frame(payload: &str, write: impl FnOnce(&[u8]) -> std::io::Result<usize>) -> &'static str {
+    if payload.is_empty() || payload.len() > 8192 || payload.contains(['\r', '\n']) {
+        return "invalid";
+    }
+    let frame = format!(":wa-surface {payload}\n\n");
+    match write(frame.as_bytes()) {
+        Ok(n) if n == frame.len() => "sent",
+        Ok(0) => "closed",
+        Ok(_) => "partial",
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => "busy",
+        Err(_) => "closed",
+    }
+}
+
+#[test]
+fn surface_stream_private_and_bounded() {
+    use std::io::ErrorKind;
+    assert_eq!(surface_frame("{}", |b| {
+        assert_eq!(b, b":wa-surface {}\n\n");
+        Ok(b.len())
+    }), "sent");
+    for bad in ["", "{}\ndata: {}", "\r", &"x".repeat(8193)] {
+        assert_eq!(surface_frame(bad, |_| panic!("unexpected write")), "invalid");
+    }
+    assert_eq!(surface_frame("{}", |_| Ok(1)), "partial");
+    for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        assert_eq!(surface_frame("{}", |_| Err(kind.into())), "busy");
+    }
+    assert_eq!(surface_frame("{}", |_| Err(ErrorKind::BrokenPipe.into())), "closed");
+    CURRENT_RUN_ID.with(|id| id.set(87));
+    assert_eq!(capture_events(|| {
+        assert_eq!(stream_surface("thread", "owner", "{}"), "closed");
+    }), "");
+    assert_eq!(stream_surface("thread", "owner", "{}"), "closed");
+    CURRENT_RUN_ID.with(|id| id.set(0));
+}
+
 /// Push one event to the streaming sink of the run on this thread, if it has one.
 /// Called from Lua via host.stream.
 ///
@@ -2196,7 +2280,7 @@ pub fn write_event_forwarded(payload: &str) -> bool {
                 buffer.push_str(payload);
                 buffer.push_str("\n\n");
             }
-            Some(Sink::Socket { stream, run_id: _ }) => {
+            Some(Sink::Socket { stream, .. }) => {
                 let _ = stream.write_all(format!("data: {payload}\n\n").as_bytes());
                 let _ = stream.flush();
             }
@@ -4538,12 +4622,21 @@ fn handle(lua: &Core, ui: &std::path::Path, stream: &mut TcpStream, request: &Re
             // The sink belongs to this run for exactly as long as the call below runs.
             // `try_clone` gives the run its own handle; if it fails the run still executes
             // and simply has no stream, rather than writing into another run's socket.
+            // Consent is request-scoped metadata, not part of the journalled body.
+            let client = if stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback())
+                && query_value(&_query, "node").is_empty()
+            {
+                stream.local_addr().ok().and_then(|addr| surface_client(request, addr.port()))
+            } else {
+                None
+            };
             let _sink = stream.try_clone().ok().map(|clone| SinkGuard::set(Sink::Socket {
                 stream: clone,
                 run_id: request.run_id,
+                surface: client.map(|_| (request.routing_session.clone(), request.owner.clone())),
             }));
             let node = header_of(&node_headers, "x-wa-node");
-            if let Err(error) = lua.call_string("wa_reply_stream", &[text.as_str(), session, node.as_str()]) {
+            if let Err(error) = lua.call_string("wa_reply_stream", &[text.as_str(), session, node.as_str(), client.unwrap_or_default()]) {
                 lua.rollback();
                 write_event(&format!("{{\"type\":\"error\",\"error\":{}}}", json_escape(&error)));
             }
@@ -4561,6 +4654,7 @@ fn handle(lua: &Core, ui: &std::path::Path, stream: &mut TcpStream, request: &Re
         let _sink = stream.try_clone().ok().map(|clone| SinkGuard::set(Sink::Socket {
             stream: clone,
             run_id: request.run_id,
+            surface: None,
         }));
         // A peer run whose signature was verified at admission uses the verified-author entry point
         // and does not re-verify (a second check of the same signed request is a replay). A direct
@@ -5346,6 +5440,25 @@ mod origin_tests {
             body: Vec::new(),
             accept_sse: false,
         }
+    }
+
+    #[test]
+    fn surface_stream_requires_local_consent() {
+        let client = "0123456789abcdef0123456789abcdef";
+        let mut req = request("POST", "/chat", &[("host", "localhost:8080"),
+            ("origin", "http://localhost:8080"), ("x-wa-surface", client)]);
+        assert_eq!(super::surface_client(&req, 8080), Some(client));
+        assert_eq!(super::surface_client(&req, 8081), None);
+        req.run_class = scheduler::RunClass::Background;
+        assert_eq!(super::surface_client(&req, 8080), None);
+        req.run_class = scheduler::RunClass::Interactive;
+        req.node_headers.push(("x-wa-surface".into(), client.into()));
+        assert_eq!(super::surface_client(&req, 8080), None);
+        req.node_headers.pop();
+        req.node_headers[1].1 = "http://proxy:8080".into();
+        assert_eq!(super::surface_client(&req, 8080), None);
+        req.node_headers[0].1 = "proxy:8080".into();
+        assert_eq!(super::surface_client(&req, 8080), None);
     }
 
     #[test]
