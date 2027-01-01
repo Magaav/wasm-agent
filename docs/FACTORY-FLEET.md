@@ -176,3 +176,89 @@ rejects the delayed answer and replays on the first, in both directions. This
 simulates reply loss, not a node outage. Verified on Avell (Linux x86_64, Python
 3.14.10) and apps-vnic (Linux aarch64, Python 3.10.12); the separate CLI example
 at commit `64c868d4b42ff194b77a630bd708b3fd7dcc3bad` matched with no failed files.
+
+## Signed shard comparison (F8, opt-in shadow only)
+
+This runs the **F6 syntax workload only**, not arbitrary candidate commands or the
+landing suite. Same source disclosure, platform, size, slot and lease limits as F6.
+Also requires `wa vault fleet sign-proof` on each peer and `verify-proof` locally,
+with a signed mesh roster and master signers. Map WA target IDs to their reviewed
+roster names; IDs and names are not interchangeable. From the repository root:
+
+```bash
+D=$(mktemp -d)
+C=$(git rev-parse HEAD)
+shadow(){ python3 -B factory/shadow-shards.py "$D/db" "$C" "$@"; }
+shadow measure factory/fabric-worker.py factory/fabric-dispatch.py > "$D/times"
+# Set a and b to approved WA target IDs, first and second to their roster names.
+python3 factory/fabric-dispatch.py probe local "$a" "$b" > "$D/pins"
+printf '{"%s":"%s","%s":"%s"}\n' "$a" "$first" "$b" "$second" > "$D/signers"
+cat "$D/pins" "$D/signers" "$D/times"   # review before sending
+shadow compare "$D/pins" "$D/signers" "$D/times" > "$D/report"
+```
+
+The reviewed TSV is the **entire requested scope**: path, tab, positive integer
+nanoseconds (local wall including probe and process startup). Reuse it for stable
+partitions. Longest first, path breaks ties; least loaded shard, lower index on
+ties. Sorted target IDs take one nonempty shard each until files run out.
+
+Local checks run first on exact Git blobs. Peer replays run concurrently. Only a
+verified `factory.shadow.v1` record covering the exact file list, commit and F6
+reply (including manifest digest and fresh lease token) counts. On missing or
+invalid evidence, wait out outstanding leases and rotate once. Signed reds are
+results, not retry opportunities. Inspect `shards[].attempts` for losses and
+`local_failed` vs `failed` for drift. Missing evidence gives `complete:false`,
+`matches:null`; only complete matching greens exit zero. Preserve the JSON report
+for envelopes; the F6 history alone is **not** signed evidence. Restart a lost
+comparison as a fresh run. Nothing consumes this report for landing; no second
+main writer, queue, service or workspace is enabled.
+
+`bash factory/test-all.sh shadow-shards` uses scratch Git and real F6 workers with
+fixture WA transport, signing and verification. It does not demonstrate live peer
+availability or roster trust.
+
+## Signed shadow build results (F9)
+
+`factory/fabric-artifacts.py` is an opt-in store for fabric **build** workers,
+not a cache of proof verdicts. It does not change the unsigned syntax job above,
+the lane or the legacy fleet store. Requires Linux, Python 3.10+, `wa` with the
+signed fleet roster, and a dedicated private directory shared by cooperating
+workers under one UID, with coherent cross-host `flock` and atomic rename.
+A synced folder is not sufficient. Use trusted worker code, not a candidate's
+scripts, to publish a successful build and to consume results.
+
+```bash
+a(){ python3 factory/fabric-artifacts.py "$store" "$@"; }
+a init 1073741824                     # once, new directory; retained bytes
+# Worker A: after building from immutable inputs with the pinned toolchain
+a put inputs.lock tools.lock build.tgz "$roster_name"   # prints key, sha256, evicted
+# Worker B: supply its own expected locks, not locks downloaded with the result
+a get inputs.lock tools.lock fresh.tgz                 # prints hit, signer and sha256
+a pin "$key"                          # optional retention; a unpin "$key" releases
+```
+
+- Key = SHA-256 of canonical JSON containing the two file SHA-256s and local
+  OS, machine, byte order and detected libc/version. Locks are nonempty opaque
+  bytes supplied independently by each build wrapper. `inputs.lock` must cover
+  all source and dependency content, command, flags, environment, target/CPU
+  features and output selection. `tools.lock` must identify the actual compiler,
+  linker, SDK, sysroot and runtime by content. Recompute from local inputs or
+  enforce immutable pinned images; **do not use** for unmodelled builds. The store
+  cannot detect incomplete locks or a trusted publisher lying about a build.
+- `put` signs the fingerprint and payload SHA-256 with `wa vault fleet sign-proof`
+  under a distinct `wa-fabric-artifact-v1` record kind. Both publication and every
+  hit require `verify-proof` (current signed roster, master signer), exact record
+  and matching bytes. `get` links a private verified copy to a new local path;
+  it never unpacks or runs it. Exit 1 means miss; 2 means refusal, including a
+  corrupt entry or conflicting publication. Use a fresh private destination
+  outside the store. The returned payload digest can feed the verification
+  pool's `--input-sha256` with that copy as `--input`.
+- Publication serializes with pin changes and reader admission. Oldest mtime
+  first, skipping pins and open reader locks; insufficient room refuses before
+  eviction. Copies are independent after fetch. Budget includes proof headers
+  and payload lengths, not filesystem overhead or one temporary staged result.
+  Reserve extra space for staging. Interrupted writes may leave unknown entries
+  that block publication for manual review. No background cleanup.
+
+`bash factory/test-all.sh fabric-artifacts` exercises local processes sharing
+scratch storage with a **fixture vault**, not live peers or a real master key.
