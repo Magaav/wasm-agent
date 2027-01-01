@@ -1,0 +1,144 @@
+"""Real F6 workers and ledger; fixture WA transport and signature boundary."""
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import unittest
+from unittest.mock import patch
+
+s = importlib.import_module('shadow-shards')
+f = s.f
+A, B = 'a' * 32, 'b' * 32
+FILES = ['factory/a.py', 'factory/b.py', 'factory/c.py']
+ROWS = [f'{name}\t{ns}' for name, ns in zip(FILES, [2, 2, 1])]
+
+# Simulate the two CLI contracts, not the production roster or Ed25519.
+WA = '''#!/usr/bin/env python3
+import hashlib, json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+def tag(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+if args[0] == 'call':
+    out = subprocess.check_output(['bash', '-c', json.loads(args[3])['command']], text=True)
+    print(json.dumps(dict(ok=True, settled=True, code=0, output_complete=True, stdout=out)))
+elif args[:3] == ['vault', 'fleet', 'sign-proof']:
+    text = Path(args[-1]).read_text()
+    print(json.dumps(dict(node=json.loads(text)['node'], record=text, sig=tag(text))))
+else:
+    assert args[:3] == ['vault', 'fleet', 'verify-proof']
+    proof = json.loads(Path(args[-1]).read_text())
+    if proof.get('sig') != tag(proof['record']): sys.exit(1)
+    print(proof['record'])
+'''
+
+
+class Shadow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        Path('wa').write_text(WA)
+        Path('wa').chmod(0o700)
+        env = patch.dict(os.environ, PATH=tmp.name + ':' + os.environ['PATH'])
+        env.start()
+        self.addCleanup(env.stop)
+        Path('factory').mkdir()
+        for name in FILES:
+            Path(name).write_text('(' if name == FILES[1] else 'raise Exception()')
+        sp.check_call(['git', 'init', '-q'])
+        sp.check_call(['git', 'add', 'factory'])
+        sp.check_call(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+                       '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture'])
+        self.commit = sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+        Path(FILES[1]).write_text('pass')
+        self.pins = dict.fromkeys(['local', A, B], f.call('local'))
+
+    def compare(self):
+        return s.compare('db', self.commit, self.pins, {B: 'two', A: 'one'}, ROWS)
+
+    def test_lpt(self):
+        for rows in (ROWS, ROWS[::-1]):
+            self.assertEqual(s.partition(rows, 2), [[FILES[0], FILES[2]], [FILES[1]]])
+        for bad in ([], ROWS * 2, ['x\t0']):
+            with self.assertRaises(ValueError):
+                s.partition(bad, 2)
+
+    def test_signed_red_and_refusals(self):
+        report = self.compare()
+        self.assertTrue(report['complete'] and report['matches'])
+        green, red = report['shards']
+        self.assertEqual([green['failed'], red['failed']], [[], [FILES[1]]])
+        proof = green['envelope']
+        for signer, commit, files in [('two', self.commit, green['files']),
+                                      ('one', '0' * 40, green['files']), ('one', self.commit, FILES)]:
+            with self.assertRaises(ValueError):
+                s.verified(proof, signer, commit, files)
+        del proof['sig']
+        with self.assertRaises(sp.CalledProcessError):
+            s.verified(proof, 'one', self.commit, green['files'])
+
+    def test_green_then_stale_replay(self):
+        def run():
+            return s.compare('db', self.commit, {'local': self.pins[A], A: self.pins[A]},
+                             {A: 'one'}, ROWS[:1])
+
+        report = run()
+        self.assertTrue(report['matches'] and report['complete'])
+        old = report['shards'][0]['envelope']
+        call = f.call
+
+        def replay(node, request=None, **kwargs):
+            return old if kwargs else call(node, request)
+
+        with patch.object(f, 'call', replay), patch.object(s, 'sleep'):
+            self.assertFalse(run()['complete'])
+
+    def test_loss_and_drift(self):
+        call = f.call
+        lost = []
+
+        def dispatch(node, request=None, **kwargs):
+            answer = call(node, request, **kwargs)
+            if kwargs and node == A:
+                lost.append(request)
+                raise TimeoutError()
+            if kwargs and lost and request['id'] == lost[0]['id']:
+                self.assertNotEqual(request['token'], lost[0]['token'])
+                # Fixture peer signs a different verdict on retry.
+                record = json.loads(answer['record'])
+                record['reply']['failed'] = [FILES[0]]
+                Path('drift').write_text(json.dumps(record))
+                return json.loads(sp.check_output(['wa', 'vault', 'fleet', 'sign-proof', '--from', 'drift']))
+            return answer
+
+        def expire(_):
+            with s.closing(s.sqlite3.connect('db')) as db, db:
+                db.execute('UPDATE leases SET until=0')
+
+        with patch.object(f, 'call', dispatch), patch.object(s, 'sleep', expire):
+            report = self.compare()
+        self.assertTrue(report['complete'])
+        self.assertIs(report['matches'], False)
+        self.assertEqual([a['peer'] for a in report['shards'][0]['attempts']], [A, B])
+
+    def test_missing_never_matches(self):
+        call = f.call
+
+        def offline(node, *args, **kwargs):
+            if node != 'local':
+                raise TimeoutError()
+            return call(node, *args, **kwargs)
+
+        with patch.object(f, 'call', offline):
+            report = self.compare()
+        self.assertFalse(report['complete'])
+        self.assertIsNone(report['matches'])
+        self.assertEqual([len(s['attempts']) for s in report['shards']], [2, 2])
+
+
+if __name__ == '__main__':
+    unittest.main()
