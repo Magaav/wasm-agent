@@ -172,6 +172,8 @@ def initialize(pool, a):
 
 def inspect_slot(root, slot, ids, state, row):
     unpinned(root, slot)
+    require(state['phase'] != 'checkout', 'interrupted checkout')
+    require(state['phase'] != 'evicting', 'interrupted cache eviction')
     require(state['phase'] in ('idle', 'running'), 'unknown lifecycle')
     require(all(entry.name in ('tree', 'scratch', 'cache', 'state.json') for entry in slot.iterdir()),
             'unrecognized slot contents')
@@ -211,14 +213,20 @@ def reclaim(root, slot, state, row, cfg, pressure, apply, out):
         row.setdefault('candidates', []).append(name)
         if apply:
             unpinned(root, slot)
-            for child in directory.iterdir():
-                if stat.S_ISDIR(child.lstat().st_mode):
-                    shutil.rmtree(child)
-                else:
-                    child.unlink()
-            delta = before - measure(directory)
-            row.setdefault('reclaimed', {})[name] = delta
-            out['reclaimed_bytes'] += delta
+            if name == 'cache' and state['phase'] == 'running':
+                # Idle caches already have a seal. Never resume an unsealed partial deletion.
+                save(slot / 'state.json', dict(state, phase='evicting'))
+            try:
+                for child in directory.iterdir():
+                    if stat.S_ISDIR(child.lstat().st_mode):
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+            finally:
+                # A later unlink can fail after earlier blocks have been reclaimed.
+                delta = before - measure(directory)
+                row.setdefault('reclaimed', {})[name] = delta
+                out['reclaimed_bytes'] += delta
             if name == 'cache':
                 row['seal'] = cache_seal(slot)
 
@@ -440,6 +448,10 @@ def run(pool, a, out):
             holds.close()
         holds.callback(os.close, proof_fd)
         tree = slot / 'tree'
+        if 'tree' not in state or state['commit'] != a.commit:
+            # Git can leave registration metadata even without a visible tree.
+            save(slot / 'state.json', dict(state, phase='checkout', owner=a.owner,
+                                           repo=a.common, target=a.commit))
         if 'tree' not in state:
             git(a.repo, 'worktree', 'add', '-q', '--lock', '--reason', str(slot), '--detach',
                 str(tree), a.commit, fd=proof_fd)
