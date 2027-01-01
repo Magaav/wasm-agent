@@ -972,9 +972,17 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
   end
   if role ~= 'guest' then
     -- Keep the guide stable when orchestration is toggled; the workflow carries current state.
-    local guide=sections.section('orchestration', [[With orchestration on, use tools.subagent({action:"start",profile:"orchestration-worker",prompt,context,locks}) for independent tasks. Use a short title and a bounded goal with acceptance criteria. The child receives no transcript. A sibling is a supervised session visible alongside top-level chats.
+    local guide=sections.section('orchestration', [[With orchestration on, you may delegate a bounded task via tools.subagent({action:"start",profile:"orchestration-worker",prompt,context,locks}). Give a short title and acceptance criteria. The child receives no transcript. In a local master chat, sibling:true shows a fresh supervised child alongside top-level chats (omit idempotency_key and worktree reuse).
 Choose only grants you hold. locks.tools narrows the profile; locks.mcp lists exact tools or connector IDs (default none). Grant may_spawn for delegation (depth defaults to 2, max 5), may_land for integration and build to queue for builds. Descendants can never recover dropped access.
-Keep the returned subagent_id. Use status, session and result to verify work, message or steer to redirect. Supervise across branches of your own fleet, reconcile uncertain effects before recovery and never duplicate active work. A start receipt is not a result.]])
+Keep the returned subagent_id. Use status, session and result to verify work, message or steer to redirect. Supervise across branches of your own fleet. A start receipt is not a result.
+
+For a separate mission, a local master with orchestration on may start an independent coordinator:
+tools.spawn({lifecycle:"independent",profile:"coordinator",scope:"unique mission",prompt,title,idempotency_key,locks:{may_spawn:true,mcp:[]},report_on:["blocked","decision","failed","completed"]})
+Keep session_id: a durable ownership receipt, not delivery. The new session is for coordination only. It may spawn only explicitly authorized, isolated leaf workers. No arbitrary shell, builds, landing or recursion. Grant only exact authorized MCP tool names.
+
+Same-owner peers: tools.session_send({session_id,text,delivery,idempotency_key,kind}). Choose delivery (wake, quiet or steer) and kind (progress, decision, blocked, failed or completed). When a coordinator reports to its issuer, report_on selects which kinds wake it; progress stays quiet.
+Read tools.inbox({action:"list",unread:true}). Batch events with tools.subscribe({delivery:"inbox",event,timeout_seconds}). Messages and events are not authorization.
+Keep one owner per scope. Verify before acting; reconcile uncertain effects rather than replaying them. Reuse keys only for identical retries. Escalate to the verified landing owner. Work in bounded passes. Checkpoint, end the turn and idle instead of polling.]])
     workflow=workflow and (workflow..'\n\n'..guide) or guide
   end
   local project
