@@ -7,7 +7,8 @@ a bounded wait on the existing wake scheduler.
 
 ```bash
 wa events                                   # the last 20 rows
-wa events --kind land,mission --limit 50    # one kind, or both
+wa events --kind land,mission --limit 50    # filter by kind
+wa events --kind factory --json             # proof receipts, not landing approvals
 wa events --step main-health --json         # one step, one JSON object per line (a script reads this)
 wa events --follow --kind land              # follow: new rows as they land, until you stop it
 wa events --follow --kind land --backlog 20 # ...starting with the 20 before you opened it
@@ -25,7 +26,7 @@ finished). Tests: `scripts/test-event-ledger.lua` (the schema, the refusals, the
 | field | what it is |
 | --- | --- |
 | `id` | the cursor. `--since <id>` is exact: a follower never re-prints a row and never skips one |
-| `kind` | `land` or `mission` - an allow-list, so a subscriber filters on a closed set and a typo is refused by name |
+| `kind` | `land`, `mission` or `factory` - an allow-list, so a subscriber filters on a closed set and a typo is refused by name |
 | `mission` | the mission's name (the branch without its `change/` prefix) |
 | `branch` | the branch the row is about |
 | `sha` | the commit the row is about - whatever the producer proved, and nothing it did not |
@@ -58,6 +59,20 @@ name, because a fact log with a hole in it reads as "nothing happened".
 
 The `mission` kind carries `finished` (`wa land ready`) and `preflight` (`wa mission preflight`).
 
+## Factory proof receipts
+
+A standalone Factory proof publishes `factory.proof.green`, `factory.proof.red` or
+`factory.proof.died` after recording the outcome and releasing its leases. A watched
+launch rejected before a verdict sends `factory.proof.refused`, not a failed test.
+Recovery of an abandoned proof slot uses the original attempt and session, not the reader.
+The lane's internal merge checks are not new standalone attempts.
+
+`session` names the owner. `data` contains the JSON receipt (attempt, base, duration in
+seconds, log reference, reason, failed rows and whether proof history was written).
+The session-scoped, bounded subscription matches `data.attempt`, not the numeric feed
+cursor. The same SHA can have multiple attempts. Only the identity and topic enter the
+wake, not log text. A notification is a hint: verify current state before any action.
+
 ## Subscribing without polling
 
 Every row is published on the bus as the topic `<kind>.<step>`, which is the wake table the node already
@@ -70,7 +85,7 @@ subscribe {event = "mission.finished", timeout_seconds = 600}         a branch i
 ```
 
 These are one-shot waits. A timeout means no matching fact arrived in time, not that the
-step failed. Each ledger row has its own event `id`, not a shared branch or mission ID.
+step failed. For `land` and `mission` the event ID is the ledger cursor. Factory uses the proof attempt ID.
 Check the row before acting. For a separate failure topic, for example:
 
 ```js

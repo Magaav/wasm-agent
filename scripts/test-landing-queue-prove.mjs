@@ -114,7 +114,20 @@ async function proveLane() {
   const greenTree = path.join(WORK, 'worker-tree-parse-green');
   git(CANONICAL, 'worktree', 'add', '-q', greenTree, 'change/parse-green');
   const greenRuns = path.join(WORK, 'parse-green-runs');
-  const green = prove('change/parse-green', greenTree, {STUB_SHIP_RUNS: greenRuns});
+  // Capture the producer's actual argv without touching the operator's event ledger.
+  const sink = path.join(WORK, 'event-sink'), outbox = path.join(WORK, 'event-args');
+  fs.writeFileSync(sink, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(outbox)}, JSON.stringify(process.argv.slice(2))+'\\n');
+`, {mode: 0o755});
+  const proofEvents = () => runsOf(outbox).map(line => JSON.parse(line)).filter(a => a[0] === 'events');
+  const eventArg = (args, name) => args[args.indexOf('--' + name) + 1];
+  const green = prove('change/parse-green', greenTree, {STUB_SHIP_RUNS: greenRuns, WA_FACTORY_EVENT_BIN: sink, WA_FACTORY_PROOF_ATTEMPT: 'green-one'});
+  const sent = proofEvents()[0] || [];
+  check('proof owner is not an approval', sent[0] === 'events' && sent[1] === 'record' && eventArg(sent,'kind') === 'factory', JSON.stringify(sent));
+  const receipt = JSON.parse(eventArg(sent,'proof') || '{}');
+  check('a recorded proof publishes one scoped event for its actual tip', proofEvents().length === 1 && receipt.recorded
+    && receipt.owner === SESSION && receipt.attempt === 'green-one' && eventArg(sent,'step') === 'proof.green'
+    && eventArg(sent,'sha') === git(greenTree,'rev-parse','HEAD').trim(), JSON.stringify(sent));
   const greenOut = green.stdout + green.stderr;
   check('a branch that parses is proven as today, and its proof runs',
     green.status === 0 && runsOf(greenRuns).length === 1 && /green in \d+s on origin\/main/.test(greenOut), greenOut);
@@ -153,7 +166,10 @@ async function proveLane() {
   check('a listed fixture is not refused, and the answer names it and its reason',
     exempt.ok && exempt.checked.length === 1 && exempt.skipped.length === 1 && exempt.skipped[0].file === 'scripts/broken.json'
       && /a fixture a JSON reader must refuse/.test(exempt.skipped[0].why), JSON.stringify(exempt));
-  const stillRefused = prove('change/parse-json', path.join(WORK, 'worker-tree-parse-json'));
+  const stillRefused = prove('change/parse-json', path.join(WORK, 'worker-tree-parse-json'),
+    {WA_FACTORY_EVENT_BIN: sink, WA_FACTORY_PROOF_ATTEMPT: 'parse-denied'});
+  check('a preflight refusal wakes without fabricating a failed proof', eventArg(proofEvents().at(-1),'step') === 'proof.refused'
+    && !JSON.parse(eventArg(proofEvents().at(-1),'proof')).recorded, JSON.stringify(proofEvents()));
   const stillOut = stillRefused.stdout + stillRefused.stderr;
   check('...and prove still refuses that branch: the shipped list is empty and no switch overrides it',
     stillRefused.status === 75 && /refused\(does_not_parse: scripts\/broken\.json:3\)/.test(stillOut), stillOut);
@@ -301,7 +317,12 @@ async function proveLane() {
   const TREE4 = path.join(WORK, 'worker-tree-red');
   git(CANONICAL, 'worktree', 'add', '-q', TREE4, 'change/prove-red');
   const reds = [];
-  for (let round = 1; round <= 3; round++) reds.push(prove('change/prove-red', TREE4, {STUB_PROVE_RED: '1'}));
+  for (let round = 1; round <= 3; round++) reds.push(prove('change/prove-red', TREE4,
+    {STUB_PROVE_RED: '1', WA_FACTORY_EVENT_BIN: round === 3 ? 'false' : sink}));
+  const failures = proofEvents().filter(args => eventArg(args,'step') === 'proof.red');
+  check('separate red attempts publish different identities', failures.length === 2
+    && new Set(failures.map(args => JSON.parse(eventArg(args,'proof')).attempt)).size === 2, JSON.stringify(failures));
+  check('a failed notification does not change a red verdict', reds[2].status === 1 && /proof notification failed/.test(reds[2].stderr), reds[2].stderr);
   const redOut = reds.map(r => r.stdout + r.stderr).join('\n---\n');
   check('a red prove hands the failing rows back, with its round',
     reds.every(r => r.status === 1) && /RED in \d+s \(round 1 of 3\) - fix the rows below/.test(redOut) && /red: scripts\/test-prove-red\.lua/.test(redOut), redOut);

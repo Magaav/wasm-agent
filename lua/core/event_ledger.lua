@@ -10,7 +10,7 @@
 -- This module is the product's half. A fact - a worker finished, a preflight went green, a landing merged,
 -- pushed, installed, a main-health run came back red - is ONE ROW with ONE schema:
 --
---   kind       whitelisted: "land" or "mission" (a typo is a refusal by name, never a second namespace)
+--   kind       whitelisted: "land", "mission" or "factory" (a typo is a refusal by name, never a second namespace)
 --   mission    the branch's mission name (change/x -> x), or the mission the row is about
 --   branch     the branch the row is about
 --   sha        the commit the row is about (short or full, whatever the producer proved)
@@ -39,7 +39,7 @@ local M = {}
 
 -- The kinds a producer may write. An allow-list, not a filter: an unknown kind is refused with its own
 -- name, so a producer that misspells "land" gets `kind_unknown: lande` instead of an empty feed.
-M.KINDS = { "land", "mission" }
+M.KINDS = { "land", "mission", "factory" }
 local KIND = {}
 for _, name in ipairs(M.KINDS) do KIND[name] = true end
 
@@ -128,6 +128,18 @@ function M.record(fields)
   end
   local result = trim(fields.result)
   if result == "" then return { error = "result_required", note = "a fact with no verdict is not a fact" } end
+  -- A Factory fact is a receipt, not an instruction. Only a subscription that was
+  -- already armed for this attempt can resume the automatic proof follow-up.
+  local proof
+  if kind == 'factory' then
+    proof = fields.data
+    if type(proof) ~= 'table' or type(proof.owner) ~= 'string' or type(proof.attempt) ~= 'string' or not proof.attempt:match('^[%w%-]+$')
+      or #proof.attempt > 128 or trim(fields.session) == '' or fields.session ~= proof.owner
+      or trim(fields.branch) == '' or step ~= 'proof.' .. result
+      or (result ~= 'green' and result ~= 'red' and result ~= 'died' and result ~= 'refused') then
+      return {error='invalid_factory_proof'}
+    end
+  end
   M.setup()
   -- WHOLE SECONDS: the host clock is a float in this build, and os.date refuses a fractional epoch
   -- (measured 22/11: the first row ever written crashed the text line on %d).
@@ -164,7 +176,9 @@ function M.record(fields)
     pcall(function()
       local selfloop = dofile("lua/core/selfloop.lua")
       local answer = selfloop.publish(row.kind .. "." .. row.step,
-        { id = row.id, kind = row.kind, step = row.step, result = row.result, sha = row.sha,
+        -- The feed cursor is not the attempt id the door subscribed to before launch.
+        { id = proof and proof.attempt or row.id, session_id = proof and row.session or nil,
+          kind = row.kind, step = row.step, result = row.result, sha = row.sha,
           mission = row.mission, branch = row.branch }, { session_id = row.session })
       published = type(answer) == "table" and tonumber(answer.matched or 0) or 0
     end)
@@ -238,7 +252,13 @@ function M.text(row)
 end
 
 function M.json_line(row)
+  local data
+  if row.kind == 'factory' then
+    local ok, receipt = pcall(json.decode, row.data or '')
+    if ok then data = receipt end
+  end
   return json.encode({
+    data = data, session = data and row.session or nil,
     id = tonumber(row.id) or 0, kind = tostring(row.kind or ""), at = math.floor(tonumber(row.at) or 0),
     step = tostring(row.step or ""), result = tostring(row.result or ""),
     mission = tostring(row.mission or ""), branch = tostring(row.branch or ""),
@@ -293,10 +313,11 @@ local function split(value)
 end
 
 local USAGE = {
-  "wa events [--kind land,mission] [--step <name>] [--since <id>] [--limit N] [--backlog N] [--json]",
+  "wa events [--kind land,mission,factory] [--step <name>] [--since <id>] [--limit N] [--backlog N] [--json]",
   "          [--follow] [--seconds N]   read the ledger; --follow prints new rows as they land",
-  "wa events record --kind <land|mission> --step <name> --result <verdict> [--mission m] [--branch b]",
+  "wa events record --kind <land|mission|factory> --step <name> --result <verdict> [--mission m] [--branch b]",
   "          [--sha s] [--detail text] [--source who]   write one fact (a script's own step)",
+  "          [--proof <json>]  factory proof receipt (attempt, owner, base, seconds, log)",
   "Kinds: " .. table.concat(M.KINDS, ", ") .. ". Steps are free slugs; the landing writes " ..
     table.concat(M.LAND_STEPS, " ") .. ".",
 }
@@ -344,6 +365,11 @@ function M.cli(argv)
     elseif flag == "--detail" then
       local given = value(flag); if not given then return 2 end
       options.detail = given; index = index + 2
+    elseif flag == "--proof" then
+      local given = value(flag); if not given then return 2 end
+      local ok, proof = pcall(json.decode, given)
+      if not ok or type(proof) ~= 'table' then print('wa events: invalid proof receipt'); return 2 end
+      options.proof = proof; index = index + 2
     elseif flag == "--source" then
       local given = value(flag); if not given then return 2 end
       options.source = given; index = index + 2
@@ -382,12 +408,14 @@ function M.cli(argv)
     end
   end
   if options.record then
-    if not options.kinds[1] then print("wa events record: --kind is required (land or mission)"); return 2 end
+    if not options.kinds[1] then print("wa events record: --kind is required (land, mission or factory)"); return 2 end
+    if options.proof and options.kinds[1] ~= 'factory' then print('wa events: --proof requires --kind factory'); return 2 end
     if not options.step or not options.result then
       print("wa events record: --step and --result are required"); return 2
     end
     local row = M.record({ kind = options.kinds[1], step = options.step, result = options.result,
       mission = options.mission, branch = options.branch, sha = options.sha, detail = options.detail,
+      data = options.proof, session = options.proof and options.proof.owner,
       source = options.source ~= nil and options.source or "wa events record" })
     if row.error then
       print("wa events record: refused(" .. tostring(row.error) .. ")" .. (row.note and (" - " .. tostring(row.note)) or ""))

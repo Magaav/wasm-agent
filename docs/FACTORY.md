@@ -62,6 +62,16 @@ shape whose last line is the one next command. None of them waits, and asking ag
 An answer is a state, the facts it read, and one `next:` line addressed to whoever ran the door - never an order about
 turns, and never an errand for a person. `next: none - <fact>` is how a door says its stage is done.
 
+**Following a proof.** When a managed operation starts a new proof for its own eligible
+top-level session, the door prints an attempt ID and arms one owner wake before launch.
+End the turn when no other work is ready. There is no need to subscribe again or poll.
+Joining a running proof does not add a wake. A lost launch race cancels the unused wait.
+The wake follows the normal pause rules; the six-hour deadline means *check the evidence*,
+not *failed*. Outside that owner context the door reports no automatic wake. Use
+`wa events --kind factory --json` for receipts (see [EVENTS.md](EVENTS.md)). Notification
+is best effort: keep a reconciliation fallback and check the actual proof and current tip.
+A green proof does not queue, approve or land anything by itself.
+
 **Following a landing.** Ask `wa factory land <branch>` again. The request age includes preflight. While the last
 log entry is the prover's slot wait, `queued` counts from that entry and `running` is zero. Once the launcher owns a
 slot, `before slot` includes preflight and any wait; `running` counts from slot acquisition. `check` names the active

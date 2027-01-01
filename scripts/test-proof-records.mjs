@@ -29,7 +29,12 @@ const SIDE = path.join(WORK, 'side');
 const LEDGER = path.join(WORK, 'ledger.db');
 const HOME_DIR = path.join(WORK, 'home');
 const ITEMS = path.join(CANONICAL, '.git', 'wa-factory', 'items.tsv');
+const eventSink = path.join(WORK, 'wa-event'), eventArgs = path.join(WORK, 'events.jsonl');
+fs.writeFileSync(eventSink, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(eventArgs)}, JSON.stringify(process.argv.slice(2))+'\\n');
+`, {mode: 0o755});
 const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1', WASM_AGENT_HOME: HOME_DIR,
+  WA_FACTORY_EVENT_BIN: eventSink,
   WA_PROVE_SLOTS: '2', WA_LANDING_STATIC_DOOR: '0'};
 for (const name of ['WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_LANDING_QUEUE_DIR', 'WA_PROOF_RECORDS',
   'WASM_AGENT_IN_TURN', 'WASM_AGENT_PROVENANCE', 'WASM_AGENT_DB']) delete ENV[name];
@@ -82,7 +87,8 @@ fi
 echo "fast: build times, measured in this run (1 build(s), slowest first; no gate - ARCHITECTURE.md, 'Modules over the monolith')"
 echo "fast:   crate     wa-core   3.5s   4 unit(s) compiled"
 case "\${STUB_MODE:-green}" in
-  sleep) sleep 120; exit 0 ;;
+  # Stop with the reclaimed slot instead of leaving a 120-second orphan after SIGKILL.
+  sleep) while [ -e "$STUB_SLOT" ] && [ "$SECONDS" -lt 120 ]; do sleep 0.1; done; exit 0 ;;
   red) printf 'lua\\tscripts/test-red-row.lua\\n' >> "\${WA_SHIP_FAILED:-/dev/null}"
        echo "SHIP-FAIL scripts/test-red-row.lua (red twice here, green twice on main)"
        echo "fast path FAILED (1 of 2 checks, 0 skipped, 42s)"; exit 1 ;;
@@ -204,7 +210,8 @@ check('a red prove leaves exactly one record, red, naming the first red row',
 // THE PROOF THAT NOBODY SAW END: killed inside its run, so the record is written by the next reader.
 const killTree = branchWith('change/killed-proof', 'lua/core/killed.lua', 'return 4\n');
 const doomed = spawn(process.execPath, [CLI, 'prove', '--branch', 'change/killed-proof', '--worktree', killTree, '--owner', SESSION, '--repo', CANONICAL],
-  {env: {...ENV, STUB_MODE: 'sleep'}});
+  {env: {...ENV, STUB_MODE: 'sleep', WA_FACTORY_PROOF_ATTEMPT: 'interrupted-attempt',
+    STUB_SLOT: path.join(CANONICAL, '.git', 'wa-factory', 'prove-slots', 'slot-1.json')}});
 let doomedOut = '';
 doomed.stdout.on('data', chunk => { doomedOut += String(chunk); });
 doomed.stderr.on('data', chunk => { doomedOut += String(chunk); });
@@ -223,6 +230,12 @@ const afterKill = q(['status']);
 check('the next status records the killed prove as died, with what its started record proves',
   /proof died without an end record: change\/killed-proof at [0-9a-f]{12}/.test(afterKill.stdout), afterKill.stdout + afterKill.stderr);
 const killedRecords = recordsOf('change/killed-proof');
+const recovered = fs.readFileSync(eventArgs,'utf8').trim().split('\n').map(line => JSON.parse(line))
+  .filter(args => args.includes('proof.died') && args.includes('change/killed-proof'));
+const receipt = recovered.length === 1 && JSON.parse(recovered[0][recovered[0].indexOf('--proof') + 1]);
+check('recovery publishes the killed proof to the original session and attempt', receipt && receipt.owner === SESSION
+  && receipt.attempt === 'interrupted-attempt' && receipt.recorded && recovered[0].includes(started.tree), JSON.stringify(recovered));
+
 check('...exactly one record, verdict died, naming the dead pid', killedRecords.length === 1
   && killedRecords[0].verdict === 'died' && /no end record: pid \d+ is gone/.test(killedRecords[0].why)
   && killedRecords[0].sha === started.tree && killedRecords[0].base === started.base, JSON.stringify(killedRecords));

@@ -457,6 +457,23 @@ local function record_act(F, repo, root, facts, branch, action, session, id, sha
   if type(acted.note_line) == "string" and acted.note_line ~= "" then facts[#facts + 1] = acted.note_line end
 end
 
+-- Subscribe BEFORE detaching: even a fast merge conflict must not race its listener.
+-- A named session is not permission to schedule work for somebody else. Outside
+-- the owner's managed operation the proof still leaves an event, but no auto-wake.
+function M.watch_proof(who, branch, tip)
+  if not who.may_ask_lane or who.session ~= M.exported_session() then return nil end
+  local session = dofile('lua/core/memory.lua').session(who.session)
+  if not session or session.objective == 'remote' or session.parent_session_id then return nil end
+  local ctx = {session_id=session.id, user_id=session.user_id}
+  local loop = dofile('lua/core/selfloop.lua')
+  local attempt = host.uuid()
+  local sub = loop.subscribe({event='factory.proof.*', id=attempt, timeout_seconds=6*3600,
+    reason='Factory proof: ' .. branch:sub(1,320) .. ' from ' .. short(tip),
+    prompt='Check the current branch, proven SHA and Factory evidence against your assignment. A proof is not a landing or approval. Reconcile independent work; do not poll.'}, ctx)
+  if not sub.ok then return nil, sub.error end
+  return {attempt=attempt, wake=sub.wake.id, cancel=function() return loop.cancel({id=sub.wake.id},ctx) end}
+end
+
 function M.land(F, opts)
   local branch = opts.branch
   local door = "land " .. tostring(branch or "")
@@ -708,7 +725,18 @@ function M.land(F, opts)
   local child = "set -e; exec >" .. q(log) .. " 2>&1; stamp=\"$$ $(date +%s)\"; "
     .. "echo \"$stamp\" > " .. q(pidfile) .. "; echo \"$stamp\"" .. q(" " .. short(sha) .. " " .. log)
     .. " > " .. q(branch_file) .. "; exec " .. prove
+  local ok, watch, why = pcall(M.watch_proof, who, branch, sha)
+  if not ok then why, watch = watch, nil end
+  if watch then child = "export WA_FACTORY_PROOF_ATTEMPT=" .. q(watch.attempt) .. "; " .. child end
   local scode, _, serr = sh(F, launch .. q(child) .. " >/dev/null < /dev/null", repo)
+  if scode ~= 0 and watch then
+    local cancelled, result = pcall(watch.cancel)
+    if not cancelled or not result.ok then facts[#facts+1] = "check unused proof wake " .. watch.wake end
+  elseif scode == 0 and watch then
+    facts[#facts+1] = "proof attempt " .. watch.attempt .. "; owner wake " .. watch.wake .. " (6h deadline)"
+  elseif scode == 0 then
+    facts[#facts+1] = "no automatic proof wake: " .. tostring(why or 'not the managed top-level owner')
+  end
   if scode == 73 then
     facts[#facts + 1] = "another caller holds the proof lock for " .. at
     return answer(door, "proving", facts, again, "read the existing proof")
