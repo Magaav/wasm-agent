@@ -201,6 +201,29 @@ do
     'silent retry reports only clocks, state and actual fragment markers: '..json.encode(markers))
 end
 
+-- O2: pin the execution_attempt inputs to execution.rs::prefill_response_budgets.
+-- Only the process cap changes; the stream asks for 132s in both cases.
+do
+  local stream = host.http_stream
+  env.WASM_AGENT_PROVIDER_FIRST_RESPONSE_SECONDS = ''
+  for _, case in ipairs({{cap='', ms=120000}, {cap='180', ms=132000}}) do
+    env.WASM_AGENT_HTTP_RESPONSE_TIMEOUT = case.cap
+    local events = {}
+    host.http_stream = function(_, _, _, _, options)
+      check(json.decode(options).first_response_seconds == 132, '200k adaptive header request')
+      check(#events == 1 and events[1].type == 'execution_attempt' and events[1].timeout_ms == case.ms,
+        'effective header budget before transport: ' .. json.encode(events))
+      return json.encode({status=200, content='ok', finish_reason='stop', tool_calls={}})
+    end
+    provider.complete_with(nil, {{role='user',content='fixture'}}, nil, true,
+      {context_tokens=200000, child_health=function(e) events[#events+1]=e end})
+    check(#events == 2 and events[2].type == 'execution_end' and events[2].meaningful,
+      'mock stream completed')
+  end
+  host.http_stream = stream
+  env.WASM_AGENT_HTTP_RESPONSE_TIMEOUT, env.WASM_AGENT_PROVIDER_FIRST_RESPONSE_SECONDS = nil, nil
+end
+
 -- ------------------------------------------------------------------ recovery policy
 local now = 1000000
 local function st(state, detail, at) return { state = state, detail = detail or "", at = at or now - 10 } end

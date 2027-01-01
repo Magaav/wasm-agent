@@ -263,11 +263,10 @@ mod tests {
     #[test]
     fn calibration() {
         // Session a073ee85: 720s across three failed responses. Model equal spacing,
-        // not a claim to have per-attempt timestamps. Session 100c54ab: 200k context.
+        // not a claim to have per-attempt timestamps.
         for (phase, budget, expected) in [
             ("unknown", 0, 310),
             ("agent", 0, 70),
-            ("provider", 132000, 150),
             ("stream", 180000, 190),
             ("tool", 3600000, 3610),
         ] {
@@ -288,11 +287,11 @@ mod tests {
             h.observe(sec * 1000);
             assert_eq!(h.stalls == 2, sec >= 130);
         }
-        for phase in ["tool", "wait", "provider", "stream"] {
+        for phase in ["tool", "wait", "stream"] {
             let mut h = Health::new("g".into());
             h.idle = 180000;
-            h.enter(phase, 0, if phase == "provider" { 132000 } else { 7200000 });
-            for sec in (0..if phase == "provider" { 130 } else { 7100 }).step_by(10) {
+            h.enter(phase, 0, 7200000);
+            for sec in (0..7100).step_by(10) {
                 if phase == "stream" && sec % 120 == 0 {
                     h.event(&json!({"type":"reasoning","text":"x"}), sec * 1000);
                 }
@@ -301,6 +300,39 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn prefill_response_budgets() {
+        // Match test-stream-cut-recovery.lua's 200k execution_attempt markers.
+        // No headers, timeout return or retry before the indicated sample.
+        for (budget, suspect, stalled) in [(120_000, 120, 130), (132_000, 140, 150)] {
+            let mut h = Health::new("fixture".into());
+            h.event(&json!({"type":"execution_attempt","timeout_ms":budget}), 0);
+            assert_eq!(h.deadline, Some(budget));
+            for sec in (0..=stalled).step_by(10) {
+                h.observe(sec * 1000);
+                if sec < suspect {
+                    assert_eq!(h.stalls, 0);
+                } else {
+                    assert_eq!(h.stalls, if sec == suspect { 1 } else { 2 });
+                    assert_eq!(h.cause, Some("response_deadline"));
+                }
+            }
+            h.event(&json!({"type":"delta","text":"ok"}), stalled * 1000 + 1);
+            assert_eq!((h.stalls, h.episode), (0, 1));
+        }
+
+        // Only the extended process cap admits a healthy 130s prefill.
+        let mut h = Health::new("fixture".into());
+        h.event(&json!({"type":"execution_attempt","timeout_ms":132000}), 0);
+        for sec in (0..=130).step_by(10) {
+            h.observe(sec * 1000);
+            assert_eq!(h.stalls, 0);
+        }
+        h.event(&json!({"type":"execution_end","meaningful":true}), 130_000);
+        assert_eq!((h.progress, h.episode), (130_000, 0));
+    }
+
     #[test]
     fn patient_retry_and_measured_wait_are_not_loops() {
         let mut h = Health::new("fixture".into());

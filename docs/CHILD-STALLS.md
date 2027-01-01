@@ -12,11 +12,12 @@ Focused replay: cargo test --manifest-path rust/Cargo.toml -p wa-capabilities --
 Aligned-clock results (seconds from last progress, add <10s sampling jitter absent contention):
 
 * Frozen agent 70, unknown 310, endless retries 310, idle body 190 at default read timeout,
-  deadline 3600 build 3610, adaptive 132 response 150.
+  deadline 3600 build 3610, default 120 response 130, extended 132 response 150.
 * provider.lua documents a073ee85: 720s/three failures. Injected at equal intervals
   with a 120s response deadline: stalled at 130. Intervals are assumed, not trace data.
   For 100c54ab's 200k context a 90s flat threshold would flag the synthetic 130s
-  prefill; adaptive 132 does not. No false positives in four simulated controls
+  prefill; only the extended budget makes this an in-budget control (below).
+  No false positives in four simulated controls
   (prefill, 7100s build and wait with 7200s limits, reasoning every 120s).
 * Recommend testing two missed samples after explicit deadlines, 60s only in
   agent code, 300s for unknown or repeated failure. These are hypotheses. No field
@@ -28,6 +29,17 @@ Aligned-clock results (seconds from last progress, add <10s sampling jitter abse
 Run the focused replay above with filter `subagents::` to include the manager
 fixtures. These are monotonic virtual times, not wall-clock service guarantees.
 
+* `scripts/test-stream-cut-recovery.lua` mocks the HTTP boundary at 200k
+  estimated tokens. Lua asks for 132 s but emits `execution_attempt.timeout_ms`
+  of 120000 by default or 132000 with a 180 s process cap, matching the
+  minimum in `host.rs::agent_for_stream`. The cap is for response headers,
+  not a measured time to first token or a bound on the entire request.
+  `prefill_response_budgets` replays those markers. With uninterrupted
+  silence and aligned samples, expect suspect/stalled at 120/130 s or
+  140/150 s respectively. This assumes no timeout return, retry or progress
+  before sampling. A reply at 130 s is synthetic, not a recorded latency;
+  under the default cap the silent case is a fault injection, not a healthy
+  control. The mock does not time the transport.
 * Replayed the 7 and 16 ms broken-pipe durations from `provider.lua` (23e10898)
   back to back, then injected a successful 350 s request with 360 s budget.
   The old rule (two failures plus age of **progress**) would have stalled at
