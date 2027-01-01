@@ -57,6 +57,15 @@ a run. A crash during checkout or partial eviction may need manual inspection ra
 an unsafe retry. There is **no** branch/worktree retirement: historical cleanup needs separate
 ownership, inactivity, draft/pin and exact remote-main ancestry checks and a reviewed dry run.
 
+For process interrupts, `checkout` records intent before Git creates or switches a
+checkout, even if only private Git registration survives. `evicting` marks deletion
+from a running slot's unsealed cache until idle state is published. Once the lease
+is gone, either unfinished phase blocks reuse and cleanup pending manual review;
+even a Git error before any visible change can cost a slot. A partially deleted
+idle cache still fails its existing seal check. `report` counts surviving files.
+A caught deletion error credits the measured block delta if measurable; a later
+pass never credits earlier deletions. No power-loss durability guarantee.
+
 Fleet prototype: `scripts/fleet-prove.mjs --verification-state STATE` **instead of** `--tree`,
 with an absolute **node-local** `--mirror` already carrying the lane's published `refs/spec/*`.
 No transport or remote provisioning. The worker checks the exact ref and SHA, uses scratch
