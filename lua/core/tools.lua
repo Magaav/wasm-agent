@@ -1017,7 +1017,7 @@ end
 local function coordinator_record(ctx,memory)
   if not ctx or not ctx.session_id or ctx.subagent then return end
   if not memory or not memory.session then memory=dofile('lua/core/memory.lua') end
-  local row=memory.session(ctx.session_id)
+  local row=(memory.coordinator_session or memory.session)(ctx.session_id)
   if row and row.objective=='coordinator' then return dofile('lua/core/coordinator.lua').record(row) end
 end
 

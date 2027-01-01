@@ -890,6 +890,15 @@ function M.session(session_id)
   return rows[1]
 end
 
+-- Tool discovery and dispatch can run before setup on a standalone host. Only a
+-- genuinely absent session ledger can skip this check; never swallow a read error.
+-- Avoid loading ordinary sessions (including their summaries) on every nested call.
+function M.coordinator_session(session_id)
+  if not (host.db_ready and host.db_ready()) and not table_exists("sessions") then return end
+  local rows = query("SELECT id,user_id,parent_session_id,ended_at,objective FROM sessions WHERE id=? AND objective='coordinator'", {session_id})
+  return rows[1]
+end
+
 -- Ownership-only read: do not materialize a potentially large stored summary either.
 function M.session_owner(session_id)
   local rows = query("SELECT id,user_id FROM sessions WHERE id=?", {session_id})

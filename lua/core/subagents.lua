@@ -1251,8 +1251,8 @@ end
 -- sessions confined to the same local, one-generation worker permission.
 local function coordinator_guard(args,ctx,name)
   if not ctx or ctx.subagent or not ctx.session_id then return end
-  local row=memory.session(ctx.session_id)
-  if row and row.objective=='coordinator' then
+  local row=memory.coordinator_session(ctx.session_id)
+  if row then
     local policy=dofile('lua/core/coordinator.lua')
     return policy.admit(row,ctx) or policy.guard(policy.record(row),ctx,name,args)
   end

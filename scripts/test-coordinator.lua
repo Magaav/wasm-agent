@@ -1,6 +1,9 @@
 -- Independent coordination on the real session ledger. No executor, model calls or child launch.
 local json=dofile('lua/vendor/json.lua')
-local memory=dofile('lua/core/memory.lua'); memory.setup()
+local memory=dofile('lua/core/memory.lua')
+-- Standalone tools can run on an empty ledger before the first session is created.
+assert(not memory.coordinator_session('no-session'))
+memory.setup()
 local coordinator=dofile('lua/core/coordinator.lua')
 local mode=dofile('lua/core/orchestration_mode.lua')
 local tools=dofile('lua/core/tools.lua')
@@ -37,6 +40,13 @@ assert(not pcall(coordinator.record, {id='missing',user_id='master'}))
 local allowed={}
 for _,schema in ipairs(tools.all('master',co,memory)) do allowed[schema['function'].name]=true end
 assert(allowed.wake and allowed.inbox and allowed.spawn and not allowed.bash and not allowed.node_update)
+-- Forgetting the memory argument must not open the dispatcher. A cold interpreter
+-- with a pre-existing ledger still has to check the saved grant before setup.
+local ready=host.db_ready
+host.db_ready=function() return false end
+assert(tools.dispatch(nil,'bash',{},'master',co).error=='coordinator_tool_forbidden')
+host.db_ready=ready
+assert(tools.dispatch({session=memory.session},'bash',{},'master',co).error=='coordinator_tool_forbidden')
 local function call(name,a) return tools.dispatch(memory,name,a or {},'master',co) end
 for _,name in ipairs({'bash','write','session_handover','node_update','integrate','mcp','tool_call'}) do
   assert(call(name,{}).error=='coordinator_tool_forbidden',name)
