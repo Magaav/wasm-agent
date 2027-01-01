@@ -45,6 +45,17 @@ assert(call('spawn',args).error=='coordinator_leaf_required')
 assert(call('subagent',{action='reroute',id='bogus'}).error=='coordinator_worker_required')
 assert(call('subagent',{action='start',profile='orchestration-worker',locks={may_land=true}}).error)
 assert(call('wake',{probe='bad'}).error)
+local codepolicy=dofile('lua/core/codemode_policy.lua')
+codepolicy.pin(memory,'master',co)
+if codepolicy.enforced(co) then
+  local function script(code) return call('codemode',{code=code}) end
+  local got=script('return await tools.inbox({action:"list",unread:true})')
+  assert(got.ok,json.encode(got):sub(1,420))
+  local forbidden=script('return await tools.bash({command:"true"})')
+  assert(not forbidden.ok,json.encode(forbidden):sub(1,300))
+  local report=script('return await tools.session_send({session_id:'..json.encode(issuer.session_id)..',kind:"progress",text:"update",idempotency_key:"coded"})')
+  assert(report.ok and #inbox.unread(issuer.session_id)==1,json.encode(report):sub(1,420))
+end
 local msg={session_id=issuer.session_id,kind='progress',text='no effects',idempotency_key='progress-1'}
 local sent=call('session_send',msg);assert(not sent.error,json.encode(sent))
 assert(#inbox.unread(issuer.session_id,{loud=true})==0)

@@ -26,7 +26,9 @@ end
 
 local function owned(id, ctx)
   local row = memory.session(id)
-  if row and row.user_id == ctx.user_id and authority.top_level_master_record(row) and local_node(row.node_id)
+  -- Coordinators may exchange reports on their recorded edge only. They are not operators.
+  if row and row.user_id == ctx.user_id and local_node(row.node_id) and not row.parent_session_id
+      and (authority.top_level_master_record(row) or row.objective == 'coordinator' and row.kind ~= 'child')
       and (not row.child_id or row.child_id == "") then return row end
 end
 

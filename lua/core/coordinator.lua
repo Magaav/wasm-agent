@@ -139,7 +139,7 @@ function M.record(row)
   local g=load(row.id)
   assert(g and g.id==row.id and g.user==row.user_id and g.issuer and type(g.locks.may_spawn)=='boolean'
     and type(g.locks.mcp)=='table' and not row.parent_session_id,'coordinator_grant_missing')
-  g.allowed={run=true,capabilities=true,skill=true,session_send=true,inbox=true,notes_read=true,
+  g.allowed={run=true,codemode=true,capabilities=true,skill=true,session_send=true,inbox=true,notes_read=true,
     notes_write=true,notes_append=true,notes_compact=true,wake=true,wake_cancel=true,wake_list=true,subscribe=true}
   if g.locks.may_spawn then g.allowed.subagent=true;g.allowed.spawn=true end
   for _,name in ipairs(g.locks.mcp) do assert(name:match('^mcp_'),'invalid_coordinator_mcp');g.allowed[name]=true end
@@ -154,7 +154,7 @@ end
 function M.guard(g,ctx,name,a,where)
   if ctx.session_id~=g.id or where or ctx.peer or ctx.placement or ctx.remote or ctx.peer_call or ctx.user_id~=g.user or not g.allowed[name]
       or a.node or name=='wake' and a.probe then return denied('coordinator_tool_forbidden') end
-  if g.state=='completed' and name~='session_send' and name~='run' and name~='inbox' and name~='notes_read' then
+  if g.state=='completed' and name~='session_send' and name~='run' and name~='codemode' and name~='inbox' and name~='notes_read' then
     return denied('coordinator_completed')
   end
   if name~='subagent' and name~='spawn' then return end

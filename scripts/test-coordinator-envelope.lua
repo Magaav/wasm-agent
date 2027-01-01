@@ -26,7 +26,7 @@ for _, text in ipairs({
   'idempotency_key,locks:{may_spawn:true,mcp:[]}', 'report_on:["blocked","decision","failed","completed"]',
   'session_id: a durable ownership receipt, not delivery', 'isolated leaf workers',
   'No arbitrary shell, builds, landing or recursion', 'exact authorized MCP tool names',
-  'Same-owner peers', 'tools.session_send({session_id,text,delivery,idempotency_key,kind})',
+  'Same-owner peers', 'tools.session_send({session_id,text,delivery,idempotency_key})', 'kind (progress, decision, blocked, failed or completed) instead of delivery',
   'wake, quiet or steer', 'report_on selects', 'progress stays quiet',
   'tools.inbox({action:"list",unread:true})', 'tools.subscribe({delivery:"inbox",event,timeout_seconds})',
   'not authorization', 'verified landing owner', 'idle instead of polling',

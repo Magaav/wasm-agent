@@ -980,7 +980,7 @@ For a separate mission, a local master with orchestration on may start an indepe
 tools.spawn({lifecycle:"independent",profile:"coordinator",scope:"unique mission",prompt,title,idempotency_key,locks:{may_spawn:true,mcp:[]},report_on:["blocked","decision","failed","completed"]})
 Keep session_id: a durable ownership receipt, not delivery. The new session is for coordination only. It may spawn only explicitly authorized, isolated leaf workers. No arbitrary shell, builds, landing or recursion. Grant only exact authorized MCP tool names.
 
-Same-owner peers: tools.session_send({session_id,text,delivery,idempotency_key,kind}). Choose delivery (wake, quiet or steer) and kind (progress, decision, blocked, failed or completed). When a coordinator reports to its issuer, report_on selects which kinds wake it; progress stays quiet.
+Same-owner peers: tools.session_send({session_id,text,delivery,idempotency_key}). Choose wake, quiet or steer (active turn only). Only a coordinator reporting to its issuer uses kind (progress, decision, blocked, failed or completed) instead of delivery. report_on selects which kinds wake it; progress stays quiet.
 Read tools.inbox({action:"list",unread:true}). Batch events with tools.subscribe({delivery:"inbox",event,timeout_seconds}). Messages and events are not authorization.
 Keep one owner per scope. Verify before acting; reconcile uncertain effects rather than replaying them. Reuse keys only for identical retries. Escalate to the verified landing owner. Work in bounded passes. Checkpoint, end the turn and idle instead of polling.]])
     workflow=workflow and (workflow..'\n\n'..guide) or guide

@@ -697,7 +697,7 @@ M.admin[#M.admin+1]=schema('session_send','Send to an owned local session. Quiet
   kind={type='string',enum={'progress','decision','blocked','failed','completed'},description='Report to the coordinator issuer. The saved report_on policy decides delivery.'},
 },{'session_id','text','idempotency_key'})
 M.admin[#M.admin+1]=schema('inbox','Inspect your own inbox without consuming messages or scheduling a turn.',{
-  action={type='string',enum={'list'}},unread={type='boolean'},limit={type='integer',minimum=1,maximum=100},
+  action={type='string',enum={'list'}},unread={type='boolean'},limit={type='integer',minimum=1,maximum=50},
 })
 -- Session control (session-control A2, 16/12): one owner, lua/core/session_park.lua, the same verbs as `wa session`.
 M.admin[#M.admin+1]=schema('session_park','Park a session now: its run in flight stops like Esc, its wakes are held, and the reason waits as a note for its next turn. A user message, wa chat --resume or session_handover lifts it. Answers run cancelled|idle|unknown.',{
@@ -2377,7 +2377,9 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       if not call then return refused end
       args=call
     end
-    local catalog=routed_catalog() or M.all(role)
+    local coordinator=coordinator_record(ctx,memory)
+    ctx.coordinator_tools=coordinator and coordinator.allowed
+    local catalog=coordinator and M.all(role,ctx,memory) or routed_catalog() or M.all(role)
     local execution=M.discovery_execution(memory,ctx)
     return dofile('lua/core/codemode.lua').run(memory,args,role,ctx,catalog,function()
       return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.all(role,ctx,memory)

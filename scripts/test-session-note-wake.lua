@@ -6,24 +6,18 @@ local memory = dofile('lua/core/memory.lua'); memory.setup()
 local loop = dofile('lua/core/selfloop.lua'); loop.setup()
 local inbox = dofile('lua/core/session_inbox.lua'); inbox.setup()
 local park = dofile('lua/core/session_park.lua')
-local owner = memory.start_session('', 'coordinator', {user_id='master'})
+local owner = memory.start_session('', 'chat', {user_id='master'})
 local other = memory.start_session('', 'chat', {user_id='guest'})
 local child = memory.start_session('', 'chat', {parent_session_id=owner})
 local remote = memory.start_session('', 'chat', {node_id='remote-node'})
 assert(loop.park(owner, 'master', 'hold').parked)
 
--- In isolation this worker has only the post contract. Exercise the real producer
--- when present, checking the exact arguments on either path.
-local load, post, calls, stored = dofile, inbox.post, 0, {}
+local load, post, calls = dofile, assert(inbox.post), 0
 local function checked_post(id, opts)
   calls = calls + 1
   assert(id == owner and opts.by == 'wa-land-lane' and opts.label == 'Landing')
   assert(opts.source == 'cli-note:landing:1' and opts.quiet == false)
-  if post then return post(id, opts) end
-  if stored.text and stored.text ~= opts.text then return {error='idempotency_conflict'} end
-  local duplicate = stored.text ~= nil
-  stored.text = opts.text
-  return {ok=true, id=42, deduplicated=duplicate}
+  return post(id, opts)
 end
 dofile = function(file)
   if file ~= 'lua/core/session_inbox.lua' then return load(file) end
@@ -59,7 +53,7 @@ assert(not receipt.quiet and not receipt.deduplicated and not receipt.turn_start
 local replay = deliver(owner)
 assert(replay.ok and replay.deduplicated and replay.id == receipt.id)
 assert(not deliver(owner, 'other result').ok and calls == 3)
-if post then assert(#inbox.unread(owner, {loud=true}) == 1) else assert(stored.text == words) end
+assert(#inbox.unread(owner, {loud=true}) == 1)
 assert(loop.summary(owner).parked and loop.summary(owner).pending == 0 and memory.message_count(owner) == 0)
 host.getenv, dofile = env, load
-print('session-note-wake ok (' .. (post and 'real post' or 'contract stub') .. ')')
+print('session-note-wake ok (real post)')

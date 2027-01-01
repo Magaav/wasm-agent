@@ -7,16 +7,14 @@ local inbox=dofile('lua/core/session_inbox.lua')
 local function exec(statement,p) return assert(sql.run('sql_exec',statement,p)) end
 local function contains(text,s) return text:find(s,1,true) end
 
--- This worker can run before the trusted post producer is integrated. In that tree only,
--- use the existing durable keyed note and give it the requested volume.
-local function fixture_post(sid,item)
-  local r=inbox.note(sid,item.text,{by=item.by,label=item.label,request_key=item.source})
-  if r.ok and not r.deduplicated and not item.quiet then
-    exec('UPDATE session_inbox SET quiet=0 WHERE id=?',{r.id})
-  end
-  return r
-end
-local post=inbox.post or fixture_post
+local issuer={role='master',user_id='master',session_id=memory.start_session('','chat',{user_id='master'})}
+local mode=dofile('lua/core/orchestration_mode.lua')
+assert(mode.control({mode_action='set',enabled=true,revision=0},issuer).ok)
+local grant=dofile('lua/core/coordinator.lua').start({profile='coordinator',lifecycle='independent',
+  scope='deliveries',prompt='Review results',locks={may_spawn=true},idempotency_key='assign'},issuer)
+local parent=assert(grant.session_id,grant.error)
+assert(inbox.carry(parent,'assignment').carried==1)
+local post=assert(inbox.post)
 local posts,wakes={},{}
 local fault
 inbox.post=function(sid,item)
@@ -43,7 +41,6 @@ dofile=function(p)
   return original(p)
 end
 local c=dofile('lua/core/completions.lua')
-local parent=memory.start_session('','coordinator',{user_id='master'})
 local function watch(id,sid,occurrence)
   c.watch(id,{role='master',user_id='master',session_id=sid or parent},occurrence)
 end
