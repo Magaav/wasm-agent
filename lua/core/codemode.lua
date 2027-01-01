@@ -872,6 +872,39 @@ local function peer_tool(s,js,node)
  end
  return nil
 end
+local search_stats=dofile('lua/core/analytics_search.lua')
+local tool_stats=dofile('lua/core/analytics_tools.lua')
+-- Observe the returned page, never the candidate set or the guest's output. The
+-- component resolves pure hits itself and hands mixed batches back to Lua.
+local function observe_search(s,name,params,value)
+ if (name~='searchTools' and name~='describeTool') or (s.role~='master' and s.role~='admin') then return end
+ local exact=name=='describeTool'
+ if exact then value={value}
+ else
+  if type(params)=='string' then
+   local ok,args=pcall(json.decode,params)
+   if not ok then return end
+   params=args
+  end
+  if type(params)~='table' then return end
+  local query,opts=params[1],params[2]
+  if type(query)=='table' then opts=query;query=opts.query end
+  exact=type(opts)=='table' and opts.names~=nil or type(query)=='string' and query:lower():match('^%s*select%s*:')~=nil
+  if not exact and (not query or query=='*' or not tostring(query):find('%S')) then return end
+ end
+ -- A compact keyword row does not carry the builtin flag. Only count names
+ -- from the actual tool catalogue, not helpers (wait, showCall, ...).
+ if not s.tool_names then
+  s.tool_names={}
+  for _,schema in ipairs(s.popts.catalog)do s.tool_names[schema['function'].name]=true end
+ end
+ local names={}
+ for _,row in ipairs(value)do
+  if row.callable and s.tool_names[row.name] then names[#names+1]=row.name end
+ end
+ search_stats.hits(s.ctx,names,exact)
+end
+
 -- Start through the normal, live policy and dispatcher. Only a native read batch can defer
 -- the operation poll. Finish even immediate refusals in issue order (attempts, spans, journal).
 local function start_call(s,call)
@@ -894,6 +927,7 @@ local function start_call(s,call)
  end
  if call.global then
   value,success=host_global(call.name,call.params,s.calls,s.selected,s.lookup,ctx,s.journal,s.popts)
+  if success then observe_search(s,call.name,call.params,value) end
  elseif at_error then
   value,success=at_error,false
  elseif call.refused and approve_lib().REQUESTABLE[call.name] then
@@ -1050,6 +1084,8 @@ local function start_call(s,call)
       s.shapes[#s.calls]=run_answer.shape_of(value)
       if span then
         telemetry.finish(span,{ok=success,name=call.tool,nested=true,codemode_call=call.id,execution_timing=execution_timing,
+          bash_program=call.tool=='bash' and type(params)=='table' and tool_stats.program(params.command) or nil,
+          code=not success and tool_stats.failure_code(value) or nil,
           result_bytes=#encoded,result_hash=host.sha256(encoded)})
       end
      end
@@ -1370,6 +1406,7 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
      local text=answer.result_json or '{}'
      local shaped=text:find('{}',1,true) and contract.parse(text)
      local value=shaped and contract.materialize(shaped) or json.decode(text)
+     if answer.ok then observe_search(state,answer.name,answer.args_json,value) end
      attempts[#attempts+1]={id=answer.id,name=answer.name,target='global',admitted=false,ok=answer.ok==true,
       arguments=output.store(answer.args_json or '{}'),
       result=output.store(json.encode(value))}
@@ -1740,7 +1777,7 @@ local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,
  -- One handle table for this script, on either loop: a call that outlives its wait answers
  -- {state:"pending", op} and wait(op)/cancel(op) answer it. A wait is bounded by its own wait_s and by
  -- the sandbox's CPU guard, never by a wall clock (18/11: a script is not killed for waiting).
- local popts={ctx=ctx,scope=scope,session=ctx.session_id,dispatch=dispatch,on_miss=on_miss}
+ local popts={ctx=ctx,scope=scope,session=ctx.session_id,dispatch=dispatch,on_miss=on_miss,catalog=catalog}
  -- THE SCRIPT'S OWN SCOPE ON THE CONTEXT (28/11): a stop that tears this script down never reaches the pending
  -- layer's own stop_work, and the records it left are in THIS scope's index (a hash), not the native one - so the
  -- one place that can still answer for them is the stop closer, and it has to be told where to look.
@@ -1891,6 +1928,7 @@ function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution,o
   catalog,execution=policy_fence(catalog,execution,ctx)
   local ok,answer=pcall(run_script,memory,args,role,ctx,catalog,current_catalog,dispatch,execution,on_miss)
   if type(ctx)=='table' then ctx.codemode_deadline=previous end
+  search_stats.flush(ctx)
   if not ok then error(answer,0) end
   return answer
 end

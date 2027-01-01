@@ -95,6 +95,18 @@ codes('environment', [[database_busy resource_busy disk_cap permission_denied co
   timeout timeouterror rate_limit rate_limited network_error network_unreachable node_unreachable node_offline tool_definition_changed
   command_not_found eacces enospc etimedout econnrefused]])
 
+-- Only known codes reach nested spans, never arbitrary errors returned by a tool.
+function M.failure_code(value)
+  if type(value)~='table' then return nil end
+  local code=value.code
+  if code==126 or code==127 then return code end
+  local function known(v)
+    local k=type(v)=='string' and v:match('^([%w_]+)')
+    if k and (reasons[k:lower()] or k=='not_found') then return k:lower() end
+  end
+  return known(code) or known(value.error)
+end
+
 local function classify(event, name)
   local text = (event.problem or ''):lower()
   local code = (event.code or ''):lower()

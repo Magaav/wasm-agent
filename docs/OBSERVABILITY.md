@@ -5,6 +5,102 @@ Use wasm-agent and Pi normally, then review the next day or two of actual work.
 The separately opt-in matched-task experiment is [AGENT-BENCHMARK.md](AGENT-BENCHMARK.md);
 its preparation is not a completed coding comparison.
 
+## One entry point: `wa analytics`
+
+`wa analytics` prints a local summary. `wa analytics reports` lists the other
+reports, including chat views, diagnostics, developer scripts and experiments.
+The dashboard never starts a model, runs an evaluation or contacts peers. Try:
+
+```sh
+wa analytics tools --days 14 --top 20
+wa analytics failures --json
+wa analytics expensive
+wa analytics mistakes
+wa analytics searches       # returned names with no subsequent local call
+wa analytics misses         # names not found, from wa counters --tool-misses
+wa analytics bash
+wa analytics tasks
+wa analytics corrections
+wa analytics recent         # local run IDs only; no conversation text
+wa analytics verdict RUN_ID pass coding
+wa analytics verdict RUN_ID fail
+wa analytics models --json
+wa analytics history --days 30
+wa analytics fleet --days 30 --json
+wa analytics impact --days 60 --window 7
+wa analytics impact --sha COMMIT --window 3
+```
+
+The new reports use 1–90 UTC calendar dates (default 7, including today) and
+`--top 1..100` (default 10). JSON `wa.analytics/v1` includes inclusive `since`,
+exclusive `until_at` (Unix seconds), `complete` and `errors`. Read the sample
+counts and coverage even on complete reads: complete means the available
+records were read, not that instrumentation has always existed. Missing values
+are null or absent, `-` in text. No historical search or command reconstruction.
+
+Existing commands still work. For their original options, add `analytics` after
+`wa`: `stats`, `status`, `stalls`, `spend`, `counters`, `turns`, `features json`,
+`eval report`, `nodes`, `events`, `factory status`, `clean --status` (`disk`),
+`access log`, `services list`, `stt status`, `mcp list`, `capabilities`. These
+aliases preserve the existing reports' output, scope, access and side effects
+(such as turn report files). They don't expose control verbs. Local specialist
+views include `efficiency [--session ID]`, `patches`, `lessons`, `journal` and
+`fleetview` (live operational health, not the historical `fleet` report).
+Only the aggregate reports are intended for sharing; diagnostics can include
+local details. No experiments, deployments or canaries run automatically.
+
+### Reading the numbers
+
+* **Tools.** A call is a recorded tool end or an unfinished start. Count the
+  nested tools, not also their `run` wrapper; standalone scripts count. Each
+  ranking shows distinct sessions. Failure rate is failures / known outcomes,
+  excluding cancellations and unknowns. `expensive` ranks summed span time
+  (overlapping calls may overlap in wall time) separately from result tokens
+  **estimated** as ceil(bytes / 4) per measured answer, not billed tokens.
+  `ms_calls` and `token_calls` give the denominators. Unknown names are `other`.
+* **Mistakes and Bash.** Known refusal codes, script errors, missing paths and
+  unchanged repeat reads are probable mistakes, not a judgement of intent.
+  Unknown or environmental failures are separate. `bash` ranks allowlisted
+  literal first programs by frequency as native-tool candidates. It does not
+  log command lines, expand shell syntax, or infer what a pipeline did.
+* **Searches.** Exact discovery and keyword impressions are separate. A result
+  page contributes at most one impression per eligible name. A later dispatch
+  of that name in the same ordinary local session closes earlier impressions,
+  even if the call fails. Unused means *as of the cutoff*, not permanently.
+  Keywords measure exposure, not intent. The local `tool_search_hits` table
+  stores a session hash, name, exact flag and times; no query or result text.
+  The window is capped at 30 days and 100,000 rows, pruned on writes.
+* **Tasks.** A task is one ordinary top-level user run with local telemetry,
+  attributed to its start date and final foreground model. Child, automated and
+  replicated-only activity is excluded. `answered` is a proxy, never a pass.
+  Verification is opt-in: `verdict` replaces one local label for a settled
+  run, without editing its transcript. `success_rate` = passed / verified;
+  `verification_coverage` = verified / all tasks. Unverified is not failure.
+  The default category is inferred from tool use; an operator can choose
+  `coding`, `debugging`, `testing`, `review`, `research`, `analysis`, `writing`,
+  `planning`, `operations`, `automation`, `communication`, `conversation`,
+  `other`, `general`, `documentation`, `data`, `design` or `support`.
+  `models` breaks down verification, cost, latency and usage by category.
+  Cost per success divides **all** task spend, including failures and ungraded
+  work, by verified passes. It is unknown without a pass or complete pricing
+  and usage. List-price estimates are counted in `list_priced_calls`.
+* **Corrections.** English correction cues in short follow-up prefixes are
+  heuristic. Interventions count a task at most once for correction, reader
+  steering or mid-run input. Agent steering is separate. These rates are
+  signals, not dissatisfaction scores; the text is not returned.
+* **Impact.** Compare equal windows of closed UTC days around successful
+  `install-verified` events and `wa turns fixed` markers (or one Git SHA).
+  Exclude change day and today; shorten both windows equally when necessary.
+  Deltas are after minus before. A commit or mark is not proof of deployment;
+  overlapping changes and differing workloads preclude causal attribution.
+* **Fleet.** The authenticated master read requests each peer's own bounded
+  daily numbers once, never a CLI command. No forwarding, run IDs, tool names,
+  labels, transcripts or arguments on this wire. Reports include per-node
+  histories, combined daily sums, rates computed from combined denominators,
+  and named offline, incompatible or unavailable nodes. Check `included` and
+  `complete` before comparing totals. Empty dates stay unobserved. An older
+  peer contributes only after it supports `wa.analytics.daily/v1`.
+
 ## What is measured
 
 `harness_events` is an append-only, node-local SQLite ledger. Model-call

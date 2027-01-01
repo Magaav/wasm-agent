@@ -64935,6 +64935,103 @@
       "checks": []
     },
     {
+      "id": "lua-core-analytics",
+      "kind": "lua",
+      "paths": [
+        "lua/core/analytics.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics.lua"
+      ]
+    },
+    {
+      "id": "lua-core-analytics-dashboard",
+      "kind": "lua",
+      "paths": [
+        "lua/core/analytics_dashboard.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics.lua"
+      ]
+    },
+    {
+      "id": "lua-core-analytics-tasks",
+      "kind": "lua",
+      "paths": [
+        "lua/core/analytics_tasks.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics-tasks.lua",
+        "scripts/test-analytics.lua"
+      ]
+    },
+    {
+      "id": "lua-core-analytics-tools",
+      "kind": "lua",
+      "paths": [
+        "lua/core/analytics_tools.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics-tools.lua",
+        "scripts/test-analytics.lua"
+      ]
+    },
+    {
+      "id": "lua-core-analytics-search",
+      "kind": "lua",
+      "paths": [
+        "lua/core/analytics_search.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics-search.lua",
+        "scripts/test-analytics.lua"
+      ]
+    },
+    {
+      "id": "row-analytics",
+      "kind": "test",
+      "paths": [
+        "scripts/test-analytics.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-analytics-tools",
+      "kind": "test",
+      "paths": [
+        "scripts/test-analytics-tools.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics-tools.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-analytics-tasks",
+      "kind": "test",
+      "paths": [
+        "scripts/test-analytics-tasks.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics-tasks.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-analytics-search",
+      "kind": "test",
+      "paths": [
+        "scripts/test-analytics-search.lua"
+      ],
+      "checks": [
+        "scripts/test-analytics-search.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "lua-core-tool-misses",
       "kind": "lua",
       "paths": [
