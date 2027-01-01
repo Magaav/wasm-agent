@@ -263,6 +263,36 @@ a pin "$key"                          # optional retention; a unpin "$key" relea
 `bash factory/test-all.sh fabric-artifacts` exercises local processes sharing
 scratch storage with a **fixture vault**, not live peers or a real master key.
 
+## Post-GC input cost (F7)
+
+One local slot, three synthetic inputs, 32 MiB input cap. Run from the repo
+root on Linux with Python 3.10+, Git and GNU `sha256sum`:
+
+```bash
+(
+  set -eu
+  D=$(mktemp -d /tmp/f7.XXXXXXXX)
+  trap 'rm -rf -- "$D"' EXIT
+  env -i PATH="$PATH" HOME="$D" TMPDIR="$D" python3 -IB factory/measure-verification-inputs.py
+)
+```
+
+Example scratch run, bytes (cold row sums three admissions' I/O):
+
+| Phase | Retained length | Allocated | Source read | Staged write | Local rehash |
+|---|---:|---:|---:|---:|---:|
+| Cold set | 24117361 | 24129536 | 24117361 | 24117361 | 0 |
+| Warm lease | 24117361 | 24129536 | 0 | 0 | 12582917 |
+| Pressure, pinned + leased | 20971542 | 20979712 | 0 | 0 | 0 |
+| Released, pinned only | 8388625 | 8392704 | 0 | 0 | 0 |
+| Post-GC pinned hit | 8388625 | 8392704 | 0 | 0 | 8388625 |
+
+Only the fixture floor is raised. The worker checks the leased digest after
+idle eviction; the pinned hit runs without its source. Allocation is payload
+`st_blocks * 512`, not free-space change or peak; rounding, compression and
+shared extents can change it. Logical pool counters exclude worker reads,
+metadata and fixture setup. They do not measure physical device I/O.
+
 ## Paired benchmark and promotion gate (F10)
 
 **Keep local authority.** Avell, Linux x86_64, Python 3.14.10, Git 2.56.1:
