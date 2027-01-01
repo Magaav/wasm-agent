@@ -24,7 +24,12 @@ for i=1,20 do
  health[id]={health='stalled',generation='g',episode=1,cause='stream_idle'}
  c.watch(id,ctx)
 end
-enabled=false;c.tick(api);c.tick(api);assert(#wakes==0)
+-- Shadow mode must not even queue an incident for later delivery. Remove
+-- the parent hold so it cannot hide an unintended wake.
+held=false;enabled=false;c.tick(api);c.tick(api)
+assert(#wakes==0 and #prompts==0 and not c.stall_facts())
+assert(not host.sql_query("SELECT child_id FROM child_completions WHERE target_id='child_stalled'",'[]'):find('child_id'))
+held=true
 enabled=true;c.tick(api);c.tick(api);assert(#wakes==0)
 assert(host.sql_query("SELECT detail FROM child_completions WHERE state='ready'",'[]'):find('parent_blocked'))
 assert(c.stall_facts()[1].parent_blocked==1)
