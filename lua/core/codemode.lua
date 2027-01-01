@@ -500,6 +500,7 @@ local function sandbox_global(name)
  for _,g in ipairs(SANDBOX_GLOBALS)do if g.name:lower()==echo then return g end end
  return nil
 end
+M.sandbox_global=sandbox_global
 -- The answer for a query that names a global: a member of the same array, marking itself as not a tool,
 -- with the form it is called in and the one sentence that says why `tools.` in front of it fails. It is
 -- `found=false` on purpose - a caller that branches on `found` must not read the word "wait" as a tool -
@@ -531,7 +532,7 @@ local function discovery_schema(schema)
  return shown
 end
 
-local function tool_lookup(catalog,execution,dispatch)
+local function tool_lookup(catalog,execution,dispatch,on_miss)
  local builtins=builtin_entries(catalog,execution)
  local function names()
   local list={}
@@ -541,6 +542,7 @@ local function tool_lookup(catalog,execution,dispatch)
   return list
  end
  local function unknown(name,list)
+  if on_miss then on_miss(name,'exact') end
   local echo=envelope.echo_name(tostring(name))
   local set={}for _,known in ipairs(list or names())do set[known]=true end
   return {name=echo,found=false,missing=true,error='unknown_tool',
@@ -700,6 +702,7 @@ local function tool_lookup(catalog,execution,dispatch)
     if type(nearby) == 'table' and #nearby > 0 then global.suggestions = nearby end
     return {global}, true
    end
+   if on_miss then on_miss(query,'keyword') end
    local installed = hints.hint(query)
    local miss = {name = echo, found = false, missing = true, query = echo,
      reason = hints.reason("no tool in this script's catalogue matches '" .. echo .. "'.", installed)}
@@ -1145,7 +1148,7 @@ local function native_run(policy,memory,args,role,ctx,catalog,current_catalog,di
  end
  -- One lookup for both paths: the definition a name has, callable or fenced-with-route, or the
  -- nearest permitted names when there is none.
- local lookup=tool_lookup(catalog,execution,dispatch)
+ local lookup=tool_lookup(catalog,execution,dispatch,popts.on_miss)
  -- Every global this script may call, from the one table that also explains them (SANDBOX_GLOBALS):
  -- `wait`/`cancel`/`pending` and `sleep` are registered with `spread` so `wait(op, {wait_s:120})`
  -- arrives with both arguments (`lua/core/codemode_pending.lua`), and `sleep` pauses in the host, so it
@@ -1293,7 +1296,7 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
  -- The lookup the globals this loop owns are answered through, exactly as the native loop builds it:
  -- `capabilities()`, a `searchTools` call the seam hands back, and `describeTool` all dispatch through
  -- here, so the two paths answer one implementation.
- local lookup=tool_lookup(catalog,execution,dispatch)
+ local lookup=tool_lookup(catalog,execution,dispatch,popts.on_miss)
  -- The catalogue as typed records: the node's own pre-flight status per tool is pinned here (the
  -- component decides the fence from it), and the schema hash is kept for the per-call recheck.
  local entries,hashes,selected={},{},{}
@@ -1710,7 +1713,7 @@ local function session_vars(memory,scope)
  table.sort(list,function(a,b)return a.name<b.name end)
  return list
 end
-local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
+local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,execution,on_miss)
  local policy,refusal=dofile('lua/core/codemode_policy.lua').admit(memory,role,ctx)
  if not policy then return {ok=false,error=refusal,calls={},attempts={}} end
  if type(args.code)~='string' or args.code=='' then return {error='codemode_source_required'} end
@@ -1737,7 +1740,7 @@ local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,
  -- One handle table for this script, on either loop: a call that outlives its wait answers
  -- {state:"pending", op} and wait(op)/cancel(op) answer it. A wait is bounded by its own wait_s and by
  -- the sandbox's CPU guard, never by a wall clock (18/11: a script is not killed for waiting).
- local popts={ctx=ctx,scope=scope,session=ctx.session_id,dispatch=dispatch}
+ local popts={ctx=ctx,scope=scope,session=ctx.session_id,dispatch=dispatch,on_miss=on_miss}
  -- THE SCRIPT'S OWN SCOPE ON THE CONTEXT (28/11): a stop that tears this script down never reaches the pending
  -- layer's own stop_work, and the records it left are in THIS scope's index (a hash), not the native one - so the
  -- one place that can still answer for them is the stop closer, and it has to be told where to look.
@@ -1876,7 +1879,7 @@ local function policy_fence(catalog,execution,ctx)
  end
  return out,fenced_execution
 end
-function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
+function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution,on_miss)
   local budget_ms=tonumber(args and args.timeout_ms)
   if budget_ms then budget_ms=math.max(1,math.min(300000,budget_ms)) end
   local previous=type(ctx)=='table' and ctx.codemode_deadline or nil
@@ -1886,7 +1889,7 @@ function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
     ctx.codemode_deadline=budget_ms and ((tonumber(host.now()) or 0)+budget_ms/1000) or nil
   end
   catalog,execution=policy_fence(catalog,execution,ctx)
-  local ok,answer=pcall(run_script,memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
+  local ok,answer=pcall(run_script,memory,args,role,ctx,catalog,current_catalog,dispatch,execution,on_miss)
   if type(ctx)=='table' then ctx.codemode_deadline=previous end
   if not ok then error(answer,0) end
   return answer

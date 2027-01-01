@@ -625,6 +625,7 @@ return {
   ['tool_call_forms_are_exclusive']='routed_calls.lua',
   ['tool_call_name_missing']='provider.lua',
   ['tool_definition_changed']='codemode.lua',
+  ['tool_misses_unavailable']='tool_misses.lua',
   ['tool_output_storage_failed']='agent.lua',
   ['tool_search_query_required']='codemode.lua, envelope.lua',
   ['transfer_destination_required']='tools.lua',

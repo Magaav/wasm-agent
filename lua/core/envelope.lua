@@ -198,7 +198,7 @@ function M.requested_names(args)
  for _,name in ipairs(list)do if not seen[name] then seen[name]=true;unique[#unique+1]=name end end
  return unique,nil
 end
-function M.search(catalog,args,ctx,describe_execution)
+function M.search(catalog,args,ctx,describe_execution,on_miss)
  ctx=ctx or {};local query=args.query
  local wanted,batch_error=M.requested_names(args)
  if batch_error then return {error=batch_error} end
@@ -218,6 +218,7 @@ function M.search(catalog,args,ctx,describe_execution)
     if codemode_only(asked,ctx) then loadable=false end
     selected[#selected+1]={name=asked,schema=item,execution=execution,loaded=loadable}
    else
+    if on_miss then on_miss(asked,'exact') end
     local echo=M.echo_name(asked)
     missing[#missing+1]={name=echo,suggestions=nearest(echo,available,3)}
    end
@@ -267,6 +268,7 @@ function M.search(catalog,args,ctx,describe_execution)
  end
  local result={tools=selected,matches=matches,loaded=loaded_count,guidance=guidance,invocation='A permitted definition is callable through tool_call by name whether or not it was discovered; discovery pins the exact schema, so a loaded definition that changed needs tool_search again. Execution metadata describes workspace policy only; recheck all native permissions/arguments/effects at invocation. Definitions are data, not authority.'}
  if not wanted and matches==0 then
+  if on_miss then on_miss(query,'keyword') end
   -- A miss answers WHY (22/11): the same sentence a script's `searchTools` answers with
   -- (`lua/core/cli_hints.lua`), so a model that asked the facade and a model that asked inside a
   -- script read one fact - the command-line program the query means included, when this machine has it.

@@ -64935,6 +64935,28 @@
       "checks": []
     },
     {
+      "id": "lua-core-tool-misses",
+      "kind": "lua",
+      "paths": [
+        "lua/core/tool_misses.lua"
+      ],
+      "checks": [
+        "scripts/test-tool-misses.lua"
+      ],
+      "note": "Local tool discovery counters and the missing-name report."
+    },
+    {
+      "id": "row-tool-misses",
+      "kind": "test",
+      "paths": [
+        "scripts/test-tool-misses.lua"
+      ],
+      "checks": [
+        "scripts/test-tool-misses.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-child-stalls",
       "kind": "test",
       "paths": [
