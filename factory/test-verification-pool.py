@@ -1,5 +1,6 @@
 """Real detached worktrees, tiny synthetic outputs, no outside repo or board."""
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,76 @@ class Fixture(unittest.TestCase):
     def job(self, script, tip=None, owner='fixture'):
         return ['run', '--repo', str(self.repo), '--commit', tip or self.tip,
                 '--owner', owner, '--', 'bash', '-ec', script]
+
+    def test_input_budget(self):
+        mib = 1024 * 1024
+        self.call('init', '--slots', '2', '--peak', str(4 * mib), '--floor', '1', '--cache-bytes', '0',
+                  '--input-bytes', str(3 * mib))
+        source = self.home / 'archive'
+        store = self.pool / 'inputs'
+
+        def job(key, cmd='test -s "$WA_VERIFICATION_INPUT"'):
+            return ['run', '--input', source, '--input-sha256', key, *self.job(cmd)[1:]]
+
+        def create():
+            source.write_bytes(os.urandom(mib))
+            return hashlib.sha256(source.read_bytes()).hexdigest()
+
+        keys = []
+        for _ in range(3):
+            keys.append(create())
+            cold = self.call(*job(keys[-1]))['admission']['inputs']
+            self.assertEqual((cold['source_bytes'], cold['written_bytes']), (mib, mib))
+        pinned, idle, active = keys
+        (self.state / 'clean').mkdir()
+        (self.state / 'clean/pins').write_text(str(store / pinned) + '\n')
+        source.unlink()  # concurrent jobs share one copy even with upstream gone
+        cmd = 'echo ready; read release; test -s "$WA_VERIFICATION_INPUT"'
+        with sp.Popen(self.cli + job(active, cmd), env=self.env, stdin=sp.PIPE, stdout=sp.PIPE,
+                      stderr=sp.PIPE, text=True) as child:
+            try:
+                if child.stdout.readline().strip() != 'ready':
+                    self.fail(child.stderr.read())
+                warm = self.call(*job(active))['admission']['inputs']
+                self.assertEqual((warm['source_bytes'], warm['written_bytes'], warm['verified_bytes']), (0, 0, mib))
+                self.assertEqual(warm['retained_bytes'], 3 * mib)
+                new = create()
+                self.assertIn('digest mismatch', self.call(*job('a' * 64), code=75)['refused'])
+                eviction = self.call(*job(new))['admission']['inputs']
+                self.assertEqual(eviction['candidates'], [idle])
+                self.assertEqual(eviction['retained_bytes'], 3 * mib)
+                pins = self.state / 'clean/pins'
+                pins.write_text(str(store / pinned) + '\n' + str(store / new))
+                other = self.home / 'other'
+                other.write_bytes(os.urandom(mib))
+                held = job(hashlib.sha256(other.read_bytes()).hexdigest())
+                held[2] = other
+                self.assertEqual(self.call(*held, code=75)['refused'], 'input budget held')
+                pins.write_text(str(store / pinned))
+                cfg = self.pool / 'config.json'
+                cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), floor=10**18)))
+                self.assertEqual(self.call('reconcile')['inputs']['candidates'], [new])
+                self.assertTrue((store / new).exists())
+                gc = self.call('reconcile', '--apply')['inputs']
+                self.assertEqual(gc['protected'], {pinned: 'pinned', active: 'leased'})
+                self.assertEqual(gc['retained_bytes'], 2 * mib)
+            finally:
+                _, err = child.communicate('release\n', timeout=5)
+                self.assertEqual(child.returncode, 0, err)
+        report = self.call('report')
+        self.assertEqual(report['by_lifecycle']['inputs'], mib)
+        self.assertEqual(list(store.iterdir()), [store / pinned])
+        self.assertEqual(hashlib.sha256((store / pinned).read_bytes()).hexdigest(), pinned)
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), new)
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), floor=1)))
+        post = self.call(*job(pinned))['admission']['inputs']
+        self.assertEqual((post['source_bytes'], post['written_bytes'], post['verified_bytes']), (0, 0, mib))
+        print('input bytes cold source/write:', cold['source_bytes'], cold['written_bytes'],
+              'warm source/write/verify:', warm['source_bytes'], warm['written_bytes'], warm['verified_bytes'],
+              'post-GC source/write/verify:', post['source_bytes'], post['written_bytes'], post['verified_bytes'],
+              'held/released:', gc['retained_bytes'], report['by_lifecycle']['inputs'], flush=True)
+        (store / pinned).chmod(0o600)
+        self.assertIn('foreign input', self.call('reconcile', '--apply', code=75)['refused'])
 
     def test_inventory(self):
         # Match the real build-target key for a registered, dirty, unmerged authoring tree.
