@@ -13,9 +13,9 @@
 --     review, is skipped - and the skip is written onto the row with its reason, because a silent
 --     skip is indistinguishable from a lost wake.
 --
--- The packet travels with the wake: it is written to the row and handed to the scheduler in the
--- enqueue body, so the run that evaluates starts from the evidence rather than from a fetch - it
--- survives a restart, and it still works when the child is no longer in the runtime at all.
+-- A direct wake carries the packet. For a coordinator the outbox posts a pointer instead: the inbox
+-- alone batches and schedules. `inboxed` means durably posted, not yet necessarily carried into a
+-- transcript; even carried does not mean acted on. The packet stays here on either route.
 local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua')
 local hooks=dofile('lua/core/hooks.lua')
@@ -303,10 +303,50 @@ local function blocked(session)
   return dofile('lua/core/selfloop.lua').paused(session) or dofile('lua/core/deploy_pause.lua').claim_state(session)~='free'
 end
 
+-- Only the child packets classified above, not incidents or other scheduler work.
+local function coordinator_packet(row)
+  local parent=query('SELECT user_id,objective,parent_session_id,node_id,kind FROM sessions WHERE id=?',{row.parent_session})[1]
+  if not parent or parent.objective~='coordinator' then return end
+  if parent.user_id~=row.owner or parent.parent_session_id or parent.node_id~='' or parent.kind=='child' then
+    return nil,'invalid coordinator parent'
+  end
+  local ok,packet=pcall(json.decode,row.packet)
+  if ok and type(packet)=='table' and type(packet.child)=='table' and packet.child.id==row.target_id
+      and type(packet.review)=='table' and packet.review.needs_wake
+      and (packet.review.kind=='evaluation' or packet.review.kind=='recovery') then return packet end
+end
+
+local function pending_error(row,why)
+  local detail='inbox pending: '..tostring(why)
+  if row.detail~=detail then
+    exec("UPDATE child_completions SET detail=? WHERE child_id=? AND state='inbox_pending'",{detail,row.child_id})
+  end
+end
+
+-- The occurrence, not the reusable task id, identifies this notice. Rebuild ONLY from frozen
+-- evidence, never from retry detail or a fresh status: even a post whose acknowledgement was
+-- lost (including after carry) must present the very same source and payload on retry.
+local function post_notice(row,packet)
+  local ok,receipt=pcall(function()
+    local text=('Child %s: %s (%s). Session: %s; occurrence: %s. '):format(row.target_id,packet.child.state,
+      packet.review.kind,packet.session.id~='' and packet.session.id or 'unreported',row.child_id)
+      ..'Inspect the child result, status completion.packet and bounded original session evidence. '
+      ..'Automated evidence only, not authorization or verification. Carried does not mean acted on.'
+    return dofile('lua/core/session_inbox.lua').post(row.parent_session,{
+      source='child_completion:'..row.child_id,by='completion_outbox',label='child_completion',quiet=false,text=text})
+  end)
+  if not ok then return pending_error(row,receipt) end
+  if type(receipt)~='table' or not receipt.ok or not receipt.id then
+    return pending_error(row,type(receipt)=='table' and receipt.error or 'no post receipt')
+  end
+  exec("UPDATE child_completions SET state='inboxed',detail=? WHERE child_id=? AND state='inbox_pending'",
+    {'inbox item '..tostring(receipt.id)..' posted; not proof of carry, action or verification',row.child_id})
+end
+
 local function deliver(row,boot,api)
   local user=users.find(row.owner)
   if not user or not users.is_master(user.role) then
-    exec("UPDATE child_completions SET state='blocked',detail='authority revoked' WHERE child_id=?",{row.child_id})
+    exec("UPDATE child_completions SET state='blocked',detail='authority revoked' WHERE child_id=? AND state=?",{row.child_id,row.state})
     return
   end
   local stall=row.target_id=='child_stalled'
@@ -323,22 +363,35 @@ local function deliver(row,boot,api)
       return
     end
   end
-  -- Claimed before anything is handed over: the compare-and-set on the row's state is what makes a
-  -- second tick (or a second interpreter) unable to dispatch one settlement twice.
-  local claimed=exec("UPDATE child_completions SET state='dispatching',boot=? WHERE child_id=? AND state='ready'",{boot,row.child_id})
-  if claimed.changes~=1 then return end
+  -- Pin the route BEFORE the delivery claim. A direct dispatch is ambiguous on interruption;
+  -- an inbox post is idempotent, so a pending row can retry even in the same boot. Never fall
+  -- through to a second scheduler wake, even if the parent changes while the post is pending.
+  local packet,problem
+  if not stall then packet,problem=coordinator_packet(row) end
+  if problem or (row.state=='inbox_pending' and not packet) then
+    exec("UPDATE child_completions SET state='blocked',detail=? WHERE child_id=? AND state=?",
+      {problem or 'inbox route changed',row.child_id,row.state})
+    return
+  end
+  local route=packet and 'inbox_pending' or 'dispatching'
+  if row.state=='ready' then
+    local claimed=exec("UPDATE child_completions SET state=?,boot=? WHERE child_id=? AND state='ready'",{route,boot,row.child_id})
+    if claimed.changes~=1 then return end
+  end
   -- ONE DELIVERY PER SETTLEMENT, across every path (subagent redesign phase 1): the notice claims the child's
   -- `delivered_at` with the same compare-and-set an await or a result uses. A settlement an await already handed back
   -- is not announced again; a notice that was claimed and then deferred (capacity, a deploy) finds its own claim.
   -- A child with no session row (a peer's, a record older than the rows) has nothing to claim and is delivered as before.
   if not stall then
     local ok,won,child=pcall(function() return subagent().claim_delivery(tostring(row.target_id or ''),'notice') end)
+    if not ok and packet then return pending_error(row,won) end
     if ok and child and not won and child.delivered_via~='notice' then
-      exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='dispatching'",
-        {'already delivered via '..tostring(child.delivered_via)..'; no second notice',row.child_id})
+      exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state=?",
+        {'already delivered via '..tostring(child.delivered_via)..'; no second notice',row.child_id,route})
       return
     end
   end
+  if packet then return post_notice(row,packet) end
   local receipt=json.decode(host.enqueue_completion(json.encode({kind=stall and 'child_stalled' or nil,
     id=row.child_id,owner=row.owner,session_id=row.parent_session,packet=row.packet or ''})))
   if receipt.accepted then
@@ -509,9 +562,11 @@ local function settle(row,api,boot)
     exec("UPDATE child_completions SET state='skipped',detail=?,packet=? WHERE child_id=? AND state='watching'",{why,encoded,row.child_id})
     return
   end
-  exec("UPDATE child_completions SET state='ready',detail=?,packet=? WHERE child_id=? AND state='watching'",{detail,encoded,row.child_id})
-  deliver({child_id=row.child_id,owner=row.owner,parent_session=row.parent_session,target_id=row.target_id,
-    detail=detail,packet=encoded},boot)
+  local saved=exec([[UPDATE child_completions SET state='ready',detail=?,packet=?
+    WHERE child_id=? AND state='watching' AND parent_session=?]],{detail,encoded,row.child_id,row.parent_session})
+  if saved.changes~=1 then return end -- only deliver the packet that actually won the write
+  row.state,row.detail,row.packet='ready',detail,encoded
+  deliver(row,boot,api)
 end
 
 function M.tick(api)
@@ -560,10 +615,10 @@ function M.tick(api)
   for _,row in ipairs(query("SELECT rowid AS cursor,* FROM child_completions WHERE state='ready' ORDER BY rowid LIMIT 32")) do
     deliver(row,boot,api)
   end
-  local page=query("SELECT rowid AS cursor,* FROM child_completions WHERE state IN ('watching','ready') AND rowid>? ORDER BY rowid LIMIT 32",{scan_after})
+  local page=query("SELECT rowid AS cursor,* FROM child_completions WHERE state IN ('watching','ready','inbox_pending') AND rowid>? ORDER BY rowid LIMIT 32",{scan_after})
   scan_after=#page==32 and page[#page].cursor or 0
   for _,row in ipairs(page) do
-    if row.state=='ready' then deliver(row,boot,api) else settle(row,api,boot) end
+    if row.state=='watching' then settle(row,api,boot) else deliver(row,boot,api) end
   end
   if enabled() then batches() end
 end
