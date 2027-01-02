@@ -938,8 +938,25 @@ local function post_subscription(id, now)
       text = timeout_text(spec,row.due_at) .. '\n'
         .. json.encode({topic=spec.event,id=spec.id,at=row.due_at,outcome='timeout'})
     end
-    local receipt = inbox.post(row.session_id, {source='subscription:' .. id, by='selfloop', label='subscription',
-      quiet=false, text=text .. '\n' .. row.reason .. (row.prompt ~= '' and ('\n' .. row.prompt) or '')})
+    -- A prompt alone can be 8000 bytes. Only a size refusal (no write) may
+    -- compact this notice. Never cut a prompt or JSON identity mid-message.
+    -- Keep the full prompt and winning event on the original subscription.
+    local function post(body)
+      return inbox.post(row.session_id, {source='subscription:' .. id, by='selfloop', label='subscription',
+        quiet=false, text=body})
+    end
+    local function too_large(receipt)
+      return receipt.error=='post_text_required_or_too_large' or receipt.error=='post_too_large'
+    end
+    local receipt = post(text .. '\n' .. row.reason .. (row.prompt ~= '' and ('\n' .. row.prompt) or ''))
+    if too_large(receipt) then
+      local notice = 'Subscription ' .. id .. ': details omitted to fit the inbox. Verify before acting.'
+      receipt = post(text .. '\n' .. notice)
+      if too_large(receipt) then
+        local outcome = row.event_json == '' and timeout_text(spec,row.due_at) or json.decode(row.event_json).outcome
+        receipt = post(notice .. '\nOutcome: ' .. outcome)
+      end
+    end
     if not receipt.ok then error(receipt.error or 'inbox post refused') end
     exec([[UPDATE self_wakes SET status='delivered',due_at=NULL,updated_at=? WHERE id=?]], {now,id})
     return true

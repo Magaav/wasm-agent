@@ -127,7 +127,33 @@ sql('UPDATE sessions SET user_id=? WHERE id=?',{'master',sid},true)
 tick(30)
 items(5)
 assert(loop.summary(sid).pending==0)
+
+-- A valid prompt can exceed the inbox byte limit. A compact notice must retain
+-- the outcome, not block the scheduler or deliver a partial instruction.
+local function large(id)
+  return assert(loop.subscribe({event='build.done',id=id,delivery='inbox',timeout_seconds=10,
+    prompt=string.rep('x',8000)},ctx).wake).id
+end
+local function compact(id,n,needle)
+  local item=items(n)[n]
+  local wake=row(id)
+  assert(wake.status=='delivered' and wake.attempts==0 and #wake.prompt==8000)
+  assert(item.source=='subscription:'..id and #item.body<=inbox.NOTE_MAX_BYTES)
+  assert(item.body:find(needle,1,true) and item.body:find(id,1,true) and item.body:find('omitted',1,true))
+  assert(not item.body:find('xxxxxxxx',1,true))
+end
+local big=large('big')
+assert(emit('done','big',1)==1)
+compact(big,6,row(big).event_json)
+local late=large('late')
+assert(not loop.claim_due(sid,'master',{now=now+10,boot='test'}))
+compact(late,7,'Outcome unknown')
+local broad=large(nil)
+local huge=string.rep('y',inbox.NOTE_MAX_BYTES)
+assert(emit('done',huge,1)==1 and json.decode(row(broad).event_json).id==huge)
+compact(broad,8,'matched')
+assert(emit('done',huge,2)==0 and #items(8)==8)
 local idle_at=host.now()+inbox.GATHER_S+1
 assert(inbox.idle({now=idle_at}).scheduled==1 and inbox.idle({now=idle_at}).scheduled==0)
-assert(loop.summary(sid).pending==1,'one idle wake for all five items')
-print('inbox subscriptions ok: 5 durable facts, 1 idle wake')
+assert(loop.summary(sid).pending==1,'one idle wake for all eight items')
+print('inbox subscriptions ok: 8 durable facts including 3 compact notices, 1 idle wake')
