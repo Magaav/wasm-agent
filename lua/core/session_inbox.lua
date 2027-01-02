@@ -265,6 +265,14 @@ function M.post(session_id, opts)
   end)
 end
 
+-- Internal lookup by reserved source, not by an author-supplied label. Only the
+-- coordinator grant can authenticate the payload; never expose this as a tool.
+function M.assignment(id)
+  return query([[SELECT id,author,body,read_by,carried_run FROM session_inbox
+    WHERE session_id=? AND source=? AND kind='post' AND label='assignment' AND quiet=0]],
+    {id,'assignment:'..id})[1]
+end
+
 -- No setup/migration, result lookup or read mark on inspection. Explicit projection: never expose
 -- pending scopes, producer keys, note request keys, or fingerprints. Delivery isn't processing.
 function M.inspect(session_id, unread, limit)

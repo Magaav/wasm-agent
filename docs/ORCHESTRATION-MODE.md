@@ -145,6 +145,21 @@ requests/jobs/service effects. `test-orchestration-ui.cjs <evidence>`, then
 worker drafts and evidence hashes; the required UI suite includes it. Private
 mock fixtures are not live paid-model or installation proof.
 
+## Independent coordinators
+
+An independent `spawn` gives the issuer visibility, not a child handle. The agent
+strip shows `coord <short session id> | state | title` and groups the coordinator's
+workers below it with `↳`. The same bounded list is available on the session read.
+An accepted assignment is not a started run. `running` requires a live run; a
+carried assignment or progress report alone leaves an idle coordinator `idle`.
+Reports such as `blocked` remain visible after a run ends. The coordinator still
+owns its workers, and its lifetime does not depend on the issuer's turn.
+
+On resume, the runtime checks the carried assignment against the saved grant and
+scope owner before presenting it as a delegated user task. Neither this task nor
+the issuer can add capabilities by message. Ordinary mail, even with an
+`assignment` label, remains data. A completed coordinator gets no task replay.
+
 ## Toward the master chat (plan, 29/10)
 
 **Status: plan (29/10).** Nothing here is implemented by this document. Each step below lands with
