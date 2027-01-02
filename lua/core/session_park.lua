@@ -35,7 +35,7 @@ local json = dofile("lua/vendor/json.lua")
 
 local M = {}
 
-M.USAGE = "usage: wa session park <id> [--reason <text>] | wa session release <id> | wa session status [<id>] | wa session end <id> [--reason <text>] | wa session note <id> \"<text>\" [--by <entity>] [--label <word>] | wa session handover <from> [<to>] [--reason <text>] [--force]"
+M.USAGE = "usage: wa session park <id> [--reason <text>] | wa session release <id> | wa session status [<id>] | wa session end <id> [--reason <text>] | wa session note <id> \"<text>\" [--by <entity>] [--label <word>] [--wake --key <key>] | wa session handover <from> [<to>] [--reason <text>] [--force]"
 
 local function short(id)
   return tostring(id or ""):sub(1, 8)
@@ -365,11 +365,45 @@ function M.status(opts)
   return { ok = true, code = 0, sessions = out, count = #out, lines = lines }
 end
 
+-- Explicitly keyed operator/lane delivery. Never infer a wake or authority from words,
+-- --by or --label, resolve a prefix, steer, lift a hold, or start a turn here. Sessions
+-- have their own scoped send tool. Only the ordinary inbox idle path can act on loud mail.
+local function post_note(memory, opts)
+  local sid = tostring(opts.session_id or opts.wanted or "")
+  local function refuse(reason)
+    return { ok = false, code = 2, error = reason, session_id = sid, lines = { "no note for " .. sid .. ": " .. reason } }
+  end
+  local key = tostring(opts.key or "")
+  if #key > 128 or not key:match("^[%w_.:-]+$") then return refuse("note_key_required_or_invalid") end
+  if host.getenv("WASM_AGENT_PROVENANCE") == "child" or host.getenv("WASM_AGENT_IN_TURN") == "1"
+      or dofile("lua/core/authority.lua").env_session() or opts.caller_session then
+    return refuse("note_requires_local_operator")
+  end
+  local session = memory.session(sid)
+  if not session then return refuse("no_such_session") end
+  if session.user_id ~= (opts.user_id or "master") or (session.node_id or "") ~= ""
+      or not dofile("lua/core/keys.lua").top_level(session) then return refuse("note_target_forbidden") end
+  local source = "cli-note:" .. key
+  local quiet = not opts.wake
+  local inbox = dofile("lua/core/session_inbox.lua")
+  if not inbox.post then return refuse("inbox_post_unavailable") end
+  local answer = inbox.post(sid, {
+    source = source, text = opts.text, by = entity_of(opts), label = opts.label or "note", quiet = quiet,
+  })
+  if not answer.ok or not answer.id then return refuse(answer.error or "note_not_confirmed") end
+  return { ok = true, code = 0, id = answer.id, session_id = sid, source = source, quiet = quiet,
+    deduplicated = answer.deduplicated == true, turn_started = false, lines = {
+      "note #" .. tostring(answer.id) .. " for " .. sid .. (answer.deduplicated and " (already posted)" or ""),
+      quiet and "  carried at its next turn; no turn started" or "  posted for idle delivery; no turn started",
+    } }
+end
+
 -- Note. Words for a session's next turn (lua/core/session_inbox.lua owns the item): it starts no turn, and a
 -- parked or ended session still takes it - a park must be explainable by its notes.
 function M.note(opts)
   opts = opts or {}
   local memory = dofile("lua/core/memory.lua")
+  if opts.wake or opts.key ~= nil then return post_note(memory, opts) end
   local id, why, ids = opts.session_id, nil, nil
   if not id or id == "" then id, why, ids = resolve(memory, opts.wanted) end
   if not id then
@@ -381,6 +415,10 @@ function M.note(opts)
       "no such session: " .. tostring(opts.wanted or ""), "list them with: wa sessions" } }
   end
   local session_id = tostring(id.id or id)
+  local session = type(id) == "table" and id or memory.session(session_id)
+  if session and session.user_id ~= (opts.user_id or "master") then
+    return { ok = false, code = 2, error = "note_target_forbidden", lines = { "no note for " .. session_id .. ": note_target_forbidden" } }
+  end
   local by = tostring(opts.by or "")
   if by == "" then by = default_author() end
   local answer = dofile("lua/core/session_inbox.lua").note(session_id, opts.text, { by = by, label = opts.label })
@@ -521,13 +559,20 @@ end
 function M.cli(verb, argv, ctx)
   argv = argv or {}
   local opts = { user_id = tostring((ctx or {}).user_id or "master"), reason = nil, json = false }
+  if verb == "note" and ctx then opts.caller_session = ctx.session_id or ctx.remote or ctx.peer or ctx.subagent end
   local words, index = {}, 1
   while index <= #argv do
     local word = tostring(argv[index])
     if word == "--reason" then
       opts.reason = tostring(argv[index + 1] or "")
       index = index + 2
-    elseif verb == "note" and (word == "--by" or word == "--label") then
+    elseif verb == "note" and word == "--" then
+      for i = index + 1, #argv do words[#words + 1] = argv[i] end
+      break
+    elseif verb == "note" and word == "--wake" then
+      opts.wake = true
+      index = index + 1
+    elseif verb == "note" and (word == "--by" or word == "--label" or word == "--key") then
       opts[word:sub(3)] = tostring(argv[index + 1] or "")
       index = index + 2
     elseif word == "--mission" then

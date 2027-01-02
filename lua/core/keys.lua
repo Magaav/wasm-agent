@@ -26,7 +26,7 @@ end
 
 function M.top_level(record)
   return type(record) == 'table' and record.parent_session_id == nil and record.kind ~= 'child'
-    and record.objective ~= 'subagent' and record.objective ~= 'remote'
+    and record.objective ~= 'subagent' and record.objective ~= 'remote' and record.objective ~= 'coordinator'
 end
 
 local function valid_id(name)

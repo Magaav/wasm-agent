@@ -64935,6 +64935,133 @@
       "checks": []
     },
     {
+      "id": "lua-core-coordinator",
+      "kind": "lua",
+      "paths": [
+        "lua/core/coordinator.lua"
+      ],
+      "checks": [
+        "scripts/test-coordinator.lua",
+        "scripts/test-coordinator-envelope.lua",
+        "scripts/test-completion-inbox.lua",
+        "scripts/test-session-mail.lua"
+      ]
+    },
+    {
+      "id": "lua-core-session-mail",
+      "kind": "lua",
+      "paths": [
+        "lua/core/session_mail.lua"
+      ],
+      "checks": [
+        "scripts/test-session-mail.lua",
+        "scripts/test-coordinator.lua"
+      ]
+    },
+    {
+      "id": "row-completion-inbox",
+      "kind": "test",
+      "paths": [
+        "scripts/test-completion-inbox.lua"
+      ],
+      "checks": [
+        "scripts/test-completion-inbox.lua"
+      ]
+    },
+    {
+      "id": "row-coordinator",
+      "kind": "test",
+      "paths": [
+        "scripts/test-coordinator.lua"
+      ],
+      "checks": [
+        "scripts/test-coordinator.lua"
+      ]
+    },
+    {
+      "id": "row-coordinator-envelope",
+      "kind": "test",
+      "paths": [
+        "scripts/test-coordinator-envelope.lua"
+      ],
+      "checks": [
+        "scripts/test-coordinator-envelope.lua"
+      ]
+    },
+    {
+      "id": "row-session-mail",
+      "kind": "test",
+      "paths": [
+        "scripts/test-session-mail.lua"
+      ],
+      "checks": [
+        "scripts/test-session-mail.lua"
+      ]
+    },
+    {
+      "id": "row-session-note-wake",
+      "kind": "test",
+      "paths": [
+        "scripts/test-session-note-wake.lua"
+      ],
+      "checks": [
+        "scripts/test-session-note-wake.lua"
+      ]
+    },
+    {
+      "id": "row-subscription-inbox",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subscription-inbox.lua"
+      ],
+      "checks": [
+        "scripts/test-subscription-inbox.lua"
+      ]
+    },
+    {
+      "id": "shell-test-lane-verdict",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-lane-verdict.mjs"
+      ],
+      "checks": [
+        "lane-verdict"
+      ]
+    },
+    {
+      "id": "lua-core-tool-misses",
+      "kind": "lua",
+      "paths": [
+        "lua/core/tool_misses.lua"
+      ],
+      "checks": [
+        "scripts/test-tool-misses.lua"
+      ],
+      "note": "Local tool discovery counters and the missing-name report."
+    },
+    {
+      "id": "row-tool-misses",
+      "kind": "test",
+      "paths": [
+        "scripts/test-tool-misses.lua"
+      ],
+      "checks": [
+        "scripts/test-tool-misses.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-child-stalls",
+      "kind": "test",
+      "paths": [
+        "scripts/test-child-stalls.lua"
+      ],
+      "checks": [
+        "scripts/test-child-stalls.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "lua-core-analytics",
       "kind": "lua",
       "paths": [
@@ -65028,39 +65155,6 @@
       ],
       "checks": [
         "scripts/test-analytics-search.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "lua-core-tool-misses",
-      "kind": "lua",
-      "paths": [
-        "lua/core/tool_misses.lua"
-      ],
-      "checks": [
-        "scripts/test-tool-misses.lua"
-      ],
-      "note": "Local tool discovery counters and the missing-name report."
-    },
-    {
-      "id": "row-tool-misses",
-      "kind": "test",
-      "paths": [
-        "scripts/test-tool-misses.lua"
-      ],
-      "checks": [
-        "scripts/test-tool-misses.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-child-stalls",
-      "kind": "test",
-      "paths": [
-        "scripts/test-child-stalls.lua"
-      ],
-      "checks": [
-        "scripts/test-child-stalls.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     }

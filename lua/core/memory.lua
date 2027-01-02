@@ -835,7 +835,7 @@ function M.ensure_session_choose(user_id, node_id, title, opts)
   node_id = node_id or ""
   local rows = query(
     "SELECT id FROM sessions WHERE user_id=? AND node_id=? AND ended_at IS NULL " ..
-    "AND parent_session_id IS NULL AND (objective IS NULL OR (objective<>'subagent' AND objective<>'remote')) " ..
+    "AND parent_session_id IS NULL AND (objective IS NULL OR (objective<>'subagent' AND objective<>'remote' AND objective<>'coordinator')) " ..
     "ORDER BY started_at DESC LIMIT 1", {user_id, node_id})
   if #rows > 0 then
     local newest = rows[1].id
@@ -887,6 +887,15 @@ end
 
 function M.session(session_id)
   local rows = query("SELECT * FROM sessions WHERE id=?", {session_id})
+  return rows[1]
+end
+
+-- Tool discovery and dispatch can run before setup on a standalone host. Only a
+-- genuinely absent session ledger can skip this check; never swallow a read error.
+-- Avoid loading ordinary sessions (including their summaries) on every nested call.
+function M.coordinator_session(session_id)
+  if not (host.db_ready and host.db_ready()) and not table_exists("sessions") then return end
+  local rows = query("SELECT id,user_id,parent_session_id,ended_at,objective FROM sessions WHERE id=? AND objective='coordinator'", {session_id})
   return rows[1]
 end
 
@@ -965,7 +974,7 @@ end
 -- conversation the reader was having.
 function M.latest_thread(user_id, node_id)
   local rows = query(
-    "SELECT * FROM sessions WHERE user_id=? AND node_id=? AND COALESCE(objective,'')<>'subagent' " ..
+    "SELECT * FROM sessions WHERE user_id=? AND node_id=? AND COALESCE(objective,'') NOT IN ('subagent','coordinator') " ..
     "AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id=sessions.id) " ..
     "ORDER BY updated_at DESC, started_at DESC LIMIT 1",
     { user_id or "master", node_id or "" })

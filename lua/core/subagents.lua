@@ -1247,8 +1247,21 @@ local function sibling_guard(args, ctx)
   end
 end
 
+-- Direct callers use this facade too, not only tools.dispatch. Keep independent
+-- sessions confined to the same local, one-generation worker permission.
+local function coordinator_guard(args,ctx,name)
+  if not ctx or ctx.subagent or not ctx.session_id then return end
+  local row=memory.coordinator_session(ctx.session_id)
+  if row then
+    local policy=dofile('lua/core/coordinator.lua')
+    return policy.admit(row,ctx) or policy.guard(policy.record(row),ctx,name,args)
+  end
+end
+
 function M.start(args, ctx)
   args = args or {}
+  local restriction=coordinator_guard(args,ctx,'spawn')
+  if restriction then return restriction end
   local denied = sibling_guard(args, ctx)
   if denied then return denied end
   ctx = derive_ctx(ctx)
@@ -1771,6 +1784,8 @@ end
 
 function M.control(args, ctx)
   args = args or {}
+  local restriction=coordinator_guard(args,ctx,'subagent')
+  if restriction then return restriction end
   if args.sibling ~= nil and args.sibling ~= false then return mark_unadmitted(M.start(args, ctx)) end
   local native_after
   if args.action=='events' then

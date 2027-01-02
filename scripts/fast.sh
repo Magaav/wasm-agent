@@ -1727,6 +1727,7 @@ if command -v node >/dev/null 2>&1; then
   # THE RUNNER STATE MACHINE (hunk 3): a crash mid-landing resumes from main, and the order is priority then
   # the id. Neither row pushes anything - the steps are injected - so both are shelf rows.
   check queue-resume node scripts/test-queue-resume.mjs
+  check lane-verdict node scripts/test-lane-verdict.mjs
   check lane-owner node scripts/test-lane-owner.mjs
   # LAND-FREE (15/12): two top-level sessions land in parallel, no lease, no operator verb (a stub remote).
   check land-free-parallel node scripts/test-land-free-parallel.mjs

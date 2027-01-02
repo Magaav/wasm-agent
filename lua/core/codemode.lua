@@ -317,7 +317,7 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
   -- These host helpers can read by id outside the script journal. Transport
   -- alone must not give a guest or a restricted child those reads.
   local child=ctx.subagent
-  local held=child and (child.allowed or {})
+  local held=ctx.coordinator_tools or child and (child.allowed or {})
   if name=='read' or name=='results' or name=='describe' then
     local master=ctx.role=='master' or ctx.role=='admin'
     if not master or (held and ((name=='read' and not held.bash and not held.operation)

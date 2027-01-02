@@ -467,7 +467,7 @@ function M.watch_proof(who, branch, tip)
   local ctx = {session_id=session.id, user_id=session.user_id}
   local loop = dofile('lua/core/selfloop.lua')
   local attempt = host.uuid()
-  local sub = loop.subscribe({event='factory.proof.*', id=attempt, timeout_seconds=6*3600,
+  local sub = loop.subscribe({event='factory.proof.*', id=attempt, delivery='inbox', timeout_seconds=6*3600,
     reason='Factory proof: ' .. branch:sub(1,320) .. ' from ' .. short(tip),
     prompt='Check the current branch, proven SHA and Factory evidence against your assignment. A proof is not a landing or approval. Reconcile independent work; do not poll.'}, ctx)
   if not sub.ok then return nil, sub.error end
@@ -733,7 +733,7 @@ function M.land(F, opts)
     local cancelled, result = pcall(watch.cancel)
     if not cancelled or not result.ok then facts[#facts+1] = "check unused proof wake " .. watch.wake end
   elseif scode == 0 and watch then
-    facts[#facts+1] = "proof attempt " .. watch.attempt .. "; owner wake " .. watch.wake .. " (6h deadline)"
+    facts[#facts+1] = "proof attempt " .. watch.attempt .. "; owner wake " .. watch.wake .. " (inbox, 6h deadline)"
   elseif scode == 0 then
     facts[#facts+1] = "no automatic proof wake: " .. tostring(why or 'not the managed top-level owner')
   end

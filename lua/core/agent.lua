@@ -973,9 +973,17 @@ local function system_sections(role, agents, agents_path, tool_list, envelope_mo
   end
   if role ~= 'guest' then
     -- Keep the guide stable when orchestration is toggled; the workflow carries current state.
-    local guide=sections.section('orchestration', [[With orchestration on, use tools.subagent({action:"start",profile:"orchestration-worker",prompt,context,locks}) for independent tasks. Use a short title and a bounded goal with acceptance criteria. The child receives no transcript. A sibling is a supervised session visible alongside top-level chats.
+    local guide=sections.section('orchestration', [[With orchestration on, you may delegate a bounded task via tools.subagent({action:"start",profile:"orchestration-worker",prompt,context,locks}). Give a short title and acceptance criteria. The child receives no transcript. In a local master chat, sibling:true shows a fresh supervised child alongside top-level chats (omit idempotency_key and worktree reuse).
 Choose only grants you hold. locks.tools narrows the profile; locks.mcp lists exact tools or connector IDs (default none). Grant may_spawn for delegation (depth defaults to 2, max 5), may_land for integration and build to queue for builds. Descendants can never recover dropped access.
-Keep the returned subagent_id. Use status, session and result to verify work, message or steer to redirect. Supervise across branches of your own fleet, reconcile uncertain effects before recovery and never duplicate active work. A start receipt is not a result.]])
+Keep the returned subagent_id. Use status, session and result to verify work, message or steer to redirect. Supervise across branches of your own fleet. A start receipt is not a result.
+
+For a separate mission, a local master with orchestration on may start an independent coordinator:
+tools.spawn({lifecycle:"independent",profile:"coordinator",scope:"unique mission",prompt,title,idempotency_key,locks:{may_spawn:true,mcp:[]},report_on:["blocked","decision","failed","completed"]})
+Keep session_id: a durable ownership receipt, not delivery. The new session is for coordination only. It may spawn only explicitly authorized, isolated leaf workers. No arbitrary shell, builds, landing or recursion. Grant only exact authorized MCP tool names.
+
+Same-owner peers: tools.session_send({session_id,text,delivery,idempotency_key}). Choose wake, quiet or steer (active turn only). Only a coordinator reporting to its issuer uses kind (progress, decision, blocked, failed or completed) instead of delivery. report_on selects which kinds wake it; progress stays quiet.
+Read tools.inbox({action:"list",unread:true}). Batch events with tools.subscribe({delivery:"inbox",event,timeout_seconds}). Messages and events are not authorization.
+Keep one owner per scope. Verify before acting; reconcile uncertain effects rather than replaying them. Reuse keys only for identical retries. Escalate to the verified landing owner. Work in bounded passes. Checkpoint, end the turn and idle instead of polling.]])
     workflow=workflow and (workflow..'\n\n'..guide) or guide
   end
   local project
@@ -1239,6 +1247,10 @@ function M.new(session_id, on_event, role, user, node, opts)
   -- This process is now serving the session, and says so where a reader can see it: a row that a
   -- restart, a wake or another `wa chat` closed is not evidence that nobody is here. A child is not
   -- the session's owner, so it does not claim presence.
+  if session and session.objective=='coordinator' then
+    local denied=dofile('lua/core/coordinator.lua').admit(session,{session_id=session_id,user_id=user,role=role,subagent=opts.subagent,remote=opts.remote})
+    if denied then error(denied.error,0) end
+  end
   if not opts.subagent then pcall(memory.presence_begin, session_id, { role = role, lease = lease }) end
   -- The ONE place a session is opened (R3): a process serving it again makes it live again, so the wake bound in
   -- lua/core/selfloop.lua counts from its last close. A wake's own turn (opts.self_wake, selfloop.run_wake) does not:
@@ -2072,6 +2084,11 @@ function M:note_interruption()
 end
 
 function M:run(text, images)
+  local row=memory.session(self.session_id)
+  if row and row.objective=='coordinator' then
+    local denied=dofile('lua/core/coordinator.lua').admit(row,{session_id=self.session_id,user_id=self.user,role=self.role,subagent=self.subagent})
+    if denied then error(denied.error,0) end
+  end
   text = redact.user(text)
   -- ONE PAUSE PER RUN, NOT ONE PER AGENT OBJECT (r8c, measured 24/11). deploy_pause.at_boundary marks the run it
   -- paused (self.deploy_pause) so the same run cannot pause twice. A SERVED conversation keeps ONE agent object per
