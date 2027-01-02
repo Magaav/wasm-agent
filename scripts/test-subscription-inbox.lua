@@ -156,4 +156,27 @@ assert(emit('done',huge,2)==0 and #items(8)==8)
 local idle_at=host.now()+inbox.GATHER_S+1
 assert(inbox.idle({now=idle_at}).scheduled==1 and inbox.idle({now=idle_at}).scheduled==0)
 assert(loop.summary(sid).pending==1,'one idle wake for all eight items')
-print('inbox subscriptions ok: 8 durable facts including 3 compact notices, 1 idle wake')
+-- The console claims the batched wake, not the original subscription. The
+-- component commits the claim but its compact wake omits the session and owner.
+local claimed_id
+loop.seam_override=function() return true end
+host.selfloop=function(args)
+  local request=json.decode(args)
+  assert(request.op=='claim')
+  local changed=sql([[UPDATE self_wakes SET status='dispatching',boot=?,attempts=attempts+1
+    WHERE id=? AND status='pending']],{request.boot,request.id},true)
+  assert(changed.changes==1)
+  claimed_id=request.id
+  return {ok=true,result={claimed={id=request.id,has_event=false,status='dispatching'}}}
+end
+local claimed=loop.claim_due(sid,'master',{now=idle_at,boot='console'})
+host.selfloop=old
+reopen()
+assert(claimed_id and claimed and claimed.id==claimed_id,'expected a component claim')
+assert(not loop.close_spent(claimed,idle_at),'console cancelled an unread subscription inbox')
+assert(claimed.session_id==sid and claimed.owner=='master' and row(claimed.id).status=='dispatching')
+assert(#items(8)==8 and not loop.claim_due(sid,'master',{now=idle_at,boot='other'}))
+-- A competing turn really can consume the batch before the console runs.
+sql("UPDATE session_inbox SET read_at=?,read_by='carried' WHERE session_id=? AND read_at IS NULL",{idle_at,sid},true)
+assert(loop.close_spent(claimed,idle_at) and row(claimed.id).status=='cancelled')
+print('inbox subscriptions ok: 8 durable facts, 1 idle wake, console claim and read race')
