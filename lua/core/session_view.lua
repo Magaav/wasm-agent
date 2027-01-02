@@ -162,12 +162,17 @@ function M.state(memory,sid)
     out.ops={}
     for _,op in ipairs(ops) do out.ops[#out.ops+1]={op=op.op,tool=op.tool,state=op.state,age_s=op.age_s} end
   else failed('ops',why) end
-  local children;children,why=read(memory.children_of,sid,{limit=24})
+  local children;children,why=read(memory.spawn_rows,sid,{limit=24})
   if children then
     out.children={}
     for _,child in ipairs(children) do
-      local row=memory.session(child.session_id) or {}
-      out.children[#out.children+1]={subagent_id=child.id,session_id=child.session_id,title=row.title,state=child.state}
+      local item={session_id=child.session_id,state=child.state,kind=child.kind,lifecycle=child.lifecycle,
+        coordinator_id=child.coordinator_id,title=child.title}
+      if child.kind~='coordinator' then
+        item.subagent_id=child.id
+        item.title=(memory.session(child.session_id) or {}).title
+      end
+      out.children[#out.children+1]=item
     end
   else failed('children',why) end
   local last;last,why=read(function()
@@ -187,7 +192,7 @@ function M.state(memory,sid)
   out.inbox_unread=unread;out.inbox_notes=notes_waiting
   local running=0
   for _,child in ipairs(out.children or {}) do
-    if child.state=='running' or child.state=='queued' then running=running+1 end
+    if child.subagent_id and not child.coordinator_id and (child.state=='running' or child.state=='queued') then running=running+1 end
   end
   local driving=#(out.wakes or {})>0 or #(out.ops or {})>0
   if out.hold and out.hold.kind=='park' then

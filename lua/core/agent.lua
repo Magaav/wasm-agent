@@ -1545,6 +1545,11 @@ function M:build_context()
   self.prefix={ctx=cache_ctx, frozen=frozen, report=prefix_report, catalog=catalog or tool_list}
   self.tool_list = tool_list
   local messages = { { role = "system", content = first } }
+  local assignment
+  if session.objective=='coordinator' then
+    assignment=dofile('lua/core/coordinator.lua').assignment(session)
+    if assignment then messages[#messages+1]={role='system',content=assignment.policy} end
+  end
   if session.summary and session.summary ~= "" then
     messages[#messages + 1] = {
       role = "system",
@@ -1574,6 +1579,7 @@ function M:build_context()
   -- the window starts on a real message. Compaction avoids creating such a
   -- boundary, but this keeps a rebuilt context valid regardless.
   local started = false
+  if assignment then messages[#messages+1]={role='user',content=assignment.task} end
   local replay_reasoning = provider.reasoning(self.model).replay
   local replay_items = provider.replays_items()
   -- A row written before the repair above existed: an assistant call with no name, and a tool result
@@ -1586,6 +1592,12 @@ function M:build_context()
       -- skip the orphan
     elseif row.role == "user" then
       started = true
+      -- The first carry may include unrelated items. Replace just the verified
+      -- leading receipt on replay; leave their data-only wrappers and ledger intact.
+      if assignment and row.phase=='inbox' and row.content:sub(1,#assignment.receipt)==assignment.receipt then
+        row.content='[coordinator assignment delivered]'..row.content:sub(#assignment.receipt+1)
+        assignment=nil
+      end
       messages[#messages + 1] = user_message(row,self.model)
     elseif row.role == "assistant" then
       started = true

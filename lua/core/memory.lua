@@ -364,6 +364,12 @@ local function migrate()
   -- lua/core/subagents.lua), so what a child was asked to do, and what it may do, is readable by every
   -- process and outlives the runtime's own record.json. Empty for a session that is not a child.
   add_column("sessions", "child_spec", "TEXT NOT NULL DEFAULT ''")
+  -- This is a reverse index over the existing local grants, not a second
+  -- lifecycle or a new parent link. It covers pre-existing issuers on upgrade.
+  exec([[CREATE INDEX IF NOT EXISTS coordinator_issuer_idx ON meta(
+    json_extract(value,'$.issuer'),json_extract(value,'$.state')='completed',
+    json_extract(value,'$.accepted_at') DESC,key)
+    WHERE key GLOB 'coord:grant:*' AND json_valid(value)]])
   exec("CREATE INDEX IF NOT EXISTS sessions_child_idx ON sessions(child_id) WHERE kind='child'")
   exec("CREATE INDEX IF NOT EXISTS sessions_child_parent_idx ON sessions(parent_session_id, state) WHERE kind='child'")
   -- The completion tick asks every two seconds for live child rows whose lease expired; without this it scans
@@ -2107,10 +2113,12 @@ function M.children_of(parent_session_id, opts)
   if limit < 1 then return {} end
   if limit > 64 then limit = 64 end
   local max = tonumber(opts.commentary_max) or M.CHILD_SAY_MAX
+  local params = opts.owner and {parent,opts.owner,limit} or {parent,limit}
   local rows = query("SELECT id, child_id, state, started_at, run_started_at, last_progress_at, settled_at "
-    .. "FROM sessions WHERE kind='child' AND parent_session_id=? ORDER BY "
+    .. "FROM sessions WHERE kind='child' AND parent_session_id=? "
+    .. (opts.owner and "AND user_id=? " or "") .. "ORDER BY "
     .. "MAX(COALESCE(settled_at,0),COALESCE(last_progress_at,0),COALESCE(run_started_at,0),COALESCE(started_at,0)) DESC,"
-    .. " id ASC LIMIT ?", { parent, limit })
+    .. " id ASC LIMIT ?", params)
   local children = {}
   for _, row in ipairs(rows) do
     local session_id = tostring(row.id or "")
@@ -2131,6 +2139,60 @@ function M.children_of(parent_session_id, opts)
     }
   end
   return children
+end
+
+-- Display only. A coordinator owns its workers and lifecycle; its issuer can
+-- see the group without acquiring child handles, cancellation or delivery.
+function M.spawn_rows(sid, opts)
+  opts = opts or {}
+  local limit = math.min(64, math.floor(tonumber(opts.limit) or 24))
+  if limit < 1 or not sid or sid == '' then return {} end
+  local issuer = M.session_owner(sid)
+  if not issuer then return {} end
+  local groups = query([[SELECT s.id,s.title,json_extract(m.value,'$.state') AS reported,
+      json_extract(m.value,'$.delivered_at') AS delivered,
+      json_extract(m.value,'$.accepted_at') AS accepted
+    FROM meta m JOIN sessions s ON s.id=json_extract(m.value,'$.id')
+    WHERE m.key GLOB 'coord:grant:*' AND json_valid(m.value)
+      AND json_extract(m.value,'$.issuer')=? AND m.key='coord:grant:'||s.id
+      AND json_extract(m.value,'$.user')=? AND s.user_id=? AND s.id<>?
+      AND s.objective='coordinator' AND s.parent_session_id IS NULL AND s.kind<>'child'
+    ORDER BY json_extract(m.value,'$.state')='completed',json_extract(m.value,'$.accepted_at') DESC,m.key
+    LIMIT ?]], {sid,issuer.user_id,issuer.user_id,sid,limit})
+  local function workers(parent,n)
+    return M.children_of(parent,{owner=issuer.user_id,limit=n,commentary_max=opts.commentary_max})
+  end
+  local direct = workers(sid,limit)
+  if #groups==0 then return direct end
+  local steering = dofile('lua/core/steering.lua')
+  local out = {}
+  local function group(g,room)
+    local state = g.reported
+    if state~='completed' then
+      if steering.live_target(issuer.user_id,g.id) then state='running'
+      elseif state=='accepted' or state=='running' then state=g.delivered and 'idle' or 'accepted' end
+    end
+    out[#out+1] = {kind='coordinator',lifecycle='independent',id=g.id,session_id=g.id,issuer=sid,
+      title=one_line(g.title,100),state=state,at=g.accepted}
+    for _,child in ipairs(workers(g.id,room)) do
+      child.coordinator_id = g.id
+      out[#out+1] = child
+    end
+  end
+  -- Keep each group together, reserving space for other live coordinators
+  -- and direct children. Completed coordinators fill only unused history slots.
+  local active=0
+  for _,g in ipairs(groups) do if g.reported~='completed' then active=active+1 end end
+  for i=1,active do group(groups[i],limit-#out-#direct-(active-i+1)) end
+  for _,child in ipairs(direct) do
+    if #out==limit then break end
+    out[#out+1]=child
+  end
+  for i=active+1,#groups do
+    if #out==limit then break end
+    group(groups[i],limit-#out-1)
+  end
+  return out
 end
 
 -- Write down that a thread was picked up while unfinished, once per point where

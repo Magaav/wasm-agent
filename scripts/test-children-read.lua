@@ -156,8 +156,8 @@ eq(memory.CHILD_SAY_MAX, 300, "300 characters is the commentary's ceiling")
 local server = host.read_file("lua/core/server.lua") or ""
 check(server:find("local children, children_error = {}, nil", 1, true) ~= nil,
   "server.lua builds the block it answers")
-check(server:find("pcall(memory.children_of, session_id", 1, true) ~= nil,
-  "through one guarded read of this session's children")
+check(server:find("pcall(memory.spawn_rows, session_id", 1, true) ~= nil,
+  "through one guarded read of this session's spawns")
 check(server:find("children_error = \"children_unavailable\"", 1, true) ~= nil,
   "and a read that failed is `children_unavailable`, so `none` and `unknown` stay apart")
 check(server:find("children = children,", 1, true) ~= nil, "the block travels on the session read")

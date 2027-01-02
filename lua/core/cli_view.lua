@@ -1100,20 +1100,27 @@ end
 --
 -- The answer is the rows AND, in a second value, the failure: a read that could not answer says so rather
 -- than answering "this session spawned nothing", because the window draws those two facts differently
--- (a failed read keeps a row of its own). `memory.children_of` is the reader - one bounded query for the
--- children plus one index walk per child, so this is asked at most once a second (M.CHILD_REFRESH).
+-- (a failed read keeps a row of its own). `memory.spawn_rows` includes independent coordinators
+-- and their workers for display only; this is asked at most once a second (M.CHILD_REFRESH).
 M.CHILD_REFRESH = 1.0
 
 function M.children_rows(session_id, opts)
   if not session_id or session_id == "" then return {}, nil end
   local ok, listed = pcall(function()
-    return dofile("lua/core/memory.lua").children_of(session_id, opts)
+    return dofile("lua/core/memory.lua").spawn_rows(session_id, opts)
   end)
   if not (ok and type(listed) == "table") then return {}, "children_unavailable" end
   local rows = {}
   for _, child in ipairs(listed) do
-    rows[#rows + 1] = { id = tostring(child.id or ""), state = tostring(child.state or ""),
-      commentary = tostring(child.commentary or "") }
+    local id, commentary = tostring(child.id or ""), tostring(child.commentary or "")
+    if child.kind == 'coordinator' then
+      -- Keep the state visible even when the title needs the scrolling column.
+      id, commentary = 'coord ' .. id:sub(1,8), child.title:gsub('%c','')
+    elseif child.coordinator_id then
+      id = '↳ ' .. id .. ' (' .. child.coordinator_id:sub(1,8) .. ')'
+    end
+    rows[#rows + 1] = { id = id, state = tostring(child.state or ""),
+      commentary = commentary }
   end
   return rows, nil
 end
