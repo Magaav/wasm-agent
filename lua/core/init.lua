@@ -85,6 +85,12 @@ local function limit_of(value, fallback)
   return tonumber(value) or fallback
 end
 
+-- Resolve read-only aliases here, so the original parsers keep their exit codes and output.
+if args[1] == "analytics" then
+  local route, code = dofile("lua/core/analytics.lua").run(args)
+  if not route then os.exit(code or 0) end
+  args = route
+end
 local command = args[1]
 -- `wa --continue` / `wa -c` / `wa --session <id>`: the chat's own flags work without the word
 -- `chat`, so the first thing typed after a reboot gets back the thread that was open.
@@ -1082,6 +1088,7 @@ elseif command == "help" or command == "--help" or command == "-h" then
   print("    eval capture|list|run|report|verdict|reviewer  freeze real tasks, replay isolated, review a branch, read metrics")
   print("    whatsapp archive list|cut|restore|unload|push|expire [YYYY-MM]  the index's monthly archives")
   print("    whatsapp posting status|on|off|allow <chats>|alerts on|off|language <code>  the component's transcript posting switch")
+  print("    analytics [report] [--days N] [--json]  tools, tasks, model quality, impact and fleet history; analytics --help lists all reports")
   print("    turns [--since 24h] [--top N] [--json] [--cursor TOKEN]  optional feedback, grouped and ranked")
   print("    stalls [--since <hours>] [--json]  Enter -> first model call: median, p90, the slow ones and what they waited for")
   print("    counters [--days N] [--json]  the three counters (wake_only_round, script_cut_at_cap, handle_mishandled), cumulative and per calendar day")

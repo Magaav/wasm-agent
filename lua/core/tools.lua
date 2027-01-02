@@ -1933,6 +1933,7 @@ M.supervise = supervise
 
 -- Only the full local operator surface: a guest/profile miss may just be a permission
 -- boundary. Do not write anything inside the sandbox loop or build another catalogue.
+local search_stats=dofile('lua/core/analytics_search.lua')
 local function discovery_observer(role,ctx,catalog)
   if not is_master(role) or ctx.subagent or ctx.remote or ctx.peer or not ctx.session_id then
     return nil,function(answer) return answer end
@@ -3734,6 +3735,7 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
   -- A call addressed to another node guards that node's files there; this node's canonical checkout is not in it.
   local protected = node==nil and canonical_guard.guard(name, call_args, ctx) or nil
   if protected then return refuse(protected) end
+  if not same_call and node==nil and is_master(role) then search_stats.called(ctx,name,role) end
   local ok,result
   if node~=nil then
     -- A retired name is refused here as it is for a local call, and nothing travels for it.

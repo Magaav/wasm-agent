@@ -1247,6 +1247,9 @@ local function node_capability(capability, args, caller, request)
     -- Same-rank access handoff (see lua/core/access.lua). Definitions and approved tiers travel;
     -- credential values never do, and a guest is refused on both ends.
     return dofile("lua/core/access.lua").call(args, caller)
+  elseif capability == "analytics" then
+    -- Signed master read only. Never forward a report or export the source records.
+    return dofile("lua/core/analytics_dashboard.lua").serve(args)
   elseif capability == "turns" then
     -- This node's `<turn>` notes, for a master's turn feed (`lua/core/turnfeed.lua`, docs/TURNS.md).
     -- The peer answers its OWN notes - parsed here, grouped nowhere and redacted before they leave - so
@@ -1489,7 +1492,7 @@ end
 -- Without one the legacy list is the whole rule, unchanged.
 local MESH_VERBS = {
   read = { read = true, ls = true, grep = true, sessions = true, session = true,
-    search_messages = true, recall = true, status = true, health = true, turns = true,
+    search_messages = true, recall = true, status = true, health = true, turns = true, analytics = true,
     -- A transfer's reading half is a read with a byte offset, and nothing else: it is graded where
     -- `read` is, so a read-only grant covers it and a control grant is not needed to take a file.
     fetch_chunk = true },
@@ -1668,7 +1671,7 @@ local MANAGED_CAPABILITIES = { status=true, set_role=true, read=true, write=true
   -- own `<turn>` notes, so the queue is the fleet's rather than the stopping-point's. Read-only by
   -- construction - the handler opens the ledger for SELECT, redacts before answering and writes
   -- nothing here - which is why it is graded `read` in MESH_VERBS rather than `control`.
-  turns=true }
+  turns=true, analytics=true }
 
 -- What this node accepts, for one role, as data - the answer `nodes` asks a peer for and the peer's
 -- own gate gives (item 7 of the node-ops round).

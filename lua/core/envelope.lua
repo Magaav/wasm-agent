@@ -279,6 +279,15 @@ function M.search(catalog,args,ctx,describe_execution,on_miss)
   if installed then result.cli={name=installed.name,path=installed.path} end
  end
  if wanted then result.requested=#wanted;result.missing=missing end
+ if #selected>0 and query~='*' then
+  local hits={}
+  for _,item in ipairs(selected)do
+   if item.loaded then hits[#hits+1]=item.name end
+  end
+  local stats=dofile('lua/core/analytics_search.lua')
+  stats.hits(ctx,hits,wanted~=nil)
+  stats.flush(ctx)
+ end
  return result
 end
 -- A refusal is worth more when it can be corrected in one step: naming the closest permitted tools
