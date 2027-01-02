@@ -2148,17 +2148,17 @@ function M.claim_due(session_id, owner, opts)
       local seam_answer = routed("claim", { id = tostring(row.id), boot = boot, now = now })
       if seam_answer ~= nil then
         local claimed = seam_answer.claimed
-        if claimed and (claimed.has_event or tostring(claimed.id):sub(1,4) == 'sub-') then
-          -- The component's compact claim omits the event and its session.
-          return query([[SELECT * FROM self_wakes WHERE id=? AND owner=? AND session_id=?
-            AND status='dispatching']], {claimed.id,owner,session_id})[1]
-        end
-        return claimed
+        if not claimed or claimed.id ~= row.id then return nil end
+      else
+        local changed = exec([[UPDATE self_wakes SET status='dispatching', boot=?, attempts=attempts+1, updated_at=?
+          WHERE id=? AND status='pending']], { boot, now, row.id })
+        if (tonumber(changed.changes) or 0) ~= 1 then return nil end
       end
-      local changed = exec([[UPDATE self_wakes SET status='dispatching', boot=?, attempts=attempts+1, updated_at=?
-        WHERE id=? AND status='pending']], { boot, now, row.id })
-      if (tonumber(changed.changes) or 0) ~= 1 then return nil end
-      return query("SELECT * FROM self_wakes WHERE id=?", { row.id })[1]
+      -- The component's compact claim omits the session, owner and event.
+      -- Return the same committed row on both paths: close_spent must check
+      -- THIS session's unread items, never an empty session id.
+      return query([[SELECT * FROM self_wakes WHERE id=? AND owner=? AND session_id=?
+        AND status='dispatching' AND boot=?]], {row.id,owner,session_id,boot})[1]
     end
   end
   return nil
